@@ -4,7 +4,8 @@ Offline tuner of the native BRGEMM matmul (`ZENDNNL_MATMUL_ALGO=10`). It times
 `ZENDNNL_MATMUL_NATIVE_CONFIG` candidates against the built-in plan and writes
 the `ZENDNNL_MATMUL_NATIVE_TUNING_FILE`: a versioned JSON file with a hardware
 block, table entries and learned rules (format `zendnnl-native-brgemm-tuning`,
-version 2). It tunes the BF16 calls, the INT8 calls with per-channel weight
+version 2; version 3 adds the machine model of one CPU, after a kept
+calibration). It tunes the BF16 calls, the INT8 calls with per-channel weight
 scales (s8 weights, a bf16 source quantized per token in the call), the s4
 calls (weights in groups along K, or one group over K, over a bf16 source
 quantized per token) and the F16 calls (an f16 source and weight, on the F16
@@ -32,7 +33,7 @@ run time, gradient-boosted trees when present, numpy models otherwise).
 | `plan_dump/`, `refresh_fixtures.sh` | The library's plans for the cases of `tests/plan_cases.py` (`plan_dump.cpp` and its build script), and the refresh of both fixtures from a build (see Tests). |
 | `search.py`, `surrogate.py` | Grid, random and model-guided search; surrogate models. |
 | `export.py`, `rules.py` | Class winners, confirmation, the tuning file and its validation; the learned rules. |
-| `op_perf.py`, `calibration.py` | The machine's ceilings in a campaign (`tools/op_perf_utility`): the machine check, each problem's bound and efficiency, `meta.op_perf`; the cost model's inputs from the ceilings, their A/B and their rules (see Machine ceilings, headroom and calibration). |
+| `op_perf.py`, `calibration.py` | The machine's ceilings in a campaign (`tools/op_perf_utility`): the machine check, each problem's bound and efficiency, `meta.op_perf`; the probe's machine model and the cost model's other inputs from the ceilings, their A/B and their rules (see Machine ceilings, headroom and calibration). |
 | `tune.py` | Command line. |
 | `tunings/` | The tuning files of the CI shapes, one per machine type, and those of single models in `models/` (see Tuning files). |
 | `tests/` | Host unit tests, the sync with the planner's schema among them (`test_sync.py`). |
@@ -261,6 +262,29 @@ run time, gradient-boosted trees when present, numpy models otherwise).
    models. A schema without `hw_match` (an older build's dump) gives no
    vendor, family or model: dump it again, or leave those out with
    `--hw-keys`.
+   After a kept calibration (`tune.py calibrate`) the file is version 3:
+   the same file with the campaign's machine model as a top-level `uarch`
+   block (its `ZENDNNL_MATMUL_NATIVE_UARCH` items, `<path>_ipc`,
+   `<path>_lat`, `<path>_chains` where the probe swept them, `mem_cycles`
+   and `stream_cycles`, each a JSON number, both memory terms among them),
+   which the library prices the file's plans
+   with: the model their entries were confirmed under. An item the
+   variable sets wins over the file's, item by item, and a call's `cm_*`
+   setting over both; `tune.py check` takes `--uarch` (or the campaign's
+   `uarch`) over the file's model in the same way. The file binds to one
+   CPU: its hardware block gives `vendor`, `family`, `model`, `isa`,
+   `l3_cores` and `l3_threads` (the default keys and `l3_threads`), each
+   one value, so `--hw-match none`, `--hw-keys` without one of them and a
+   list or range of `--hw-set` for one are refused, and its `isa` holds
+   only on a CPU with exactly those features (an empty one never binds;
+   version 2: the features the CPU must all have). The model is that
+   machine's measurement, from its probe: the file stays in the run
+   directory that made it, and `merge`
+   refuses it. The library ignores a version 3 file whose model it does
+   not read (a key, a range, a memory term left out) or whose binding
+   does not hold, with one warning that names keys and ranges; an older
+   build ignores any version 3 file. Measure again when the clock or
+   memory settings change, which no hardware key sees.
    The `rules` section is a decision tree over the rule features, trained to
    minimize time relative to the built-in plan, with the config of a leaf
    taken from the most frequent winners. It learns from and applies to the
@@ -327,22 +351,31 @@ is optional: a campaign without ceilings tunes as before.
   session's slots follow the largest batch of a group). A problem not timed
   yet first gets `--scout` candidates (1), which time its built-in plan. All
   three are off by default.
-- `tune.py calibrate --workdir D` derives the cost model's hardware inputs
-  from the ceilings (`cm_fma_pipes` per weight type where the probe measures
-  the path more than 20% away from what the campaign's schema prices it with,
-  its model where it prices, else 2 a cycle; every path from a probe before
-  1.2, which prints no model; no `cm_fma_lat`, a step floor fitted to timed
-  plans rather than a latency;
-  `cm_l3_cycles`, `cm_mem_cycles`, `cm_stream_cycles`, and `cm_l2_bytes` when
-  `--keys` names it: at the probe's L2 streaming rate it made BF16 plans
-  slower on every machine it was tried on) and times every problem whose plan
-  they change against the built-in plan (phase `calibrate`, `--repeats`, by
-  default the confirmation's). It keeps them when the geometric-mean ratio of
-  those problems gains at least `--calib-min-gain` (0.01), none is slower
-  beyond max(min_gain, noise) and each has a result. The cost model prices
+- `tune.py calibrate --workdir D` takes the probe's machine model from the
+  ceilings (the op performance utility's `Calibration.uarch_override()`:
+  each path the probe measured at its dot products a cycle and latency, and
+  the memory terms in the machine's cycles from its DRAM streams, as
+  `ZENDNNL_MATMUL_NATIVE_UARCH` items; a probe without the DRAM streams gives
+  no memory terms and is refused), and the cost model's other inputs
+  `--keys` names (`cm_l3_cycles`, and `cm_l2_bytes` when named: at the
+  probe's L2 streaming rate it made BF16 plans slower on every machine it
+  was tried on; `--keys none` for the model alone). `cm_fma_pipes`,
+  `cm_mem_cycles` and `cm_stream_cycles` are terms of the model, which
+  every team takes, and there is no `cm_fma_lat`, a step floor fitted to
+  timed plans rather than a latency. It times every problem whose plan the
+  model, with those values, changes against the built-in plan under the
+  class default (phase `calibrate`, `--repeats`, by default the
+  confirmation's): the model's runs set `ZENDNNL_MATMUL_NATIVE_UARCH`, so the
+  library plans them under it as the mirror does. It keeps them when the
+  geometric-mean ratio of those problems gains at least `--calib-min-gain`
+  (0.01), none is slower beyond max(min_gain, noise) and each has a result.
+  Kept, the model is the campaign's (`model` in `campaign.json`): every later
+  search, confirmation and verification run sets it, the mirror plans under
+  it, and the export writes it in a version 3 file (above); rejected, the
+  verdict alone is kept. The cost model prices
   BF16, F16, per-channel INT8 and s4 calls: an f32 or per-group s8 plan takes
   none of the inputs, so f32 gets no values and a per-group s8 problem keeps
-  its plan. Kept, they are the base of every candidate (the built-in plan
+  its plan. Kept, the values are the base of every candidate (the built-in plan
   stays the reference, and the base alone is each problem's first
   candidate), the search tries their halves, doubles and built-in values, and
   the export writes them in every entry and, from M 2, in the rules, for calls
@@ -485,7 +518,8 @@ python3 $T export  --workdir <data>/camp1 -o <data>/camp1/family.json \
 values and candidates. The session directory, its job script and outputs live
 under the workdir (`sessions/<id>/`), which must be visible from the pods.
 
-`tune.py merge` writes one file of the entries of several files: they must
+`tune.py merge` writes one file of the entries of several version 2 files (a
+version 3 file carries a machine's model and stays in its run directory): they must
 have the same hardware block and no rules, and no two entries may match one
 problem (the loader applies only the first); the plans the inputs name are
 kept in `meta.plans` (two inputs may not name different plans for one
@@ -504,11 +538,15 @@ file names, and the result is validated against the schema.
   `meta.plans` (a gated call's `pairing=`, `pairing`, and its paired plan,
   `paired`, at the width its tiles pair at), every other problem keeps the
   built-in plan, and every output keeps the built-in plan's bits (the replay
-  backend's `--check 1` hashes; the benchdnn backend prints none).
+  backend's `--check 1` hashes; the benchdnn backend prints none). For a
+  version 3 file the built-in run takes the file's model from
+  `ZENDNNL_MATMUL_NATIVE_UARCH` and the file's run from the file alone, so a
+  problem the file names nothing for shows that the library read the model.
   `verify_report.json` lists each problem.
 - `tune.py check tuning.json --workdir <campaign>` validates the file against
   the schema and shows, per problem, which layers the loader would apply, the
-  merged config, and whether the resolved plan is legal; when the hardware
+  merged config, and whether the resolved plan is legal (a version 3 file's
+  plans under its model); when the hardware
   block does not hold on the schema's machine, it names the first key that
   fails (and, for version 2, the machine's value).
 - At op level, `replay/run_replay.sh` runs the built-in plan and the table in
@@ -739,7 +777,10 @@ it on other machines. A file holds only entries whose gain over the built-in
 plan was confirmed beyond the noise in separate sessions with cold weights;
 the classes without one keep the built-in plan. Its `meta.plans` names the
 plan of every problem an entry matches, which `tune.py verify` checks on the
-library.
+library. The files here are version 2: no machine model and no calibrated
+`cm_*` values (no `calibration_*` rules, no `meta.op_perf.calibration.configs`),
+since both are one machine's measurements, which stay in the run directory
+that made them; `tests/test_tunings.py` checks it.
 
 A file is made per machine type and team size with one campaign per weight
 set and M range, then `tune.py merge`:

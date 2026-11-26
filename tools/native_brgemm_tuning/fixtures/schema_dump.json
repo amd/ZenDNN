@@ -203,8 +203,10 @@
   "tuning_file": {
     "format": "zendnnl-native-brgemm-tuning",
     "version": 2,
+    "versions": [2, 3],
     "hardware_keys": ["vendor", "family", "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores", "smt", "l3_threads", "cores", "logical_cpus"],
-    "isa": ["avx512f", "avx512bf16", "avx512vnni", "avx512fp16"]
+    "isa": ["avx512f", "avx512bf16", "avx512vnni", "avx512fp16"],
+    "uarch_keys": {"paths": ["fp32", "bf16", "int8", "int4", "fp16", "f16_widen"], "path_fields": {"ipc": {"above": 0, "max": 64.0}, "lat": {"min": 1, "max": 64, "whole": true}, "chains": {"min": 1, "max": 64, "whole": true}}, "memory": {"mem_cycles": {"min": 1, "max": 1048576, "whole": true}, "stream_cycles": {"min": 1, "max": 1048576, "whole": true}}, "hardware": ["vendor", "family", "model", "isa", "l3_cores", "l3_threads"]}
   },
   "plan_line": [
     "M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",

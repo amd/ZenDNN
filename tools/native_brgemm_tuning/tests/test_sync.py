@@ -110,8 +110,63 @@ class TestNamesAndFeatures(unittest.TestCase):
         for s in schemas():
             tf = s.doc.get("tuning_file", {})
             self.assertEqual((tf.get("format"), tf.get("version")), (E.FORMAT, E.VERSION), s.source)
+            self.assertEqual(tf.get("versions"), list(E.VERSIONS), s.source)
             self.assertEqual(tf.get("hardware_keys"), list(S.HW_KEYS), s.source)
             self.assertEqual(tf.get("isa"), list(S.ISA_ORDER), s.source)
+
+    def test_the_items_of_a_machine_model(self):
+        # One grammar: the tuner's parser (with_overrides), the export's validator (model_items) and
+        # the op perf utility's ranges take the items and ranges the library's loader reads.
+        from op_perf_utility.matmul.calibrate import UARCH_RANGES
+
+        def takes(key, v):
+            item = "%s=%s" % (key, "%d" % v if v == int(v) else "%g" % v)
+            try:
+                S.Uarch(family_l3_cores=None).with_overrides(item)
+            except S.SchemaError:
+                return False
+            return True
+
+        for s in schemas():
+            uk = s.doc.get("tuning_file", {}).get("uarch_keys", {})
+            self.assertEqual(uk.get("paths"), list(S.DOT_PATHS), s.source)
+            self.assertEqual(list(uk.get("path_fields", {})), list(S.MODEL_PATH_FIELDS), s.source)
+            self.assertEqual(list(uk.get("memory", {})), list(S.MODEL_MEMORY_KEYS), s.source)
+            self.assertEqual(uk.get("hardware"), list(E.MODEL_HW_KEYS), s.source)
+            ipc, lat, chains = (uk["path_fields"][f] for f in ("ipc", "lat", "chains"))
+            self.assertEqual((ipc["above"], ipc["max"]), (0, S.MODEL_MAX_IPC), s.source)
+            self.assertEqual((lat["min"], lat["max"], lat["whole"]), (1, S.MODEL_MAX_LAT, True), s.source)
+            self.assertEqual((chains["min"], chains["max"], chains["whole"]), (1, S.MODEL_MAX_CHAINS, True),
+                             s.source)
+            for k, r in uk["memory"].items():
+                self.assertEqual((r["min"], r["max"], r["whole"]), (1, S.MODEL_MAX_CYCLES, True), (s.source, k))
+            self.assertEqual(UARCH_RANGES["ipc"][1], ipc["max"])
+            self.assertEqual(UARCH_RANGES["lat"], (lat["min"], lat["max"]))
+            self.assertEqual(UARCH_RANGES["chains"], (chains["min"], chains["max"]))
+            self.assertEqual(UARCH_RANGES["cycles"], (1, S.MODEL_MAX_CYCLES))
+            memory = {k: r["min"] for k, r in uk["memory"].items()}
+            for p in uk["paths"]:
+                for key, good, bad in ((p + "_ipc", (ipc["above"] + 0.01, ipc["max"]),
+                                        (ipc["above"], ipc["max"] + 0.5)),
+                                       (p + "_lat", (lat["min"], lat["max"]),
+                                        (lat["min"] - 1, lat["max"] + 1, lat["min"] + 0.5)),
+                                       (p + "_chains", (chains["min"], chains["max"]),
+                                        (chains["min"] - 1, chains["max"] + 1, chains["min"] + 0.5))):
+                    for v in good:
+                        self.assertTrue(takes(key, v), (key, v))
+                        E.model_items(dict(memory, **{key: v}))
+                    for v in bad:
+                        self.assertFalse(takes(key, v), (key, v))
+                        with self.assertRaises(ValueError):
+                            E.model_items(dict(memory, **{key: v}))
+            for k, r in uk["memory"].items():
+                for v in (r["min"], r["max"]):
+                    self.assertTrue(takes(k, v), (k, v))
+                    E.model_items(dict(memory, **{k: v}))
+                for v in (r["min"] - 1, r["max"] + 1, r["min"] + 0.5):
+                    self.assertFalse(takes(k, v), (k, v))
+                    with self.assertRaises(ValueError):
+                        E.model_items(dict(memory, **{k: v}))
 
     def test_plan_line_fields(self):
         for s in schemas():

@@ -24,6 +24,17 @@
 #include <omp.h>
 #include "common/zendnnl_cpuid_compat.hpp"
 
+// Each product of the cost arithmetic is rounded on its own (never fused
+// into a multiply-add), so a plan does not depend on the compiler and
+// matches the tuner's plan mirror.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
@@ -59,11 +70,12 @@ int cpuid_cache_size(unsigned leaf, int level) {
 } // namespace
 
 int native_dot_chains(const native_dot_t &d) {
+    if (d.chains > 0) return d.chains;
     return std::max(1, static_cast<int>(std::ceil(d.ipc * d.latency - 1e-9)));
 }
 
 bool native_dot_prices(const UarchParams &u) {
-    return u.dot_source == native_dot_source_t::set;
+    return u.dot_source != native_dot_source_t::class_default;
 }
 
 native_cpuid_identity_t native_cpuid_identity() {

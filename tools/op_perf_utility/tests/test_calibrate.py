@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import EXAMPLE, example, example_doc  # noqa: E402
 
 from op_perf_utility import cli  # noqa: E402
-from op_perf_utility.matmul.calibrate import KEYS, calibrate  # noqa: E402
+from op_perf_utility.matmul.calibrate import KEYS, calibrate, sweep_chains  # noqa: E402
 
 
 class TestCalibrate(unittest.TestCase):
@@ -95,6 +95,27 @@ class TestCalibrate(unittest.TestCase):
         self.assertEqual(sorted(cal.sources), sorted(
             ["cm_l2_bytes", "cm_l3_cycles", "cm_mem_cycles", "cm_stream_cycles"]
             + ["cm_fma_pipes@%s" % p for p in ("fp32", "bf16", "int8")]))
+
+    def test_chains_of_the_sweep(self):
+        # A path the probe swept gets the fewest chains at which one core reaches 95% of the
+        # sweep's best rate; a path it did not sweep none (the library then takes
+        # ceil(ipc x latency)).
+        from op_perf_utility.common.ceilings import Ceilings
+
+        doc = copy.deepcopy(example_doc())
+        r = doc["compute"]["int8"]["instr_per_cycle"]
+        doc["chain_sweep"] = {"chains": [4, 8, 12, 16, 24],
+                              "instr_per_cycle": {"int8": [r / 4, r / 2, r * 0.75, r * 0.96, r],
+                                                  "bf16": [r / 2, r, r, r, r]}}
+        cal = calibrate(Ceilings(doc, "sweep"))
+        items = cal.uarch_override().split(",")
+        self.assertIn("int8_chains=16", items)
+        self.assertIn("bf16_chains=8", items)
+        self.assertFalse([i for i in items if i.startswith("fp32_chains=")])
+        self.assertEqual((cal.measured["int8"]["chains"], "chains" in cal.measured["fp32"]), (16, False))
+        self.assertIsNone(sweep_chains([]))
+        self.assertEqual(sweep_chains([(4, r), (8, r * 0.96), (12, r)]), 4)
+        self.assertEqual(sweep_chains([(4, r / 2), (8, r * 0.94), (12, r)]), 12)
 
     def test_team_and_domain(self):
         # 8 threads: L2 between the 1- and 16-thread points (648.5 GB/s), DRAM measured.

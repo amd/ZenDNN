@@ -36,7 +36,10 @@ review comments and CI logs.
 - Keep ceilings files, probe output and campaign directories in the run
   directory, out of the repository, along with any number measured on a
   lab machine. A tuning file carries only percentages, bound kinds and the
-  settings it exports (`meta.op_perf`).
+  settings it exports (`meta.op_perf`). A version 3 tuning file (a `uarch`
+  block, the machine model `tune.py calibrate` kept) is probe output: it
+  stays in the run directory, and `tunings/` holds version 2 files without
+  calibrated `cm_*` values only.
 - Tests run on the synthetic machine
   `tools/op_perf_utility/tests/fixtures/example_ceilings.json` (vendor
   `ExampleVendor`), or on values derived from it. A test that uses the
@@ -54,6 +57,7 @@ review comments and CI logs.
   ```bash
   git diff origin/main... | rg '^\+' | rg -i 'GB/s|GHz|B/cycle|/proj/|/scratch/|pod-[0-9]'
   git log --format=%B origin/main.. | rg -i 'GB/s|GHz|B/cycle|per cycle'
+  rg '"version": 3|"uarch":' tools/native_brgemm_tuning/tunings
   ```
 
   Add the names of any unreleased parts you know to the patterns. Review every
@@ -130,7 +134,8 @@ tests:
 | The inner loop or widest tile of the INT4 or F16 kernels (`native_int4_ukernel.cpp`, `native_f16_ukernel.cpp`), or how output tiles store | `tput_int4`, `tput_f16_widen` or `write_pass` in `probe/probe.cpp` |
 | A data type, scale granularity, bias, post-op or epilogue of the matmul API or BenchDNN | the FLOPs and bytes in `matmul/work.py`, the readers in `matmul/benchdnn_ingest.py` |
 | BenchDNN's matmul CSV header or printed result line | `matmul/benchdnn_ingest.py` (`LINE_FIELDS`, the CSV columns) and `tests/test_ingest.py` |
-| A cost-model input (`cm_*`), its units, or the calls `native_cost_model.cpp` prices | `KEYS` and the units in `matmul/calibrate.py`; `PRICED` and `DEFAULT_KEYS` in `tools/native_brgemm_tuning/calibration.py` |
+| A cost-model input (`cm_*`), its units, or the calls `native_cost_model.cpp` prices | `KEYS` and the units in `matmul/calibrate.py`; `PRICED`, `KEYS` and `DEFAULT_KEYS` in `tools/native_brgemm_tuning/calibration.py` |
+| An item of the machine model (`apply_native_uarch`: its names and ranges), or the keys a version 3 tuning file binds to | `UARCH_RANGES` and `uarch_override()` in `matmul/calibrate.py`; `MODEL_*` and `Uarch.with_overrides` in `tools/native_brgemm_tuning/schema.py`; `MODEL_HW_KEYS` and `model_items()` in `tools/native_brgemm_tuning/export.py`; the schema dump's `tuning_file.uarch_keys`, which `test_sync.py` checks them against |
 | The fields of `native_hw()` or `native_plan_uarch()` | the probe's `cpu` and `uarch` blocks, validation and matching in `common/ceilings.py`, `machine_mismatch()` in `tools/native_brgemm_tuning/op_perf.py` |
 | The ceilings file's layout | the format version in the probe and `common/ceilings.py`, the README's table, the fixture |
 | The tuner's sessions, backends or launcher | the probe jobs of `tune.py probe` (`backends/jobs.py`) |

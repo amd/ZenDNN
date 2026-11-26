@@ -242,19 +242,24 @@ class TestFixture(unittest.TestCase):
         self.assertTrue(SCHEMA.doc["uarch"]["avx512fp16"])
 
     def test_machine_model(self):
+        from op_perf_utility.tests.helpers import example_doc
         # A dump of a build without the model: its fma_ports on every path, the class default's
-        # latencies; with it, its paths (the class default for a path it lacks).
+        # latencies; with it, its paths (the class default for a path it lacks), here the synthetic
+        # machine's INT8 path with the chain count its rate and latency give.
         old = S.Uarch.from_dict({"l1d_bytes": 49152, "fma_ports": 1})
         self.assertEqual((old.dot_source, old.dot["int8"], old.dot["bf16"]),
                          ("fma_ports", S.Dot(1.0, 6), S.Dot(1.0, 6)))
-        new = S.Uarch.from_dict({"fma_ports": 2, "dot": {"int8": {"ipc": 3.8, "latency": 4, "chains": 16}},
+        ex = example_doc()["compute"]["int8"]
+        int8 = S.Dot(float(ex["instr_per_cycle"]), int(round(ex["latency_cycles"])))
+        new = S.Uarch.from_dict({"fma_ports": 2, "dot": {"int8": {"ipc": int8.ipc, "latency": int8.latency,
+                                                                  "chains": int8.chains}},
                                  "dot_source": "default"})
         self.assertEqual((new.dot["int8"], new.dot["int8"].chains, new.dot["bf16"]),
-                         (S.Dot(3.8, 4), 16, S.Dot(2.0, 6)))
+                         (int8, int8.chains, S.Dot(2.0, 6)))
         # --uarch takes the paths as ZENDNNL_MATMUL_NATIVE_UARCH does; fma_ports sets every path.
         u = new.with_overrides("int8_ipc=4, int8_lat=5,\tbf16_ipc=1")
         self.assertEqual((u.dot["int8"], u.dot["bf16"].ipc, u.fma_ports, u.dot_source), (S.Dot(4.0, 5), 1.0, 1, "env"))
-        self.assertEqual(new.dot["int8"], S.Dot(3.8, 4))
+        self.assertEqual(new.dot["int8"], int8)
         self.assertTrue(all(d.ipc == 1.0 for d in new.with_overrides("fma_ports=1").dot.values()))
         # What the library refuses: a number that is not finite or out of its range, an empty item,
         # a space inside an item.
@@ -265,6 +270,17 @@ class TestFixture(unittest.TestCase):
             with self.assertRaises(S.SchemaError, msg=bad):
                 new.with_overrides(bad)
         self.assertEqual(S.Uarch.from_dict(new.to_dict()).dot, new.dot)
+        # A chain count of the probe's sweep is the path's chains over ceil(ipc x latency), and
+        # a dump that gives another count than that product gives one.
+        c = new.with_overrides("int8_chains=20")
+        self.assertEqual((c.dot["int8"].chains, c.dot["int8"].ipc, c.dot["int8"].latency),
+                         (20, int8.ipc, int8.latency))
+        self.assertEqual(c.dot["bf16"].chains, 12)
+        self.assertEqual(S.Uarch.from_dict(c.to_dict()).dot, c.dot)
+        self.assertEqual(c.with_overrides("int8_ipc=1").dot["int8"].chains, 20)
+        for bad in ("int8_chains=0", "int8_chains=65", "int8_chains=2.5", "int8_chains=x"):
+            with self.assertRaises(S.SchemaError, msg=bad):
+                new.with_overrides(bad)
         # The path of a problem's kernels and its model.
         self.assertEqual(SCHEMA.path_of(Problem("s4", 8, 4096, 4096, group=128, scale_bytes=2)), "int4")
         self.assertEqual(SCHEMA.path_of(Problem("bf16", 8, 4096, 4096)), "bf16")

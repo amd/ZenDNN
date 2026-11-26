@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import HAVE_NUMPY, HW, MACHINE, SCHEMA, strict_json  # noqa: E402
@@ -131,6 +132,40 @@ class TestCli(unittest.TestCase):
         self.assertFalse(E._overlap(dict(moved["match"], n=moved["match"]["n"] + 32), moved["match"]))
         with self.assertRaises(ValueError):
             E.merge_docs([("a", dict(table, entries=[entries[0]])), ("b", dict(table, entries=[moved]))])
+
+    def test_check_plans_a_model_file_under_the_explicit_items(self):
+        # The explicit items (--uarch, or the campaign's uarch) win over a version 3 file's model, as the
+        # library takes the items of ZENDNNL_MATMUL_NATIVE_UARCH over the file's.
+        from op_perf_utility.common.ceilings import Ceilings
+        from op_perf_utility.matmul.calibrate import calibrate
+        from op_perf_utility.tests.helpers import example_doc
+
+        model = calibrate(Ceilings(example_doc())).uarch_override()
+        block = E.model_block(model)
+        path = os.path.join(self.tmp, "machine.json")
+        with open(path, "wb") as f:
+            f.write(E.file_bytes(E.build_doc([], None, SCHEMA, model=model)))
+        explicit = "int8_ipc=%r" % (block["int8_ipc"] / 2)
+        wd = os.path.join(self.tmp, "explicit")
+        self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--dtypes", "s8", "--m-classes", "8",
+                             "--backend", "synthetic", "--uarch", explicit)[0], 0)
+        seen = []
+        real = tune.resolve
+
+        def spy(p, conf, uarch, schema):
+            seen.append(uarch)
+            return real(p, conf, uarch, schema)
+
+        for where in (["--uarch", explicit, "--problem", "dtype=s8,m=8,n=4096,k=4096"], ["--workdir", wd]):
+            seen.clear()
+            with unittest.mock.patch.object(tune, "resolve", spy):
+                rc, out = run("check", path, *where)
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(seen, where)
+            for u in seen:
+                self.assertEqual(u.dot_of("int8").ipc, block["int8_ipc"] / 2, where)
+                self.assertEqual((u.dot_of("bf16").ipc, u.mem_cycles, u.stream_cycles),
+                                 (block["bf16_ipc"], block["mem_cycles"], block["stream_cycles"]), where)
 
     @unittest.skipUnless(HAVE_NUMPY, "numpy is not installed")
     def test_rules_of_one_shape_export_strict_json(self):

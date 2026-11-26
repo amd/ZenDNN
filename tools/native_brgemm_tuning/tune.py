@@ -75,7 +75,11 @@ class Campaign:
         self.schema = schema_mod.load_schema(self.c.get("schema"), self.c.get("uarch") or None)
         if self.schema.uarch is None or not self.schema.uarch.complete:
             sys.exit("the schema lacks uarch fields: rerun init with --uarch family_l3_cores=<n>[,l2_bytes=..]")
-        self.uarch = self.schema.uarch
+        # The machine model a kept calibration made the campaign's (ZENDNNL_MATMUL_NATIVE_UARCH
+        # items; "" for the class default): every later run sets it and the mirror plans under it
+        # (uarch), over the schema's machine (schema.uarch).
+        self.model = self.c.get("model") or ""
+        self.uarch = self.schema.uarch.with_overrides(self.model) if self.model else self.schema.uarch
         self.problems = [Problem.from_dict(d) for d in self.c["problems"]]
         self.by_key = {p.key(): p for p in self.problems}
         self.classes = prob_mod.parse_m_classes(self.c["m_classes"])
@@ -135,14 +139,19 @@ class Campaign:
     def backend(self) -> Any:
         return jobs.make_backend(self.c["backend"])
 
-    def evaluator(self, repeats: int, dry_run: bool, alone: bool = False) -> Any:
+    def evaluator(self, repeats: int, dry_run: bool, alone: bool = False, defaults: Optional[Dict[str, Any]] = None,
+                  uarch: Optional[str] = None) -> Any:
+        """evaluate(round, phase, batch) of the campaign's backend: its built-in plans those of the spaces (or
+        defaults), its runs under the campaign's model (or uarch)."""
         be = self.backend()
-        defaults = {k: s.default for k, s in self.spaces.items()}
+        if defaults is None:
+            defaults = {k: s.default for k, s in self.spaces.items()}
         if not be.runs_on_pod:
             return be.evaluator(self.by_key, defaults, repeats)
         return jobs.PodEvaluator(be, self.workdir, self.by_key, defaults, self.c.get("launcher"), repeats,
                                  self.c.get("parallel", 1), self.c.get("timeout_s", 7200), self.schema,
-                                 dry_run, log=log, pods=self.c.get("pods") or (), alone=alone)
+                                 dry_run, log=log, pods=self.c.get("pods") or (), alone=alone,
+                                 uarch=self.model if uarch is None else uarch)
 
 
 def log(msg: str) -> None:
@@ -511,7 +520,7 @@ def cmd_export(a: argparse.Namespace) -> int:
         hw_values = exp.parse_hw_set(a.hw_set or [])
         # The plans the file names, which tune.py verify checks against the library's lines.
         meta["plans"] = exp.entry_plans(entries, camp.problems, camp.schema, camp.uarch, rules)
-        doc = exp.build_doc(entries, rules, camp.schema, a.hw_match, meta, hw_keys, hw_values)
+        doc = exp.build_doc(entries, rules, camp.schema, a.hw_match, meta, hw_keys, hw_values, model=camp.model)
     except ValueError as e:
         sys.exit("export: %s" % e)
     errs, warns = exp.validate_doc(doc, camp.schema)
@@ -526,6 +535,9 @@ def cmd_export(a: argparse.Namespace) -> int:
     _write_json(os.path.join(camp.workdir, "export_report.json"), report)
     log("wrote %s: %d entries, rules %s; %d classes skipped (export_report.json)" % (
         a.output, len(entries), rules["kind"] if rules else "none (%s)" % rules_report.get("skipped"), len(skipped)))
+    if camp.model:
+        log("version %d: the campaign's machine model, for this CPU only; the file stays in the run directory"
+            % exp.MODEL_VERSION)
     if "heldout" in rules_report:
         ho = rules_report["heldout"]
         if ho["measured"]:
@@ -548,18 +560,28 @@ def cmd_check(a: argparse.Namespace) -> int:
         log("warning: " + w)
     for e in errs:
         log("error: " + e)
-    mism = exp.hardware_mismatch(doc.get("hardware", {}), s)
+    mism = exp.hardware_mismatch(doc.get("hardware", {}), s, exp.has_model(doc))
     if mism:
         log("hardware key %s does not hold on this machine (%s): the loader ignores the file there" % (
             mism, json.dumps(s.hw_match[mism]) if mism in s.hw_match else "not reported"))
     probs = (camp.problems if camp else []) + [Problem.parse(t) for t in a.problem or []]
+    # The library plans a version 3 file under its model, any other under the class default; the
+    # explicit items (--uarch, or the campaign's uarch) win over the file's, as the items of
+    # ZENDNNL_MATMUL_NATIVE_UARCH do.
+    uarch = s.uarch
+    try:
+        if exp.has_model(doc):
+            explicit = (camp.c.get("uarch") if camp else a.uarch) or ""
+            uarch = s.uarch.with_overrides(exp.file_model(doc)).with_overrides(explicit)
+    except ValueError:
+        probs = []
     for p in probs:
-        cfg, layers = exp.resolve_config(doc, p, s, s.uarch)
+        cfg, layers = exp.resolve_config(doc, p, s, uarch)
         if cfg is None:
             log("%s: hardware mismatch" % p.label())
             continue
         conf = exp.config_from_json(cfg, s)
-        r = resolve(p, conf, s.uarch, s)
+        r = resolve(p, conf, uarch, s)
         log("%s: %s -> %s%s" % (p.label(), "+".join(layers) or "built-in", cand_mod.format_settings(conf, s) or "-",
                                 "" if r.applied else "  (illegal plan, merged layers dropped: %s)" % r.reason))
     return 1 if errs else 0
@@ -573,11 +595,15 @@ def cmd_verify(a: argparse.Namespace) -> int:
     plans = doc.get("meta", {}).get("plans")
     if plans is None:
         sys.exit("%s names no plans (meta.plans): export it with this tool first" % a.file)
+    try:
+        model = exp.file_model(doc)
+    except ValueError as e:
+        sys.exit("%s: %s" % (a.file, e))
     sdir = os.path.abspath(a.dir or os.path.join(camp.workdir, "verify"))
     be = camp.backend()
     if not os.path.exists(os.path.join(sdir, jobs.VERIFY_MANIFEST)):
         probs = [p for p in camp.problems if not a.ms or p.m in {int(m) for m in a.ms.split(",")}]
-        script = jobs.write_verify(sdir, be, probs, a.file)
+        script = jobs.write_verify(sdir, be, probs, a.file, uarch=model)
         launcher = camp.c.get("launcher")
         if a.dry_run or not launcher:
             log("verification written, not launched: <launcher> %s" % script)
@@ -602,8 +628,9 @@ def cmd_verify(a: argparse.Namespace) -> int:
 
 
 def cmd_calibrate(a: argparse.Namespace) -> int:
-    """Times every problem with the cost model's inputs from the ceilings against the built-in
-    plan, and keeps them as the base of the search when the A/B says so."""
+    """Times every problem whose plan the probe's machine model (with the cm_* values of --keys)
+    changes against the built-in plan under the class default, and keeps the model as the
+    campaign's and the values as the base of the search when the A/B says so."""
     from op_perf_utility.matmul.calibrate import calibrate
 
     camp = Campaign(a.workdir)
@@ -612,24 +639,38 @@ def cmd_calibrate(a: argparse.Namespace) -> int:
     if ceil is None:
         sys.exit("calibrate needs the machine's ceilings: run tune.py probe first")
     if any(r.get("phase") in ("search", "confirm") for r in camp.db.load()):
-        sys.exit("the campaign has search results: the calibrated values become the base of every candidate, "
-                 "so calibrate a campaign before its search (tune.py init a new one)")
+        sys.exit("the campaign has search results: the calibrated model and values become the base of every "
+                 "candidate, so calibrate a campaign before its search (tune.py init a new one)")
     # --parallel and --pods are this run's, as for search and confirm: camp.save() below keeps the stored ones.
     stored = {k: camp.c[k] for k in ("parallel", "pods") if k in camp.c}
     if a.parallel:
         camp.c["parallel"] = a.parallel
     if a.pods is not None:
         camp.c["pods"] = _pods(a.pods)
-    keys = [k.strip() for k in a.keys.split(",")] if a.keys else list(calib_mod.DEFAULT_KEYS)
+    if a.keys == "none":
+        keys: List[str] = []
+    else:
+        keys = [k.strip() for k in a.keys.split(",")] if a.keys else list(calib_mod.DEFAULT_KEYS)
     bad = [k for k in keys if k not in calib_mod.KEYS]
     if bad:
-        sys.exit("--keys: %s (calibrated keys: %s)" % (", ".join(bad), ", ".join(calib_mod.KEYS)))
-    cal = calibrate(ceil, threads=int(camp.c["backend"]["threads"]), domain_threads=camp.uarch.plan_domain,
+        sys.exit("--keys: %s (calibrated keys: %s, or none)" % (", ".join(bad), ", ".join(calib_mod.KEYS)))
+    base = camp.schema.uarch
+    cal = calibrate(ceil, threads=int(camp.c["backend"]["threads"]), domain_threads=base.plan_domain,
                     model=op_perf.library_model(camp.schema))
+    model = cal.uarch_override()
+    lacks = [k for k in schema_mod.MODEL_MEMORY_KEYS if k + "=" not in model]
+    if lacks:
+        sys.exit("the probe's model has no %s: a machine model gives both memory terms, which the probe derives "
+                 "from its DRAM streams (run tune.py probe again)" % " or ".join(lacks))
     cfgs = calib_mod.configs(cal, [p.dtype for p in camp.problems], keys)
-    plain = {p.key(): cand_mod.Space(p, camp.schema, camp.uarch, [], None, camp.c["allow_bit_changing"],
-                                     camp.c.get("keep_threads", False)) for p in camp.problems}
-    batch = calib_mod.ab_batch(camp.problems, plain, cfgs)
+
+    def spaces(uarch: Any) -> Dict[str, cand_mod.Space]:
+        return {p.key(): cand_mod.Space(p, camp.schema, uarch, [], None, camp.c["allow_bit_changing"],
+                                        camp.c.get("keep_threads", False)) for p in camp.problems}
+
+    plain = spaces(base)
+    batch = calib_mod.model_batch(camp.problems, plain, spaces(base.with_overrides(model)), cfgs, model)
+    log("machine model: %s" % model)
     for d, cfg in sorted(cfgs.items()):
         log("%s: %s" % (d, cand_mod.format_settings(cfg, camp.schema) or "-"))
     summ = res_mod.summarize(camp.db.load(), phases=["calibrate"], z=camp.c["z"])
@@ -638,7 +679,9 @@ def cmd_calibrate(a: argparse.Namespace) -> int:
         rnd = _next_round(camp, "calibrate")
         log("calibration round %d: %d of %d problems change plan" % (rnd, len(batch), len(camp.problems)))
         try:
-            recs = camp.evaluator(a.repeats or camp.c["confirm_repeats"], a.dry_run)(rnd, "calibrate", todo)
+            ev = camp.evaluator(a.repeats or camp.c["confirm_repeats"], a.dry_run,
+                                defaults={k: s.default for k, s in plain.items()}, uarch="")
+            recs = ev(rnd, "calibrate", todo)
         except jobs.DryRun as e:
             _report_dry_run(e, camp)
             return 0
@@ -654,15 +697,17 @@ def cmd_calibrate(a: argparse.Namespace) -> int:
                 row["ratio"], row["noise"], "  slower" if row["problem"] in verdict["slower"] else "")))
     camp.c["calibration"] = dict({k: v for k, v in verdict.items() if k != "rows"}, configs=cfgs,
                                  sources=cal.sources, probe=ceil.brief(), created=res_mod.utc_now())
+    camp.c.pop("model", None)
     if verdict["accepted"]:
+        camp.c["model"] = model
         camp.c["values"] = calib_mod.seed_values(camp.c.get("values") or [], cfgs, camp.schema)
     for k in ("parallel", "pods"):
         camp.c.pop(k, None)
     camp.c.update(stored)
     camp.save()
     log("calibration %s: geomean ratio %.4f over the %d problems it changes (%.4f over all %d)%s" % (
-        "kept as the search's base" if verdict["accepted"] else "not kept", verdict["geomean_changed"],
-        verdict["changed"], verdict["geomean_ratio"], verdict["problems"],
+        "kept: the model is the campaign's and the values the search's base" if verdict["accepted"] else "not kept",
+        verdict["geomean_changed"], verdict["changed"], verdict["geomean_ratio"], verdict["problems"],
         "" if verdict["accepted"] else ": " + "; ".join(verdict["why"])))
     return 0
 
@@ -824,6 +869,8 @@ def cmd_status(a: argparse.Namespace) -> int:
             "kept" if cal.get("accepted") else "not kept", cal.get("geomean_changed", float("nan")),
             cal.get("changed", 0), "; ".join("%s %s" % (d, cand_mod.format_settings(c, camp.schema))
                                              for d, c in sorted(cal.get("configs", {}).items()))))
+    if camp.model:
+        log("the campaign's machine model (every run and the export take it): %s" % camp.model)
     ceil, rows = camp.ceilings, {}
     if ceil is not None:
         op_perf.attach(summ, camp.bounds)
@@ -1000,7 +1047,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ignore-pending", action="store_true")
     sp.set_defaults(fn=cmd_confirm)
 
-    sp = sub.add_parser("export", help="write the tuning file")
+    sp = sub.add_parser("export", help="write the tuning file (version %d with the campaign's machine model after a "
+                                       "kept calibration, for this CPU only)" % exp.MODEL_VERSION)
     sp.add_argument("--workdir", required=True)
     sp.add_argument("-o", "--output", required=True)
     sp.add_argument("--rules", choices=("tree", "ordered", "none"), default="tree")
@@ -1008,9 +1056,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-leaf", type=int, default=3)
     sp.add_argument("--folds", type=int, default=5)
     sp.add_argument("--hw-match", choices=("fields", "none"),
-                    help="hardware block: fields (the default) or none (a file for any CPU)")
-    sp.add_argument("--hw-keys", help="hardware keys to write (default %s)" % ",".join(
-        exp.HW_DEFAULT_KEYS))
+                    help="hardware block: fields (the default) or none (a file for any CPU; refused with a model)")
+    sp.add_argument("--hw-keys", help="hardware keys to write (default %s; with a model %s, which include %s)" % (
+        ",".join(exp.HW_DEFAULT_KEYS), ",".join(exp.MODEL_HW_DEFAULT_KEYS), ",".join(exp.MODEL_HW_KEYS)))
     sp.add_argument("--hw-set", action="append",
                     help="key=value written instead of the machine's value, e.g. model=0-15, "
                          "l3_kib=16384|32768, cores=64-, vendor=A|B, isa=avx512bf16+avx512vnni (repeatable)")
@@ -1024,15 +1072,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_export)
 
     sp = sub.add_parser("calibrate",
-                        help="A/B the cost model's inputs from the machine's ceilings; kept, they are the "
-                             "search's base")
+                        help="A/B the probe's machine model and the cost model's other inputs from the machine's "
+                             "ceilings; kept, the model is the campaign's and the inputs the search's base")
     sp.add_argument("--workdir", required=True)
-    sp.add_argument("--keys", help="the keys to calibrate, of %s (default: %s)" % (
+    sp.add_argument("--keys", help="the cm_* keys calibrated with the model, of %s, or none (default: %s)" % (
         ",".join(calib_mod.KEYS), ",".join(calib_mod.DEFAULT_KEYS)))
     sp.add_argument("--repeats", type=int, help="repeats of the A/B (default: the campaign's confirm repeats)")
     sp.add_argument("--calib-min-gain", type=float, default=0.01,
                     help="least gain of the geomean ratio of the problems whose plans change that keeps "
-                         "the values")
+                         "the model and the values")
     sp.add_argument("--parallel", type=int, help="sessions of the A/B (default: the campaign's)")
     sp.add_argument("--pods", help="pods of the A/B's sessions (default: the campaign's)")
     sp.add_argument("--dry-run", action="store_true")
@@ -1069,7 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ignore-pending", action="store_true")
     sp.set_defaults(fn=cmd_probe)
 
-    sp = sub.add_parser("merge", help="one tuning file of the entries of several files")
+    sp = sub.add_parser("merge", help="one tuning file of the entries of several version %d files (a file with a "
+                                      "machine model stays in its run directory)" % exp.VERSION)
     sp.add_argument("files", nargs="+")
     sp.add_argument("-o", "--output", required=True)
     _common_schema(sp)

@@ -73,6 +73,33 @@ class TestTuningFiles(unittest.TestCase):
             low = [e["id"] for e in doc["entries"] if e["match"].get("m", {}).get("min", 1) < 2]
             self.assertEqual(low, [], path)
 
+    def test_no_file_carries_a_machine_model_or_calibrated_values(self):
+        # A machine's model and the cm_* values a calibration kept are its probe's measurements: a
+        # file with them stays in the run directory that made it (tune.py merge refuses version 3).
+        def rule_ids(rules):
+            if not rules:
+                return []
+            if rules.get("kind") == "ordered":
+                return [r.get("id", "") for r in rules.get("list", [])]
+            out, todo = [], [rules.get("root")]
+            while todo:
+                n = todo.pop()
+                if isinstance(n, dict) and "feature" in n:
+                    todo += [n.get("then"), n.get("else")]
+                elif isinstance(n, dict):
+                    out.append(n.get("id", ""))
+            return out
+
+        for path in tuning_files():
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            self.assertEqual(doc["version"], E.VERSION, path)
+            self.assertNotIn(E.MODEL_KEY, doc, path)
+            self.assertEqual([i for i in rule_ids(doc.get("rules")) if i.startswith("calibration_")], [], path)
+            metas = [doc.get("meta", {})] + [m.get("meta", {}) for m in doc.get("meta", {}).get("merged", [])]
+            for meta in metas:
+                self.assertNotIn("configs", meta.get("op_perf", {}).get("calibration", {}), path)
+
     def test_every_entry_names_the_plan_of_the_planner(self):
         # The CI holds plan.py to the library's planner: a planner change that moves an entry's plan
         # fails here until the file is tuned again.

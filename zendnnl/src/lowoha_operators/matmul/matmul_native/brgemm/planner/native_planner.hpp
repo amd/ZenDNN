@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/gemv/native_gemv_ukernel.hpp"
@@ -340,6 +341,9 @@ public:
 
     bool has_sources() const noexcept;
 
+    /// The machine model heuristic_plan reads.
+    const UarchParams &uarch() const noexcept { return uarch_; }
+
 private:
     struct cache_entry_t;
 
@@ -367,10 +371,21 @@ private:
 /// never destroyed.
 const native_planner_t &native_planner();
 
-/// The planner native_planner() builds, over native_plan_uarch(), from the
-/// two settings' values (nullptr or "" = unset); warnings as at process start.
+/// The planner native_planner() builds from the two settings' values
+/// (nullptr or "" = unset); warnings as at process start.  Its model is
+/// native_plan_uarch(), or over a tuning file's machine model
+/// native_model_uarch(native_plan_uarch(native_hw()), the file's items,
+/// native_uarch_text()).
 std::unique_ptr<native_planner_t> make_native_planner(
         const char *config, const char *tuning_file);
+
+/// base with a tuning file's machine model applied (file_items, as
+/// apply_native_uarch reads them; dot_source file), then the items of a
+/// ZENDNNL_MATMUL_NATIVE_UARCH value over it, item by item (dot_source set
+/// when there are any): the variable wins where both set an item.  A value
+/// apply_native_uarch refuses is not applied.
+UarchParams native_model_uarch(UarchParams base, std::string_view file_items,
+        std::string_view variable_items);
 
 /// The layers kept in plan, highest first, joined with '+'; "heuristic"
 /// when none.

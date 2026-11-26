@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -1097,7 +1098,7 @@ TEST(NativeConfigTuningFile, FormatAndVersion) {
                             + entries + "}",
                     std::string("{\"format\": "
                                 "\"zendnnl-native-brgemm-tuning\", "
-                                "\"version\": 3, ")
+                                "\"version\": 4, ")
                             + entries + "}",
                     std::string("{\"format\": "
                                 "\"zendnnl-native-brgemm-tuning\", "
@@ -1933,6 +1934,465 @@ TEST(NativeConfigTuningFile, LoadsFilesOnlyWhenReadable) {
             shown(1));
     EXPECT_EQ(s.table, nullptr);
 #endif
+}
+
+namespace {
+
+/// The machine model of the op perf utility's synthetic machine
+/// (tools/op_perf_utility/tests/fixtures/example_ceilings.json) as a uarch
+/// block: each path it timed at its dot products a cycle and latency, and
+/// memory terms in its cycles from its DRAM streams (a thread of the team
+/// times the square root of a domain's threads, one thread alone).  Null
+/// when the file cannot be read.
+json example_model() {
+#ifndef ZENDNNL_EXAMPLE_CEILINGS
+    return json();
+#else
+    std::ifstream in(ZENDNNL_EXAMPLE_CEILINGS);
+    const json c = in ? json::parse(in, nullptr, false) : json();
+    if (!c.is_object() || !c.contains("compute") || !c.contains("bandwidth"))
+        return json();
+    json model = json::object();
+    for (auto it = c.at("compute").begin(); it != c.at("compute").end(); ++it) {
+        model[it.key() + "_ipc"] = it->at("instr_per_cycle");
+        model[it.key() + "_lat"] = static_cast<int>(
+                std::lround(it->at("latency_cycles").get<double>()));
+    }
+    const int threads = c.at("run").at("threads");
+    const double domain = c.at("run").at("domain_threads");
+    double team = 0, one = 0;
+    for (const json &b : c.at("bandwidth")) {
+        if (b.at("level") != "dram") continue;
+        if (b.at("threads") == threads) team = b.at("gbps");
+        if (b.at("threads") == 1) one = b.at("gbps");
+    }
+    const double team_bytes
+            = team / threads / c.at("clock").at("ghz_team").get<double>();
+    const double one_bytes = one / c.at("clock").at("ghz_1core").get<double>();
+    if (team_bytes <= 0 || one_bytes <= 0) return json();
+    model["mem_cycles"] = static_cast<int>(
+            std::lround(1024 / team_bytes * std::sqrt(domain)));
+    model["stream_cycles"] = static_cast<int>(std::lround(1024 / one_bytes));
+    return model;
+#endif
+}
+
+/// The keys of hw's hardware block a machine model binds to, those hw
+/// reports.
+json binding_of(const native_hw_t &hw) {
+    const json m = json::parse(native_brgemm_test::hw_match_text(hw));
+    json b = json::object();
+    for (const char *k : kNativeModelHardwareKeys)
+        if (m.contains(k)) b[k] = m.at(k);
+    return b;
+}
+
+/// A version 3 file of a hardware block and a uarch block (none for null),
+/// with rest as more members.
+std::string model_file(
+        const json &hardware, const json &uarch, const std::string &rest = "") {
+    json doc = {{"format", kNativeTuningFormat},
+            {"version", kNativeTuningModelVersion}};
+    if (!hardware.is_null()) doc["hardware"] = hardware;
+    if (!uarch.is_null()) doc["uarch"] = uarch;
+    const std::string text = doc.dump();
+    return rest.empty() ? text
+                        : text.substr(0, text.size() - 1) + ", " + rest + "}";
+}
+
+/// The items of a uarch block, as the loader joins them.
+std::string model_items(const json &uarch) {
+    std::string items;
+    for (auto it = uarch.begin(); it != uarch.end(); ++it)
+        items += (items.empty() ? "" : ",") + it.key() + "=" + it->dump();
+    return items;
+}
+
+/// base with the items of uarch applied.
+UarchParams with_model(UarchParams base, const json &uarch) {
+    std::string why;
+    EXPECT_TRUE(apply_native_uarch(base, model_items(uarch), why)) << why;
+    return base;
+}
+
+/// Whether u holds the value of every item of uarch.
+bool holds_model(const UarchParams &u, const json &uarch) {
+    for (auto it = uarch.begin(); it != uarch.end(); ++it) {
+        const std::string &key = it.key();
+        const size_t us = key.rfind('_');
+        if (key == "mem_cycles" || key == "stream_cycles") {
+            if ((key == "mem_cycles" ? u.mem_cycles : u.stream_cycles)
+                    != it->get<int>())
+                return false;
+            continue;
+        }
+        for (int i = 0; i < kNativeDotPaths; ++i) {
+            if (key.compare(0, us, kNativeDotPathNames[i]) != 0) continue;
+            const std::string field = key.substr(us + 1);
+            const bool same = field == "ipc"
+                    ? u.dot[i].ipc == it->get<double>()
+                    : (field == "lat" ? u.dot[i].latency : u.dot[i].chains)
+                            == it->get<int>();
+            if (!same) return false;
+        }
+    }
+    return true;
+}
+
+/// Problems of every quantized and float route the planner prices, at
+/// decode and prefill Ms, over a few weights and teams.
+std::vector<native_problem_t> model_corpus() {
+    std::vector<native_problem_t> out;
+    for (const int M : {2, 8, 32, 128, 1024})
+        for (const int N : {1536, 4096, 14336})
+            for (const int K : {2048, 4096})
+                for (const int threads : {1, 8, 32}) {
+                    out.push_back(problem(M, N, K, true, threads));
+                    out.push_back(problem(M, N, K, false, threads));
+                    out.push_back(int4_problem(M, N, K, 128, threads));
+                }
+    return out;
+}
+
+/// Checks that a file is ignored with one warning that names what and holds
+/// none of the texts of hidden.
+void model_ignored(const std::string &text, const native_hw_t &hw,
+        const std::string &what, const std::vector<std::string> &hidden) {
+    native_tuning_sources_t s;
+    const std::string out = log_of([&] { s = load(text, hw); });
+    EXPECT_EQ(s.table, nullptr) << what;
+    EXPECT_TRUE(s.uarch.empty()) << what;
+    int lines = 0;
+    for (size_t at = out.find("native BRGEMM:"); at != std::string::npos;
+            at = out.find("native BRGEMM:", at + 1))
+        ++lines;
+    EXPECT_EQ(lines, shown(1)) << what << ": " << out;
+    if (shown(1) == 1) { EXPECT_NE(out.find(what), std::string::npos) << out; }
+    // The reason, after the file's path.
+    const size_t at = out.find(" ignored: ");
+    const std::string reason = at == std::string::npos ? out : out.substr(at);
+    for (const std::string &h : hidden)
+        EXPECT_EQ(reason.find(h), std::string::npos) << h << " in: " << out;
+}
+
+} // namespace
+
+// A version 3 file carries the machine model of one CPU: the items of its
+// uarch block, which the loader returns as apply_native_uarch reads them.
+TEST(NativeConfigTuningFile, MachineModelOfVersion3) {
+    const json model = example_model();
+    if (model.is_null()) GTEST_SKIP() << "no example ceilings";
+    const native_hw_t hw = identified_hw();
+    const json bind = binding_of(hw);
+    ASSERT_EQ(bind.size(), std::size(kNativeModelHardwareKeys));
+    const std::string entries = R"("entries": [{"config": {"nr": 16}}])";
+    native_tuning_sources_t s = load(model_file(bind, model, entries), hw);
+    ASSERT_NE(s.table, nullptr);
+    EXPECT_EQ(config_of(s.table.get(), problem(8, 4096, 4096)), "nr=16");
+    EXPECT_EQ(s.uarch, model_items(model));
+    const UarchParams u = native_model_uarch(UarchParams {}, s.uarch, "");
+    EXPECT_TRUE(holds_model(u, model));
+    EXPECT_EQ(u.dot_source, native_dot_source_t::file);
+    EXPECT_STREQ(kNativeDotSourceNames[static_cast<int>(u.dot_source)], "file");
+    EXPECT_TRUE(native_dot_prices(u));
+    // A chain count of the probe's sweep, here of a rate half again the
+    // INT8 path's, which needs more chains than the class default's 12, is
+    // the path's chains.
+    json swept = model;
+    const int chains = static_cast<int>(
+            std::ceil(1.5 * model.at("int8_ipc").get<double>()
+                    * model.at("int8_lat").get<int>()));
+    swept["int8_chains"] = chains;
+    s = load(model_file(bind, swept), hw);
+    const UarchParams c = native_model_uarch(UarchParams {}, s.uarch, "");
+    EXPECT_TRUE(holds_model(c, swept));
+    EXPECT_GT(chains, native_dot_chains(UarchParams().dot[0]));
+    EXPECT_EQ(
+            native_dot_chains(c.dot[static_cast<int>(native_dot_path_t::int8)]),
+            chains);
+    EXPECT_EQ(
+            native_dot_chains(c.dot[static_cast<int>(native_dot_path_t::fp32)]),
+            native_dot_chains(
+                    u.dot[static_cast<int>(native_dot_path_t::fp32)]));
+    // A path left out keeps the class default; the memory terms alone are a
+    // model.
+    const json memory = {{"mem_cycles", model.at("mem_cycles")},
+            {"stream_cycles", model.at("stream_cycles")}};
+    s = load(model_file(bind, memory), hw);
+    EXPECT_EQ(s.table, nullptr);
+    const UarchParams m = native_model_uarch(UarchParams {}, s.uarch, "");
+    EXPECT_TRUE(holds_model(m, memory));
+    for (int i = 0; i < kNativeDotPaths; ++i) {
+        EXPECT_EQ(m.dot[i].ipc, UarchParams().dot[i].ipc);
+        EXPECT_EQ(m.dot[i].latency, UarchParams().dot[i].latency);
+    }
+    // Version 2 reads as before: a uarch block is an unknown key, and the
+    // file keeps the class default.
+    EXPECT_EQ(warnings_of([&] {
+        s = load(tuning(R"("uarch": )" + model.dump() + ", " + entries), hw);
+    }),
+            shown(1));
+    EXPECT_NE(s.table, nullptr);
+    EXPECT_TRUE(s.uarch.empty());
+    // The versions this build does not read.
+    for (const int v : {1, 4}) {
+        json doc = json::parse(model_file(bind, model, entries));
+        doc["version"] = v;
+        model_ignored(doc.dump(), hw, "neither 2 nor 3", {});
+    }
+}
+
+// Each malformed machine model, a partial one, a missing or several-valued
+// binding key and an isa other than every feature of the CPU ignore the
+// whole file with one warning, which names keys and ranges, never a value of
+// the model.
+TEST(NativeConfigTuningFile, MachineModelRefusals) {
+    const json example = example_model();
+    if (example.is_null()) GTEST_SKIP() << "no example ceilings";
+    // Rates of no other value, so that a warning holding one is seen.
+    json model = example;
+    std::vector<std::string> hidden;
+    for (auto it = model.begin(); it != model.end(); ++it) {
+        if (it.key().find("_ipc") == std::string::npos) continue;
+        *it = it->get<double>() * 1.21875;
+        hidden.push_back(it->dump());
+    }
+    const native_hw_t hw = identified_hw();
+    const json bind = binding_of(hw);
+    const std::string entries = R"("entries": [{"config": {"nr": 16}}])";
+    const auto with = [&](const std::string &key, const json &v) {
+        json u = model;
+        u[key] = v;
+        return u;
+    };
+    const auto without = [&](const std::string &key) {
+        json u = model;
+        u.erase(key);
+        return u;
+    };
+    struct bad_t {
+        json hardware, uarch;
+        std::string what;
+        std::vector<std::string> hidden;
+    };
+    const std::string ipc
+            = "uarch.int8_ipc is not a number above 0 and at most 64";
+    const std::string lat = "uarch.int8_lat is not a whole number in 1..64";
+    const std::string chains
+            = "uarch.int8_chains is not a whole number in 1..64";
+    json compute = model;
+    compute.erase("mem_cycles");
+    compute.erase("stream_cycles");
+    std::vector<bad_t> cases = {{bind, json(), "uarch is missing", {}},
+            {bind, json::array({1}), "uarch is not an object", {}},
+            {bind, with("int8_rate", 2), "unknown key 'int8_rate'", {}},
+            {bind, with("int8_ipc=1,fp32_ipc", 2), "unknown key", {}},
+            {bind, with("int8_ipc", 0), ipc, {}},
+            {bind, with("int8_ipc", 64.375), ipc, {"64.375"}},
+            {bind, with("int8_ipc", "2"), ipc, {}},
+            {bind, with("int8_ipc", true), ipc, {}},
+            {bind, with("int8_lat", 4.5), lat, {"4.5"}},
+            {bind, with("int8_lat", 0), lat, {}},
+            {bind, with("int8_lat", 65), lat, {"65"}},
+            {bind, with("int8_chains", 0), chains, {}},
+            {bind, with("int8_chains", 65), chains, {"65"}},
+            {bind, with("int8_chains", 12.5), chains, {"12.5"}},
+            {bind, with("mem_cycles", 0),
+                    "uarch.mem_cycles is not a whole number in 1..1048576", {}},
+            {bind, with("stream_cycles", (1 << 20) + 1),
+                    "uarch.stream_cycles is not a whole number", {"1048577"}},
+            {bind, without("mem_cycles"), "uarch lacks mem_cycles", {}},
+            {bind, without("stream_cycles"), "uarch lacks stream_cycles", {}},
+            {bind, compute, "uarch lacks mem_cycles", {}},
+            {json(), model, "hardware lacks vendor", {}}};
+    for (const char *k : kNativeModelHardwareKeys) {
+        json h = bind;
+        h.erase(k);
+        cases.push_back({h, model, std::string("hardware lacks ") + k, {}});
+    }
+    json listed = bind;
+    listed["vendor"] = json::array({bind.at("vendor"), "OtherVendor0"});
+    cases.push_back(
+            {listed, model, "hardware.vendor is a list or a range", {}});
+    json ranged = bind;
+    ranged["family"] = {{"min", bind.at("family")}};
+    cases.push_back(
+            {ranged, model, "hardware.family is a list or a range", {}});
+    json threads = bind;
+    threads["l3_threads"] = json::array({bind.at("l3_threads")});
+    cases.push_back(
+            {threads, model, "hardware.l3_threads is a list or a range", {}});
+    json other = bind;
+    other["model"] = bind.at("model").get<int>() + 1;
+    cases.push_back({other, model, "does not apply to this CPU", {}});
+    json no_isa = bind;
+    no_isa["isa"] = json::array();
+    cases.push_back({no_isa, model, "hardware.isa is empty", {}});
+    json some_isa = bind;
+    some_isa["isa"] = json::array({"avx512f", "avx512bf16"});
+    cases.push_back({some_isa, model,
+            "hardware.isa leaves out \"avx512vnni\", which this CPU has", {}});
+    for (const bad_t &c : cases) {
+        std::vector<std::string> h = hidden;
+        h.insert(h.end(), c.hidden.begin(), c.hidden.end());
+        model_ignored(model_file(c.hardware, c.uarch, entries), hw, c.what, h);
+    }
+    // The model of this CPU made with a feature masked binds no CPU that has
+    // it.
+    native_hw_t fp16 = hw;
+    fp16.uarch.avx512fp16 = true;
+    model_ignored(model_file(bind, model, entries), fp16,
+            "hardware.isa leaves out \"avx512fp16\", which this CPU has",
+            hidden);
+}
+
+// The planner prices with a machine file's model, over the CPU's facts, and
+// plans every problem as under the same model given by
+// ZENDNNL_MATMUL_NATIVE_UARCH; an entry's cm_* pins give the pin's plan.
+TEST(NativeConfigPlanner, MachineFileModel) {
+    if (!has_isa()) GTEST_SKIP() << "the CPU lacks AVX512-BF16 or AVX512-VNNI";
+    const json example = example_model();
+    if (example.is_null()) GTEST_SKIP() << "no example ceilings";
+    const json bind = binding_of(native_hw());
+    if (bind.size() != std::size(kNativeModelHardwareKeys))
+        GTEST_SKIP() << "this CPU does not report every key a model binds to";
+    if (!native_uarch_text().empty())
+        GTEST_SKIP() << "ZENDNNL_MATMUL_NATIVE_UARCH is set";
+    const UarchParams host = native_plan_uarch(native_hw());
+    const heuristic_params_t builtin {};
+    // Pins of every model term the cost model reads (cm_fma_lat pins the
+    // floor by default): the plan of the class default under the same pins.
+    const auto pins_of = [](const json &m) {
+        return json {
+                {"cm_fma_pipes",
+                        static_cast<int>(m.at("int8_ipc").get<double>()) + 1},
+                {"cm_mem_cycles", m.at("mem_cycles").get<int>() / 2},
+                {"cm_stream_cycles", m.at("stream_cycles").get<int>() * 2}};
+    };
+    const auto params_of = [&](const json &pins) {
+        return apply_native_config(builtin,
+                config("cm_fma_pipes=" + pins.at("cm_fma_pipes").dump()
+                        + ",cm_mem_cycles=" + pins.at("cm_mem_cycles").dump()
+                        + ",cm_stream_cycles="
+                        + pins.at("cm_stream_cycles").dump()));
+    };
+    // The checks below fail for a planner that ignores the file or its pins
+    // only where the model moves plans of the corpus on this CPU, and the
+    // pins move plans of the model: the example's BF16 rate is cut until both
+    // move one.
+    json model;
+    for (const double cut : {2.0, 4.0, 8.0}) {
+        json m = example;
+        m["bf16_ipc"] = example.at("bf16_ipc").get<double>() / cut;
+        const UarchParams e = with_model(host, m);
+        const heuristic_params_t pinned_params = params_of(pins_of(m));
+        bool moved = false, pins_moved = false;
+        for (const native_problem_t &p : model_corpus()) {
+            const native_plan_t q = heuristic_plan(p, e, builtin);
+            moved = moved || !same_grid(q, heuristic_plan(p, host, builtin));
+            pins_moved = pins_moved
+                    || !same_grid(heuristic_plan(p, host, pinned_params), q);
+        }
+        if (moved && pins_moved) {
+            model = m;
+            break;
+        }
+    }
+    if (model.is_null())
+        GTEST_SKIP() << "no model of the example moves a plan of the corpus "
+                        "on this CPU";
+    const native_brgemm_test::temp_file_t file(
+            "machine.json", model_file(bind, model));
+    const auto planner = make_native_planner(nullptr, file.path().c_str());
+    EXPECT_FALSE(planner->has_sources());
+    const UarchParams &u = planner->uarch();
+    const UarchParams env = with_model(host, model);
+    EXPECT_EQ(u.dot_source, native_dot_source_t::file);
+    EXPECT_TRUE(native_dot_prices(u));
+    EXPECT_TRUE(holds_model(u, model));
+    EXPECT_EQ(u.fma_ports, env.fma_ports);
+    EXPECT_EQ(u.l2_bytes, host.l2_bytes);
+    EXPECT_EQ(u.l3_domain_cores, host.l3_domain_cores);
+    EXPECT_EQ(u.physical_cores, host.physical_cores);
+    for (const native_problem_t &p : model_corpus())
+        EXPECT_TRUE(
+                same_grid(planner->plan(p), heuristic_plan(p, env, builtin)))
+                << "M=" << p.M << " N=" << p.N << " K=" << p.K
+                << " threads=" << p.threads << " "
+                << native_format(p.wei_dt).name;
+    const json pins = pins_of(model);
+    const native_brgemm_test::temp_file_t pinned("pinned.json",
+            model_file(bind, model,
+                    R"("entries": [{"id": "pins", "config": )" + pins.dump()
+                            + "}]"));
+    const auto pinned_planner
+            = make_native_planner(nullptr, pinned.path().c_str());
+    const heuristic_params_t pinned_params = params_of(pins);
+    for (const native_problem_t &p : model_corpus()) {
+        const native_plan_t q = pinned_planner->plan(p);
+        EXPECT_TRUE(same_grid(q, heuristic_plan(p, host, pinned_params)))
+                << "M=" << p.M << " N=" << p.N << " K=" << p.K
+                << " threads=" << p.threads << " "
+                << native_format(p.wei_dt).name;
+    }
+}
+
+// ZENDNNL_MATMUL_NATIVE_UARCH sets its items over a file's model, item by
+// item; a value it refuses leaves the file's model.
+TEST(NativeConfigPlanner, TheVariableOverTheFileItemByItem) {
+    const json model = example_model();
+    if (model.is_null()) GTEST_SKIP() << "no example ceilings";
+    const std::string items = model_items(model);
+    const double ipc = model.at("int8_ipc").get<double>() * 1.5;
+    const std::string over = "int8_ipc=" + json(ipc).dump();
+    const UarchParams base;
+    const UarchParams u = native_model_uarch(base, items, over);
+    EXPECT_EQ(u.dot[static_cast<int>(native_dot_path_t::int8)].ipc, ipc);
+    json rest = model;
+    rest.erase("int8_ipc");
+    EXPECT_TRUE(holds_model(u, rest));
+    EXPECT_EQ(u.dot_source, native_dot_source_t::set);
+    const UarchParams kept = native_model_uarch(base, items, "int8_ipc=0");
+    EXPECT_TRUE(holds_model(kept, model));
+    EXPECT_EQ(kept.dot_source, native_dot_source_t::file);
+    EXPECT_EQ(native_model_uarch(base, "", "").dot_source,
+            native_dot_source_t::class_default);
+
+    if (!has_isa()) GTEST_SKIP() << "the CPU lacks AVX512-BF16 or AVX512-VNNI";
+    const json bind = binding_of(native_hw());
+    if (bind.size() != std::size(kNativeModelHardwareKeys))
+        GTEST_SKIP() << "this CPU does not report every key a model binds to";
+    const native_brgemm_test::temp_file_t file(
+            "machine.json", model_file(bind, model));
+    // The process planner of a child that sets both.
+    native_brgemm_test::expect_in_child(
+            {{"ZENDNNL_MATMUL_NATIVE_UARCH", over.c_str()},
+                    {"ZENDNNL_MATMUL_NATIVE_TUNING_FILE", file.path().c_str()}},
+            [&] {
+        const UarchParams &v = native_planner().uarch();
+        const int i8 = static_cast<int>(native_dot_path_t::int8);
+        int bad = 0;
+        if (v.dot[i8].ipc != ipc || !holds_model(v, rest)
+                || v.dot_source != native_dot_source_t::set) {
+            std::fprintf(stderr, "the variable over the file: int8 ipc %g\n",
+                    v.dot[i8].ipc);
+            ++bad;
+        }
+        return bad;
+    }, "ZENDNNL_MATMUL_NATIVE_UARCH over a machine file");
+    native_brgemm_test::expect_in_child(
+            {{"ZENDNNL_MATMUL_NATIVE_UARCH", "int8_ipc=0"},
+                    {"ZENDNNL_MATMUL_NATIVE_TUNING_FILE", file.path().c_str()}},
+            [&] {
+        const UarchParams &v = native_planner().uarch();
+        int bad = 0;
+        if (native_uarch_refusal().empty() || !holds_model(v, model)
+                || v.dot_source != native_dot_source_t::file) {
+            std::fprintf(stderr, "a refused variable over the file\n");
+            ++bad;
+        }
+        return bad;
+    }, "a refused ZENDNNL_MATMUL_NATIVE_UARCH over a machine file");
 }
 
 TEST(NativeConfigPlanner, PrecedenceAndFieldMerge) {
@@ -2773,14 +3233,44 @@ nlohmann::ordered_json schema_json() {
                 {"max_mr", c.max_mr}, {"k_unit", native_family(c.kind).k_step},
                 {"int8_schemes", scheme_names(c.int8_schemes)}});
     doc["kernels"] = kernels;
+    // The items of a version 3 file's uarch block: per path its fields, then
+    // the memory terms, which a file gives both of, and the hardware keys
+    // the model binds to.
+    const nlohmann::ordered_json cycles
+            = {{"min", 1}, {"max", kNativeUarchMaxCycles}, {"whole", true}};
+    nlohmann::ordered_json memory = nlohmann::ordered_json::object();
+    for (const char *k : kNativeUarchMemoryKeys)
+        memory[k] = cycles;
+    const nlohmann::ordered_json uarch_keys = {
+            {"paths",
+                    std::vector<std::string>(std::begin(kNativeDotPathNames),
+                            std::end(kNativeDotPathNames))},
+            {"path_fields",
+                    {{"ipc", {{"above", 0}, {"max", kNativeUarchMaxIpc}}},
+                            {"lat",
+                                    {{"min", 1},
+                                            {"max", kNativeUarchMaxLatency},
+                                            {"whole", true}}},
+                            {"chains",
+                                    {{"min", 1}, {"max", kNativeUarchMaxChains},
+                                            {"whole", true}}}}},
+            {"memory", memory},
+            {"hardware",
+                    std::vector<std::string>(
+                            std::begin(kNativeModelHardwareKeys),
+                            std::end(kNativeModelHardwareKeys))}};
     doc["tuning_file"] = {{"format", kNativeTuningFormat},
             {"version", kNativeTuningVersion},
+            {"versions",
+                    std::vector<int64_t>(std::begin(kNativeTuningVersions),
+                            std::end(kNativeTuningVersions))},
             {"hardware_keys",
                     std::vector<std::string>(std::begin(kNativeHardwareKeys),
                             std::end(kNativeHardwareKeys))},
             {"isa",
                     std::vector<std::string>(std::begin(kNativeIsaNames),
-                            std::end(kNativeIsaNames))}};
+                            std::end(kNativeIsaNames))},
+            {"uarch_keys", uarch_keys}};
     doc["plan_line"] = std::vector<std::string>(
             std::begin(kPlanLineFields), std::end(kPlanLineFields));
     doc["plan_line_gemv"] = plan_line_gemv();
@@ -3180,6 +3670,53 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(
             doc.at("tuning_file").at("format"), "zendnnl-native-brgemm-tuning");
     EXPECT_EQ(doc.at("tuning_file").at("version"), 2);
+    EXPECT_EQ(doc.at("tuning_file").at("versions"), json::array({2, 3}));
+    // The items of a machine file are those apply_native_uarch reads, each
+    // at the ends of its range.
+    const json &uk = doc.at("tuning_file").at("uarch_keys");
+    EXPECT_EQ(uk.at("paths").size(), static_cast<size_t>(kNativeDotPaths));
+    EXPECT_EQ(uk.at("hardware"),
+            json::array({"vendor", "family", "model", "isa", "l3_cores",
+                    "l3_threads"}));
+    // Whether apply_native_uarch takes key at value v.
+    const auto takes = [](const std::string &key, double v) {
+        char text[48];
+        std::snprintf(
+                text, sizeof(text), v == std::floor(v) ? "%.0f" : "%g", v);
+        UarchParams u;
+        std::string why;
+        return apply_native_uarch(u, key + "=" + text, why);
+    };
+    const json &ipc = uk.at("path_fields").at("ipc");
+    EXPECT_EQ(uk.at("path_fields").size(), 3u);
+    for (const json &path : uk.at("paths")) {
+        const std::string p = path.get<std::string>() + "_";
+        const double above = ipc.at("above"), top = ipc.at("max");
+        EXPECT_FALSE(takes(p + "ipc", above));
+        EXPECT_TRUE(takes(p + "ipc", above + 0.01));
+        EXPECT_TRUE(takes(p + "ipc", top));
+        EXPECT_FALSE(takes(p + "ipc", top + 0.5));
+        for (const char *field : {"lat", "chains"}) {
+            const json &f = uk.at("path_fields").at(field);
+            EXPECT_TRUE(f.at("whole"));
+            const double lo = f.at("min"), hi = f.at("max");
+            EXPECT_TRUE(takes(p + field, lo));
+            EXPECT_TRUE(takes(p + field, hi));
+            EXPECT_FALSE(takes(p + field, lo - 1));
+            EXPECT_FALSE(takes(p + field, hi + 1));
+            EXPECT_FALSE(takes(p + field, lo + 0.5));
+        }
+    }
+    EXPECT_EQ(uk.at("memory").size(), 2u);
+    for (auto it = uk.at("memory").begin(); it != uk.at("memory").end(); ++it) {
+        EXPECT_TRUE(it->at("whole"));
+        const double lo = it->at("min"), hi = it->at("max");
+        EXPECT_TRUE(takes(it.key(), lo));
+        EXPECT_TRUE(takes(it.key(), hi));
+        EXPECT_FALSE(takes(it.key(), lo - 1));
+        EXPECT_FALSE(takes(it.key(), hi + 1));
+        EXPECT_FALSE(takes(it.key(), lo + 0.5));
+    }
 }
 
 // The [MATMUL.NATIVE_BRGEMM] lines of a call of each weight type, INT8

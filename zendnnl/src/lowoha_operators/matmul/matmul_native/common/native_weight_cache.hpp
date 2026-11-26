@@ -102,9 +102,16 @@ struct native_image_check_t {
 ///      request; packed for this call when ZENDNNL_LRU_CACHE_CAPACITY
 ///      layouts are already held (entries are never evicted: the caller
 ///      may hold a layout of any of them).  An entry keeps digests of the
-///      two ends of the bytes its pack read (native_weight_ends.hpp); a hit
+///      two ends of the bytes its pack read (native_weight_ends.hpp) and,
+///      when it was packed from the bytes its request reads (not from an
+///      image, nor carried across a rewrite), a digest of all of them; a hit
 ///      whose buffer no longer matches them drops the entry and packs again
-///      from the bytes the buffer holds now.  The dropped entry's layout
+///      from the bytes the buffer holds now.  Every hit checks the ends; all
+///      the bytes are checked by the entry's first lookup after its pack,
+///      as the pack puts it in no memo, and by its next lookup once a lookup
+///      found changed an entry that had served a lookup after its pack (a
+///      weight reloaded at its address; an entry whose buffer is refilled
+///      at every call moves nothing).  The dropped entry's layout
 ///      stays allocated, and counts toward the capacity, until every thread
 ///      listed when it was dropped has exited or begun a check of its memo
 ///      or a counted lookup since, on any weight (a thread whose later calls
@@ -114,9 +121,10 @@ struct native_image_check_t {
 ///      the cache full), or until a clear: a lookup served a cached layout
 ///      or an image frees none.  A call obtains its layout
 ///      once, and looks up or checks nothing of this cache after it.  New
-///      bytes equal to the old ones at both ends are served the old layout
-///      until clear_native_weight_caches drops it.  Reaching the capacity
-///      logs one warning line per process;
+///      bytes equal to the old ones at both ends, written after that first
+///      lookup, are served the old layout until such a change is found or
+///      clear_native_weight_caches drops it.  Reaching the capacity logs one
+///      warning line per process;
 ///   2: as 1, except that a bf16, f16 or s4 weight whose layout fits its
 ///      buffer (contiguous ldb, wei_inplace_fits with capacity_bytes; an f16
 ///      layout is the raw weight's size, an s4 layout when K is a multiple
@@ -186,7 +194,12 @@ struct native_image_check_t {
 /// a buffer that holds none of its bytes forgets none.  A request whose
 /// checked bytes tell the image among other bytes (part of the raw weight
 /// written back: some rows, some columns, between which its rows lie or
-/// not) forgets nothing and fails, and the record becomes a tombstone.
+/// not) forgets nothing and fails, and the record becomes a tombstone; but
+/// for an aocl_blocked request, whose AOCL reorder writes every byte of its
+/// buffer and which no call writes part of: those bytes are then its own
+/// (an AOCL layout holds runs of bytes of the native layout of its weight
+/// at other offsets), and the record is forgotten over the buffer as for
+/// other bytes.
 /// Equal bytes at every checked place are taken for the image.  A clear
 /// turns each record into a tombstone (clear_native_weight_caches): a
 /// request whose checked bytes still hold it, all or among other bytes,
@@ -265,6 +278,16 @@ bool native_weight_packed_in_place(const void *weight, size_t owned_bytes,
 /// compares with its own.
 bool native_weight_find_image(const void *weight, size_t owned_bytes,
         native_image_check_t &found, bool layouts = false,
+        size_t read_bytes = static_cast<size_t>(-1));
+
+/// native_weight_find_image, without the calling thread's memo, for a call
+/// whose buffer is an AOCL prepack: as its reorder writes every byte of it
+/// and no call writes part of one back, checked bytes that show an image
+/// among other bytes are the prepack's own (the AOCL layout of a weight
+/// holds the runs of bytes of its native layout at other offsets), and the
+/// record is forgotten over the buffer as for other bytes.
+bool native_weight_find_image_as_prepack(const void *weight, size_t owned_bytes,
+        native_image_check_t &found,
         size_t read_bytes = static_cast<size_t>(-1));
 
 /// True when get_native_layout at weight cache mode 1 or 2 serves w, whose

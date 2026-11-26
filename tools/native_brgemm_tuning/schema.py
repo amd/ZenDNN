@@ -81,6 +81,17 @@ ISA_ORDER = ("avx512f", "avx512bf16", "avx512vnni", "avx512fp16")
 # loop, and each family's path in the fixture (for a dump of a build that names none).
 DOT_PATHS = ("fp32", "bf16", "int8", "int4", "fp16", "f16_widen")
 FIXTURE_PATHS = {f["name"]: f.get("path") for f in fixture_tables()["families"]}
+# The items of a machine model (ZENDNNL_MATMUL_NATIVE_UARCH, a version 3 file's uarch block):
+# "<path>_<field>" per compute path, and the memory terms, which a file gives both of.
+MODEL_PATH_FIELDS = ("ipc", "lat", "chains")
+MODEL_MEMORY_KEYS = ("mem_cycles", "stream_cycles")
+MODEL_KEYS = tuple("%s_%s" % (p, f) for p in DOT_PATHS for f in MODEL_PATH_FIELDS) + MODEL_MEMORY_KEYS
+# Their bounds (apply_native_uarch): an ipc above 0 and at most MODEL_MAX_IPC, a latency 1 to
+# MODEL_MAX_LAT, chains 1 to MODEL_MAX_CHAINS, a memory term 1 to MODEL_MAX_CYCLES.
+MODEL_MAX_IPC = 64
+MODEL_MAX_LAT = 64
+MODEL_MAX_CHAINS = 64
+MODEL_MAX_CYCLES = 1 << 20
 # Version 2 hardware keys, in the order the loader checks them.
 HW_KEYS = ("vendor", "family", "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores", "smt",
            "l3_threads", "cores", "logical_cpus")
@@ -439,14 +450,20 @@ class Hardware:
 
 class Dot(NamedTuple):
     """One compute path of a core (native_dot_t): dot products a cycle with enough independent
-    accumulators, and the cycles from one into an accumulator to the next that reads it."""
+    accumulators, the cycles from one into an accumulator to the next that reads it, and the
+    accumulators that keep it at its ipc where a model gives them (given_chains, a count of the
+    probe's chain sweep; 0 where not given)."""
 
     ipc: float
     latency: int
+    given_chains: int = 0
 
     @property
     def chains(self) -> int:
-        """native_dot_chains: the independent accumulator chains that keep the path at its ipc."""
+        """native_dot_chains: the independent accumulator chains that keep the path at its ipc, the
+        given count or ceil(ipc * latency)."""
+        if self.given_chains > 0:
+            return self.given_chains
         return max(1, int(math.ceil(self.ipc * self.latency - 1e-9)))
 
 
@@ -525,12 +542,16 @@ class Uarch:
         dot = d.get("dot")
         if isinstance(dot, dict) and dot:
             for name, e in dot.items():
-                u.dot[str(name)] = Dot(float(e["ipc"]), int(e["latency"]))
+                v = Dot(float(e["ipc"]), int(e["latency"]))
+                # A count other than ceil(ipc * latency) is one the model gives.
+                if e.get("chains") and int(e["chains"]) != v.chains:
+                    v = v._replace(given_chains=int(e["chains"]))
+                u.dot[str(name)] = v
             u.dot_source = str(d.get("dot_source") or "default")
             u.mem_cycles = int(d.get("mem_cycles") or 0)
             u.stream_cycles = int(d.get("stream_cycles") or 0)
         elif d.get("fma_ports") is not None:
-            u.dot = {p: Dot(float(u.fma_ports), v.latency) for p, v in DEFAULT_DOT.items()}
+            u.dot = {p: v._replace(ipc=float(u.fma_ports)) for p, v in DEFAULT_DOT.items()}
             u.dot_source = "fma_ports"
         return u
 
@@ -557,20 +578,23 @@ class Uarch:
             try:
                 if not item or any(c.isspace() for c in item):
                     raise ValueError(item)
-                if eq and path in DOT_PATHS and field in ("ipc", "lat"):
+                if eq and path in DOT_PATHS and field in MODEL_PATH_FIELDS:
                     d = u.dot_of(path)
                     value = _uarch_number(v)
-                    if field == "ipc" and not 0 < value <= 64:
+                    if field == "ipc" and not 0 < value <= MODEL_MAX_IPC:
                         raise ValueError(item)
-                    if field == "lat" and not (1 <= value <= 64 and value == int(value)):
+                    if field == "lat" and not (1 <= value <= MODEL_MAX_LAT and value == int(value)):
                         raise ValueError(item)
-                    u.dot[path] = Dot(value, d.latency) if field == "ipc" else Dot(d.ipc, int(value))
+                    if field == "chains" and not (1 <= value <= MODEL_MAX_CHAINS and value == int(value)):
+                        raise ValueError(item)
+                    u.dot[path] = (d._replace(ipc=value) if field == "ipc" else d._replace(latency=int(value))
+                                   if field == "lat" else d._replace(given_chains=int(value)))
                     u.dot_source = "env"
                     dot_set = True
                     continue
-                if eq and k in ("mem_cycles", "stream_cycles"):
+                if eq and k in MODEL_MEMORY_KEYS:
                     value = _uarch_number(v)
-                    if not (1 <= value <= 1 << 20 and value == int(value)):
+                    if not (1 <= value <= MODEL_MAX_CYCLES and value == int(value)):
                         raise ValueError(item)
                     setattr(u, k, int(value))
                     u.dot_source = "env"
@@ -579,7 +603,7 @@ class Uarch:
                     raise ValueError(item)
                 setattr(u, k, int(v))
                 if k == "fma_ports":
-                    u.dot = {p: Dot(float(u.fma_ports), d.latency) for p, d in u.dot.items()}
+                    u.dot = {p: d._replace(ipc=float(u.fma_ports)) for p, d in u.dot.items()}
                     u.dot_source = "fma_ports"
             except (ValueError, OverflowError):
                 raise SchemaError("bad uarch override %r (fields: %s, <path>_ipc, <path>_lat, mem_cycles, "

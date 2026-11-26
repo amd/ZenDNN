@@ -351,12 +351,13 @@ TEST_F(NativeWeightLifetime, RewriteOfAWeightUnderEightBytesIsPackedAgain) {
 }
 
 // A buffer rewritten with bytes equal to the old ones at both ends of the
-// span is still served the old layout, until the native weight caches are
-// cleared.
-TEST_F(NativeWeightLifetime, RewriteWithTheSameEndsIsStaleUntilCleared) {
+// span before the call after the one that cached its layout is packed again
+// from them: that call reads every byte the pack read.
+TEST_F(NativeWeightLifetime,
+        RewriteWithTheSameEndsBeforeTheNextCallIsPackedAgain) {
     const int K = 64, N = 64;
     const case_t cases[] = {{kBf16, 1, false, 0}, {kBf16, 1, true, 16},
-            {kS8, 1, true, 16}, {kS8, 1, false, 0}};
+            {kS8, 1, true, 16}, {kS8, 1, false, 0}, {kS8, 2, false, 0}};
     uint32_t seed = 200;
     for (const case_t &c : cases) {
         SCOPED_TRACE(describe(c));
@@ -370,13 +371,47 @@ TEST_F(NativeWeightLifetime, RewriteWithTheSameEndsIsStaleUntilCleared) {
         fill(w, ++seed);
         keep_ends(w, w1.ptr());
         ASSERT_EQ(d.run(w, c.wc), status_t::success);
-        EXPECT_TRUE(d.matches(w1)) << "served the cached layout of w1";
-        EXPECT_FALSE(d.matches(w));
+        EXPECT_TRUE(d.matches(w)) << "packed again from the new bytes";
         EXPECT_EQ(nt::native_layouts(w.ptr()), 1u);
-        mm::clear_matmul_native_weight_caches();
-        ASSERT_EQ(d.run(w, c.wc), status_t::success);
-        EXPECT_TRUE(d.matches(w));
     }
+}
+
+// Once its layout was served again, a buffer rewritten with bytes equal to
+// the old ones at both ends is served the old layout until the cache finds
+// another cached weight changed at its address, or a clear.
+TEST_F(NativeWeightLifetime, RewriteWithTheSameEndsIsStaleUntilAChangeIsFound) {
+    const int K = 64, N = 64;
+    const case_t cases[] = {{kBf16, 1, false, 0}, {kBf16, 1, true, 16},
+            {kS8, 1, true, 16}, {kS8, 1, false, 0}, {kS8, 2, false, 0}};
+    uint32_t seed = 300;
+    for (const case_t &c : cases)
+        for (bool by_clear : {false, true}) {
+            SCOPED_TRACE(describe(c) + (by_clear ? " clear" : " other weight"));
+            ::reset_grp_matmul_caches();
+            const int ldb = (c.trans_b ? K : N) + c.ldb_pad;
+            const weight_t w = make_weight(c.dt, K, N, ldb, c.trans_b, ++seed);
+            const weight_t v = make_weight(c.dt, K, N, ldb, c.trans_b, ++seed);
+            const weight_t w1 = clone(w);
+            dense_t d(c.dt, K);
+            for (int call = 0; call < 2; ++call) {
+                ASSERT_EQ(d.run(w, c.wc), status_t::success);
+                ASSERT_EQ(d.run(v, c.wc), status_t::success);
+            }
+            fill(w, ++seed);
+            keep_ends(w, w1.ptr());
+            ASSERT_EQ(d.run(w, c.wc), status_t::success);
+            EXPECT_TRUE(d.matches(w1)) << "served the cached layout of w1";
+            EXPECT_EQ(nt::native_layouts(w.ptr()), 1u);
+            if (by_clear) {
+                mm::clear_matmul_native_weight_caches();
+            } else {
+                fill(v, ++seed);
+                ASSERT_EQ(d.run(v, c.wc), status_t::success);
+                EXPECT_TRUE(d.matches(v)) << "v packed again";
+            }
+            ASSERT_EQ(d.run(w, c.wc), status_t::success);
+            EXPECT_TRUE(d.matches(w));
+        }
 }
 
 // Once the native weight caches are cleared, an in-place image keeps its
@@ -1579,6 +1614,10 @@ TEST_F(NativeWeightLifetime, MemoLookupsOfAViewDuringTheFirstRewriteStay) {
                 calls.threads.emplace_back([&] {
                     nat::native_layout_t out;
                     first = nat::get_native_layout(view, 1, 0, 1, out);
+                    // The lookup after the one that cached the layout reads
+                    // every byte it was packed from and puts it in the memo.
+                    if (first == status_t::success)
+                        first = nat::get_native_layout(view, 1, 0, 1, out);
                     layout = out.data;
                     memo_entries = nat::native_weight_memo_entries(view.weight);
                     phase.store(1);

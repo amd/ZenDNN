@@ -444,6 +444,18 @@ ZENDNNL_NOINLINE bool memo_layout_serves(const matmul_params &params,
     return native_weight_find_image(weight, owned, image, false, reads);
 }
 
+/// Whether a call on an AOCL prepack (mem_format_b 'r') that image refuses
+/// finds no record once its buffer is checked as a prepack's
+/// (native_weight_find_image_as_prepack): it is then read as the prepack it
+/// holds.  Otherwise image is what that check found.
+ZENDNNL_NOINLINE bool prepack_holds_no_image(const matmul_params &params,
+        const void *weight, size_t owned, size_t reads,
+        native_image_check_t &image) {
+    return params.mem_format_b == 'r'
+            && !native_weight_find_image_as_prepack(
+                    weight, owned, image, reads);
+}
+
 /// The source of the weight of a call the native BRGEMM looks at.  A call
 /// that asks for it (native_brgemm_requested) is the native BRGEMM's
 /// whatever it carries: refused, with reason and status (what matmul_direct
@@ -471,18 +483,21 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
                 || (image.interior && image.memo_layout == nullptr
                         && !retained_inside_image(
                                 params, weight, K, N, ldb, transB, wc))) {
-            reason = native_image_refusal(image);
-            status = status_t::failure;
+            if (!prepack_holds_no_image(params, weight, owned, reads, image)) {
+                reason = native_image_refusal(image);
+                status = status_t::failure;
+                return native_source_t::in_place;
+            }
+        } else {
+            const native_layout_decision_t rule = decide_native_layout(
+                    native_layout_query_for(params, K, N, ldb, transB));
+            if (!rule.native)
+                reason = rule.reason;
+            else if (batch_count != 1)
+                reason = "a batched call";
+            if (reason != nullptr) status = status_t::failure;
             return native_source_t::in_place;
         }
-        const native_layout_decision_t rule = decide_native_layout(
-                native_layout_query_for(params, K, N, ldb, transB));
-        if (!rule.native)
-            reason = rule.reason;
-        else if (batch_count != 1)
-            reason = "a batched call";
-        if (reason != nullptr) status = status_t::failure;
-        return native_source_t::in_place;
     }
     const auto refuse = [&](const char *why, status_t st) {
         if (!requested) return native_source_t::none;

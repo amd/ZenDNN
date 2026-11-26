@@ -23,6 +23,17 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
+// Each product of the cost arithmetic is rounded on its own (never fused
+// into a multiply-add), so a plan does not depend on the compiler and
+// matches the tuner's plan mirror.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {

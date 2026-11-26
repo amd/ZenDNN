@@ -50,10 +50,11 @@ probe's uarch.dot, at 2 a cycle where uarch.priced is false; every path for a pr
 each an integer within the key's range.  cm_fma_lat is not derived: its built-in 6 is a floor
 fitted to timed plans, not a latency, and the measured latency in its place made f16 calls of
 16 rows slower; a path's measured latency goes into Calibration.uarch_override() instead
-(<path>_lat), which corrects the model.  The probe streams with every hardware prefetcher
-helping and no compute; the planner's calls stream under their kernels, so the values are
-inputs to try, which tune.py calibrate keeps only when an A/B against the built-in inputs
-says so.
+(<path>_lat), which corrects the model, as do the chains the probe's chain sweep shows the path
+needs (<path>_chains, which the library's chain count reads where set).  The probe streams
+with every hardware prefetcher helping and no compute; the planner's calls stream under their
+kernels, so the values are inputs to try, which tune.py calibrate keeps only when an A/B
+against the built-in inputs says so.
 """
 
 from __future__ import annotations
@@ -79,8 +80,21 @@ DTYPE_PATHS = {"bf16": "bf16", "s8": "int8", "u8": "int8", "s4": "int4", "u4": "
 # calibrated already.
 MODEL_TOLERANCE = 0.2
 # The values ZENDNNL_MATMUL_NATIVE_UARCH takes (apply_native_uarch): <path>_ipc above 0 and at
-# most 64, at the two decimals uarch_override() prints; <path>_lat; mem_cycles and stream_cycles.
-UARCH_RANGES = {"ipc": (0.01, 64.0), "lat": (1, 64), "cycles": (1, 1 << 20)}
+# most 64, at the two decimals uarch_override() prints; <path>_lat; <path>_chains; mem_cycles and
+# stream_cycles.
+UARCH_RANGES = {"ipc": (0.01, 64.0), "lat": (1, 64), "chains": (1, 64), "cycles": (1, 1 << 20)}
+# A path's chains: the fewest of its chain sweep at which one core reaches this share of the
+# sweep's best rate.
+CHAIN_SHARE = 0.95
+
+
+def sweep_chains(pts: List[Tuple[int, float]]) -> Optional[int]:
+    """The chains of a path's chain sweep ((chains, instructions per cycle) points): the fewest at
+    which its rate reaches CHAIN_SHARE of the best; None without a sweep."""
+    if not pts:
+        return None
+    best = max(r for _, r in pts)
+    return min(n for n, r in pts if r >= CHAIN_SHARE * best)
 
 
 def _clamp(key: str, v: float) -> int:
@@ -101,8 +115,8 @@ class Calibration:
     common: Dict[str, int] = field(default_factory=dict)
     paths: Dict[str, Dict[str, int]] = field(default_factory=dict)
     sources: Dict[str, str] = field(default_factory=dict)
-    # Per path the probe measured: its instructions per cycle and latency, and the library's
-    # model of it ({ipc, latency}) where the probe printed one.
+    # Per path the probe measured: its instructions per cycle, latency and chains (where it swept
+    # them), and the library's model of it ({ipc, latency}) where the probe printed one.
     measured: Dict[str, Dict[str, float]] = field(default_factory=dict)
     model: Dict[str, Dict[str, float]] = field(default_factory=dict)
 
@@ -123,10 +137,11 @@ class Calibration:
 
     def uarch_override(self) -> str:
         """ZENDNNL_MATMUL_NATIVE_UARCH of the measured model, which the library prices every call
-        with: the measured paths ("<path>_ipc=v,<path>_lat=n") and, where the probe measured
-        DRAM, the memory terms in the library's form (mem_cycles = cm_mem_cycles times the
-        square root of plan_domain, stream_cycles = cm_stream_cycles), so that the model is
-        complete; each value within the range the library takes."""
+        with: the measured paths ("<path>_ipc=v,<path>_lat=n", and "<path>_chains=n" where the
+        probe swept the path's chains: sweep_chains()) and, where the probe measured DRAM, the
+        memory terms in the library's form (mem_cycles = cm_mem_cycles times the square root of
+        plan_domain, stream_cycles = cm_stream_cycles), so that the model is complete; each
+        value within the range the library takes."""
 
         def clamp(kind: str, v: float) -> float:
             lo, hi = UARCH_RANGES[kind]
@@ -139,6 +154,8 @@ class Calibration:
                 items.append("%s_ipc=%g" % (path, clamp("ipc", round(m["ipc"], 2))))
                 if m.get("latency"):
                     items.append("%s_lat=%d" % (path, clamp("lat", int(round(m["latency"])))))
+                if m.get("chains"):
+                    items.append("%s_chains=%d" % (path, clamp("chains", int(m["chains"]))))
         if "cm_mem_cycles" in self.common and "cm_stream_cycles" in self.common:
             mem = self.common["cm_mem_cycles"] * math.sqrt(self.plan_domain or self.domain_threads)
             items.append("mem_cycles=%d" % clamp("cycles", int(round(mem))))
@@ -192,7 +209,10 @@ def calibrate(c: Ceilings, threads: Optional[int] = None, domain_threads: Option
             continue
         ipc = c.instr_per_cycle(path)
         lat = c.latency_cycles(path)
-        cal.measured[path] = dict({"ipc": round(ipc, 4)}, **({"latency": round(lat, 3)} if lat is not None else {}))
+        chains = sweep_chains(c.chain_rates(path))
+        cal.measured[path] = dict({"ipc": round(ipc, 4)},
+                                  **({"latency": round(lat, 3)} if lat is not None else {}),
+                                  **({"chains": chains} if chains else {}))
         m = model.get(path)
         if m is not None:
             cal.model[path] = {"ipc": m[0], "latency": m[1]}

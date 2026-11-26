@@ -1850,18 +1850,18 @@ void zero_between_the_ends(std::vector<uint8_t> &buf) {
         std::fill(buf.begin() + 64, buf.end() - 64, uint8_t {0});
 }
 
-/// Two calls of p on `packed`, the AOCL prepack of a weight whose native
+/// Three calls of p on `packed`, the AOCL prepack of a weight whose native
 /// image is `image`: each is one native call writing `want`.  After the first
 /// the buffer holds that image and serves the layout (weight cache 2) or
 /// still holds the AOCL prepack (0, 1); at weight cache 1 the second call
-/// reads only the ends of the buffer.
+/// reads every byte of the buffer and the third only its ends.
 void expect_aocl_prepack_served_natively(std::vector<uint8_t> &packed,
         data_type_t wei, int M, int N, int K, const void *src, bool transB,
         int ldb, const matmul_params &p, const std::vector<float> &want,
         const std::vector<uint8_t> &image) {
     const int32_t wc = p.weight_cache_type;
     const std::vector<uint8_t> aocl_bytes = packed;
-    for (int call = 0; call < 2; ++call) {
+    for (int call = 0; call < 3; ++call) {
         SCOPED_TRACE("call " + std::to_string(call));
         std::vector<float> dst(want.size(), kCanary);
         ASSERT_EQ(routed_call(M, N, K, src, K, packed.data(), ldb, transB,
@@ -1873,7 +1873,11 @@ void expect_aocl_prepack_served_natively(std::vector<uint8_t> &packed,
         EXPECT_EQ(std::memcmp(
                           dst.data(), want.data(), dst.size() * sizeof(float)),
                 0);
-        if (call == 1) break;
+        if (call == 2) break;
+        if (call == 1) {
+            if (wc == 1) zero_between_the_ends(packed);
+            continue;
+        }
         if (wc == 2) {
             ASSERT_TRUE(packed_in_place(packed));
             EXPECT_EQ(std::memcmp(packed.data(), image.data(),
@@ -1890,7 +1894,6 @@ void expect_aocl_prepack_served_natively(std::vector<uint8_t> &packed,
         } else {
             EXPECT_FALSE(packed_in_place(packed));
             EXPECT_EQ(packed, aocl_bytes);
-            if (wc == 1) zero_between_the_ends(packed);
         }
     }
 }
@@ -1963,6 +1966,84 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedInt8IsUnreorderedOnceUnderAlgo10) {
                         c.M, c.N, c.K, c.src.data(), false, c.ldb,
                         on_aocl_prepack(c.params(), tag, wc), want, image);
             }
+}
+
+// An AOCL prepack that a caller writes over the freed in-place image of the
+// same weight, whole 128-byte runs away either way: the two layouts share
+// runs of bytes, so some checked words equal the image and others do not.
+// Each call on it, at weight cache 0, 1 and 2, with the image's record kept
+// or a clear between, is served with the bits of a fresh copy of the
+// prepack.  One arena holds every placement, each in a region of its own.
+TEST_F(NativeLayoutRuleRoute, AoclPrepackOverAFreedImageOfItsWeightIsServed) {
+    constexpr int M = 5, N = 128, K = 64;
+    constexpr int kShifts[] = {-3968, -1024, -128, 128, 1024, 3968};
+    constexpr size_t kMargin = 4096;
+    for (const bool int8 : {false, true}) {
+        if (int8 ? !has_vnni() : !has_bf16()) continue;
+        SCOPED_TRACE(int8 ? "u8 x s8" : "bf16");
+        const Bf16Case cb(M, N, K);
+        const Int8Case ci(M, N, K);
+        const matmul_params params = int8 ? ci.params() : cb.params();
+        if (!aocl_inverse_available(params))
+            GTEST_SKIP() << "no AOCL inverse in this build";
+        const data_type_t wei = int8 ? data_type_t::s8 : data_type_t::bf16;
+        const void *raw = int8 ? static_cast<const void *>(ci.wei.data())
+                               : static_cast<const void *>(cb.wei.data());
+        const void *src = int8 ? static_cast<const void *>(ci.src.data())
+                               : static_cast<const void *>(cb.src.data());
+        const std::vector<uint8_t> prepack = aocl_prepack(raw, wei,
+                int8 ? data_type_t::u8 : data_type_t::bf16, K, N, N, false);
+        const std::vector<uint8_t> image
+                = native_image(raw, wei, K, N, N, false);
+        reset_grp_matmul_caches();
+        config_.cfg.set_algo(kAlgoNative);
+        std::vector<uint8_t> fresh = prepack;
+        std::vector<float> want(static_cast<size_t>(M) * N, kCanary);
+        ASSERT_EQ(routed_call(M, N, K, src, K, fresh.data(), N, false,
+                          want.data(), N,
+                          on_aocl_prepack(
+                                  params, matmul_algo_t::aocl_dlp_blocked, 0)),
+                status_t::success);
+        const size_t region = (prepack.size() + 2 * kMargin + 63) / 64 * 64;
+        std::vector<uint8_t> arena(region * 2 * std::size(kShifts) * 3 + 64);
+        uint8_t *const base = reinterpret_cast<uint8_t *>(
+                (reinterpret_cast<std::uintptr_t>(arena.data()) + 63)
+                & ~std::uintptr_t {63});
+        size_t next = 0;
+        for (const bool clear : {false, true})
+            for (const int shift : kShifts)
+                for (const int32_t wc : {0, 1, 2}) {
+                    SCOPED_TRACE("clear=" + std::to_string(clear)
+                            + " shift=" + std::to_string(shift)
+                            + " wc=" + std::to_string(wc));
+                    uint8_t *const old = base + region * next++ + kMargin;
+                    std::memcpy(old, prepack.data(), prepack.size());
+                    std::vector<float> dst(want.size(), kCanary);
+                    ASSERT_EQ(routed_call(M, N, K, src, K, old, N, false,
+                                      dst.data(), N,
+                                      on_aocl_prepack(params,
+                                              matmul_algo_t::aocl_dlp_blocked,
+                                              2)),
+                            status_t::success);
+                    ASSERT_EQ(std::memcmp(old, image.data(),
+                                      native_image_bytes(wei, K, N)),
+                            0)
+                            << "the first call writes the image in place";
+                    if (clear) mm::clear_matmul_weight_caches();
+                    uint8_t *const at = old + shift;
+                    std::memcpy(at, prepack.data(), prepack.size());
+                    std::fill(dst.begin(), dst.end(), kCanary);
+                    ASSERT_EQ(routed_call(M, N, K, src, K, at, N, false,
+                                      dst.data(), N,
+                                      on_aocl_prepack(params,
+                                              matmul_algo_t::aocl_dlp_blocked,
+                                              wc)),
+                            status_t::success);
+                    EXPECT_EQ(std::memcmp(dst.data(), want.data(),
+                                      dst.size() * sizeof(float)),
+                            0);
+                }
+    }
 }
 
 // An AOCL prepack of a weight whose N is not a multiple of 32 under
@@ -2165,8 +2246,7 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedCallNativeDoesNotServeStaysOnAocl) {
 
 TEST_F(NativeLayoutRuleRoute, AoclPrepackedGatedActivationUnderAlgo10) {
     if (!has_bf16()) GTEST_SKIP() << "needs AVX512-BF16";
-    const Bf16Case c(3, 128, 64);
-    if (!aocl_inverse_available(c.params()))
+    if (!aocl_inverse_available(Bf16Case(1, 32, 32).params()))
         GTEST_SKIP() << "no AOCL inverse in this build";
     config_.cfg.set_algo(kAlgoNative);
     for (matmul_gated_act_t act :
@@ -2176,6 +2256,9 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedGatedActivationUnderAlgo10) {
             SCOPED_TRACE("gated_act " + std::to_string(static_cast<int>(act))
                     + " wc=" + std::to_string(wc));
             reset_grp_matmul_caches();
+            // A weight of its own (raw_weight): the prepack below may land
+            // over the freed image of the iteration before.
+            const Bf16Case c(3, 128, 64);
             std::vector<uint8_t> packed
                     = aocl_prepack(c.wei.data(), data_type_t::bf16,
                             data_type_t::bf16, c.K, c.N, c.ldb, false);
@@ -2235,7 +2318,7 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedImageThatDoesNotFitPacksOutOfPlace) {
             c.params(), matmul_algo_t::aocl_dlp_blocked, /*wc=*/2);
     p.wei_buffer_capacity_bytes
             = native_image_bytes(data_type_t::bf16, c.K, c.N) - 1;
-    for (int call = 0; call < 2; ++call) {
+    for (int call = 0; call < 3; ++call) {
         SCOPED_TRACE("call " + std::to_string(call));
         std::vector<float> dst(want.size(), kCanary);
         ASSERT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K, packed.data(),
@@ -2246,11 +2329,10 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedImageThatDoesNotFitPacksOutOfPlace) {
                           dst.data(), want.data(), dst.size() * sizeof(float)),
                 0);
         EXPECT_FALSE(packed_in_place(packed));
-        if (call == 0) {
-            EXPECT_EQ(packed, aocl_bytes);
-            // The cached layout serves the next call.
-            zero_between_the_ends(packed);
-        }
+        if (call == 0) { EXPECT_EQ(packed, aocl_bytes); }
+        // The second call reads every byte of the cached layout's buffer;
+        // the layout then serves the next call from its ends.
+        if (call == 1) zero_between_the_ends(packed);
     }
 }
 

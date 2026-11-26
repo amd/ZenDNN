@@ -20,7 +20,9 @@ A Session takes candidates per problem and writes one directory:
   job.sh         the pod-side script, run as <launcher> (e.g.
                  run_one.sh --cmd <dir> -- bash <dir>/job.sh)
   manifest.json  problems, slots, runs and the plan each probe should log
-  cfg/           one ZENDNNL_MATMUL_NATIVE_CONFIG value per (group, slot)
+  cfg/           one ZENDNNL_MATMUL_NATIVE_CONFIG value per (group, slot), and the
+                 ZENDNNL_MATMUL_NATIVE_UARCH value of the session's runs (session.uarch,
+                 the campaign's machine model) or of a slot's (a candidate's own model)
   inputs/        backend input files
   out/           one output file per run (written on the pod)
 
@@ -72,7 +74,7 @@ class Session:
     def __init__(self, sdir: str, backend: Backend, problems: Sequence[Problem],
                  assignments: Dict[str, List[Candidate]], session_id: str, phase: str = "search",
                  repeats: int = 2, probe: bool = True, defaults: Optional[Dict[str, Candidate]] = None,
-                 schema: Any = None, alone: bool = False):
+                 schema: Any = None, alone: bool = False, uarch: str = ""):
         self.dir = os.path.abspath(sdir)
         self.backend = backend
         self.session_id = session_id
@@ -82,6 +84,10 @@ class Session:
         self.schema = schema
         # One candidate a slot: the other problems of its process run their built-in plans.
         self.alone = alone
+        # The machine model of every run (ZENDNNL_MATMUL_NATIVE_UARCH items, "" for none), which
+        # the defaults' and candidates' plans were planned under; a slot of candidates of a
+        # model of their own runs under theirs.
+        self.uarch = uarch
         bad = {p.key(): backend.supports(p) for p in problems}
         bad = {k: v for k, v in bad.items() if v}
         if bad:
@@ -102,13 +108,39 @@ class Session:
             return True
         return all(self.schema.key(k).same_bits(p.dtype) for k in cand.config)
 
+    def _entry(self, p: Problem, c: Candidate) -> Dict[str, Any]:
+        """A candidate's entry in its slot: its text, override (settings, where not its text), bits and
+        the log fields of its plan."""
+        e = {"text": c.text, "bits_same": self._bits_same(p, c), "expect": plan_log_fields(c.plan, p),
+             "expect_paired": paired_log_fields(c.plan, p), "expect_pairing": log_pairing(c.plan, p)}
+        if c.settings != c.text:
+            e["settings"] = c.settings
+        return e
+
     def build(self) -> Dict[str, Any]:
         """The manifest: slots, cfg values, expected log fields (a gated call's also at the wider
         width its tiles pair at, and its pairing=) and the run order.  Alone, slot j of a group
         holds its j-th (problem, candidate) pair only, and every run of the group times all its
-        problems (the process of slot 0) but records those of its slot."""
+        problems (the process of slot 0) but records those of its slot.  A slot's candidates
+        share a machine model, their own or the session's."""
         slots: Dict[str, List[Dict[str, Any]]] = {}
         cfgs: Dict[str, str] = {}
+        if self.uarch:
+            cfgs["cfg/session.uarch"] = self.uarch
+
+        def add_slot(gid: int, gslots: List[Dict[str, Any]], pairs: List[Tuple[Problem, Candidate]]) -> None:
+            models = {c.uarch for _, c in pairs}
+            if len(models) > 1:
+                raise ValueError("the candidates of one process run under one machine model")
+            name = "cfg/g%d_s%d" % (gid, len(gslots))
+            clauses = [(problem_filters(p), c.settings) for p, c in pairs if c.settings]
+            if clauses:
+                cfgs[name + ".cfg"] = format_override(clauses)
+            model = models.pop()
+            if model:
+                cfgs[name + ".uarch"] = model
+            gslots.append({p.key(): self._entry(p, c) for p, c in pairs})
+
         for gid, probs in enumerate(self.groups):
             n = max([len(self.assign.get(p.key(), [])) for p in probs] + [0])
             gslots: List[Dict[str, Any]] = [{
@@ -124,36 +156,23 @@ class Session:
                 for p in probs:
                     for c in self.assign.get(p.key(), []):
                         if c.text:
-                            cfgs["cfg/g%d_s%d.cfg" % (gid, len(gslots))] = format_override(
-                                [(problem_filters(p), c.text)])
-                            gslots.append({p.key(): {"text": c.text, "bits_same": self._bits_same(p, c),
-                                                     "expect": plan_log_fields(c.plan, p),
-                                                     "expect_paired": paired_log_fields(c.plan, p),
-                                                     "expect_pairing": log_pairing(c.plan, p)}})
+                            add_slot(gid, gslots, [(p, c)])
                 n = 0
             for j in range(n):
-                slot: Dict[str, Any] = {}
-                clauses = []
-                for p in probs:
-                    cands = self.assign.get(p.key(), [])
-                    if j < len(cands) and cands[j].text:
-                        c = cands[j]
-                        slot[p.key()] = {"text": c.text, "bits_same": self._bits_same(p, c),
-                                         "expect": plan_log_fields(c.plan, p),
-                                         "expect_paired": paired_log_fields(c.plan, p),
-                                         "expect_pairing": log_pairing(c.plan, p)}
-                        clauses.append((problem_filters(p), c.text))
-                if not clauses:
-                    continue
-                cfgs["cfg/g%d_s%d.cfg" % (gid, len(gslots))] = format_override(clauses)
-                gslots.append(slot)
+                pairs = [(p, self.assign[p.key()][j]) for p in probs
+                         if j < len(self.assign.get(p.key(), [])) and self.assign[p.key()][j].text]
+                if pairs:
+                    add_slot(gid, gslots, pairs)
             slots[str(gid)] = gslots
         runs: List[Dict[str, Any]] = []
 
         def add(kind: str, gid: int, j: int, rep: int) -> None:
+            name = "cfg/g%d_s%d" % (gid, j)
+            own = name + ".uarch" in cfgs
             run = {"id": "r%04d" % (len(runs) + 1), "kind": kind, "group": gid, "slot": j,
                    "repeat": rep, "pos": len(runs), "pkeys": list(slots[str(gid)][j]),
-                   "cfg": "cfg/g%d_s%d.cfg" % (gid, j) if j else None}
+                   "cfg": name + ".cfg" if name + ".cfg" in cfgs else None,
+                   "uarch": name + ".uarch" if own else ("cfg/session.uarch" if self.uarch else None)}
             if self.alone:
                 run["record"], run["pkeys"] = run["pkeys"], [p.key() for p in self.groups[gid]]
             runs.append(run)
@@ -171,7 +190,7 @@ class Session:
                     add("timed", gid, j, rep)
         self.manifest = {
             "session": self.session_id, "phase": self.phase, "created": utc_now(), "alone": self.alone,
-            "backend": self.backend.describe(), "repeats": self.repeats,
+            "backend": self.backend.describe(), "repeats": self.repeats, "uarch": self.uarch,
             "problems": {k: p.to_dict() for k, p in self.problems.items()},
             "groups": [[p.key() for p in g] for g in self.groups],
             "slots": slots, "cfgs": cfgs, "runs": runs,
@@ -204,11 +223,12 @@ class Session:
             "echo \"host=$(hostname) cpus=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status)"
             + " start=$(date -u '+%F %T UTC')\"",
             "run() {",
-            "    local i=$1 cfg=$2 lvl=$3",
-            "    shift 3",
+            "    local i=$1 cfg=$2 lvl=$3 ua=$4",
+            "    shift 4",
             "    (",
             "        export ZENDNNL_MATMUL_ALGO=10",
             '        [ "$cfg" = - ] || export ZENDNNL_MATMUL_NATIVE_CONFIG="$(cat "$S/$cfg")"',
+            '        [ "$ua" = - ] || export ZENDNNL_MATMUL_NATIVE_UARCH="$(cat "$S/$ua")"',
             '        [ "$lvl" = - ] || export ZENDNNL_API_LOG_LEVEL="$lvl"',
             '        "$@"',
             '    ) > "$S/out/$i.txt" 2>&1',
@@ -219,7 +239,8 @@ class Session:
         for r in man["runs"]:
             probs = [problems[k] for k in r["pkeys"]]
             cmd = self.backend.command(r["group"], probs, r["kind"] == "probe")
-            lines.append("run %s %s %s %s" % (r["id"], r["cfg"] or "-", "4" if r["kind"] == "probe" else "-", cmd))
+            lines.append("run %s %s %s %s %s" % (r["id"], r["cfg"] or "-", "4" if r["kind"] == "probe" else "-",
+                                                 r.get("uarch") or "-", cmd))
         lines.append("echo \"done $(date -u '+%F %T UTC')\"")
         with open(self.script, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
@@ -289,7 +310,8 @@ def collect(sdir: str, backend: Optional[Backend] = None) -> List[Dict[str, Any]
                 if text is None:
                     st, why = "failed", "no output (the run did not happen)"
                 else:
-                    st, why = applied_status(logged, s["text"], s.get("expect"), gslots[0].get(k, {}).get("expect"))
+                    st, why = applied_status(logged, s.get("settings", s["text"]), s.get("expect"),
+                                             gslots[0].get(k, {}).get("expect"))
                     if st == "dropped":
                         # The warning names the planner's N.
                         why = reasons.get((p.m, p.plan_n, p.k), why)
@@ -357,9 +379,11 @@ class PodEvaluator:
     def __init__(self, backend: Backend, workdir: str, problems: Dict[str, Problem],
                  defaults: Dict[str, Candidate], launcher: Optional[str] = None, repeats: int = 2,
                  parallel: int = 1, timeout_s: int = 7200, schema: Any = None, dry_run: bool = False,
-                 log: Any = print, pods: Sequence[str] = (), alone: bool = False):
+                 log: Any = print, pods: Sequence[str] = (), alone: bool = False, uarch: str = ""):
         self.backend = backend
         self.alone = alone
+        # The sessions' machine model (Session.uarch).
+        self.uarch = uarch
         self.workdir = workdir
         self.problems = problems
         self.defaults = defaults
@@ -399,7 +423,7 @@ class PodEvaluator:
                 sid = "%s_%d" % (base, n)
             s = Session(os.path.join(self.workdir, "sessions", sid), self.backend, [probs[k] for k in part],
                         {k: batch[k] for k in part}, sid, phase=phase, repeats=self.repeats,
-                        defaults=self.defaults, schema=self.schema, alone=self.alone)
+                        defaults=self.defaults, schema=self.schema, alone=self.alone, uarch=self.uarch)
             s.write()
             sessions.append(s)
         pods = [self.pods[i % len(self.pods)] if self.pods else "" for i in range(len(sessions))]
@@ -488,10 +512,13 @@ def pending_probes(workdir: str) -> List[str]:
 VERIFY_MANIFEST = "verify.json"
 
 
-def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tuning_file: str) -> str:
+def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tuning_file: str,
+                 uarch: str = "") -> str:
     """A pod job that runs every problem's process twice with the plan lines and output hashes
-    logged: with the built-in plan, then with ZENDNNL_MATMUL_NATIVE_TUNING_FILE=tuning_file.
-    Returns the job script; collect_verify() reads the outputs."""
+    logged: with the built-in plan, then with ZENDNNL_MATMUL_NATIVE_TUNING_FILE=tuning_file.  For a
+    file with a machine model (uarch, its ZENDNNL_MATMUL_NATIVE_UARCH items) the built-in run takes
+    the model from the variable, the file's run from the file alone, so the built-in plans compare
+    under one model.  Returns the job script; collect_verify() reads the outputs."""
     sdir = os.path.abspath(sdir)
     if os.path.exists(os.path.join(sdir, VERIFY_MANIFEST)):
         raise FileExistsError("verification %s exists" % sdir)
@@ -503,11 +530,12 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
     lines = ["#!/bin/bash", "# native_brgemm_tuning verification of %s" % tuning_file, "set -uo pipefail",
              'S=$(cd "$(dirname "$0")" && pwd)', 'mkdir -p "$S/out"'] + backend.preamble() + [
         "run() {",
-        "    local i=$1 file=$2",
-        "    shift 2",
+        "    local i=$1 file=$2 ua=$3",
+        "    shift 3",
         "    (",
         "        export ZENDNNL_MATMUL_ALGO=10 ZENDNNL_API_LOG_LEVEL=4",
         '        [ "$file" = - ] || export ZENDNNL_MATMUL_NATIVE_TUNING_FILE="$file"',
+        '        [ "$ua" = - ] || export ZENDNNL_MATMUL_NATIVE_UARCH="$ua"',
         '        "$@"',
         '    ) > "$S/out/$i.txt" 2>&1',
         "    echo \"run $i rc=$? $(date -u '+%T')\"",
@@ -516,9 +544,10 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
     runs = []
     for gid, probs in enumerate(groups):
         cmd = backend.command(gid, probs, True)
-        for kind, f in (("builtin", "-"), ("file", shlex.quote(os.path.abspath(tuning_file)))):
+        for kind, f, ua in (("builtin", "-", shlex.quote(uarch) if uarch else "-"),
+                            ("file", shlex.quote(os.path.abspath(tuning_file)), "-")):
             rid = "g%d_%s" % (gid, kind)
-            lines.append("run %s %s %s" % (rid, f, cmd))
+            lines.append("run %s %s %s %s" % (rid, f, ua, cmd))
             runs.append({"id": rid, "group": gid, "kind": kind, "pkeys": [p.key() for p in probs]})
     lines.append("echo \"done $(date -u '+%F %T UTC')\"")
     script = os.path.join(sdir, SCRIPT)
@@ -527,7 +556,8 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
     os.chmod(script, 0o755)
     with open(os.path.join(sdir, VERIFY_MANIFEST), "w", encoding="utf-8") as f:
         json.dump({"file": os.path.abspath(tuning_file), "backend": backend.describe(), "runs": runs,
-                   "problems": {p.key(): p.to_dict() for p in problems}, "created": utc_now()}, f, indent=1)
+                   "uarch": uarch, "problems": {p.key(): p.to_dict() for p in problems}, "created": utc_now()},
+                  f, indent=1)
     return script
 
 

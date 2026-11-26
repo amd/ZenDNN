@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -636,7 +638,8 @@ bool hw_has_isa(const native_hw_t &hw, const std::string &name) {
 
 // Each hardware key is a field of the CPU, checked in this order.  Numbers
 // take a value, an array of values or {"min", "max"}; vendor a string or an
-// array of strings; isa the features the CPU must all have.
+// array of strings; isa the features the CPU must all have (in a version 3
+// file, every one of them the CPU has).
 enum hw_key_t : int {
     hk_vendor,
     hk_family,
@@ -783,15 +786,161 @@ bool parse_hardware(
     return true;
 }
 
-/// The first condition hw fails, as why; true when every one holds.
+/// Whether hardware block h (nullptr: none) binds a machine model to one
+/// CPU: it gives every key of kNativeModelHardwareKeys, vendor as a string,
+/// isa as at least one feature and the numbers as integers; why names the
+/// first key that fails.
+bool binds_one_cpu(const json *h, std::string &why) {
+    for (const char *key : kNativeModelHardwareKeys) {
+        const json *v = nullptr;
+        if (h != nullptr) {
+            const auto it = h->find(key);
+            if (it != h->end()) v = &*it;
+        }
+        const bool isa = std::strcmp(key, "isa") == 0;
+        const bool one = v != nullptr
+                && (isa ? !(v->is_array() && v->empty())
+                                : std::strcmp(key, "vendor") == 0
+                                ? v->is_string()
+                                : v->is_number_integer());
+        if (!one) {
+            char text[112];
+            std::snprintf(text, sizeof(text),
+                    v == nullptr  ? "its machine model binds to one CPU, and "
+                                    "hardware lacks %s"
+                            : isa ? "its machine model binds to one CPU, and "
+                                    "hardware.%s is empty"
+                                  : "its machine model binds to one CPU, and "
+                                    "hardware.%s is a list or a range",
+                    key);
+            why = text;
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Tuning file: machine model
+
+constexpr const char *kModelKey = "uarch";
+
+/// The path of a uarch key "<path>_<field>", with its field; -1 for a key of
+/// no path.
+int model_path(const std::string &key, std::string &field) {
+    const size_t us = key.rfind('_');
+    if (us == std::string::npos) return -1;
+    for (int i = 0; i < kNativeDotPaths; ++i) {
+        if (key.compare(0, us, kNativeDotPathNames[i]) == 0) {
+            field = key.substr(us + 1);
+            return i;
+        }
+    }
+    return -1;
+}
+
+/// Why uarch key's value is one apply_native_uarch refuses: its range, or
+/// that the key is unknown.  It names no value: a model holds a machine's
+/// measurements, and the warning reaches logs.
+std::string model_item_error(const std::string &key) {
+    std::string field;
+    const bool path = model_path(key, field) >= 0;
+    const int whole = key == kNativeUarchMemoryKeys[0]
+                    || key == kNativeUarchMemoryKeys[1]
+            ? kNativeUarchMaxCycles
+            : !path             ? 0
+            : field == "lat"    ? kNativeUarchMaxLatency
+            : field == "chains" ? kNativeUarchMaxChains
+                                : 0;
+    char text[160];
+    if (path && field == "ipc")
+        std::snprintf(text, sizeof(text),
+                "%s.%s is not a number above 0 and at most %d", kModelKey,
+                key.c_str(), static_cast<int>(kNativeUarchMaxIpc));
+    else if (whole > 0)
+        std::snprintf(text, sizeof(text),
+                "%s.%s is not a whole number in 1..%d", kModelKey, key.c_str(),
+                whole);
+    else
+        std::snprintf(text, sizeof(text), "%s has an unknown key '%s'",
+                kModelKey, name_text(key).c_str());
+    return text;
+}
+
+/// The uarch block of a version 3 file as apply_native_uarch's items, and
+/// the paths it gives; false with why when it is no complete machine model:
+/// missing, not an object, a key or value apply_native_uarch refuses, or a
+/// memory term left out (compute priced in this machine's cycles needs its
+/// memory terms in the same cycles).
+bool parse_model(
+        const json &doc, std::string &items, int &paths, std::string &why) {
+    const auto block = doc.find(kModelKey);
+    if (block == doc.end() || !block->is_object()) {
+        why = block == doc.end()
+                ? "a version 3 file has a machine model, and uarch is missing"
+                : "uarch is not an object";
+        return false;
+    }
+    UarchParams u;
+    bool path_given[kNativeDotPaths] = {};
+    bool memory_given[std::size(kNativeUarchMemoryKeys)] = {};
+    for (auto it = block->begin(); it != block->end(); ++it) {
+        const std::string &key = it.key();
+        // Only these characters: a ',' or '=' in a key would add items.
+        const bool plain = !key.empty()
+                && std::all_of(key.begin(), key.end(), [](char c) {
+            const unsigned char b = static_cast<unsigned char>(c);
+            return std::islower(b) || std::isdigit(b) || c == '_';
+        });
+        const std::string item
+                = key + "=" + (it->is_number() ? it->dump() : std::string());
+        std::string bad;
+        if (!plain || !it->is_number() || !apply_native_uarch(u, item, bad)) {
+            why = model_item_error(key);
+            return false;
+        }
+        std::string field;
+        const int path = model_path(key, field);
+        if (path >= 0) path_given[path] = true;
+        for (size_t i = 0; i < std::size(kNativeUarchMemoryKeys); ++i)
+            if (key == kNativeUarchMemoryKeys[i]) memory_given[i] = true;
+        if (!items.empty()) items += ',';
+        items += item;
+    }
+    for (size_t i = 0; i < std::size(kNativeUarchMemoryKeys); ++i) {
+        if (!memory_given[i]) {
+            char text[96];
+            std::snprintf(text, sizeof(text),
+                    "%s lacks %s: a machine model gives both memory terms",
+                    kModelKey, kNativeUarchMemoryKeys[i]);
+            why = text;
+            return false;
+        }
+    }
+    paths = static_cast<int>(
+            std::count(std::begin(path_given), std::end(path_given), true));
+    return true;
+}
+
+/// The first condition hw fails, as why; true when every one holds.  With
+/// whole_isa (a version 3 file) isa holds only when it lists every feature of
+/// kIsaNames hw has.
 bool hardware_holds(const std::vector<hw_condition_t> &conditions,
-        const native_hw_t &hw, std::string &why) {
+        const native_hw_t &hw, bool whole_isa, std::string &why) {
     for (const hw_condition_t &c : conditions) {
         const std::string key = std::string("hardware.") + kHwKeys[c.key];
         if (c.key == hk_isa) {
             for (const std::string &f : c.names) {
                 if (!hw_has_isa(hw, f)) {
                     why = key + " lists \"" + f + "\", which this CPU lacks";
+                    return false;
+                }
+            }
+            for (const char *f : kIsaNames) {
+                if (whole_isa && hw_has_isa(hw, f)
+                        && std::find(c.names.begin(), c.names.end(), f)
+                                == c.names.end()) {
+                    why = key + " leaves out \"" + f + "\", which this CPU has";
                     return false;
                 }
             }
@@ -1272,15 +1421,25 @@ native_tuning_sources_t parse_tuning(std::string_view text,
     }
     const auto version = doc.find("version");
     int64_t v = 0;
-    if (version == doc.end() || !json_int(*version, v) || v != kTuningVersion) {
-        ignore("its version is not " + std::to_string(kTuningVersion)
-                + ", the version this build reads");
+    if (version == doc.end() || !json_int(*version, v)
+            || std::find(std::begin(kNativeTuningVersions),
+                       std::end(kNativeTuningVersions), v)
+                    == std::end(kNativeTuningVersions)) {
+        char text[80];
+        std::snprintf(text, sizeof(text),
+                "its version is neither %lld nor %lld, the versions this build "
+                "reads",
+                static_cast<long long>(kTuningVersion),
+                static_cast<long long>(kNativeTuningModelVersion));
+        ignore(text);
         return out;
     }
+    const bool model = v == kNativeTuningModelVersion;
     size_t unknown = 0;
     for (auto it = doc.begin(); it != doc.end(); ++it) {
         if (std::find(std::begin(kTopKeys), std::end(kTopKeys), it.key())
                         == std::end(kTopKeys)
+                && !(model && it.key() == kModelKey)
                 && unknown++ < kMaxEntryWarnings)
             apilog_warning("native BRGEMM: tuning file ", label,
                     ": unknown key '", name_text(it.key()), "' ignored");
@@ -1290,19 +1449,26 @@ native_tuning_sources_t parse_tuning(std::string_view text,
                 unknown - kMaxEntryWarnings, " more unknown keys ignored");
     std::string why;
     const auto hardware = doc.find("hardware");
-    if (hardware != doc.end()) {
-        std::vector<hw_condition_t> conditions;
-        if (!parse_hardware(*hardware, conditions, why)) {
-            ignore(why);
-            return out;
-        }
-        if (!hardware_holds(conditions, hw, why)) {
-            ignore("it does not apply to this CPU: " + why);
-            if (apilog_verbose_enabled())
-                apilog_verbose("native BRGEMM: tuning file ", label,
-                        ": this CPU: ", hardware_text(hw));
-            return out;
-        }
+    std::vector<hw_condition_t> conditions;
+    if (hardware != doc.end() && !parse_hardware(*hardware, conditions, why)) {
+        ignore(why);
+        return out;
+    }
+    std::string items;
+    int paths = 0;
+    if (model
+            && (!binds_one_cpu(
+                        hardware != doc.end() ? &*hardware : nullptr, why)
+                    || !parse_model(doc, items, paths, why))) {
+        ignore(why);
+        return out;
+    }
+    if (!hardware_holds(conditions, hw, model, why)) {
+        ignore("it does not apply to this CPU: " + why);
+        if (apilog_verbose_enabled())
+            apilog_verbose("native BRGEMM: tuning file ", label,
+                    ": this CPU: ", hardware_text(hw));
+        return out;
     }
 
     auto table = std::make_unique<table_source_t>();
@@ -1347,11 +1513,28 @@ native_tuning_sources_t parse_tuning(std::string_view text,
                     + std::to_string(rules->tree ? rules->nodes.size()
                                                  : rules->rules.size())
                     + (rules->tree ? " nodes" : " rules");
+        if (model) {
+            char text[96];
+            std::snprintf(text, sizeof(text),
+                    "; machine model of %d path%s and both memory terms", paths,
+                    paths == 1 ? "" : "s");
+            what += text;
+            const std::string &variable = native_uarch_text();
+            if (!variable.empty()) {
+                const long over
+                        = 1 + std::count(variable.begin(), variable.end(), ',');
+                std::snprintf(text, sizeof(text),
+                        "; ZENDNNL_MATMUL_NATIVE_UARCH sets %ld item%s over it",
+                        over, over == 1 ? "" : "s");
+                what += text;
+            }
+        }
         apilog_info("native BRGEMM: tuning file ", label, ": ", table->size(),
                 " entries kept, ", dropped, " dropped; ", what);
     }
     if (table->size() > 0) out.table = std::move(table);
     out.rules = std::move(rules);
+    out.uarch = std::move(items);
     return out;
 }
 

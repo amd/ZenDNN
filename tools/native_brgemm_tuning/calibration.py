@@ -15,29 +15,36 @@
 # ******************************************************************************
 """The cost model's hardware inputs from the machine's ceilings (tune.py calibrate).
 
-op_perf_utility.matmul.calibrate maps the probe's measurements onto the cm_* keys per
-compute path; configs() gives each weight type of the campaign whose plans the cost model
-prices its values.  tune.py calibrate times every problem whose plan they change against
-the built-in plan (ab_batch(), phase "calibrate") and decide() keeps them when the
-geometric mean of those problems' ratios gains at least calib_min_gain and none is slower
-beyond the noise.  Kept, they are the base of every candidate of the search
-(candidates.Space base), the search tries values around them (seed_values()), and the
-export carries them in every entry and in rules (with_rules()) for the calls of the
-problems without an entry, from M = 2."""
+op_perf_utility.matmul.calibrate maps the probe's measurements onto the library's machine
+model (Calibration.uarch_override(): each measured path's dot products a cycle and latency,
+and the memory terms in the machine's cycles, as ZENDNNL_MATMUL_NATIVE_UARCH items) and onto
+cm_* keys; configs() gives each weight type of the campaign whose plans the cost model prices
+the values of the keys a calibration sets as settings (KEYS).  tune.py calibrate times every
+problem whose plan the model, with those settings, changes against the built-in plan under the
+class default (model_batch(), phase "calibrate": the model's runs set the variable) and
+decide() keeps them when the geometric mean of those problems' ratios gains at least
+calib_min_gain and none is slower beyond the noise.  Kept, the model is the campaign's (every
+later run takes it, the mirror plans under it, and the export writes it in a version 3 file),
+the settings are the base of every candidate of the search (candidates.Space base), the search
+tries values around them (seed_values()), and the export carries them in every entry and in
+rules (with_rules()) for the calls of the problems without an entry, from M = 2."""
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any, Dict, List, Optional, Sequence
 
-from .candidates import Candidate, Space, builtin_value, parse_values
+from .candidates import MODEL_TEXT, Candidate, Space, builtin_value, parse_values
 from .export import merge_config
 from .problems import FORMATS, Problem, format_families
 from .results import ProblemSummary
 from .rules import MIN_RULE_M, OPS
 
-# The keys op_perf_utility.matmul.calibrate derives (its KEYS).
-KEYS = ("cm_fma_pipes", "cm_l2_bytes", "cm_l3_cycles", "cm_mem_cycles", "cm_stream_cycles")
+# The keys of op_perf_utility.matmul.calibrate (its KEYS) a calibration sets as settings, for the
+# calls of the campaign's team: cm_fma_pipes, cm_mem_cycles and cm_stream_cycles are terms of the
+# machine model, which every team takes.
+KEYS = ("cm_l2_bytes", "cm_l3_cycles")
 # The keys tune.py calibrate tries unless told otherwise: at the probe's L2 streaming rate,
 # cm_l2_bytes made BF16 plans slower on every machine it was tried on (a call's slab re-reads
 # share the core with its FMAs).
@@ -128,16 +135,24 @@ def configs(cal: Any, dtypes: Sequence[str], keys: Optional[Sequence[str]] = Non
     return out
 
 
-def ab_batch(problems: Sequence[Problem], spaces: Dict[str, Space],
-             cfgs: Dict[str, Dict[str, int]]) -> Dict[str, List[Candidate]]:
-    """Per problem whose plan the values change: the candidate of its weight type's values
-    (spaces without a base)."""
+def model_label(model: str) -> str:
+    """The text of the candidates of a machine model (ZENDNNL_MATMUL_NATIVE_UARCH items) of their own:
+    MODEL_TEXT and a digest of the model, so that another model's results are another candidate's."""
+    return "%s:%s" % (MODEL_TEXT, hashlib.sha1(model.encode("utf-8")).hexdigest()[:8])
+
+
+def model_batch(problems: Sequence[Problem], plain: Dict[str, Space], modeled: Dict[str, Space],
+                cfgs: Dict[str, Dict[str, int]], model: str) -> Dict[str, List[Candidate]]:
+    """Per problem whose plan the model changes, with its weight type's values: the candidate that
+    runs under the model (its uarch) with the values as its settings, planned under the model
+    (modeled, spaces without a base), against the built-in plan under the class default (plain)."""
     out = {}
+    label = model_label(model)
     for p in problems:
-        sp = spaces[p.key()]
-        c = sp.make(dict(cfgs.get(p.dtype, {})))
-        if c is not None and c.sig != sp.default.sig:
-            out[p.key()] = [c]
+        c = modeled[p.key()].make(dict(cfgs.get(p.dtype, {})))
+        if c is not None and c.sig != plain[p.key()].default.sig:
+            out[p.key()] = [Candidate(c.config, label + ("," + c.text if c.text else ""), c.plan, c.sig,
+                                      settings=c.text, uarch=model)]
     return out
 
 

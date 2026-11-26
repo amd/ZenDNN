@@ -43,24 +43,29 @@ inline constexpr const char *kNativeDotPathNames[kNativeDotPaths]
         = {"fp32", "bf16", "int8", "int4", "fp16", "f16_widen"};
 
 /// One compute path of a core: its dot-product instructions a cycle with
-/// enough independent accumulators (ipc), and the cycles from one into an
-/// accumulator to the next one that reads it (latency).
+/// enough independent accumulators (ipc), the cycles from one into an
+/// accumulator to the next one that reads it (latency), and the independent
+/// accumulators that keep it at its ipc where a model gives them (chains, a
+/// count the probe's chain sweep measures; 0 where not given).
 struct native_dot_t {
     double ipc;
     int latency;
+    int chains;
 };
 
-/// Independent accumulator chains that keep path d at its ipc:
-/// ceil(ipc * latency).
+/// Independent accumulator chains that keep path d at its ipc: d.chains
+/// where given, else ceil(ipc * latency).
 int native_dot_chains(const native_dot_t &d);
 
-/// Where the per-path model comes from: the class default, or the values
-/// ZENDNNL_MATMUL_NATIVE_UARCH sets (a machine's own values come only from
-/// running the op perf probe on it).
-enum class native_dot_source_t : uint8_t { class_default, set };
+/// Where the per-path model comes from: the class default, the values
+/// ZENDNNL_MATMUL_NATIVE_UARCH sets (set, also once it sets an item over a
+/// tuning file's model), or a version 3 tuning file's machine model (file).
+/// A machine's own values come only from running the op perf probe on it.
+enum class native_dot_source_t : uint8_t { class_default, set, file };
 
 /// Indexed by native_dot_source_t.
-inline constexpr const char *kNativeDotSourceNames[] = {"default", "env"};
+inline constexpr const char *kNativeDotSourceNames[]
+        = {"default", "env", "file"};
 
 /// Micro-architecture parameters detected at runtime via CPUID.
 struct UarchParams {
@@ -136,8 +141,8 @@ struct UarchParams {
 };
 
 /// Whether the cost model prices kernels at u.dot's dot products a cycle: a
-/// model ZENDNNL_MATMUL_NATIVE_UARCH sets.  Otherwise at 2 a cycle on every
-/// path.
+/// model ZENDNNL_MATMUL_NATIVE_UARCH or a tuning file sets.  Otherwise at 2
+/// a cycle on every path.
 bool native_dot_prices(const UarchParams &u);
 
 /// CPUID leaf 0's EBX, and leaf 1's family, model and stepping with the

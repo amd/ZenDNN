@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,10 +36,11 @@ from helpers import MACHINE, SCHEMA, UARCH, session_records  # noqa: E402
 from native_brgemm_tuning import calibration  # noqa: E402
 from native_brgemm_tuning import export as E  # noqa: E402
 from native_brgemm_tuning import op_perf, tune  # noqa: E402
+from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import problems as problems_mod  # noqa: E402
 from native_brgemm_tuning.backends.benchdnn import BenchdnnBackend  # noqa: E402
 from native_brgemm_tuning.backends.replay import ReplayBackend  # noqa: E402
-from native_brgemm_tuning.candidates import Candidate, Space  # noqa: E402
+from native_brgemm_tuning.candidates import MODEL_TEXT, Candidate, Space  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 from native_brgemm_tuning.results import ResultsDB, summarize  # noqa: E402
 from native_brgemm_tuning.search import SearchSettings, Searcher  # noqa: E402
@@ -315,13 +317,30 @@ class TestHeadroom(unittest.TestCase):
         self.assertIn("round 1 (random): 4 candidates over 4 problems", out)
 
 
-# The utility's synthetic machine calibrated for a 32-thread campaign (see TestCalibration.test_cli).
+# cm_* values of the utility's synthetic machine for a 32-thread campaign (op_perf_utility.matmul.calibrate).
 CAL = {"cm_l2_bytes": 32, "cm_l3_cycles": 64, "cm_mem_cycles": 683, "cm_stream_cycles": 128}
 # The tests' machine (helpers.UARCH) for a campaign, whatever machine the schema describes.
 UARCH_TEXT = "l1d_bytes=49152,l2_bytes=1048576,l3_bytes=33554432,family_l3_cores=8,num_cores=32,l3_domain_cores=8"
 # On it, the calibrated values change the plans of the bf16 M = 16 problems, not these others.
 CHANGED = [Problem("bf16", 16, 4096, 4096), Problem("bf16", 16, 4096, 14336)]
 UNCHANGED = [Problem("bf16", 8, 4096, 4096), Problem("s8", 256, 4096, 4096)]
+
+
+def half_bf16_doc():
+    """The utility's synthetic machine for a 32-thread campaign in L3 domains of 8 at half its BF16
+    rate, whose machine model changes the plans of CHANGED and not of UNCHANGED."""
+    doc = ceilings_doc()
+    doc["uarch"]["l3_domain_cores"] = doc["run"]["domain_threads"] = 8
+    for k in ("instr_per_cycle", "gflops_core", "gflops_team"):
+        doc["compute"]["bf16"][k] /= 2
+    return doc
+
+
+def half_bf16_model():
+    """The machine model of half_bf16_doc(), as tune.py calibrate takes it for the campaign."""
+    from op_perf_utility.matmul.calibrate import calibrate
+
+    return calibrate(Ceilings(half_bf16_doc()), threads=32, domain_threads=8).uarch_override()
 
 
 def features(p):
@@ -355,10 +374,36 @@ class TestCalibration(unittest.TestCase):
         back = sp.from_text(reset.text)
         self.assertEqual((back.config, back.text, back.sig), (reset.config, reset.text, reset.sig))
 
-    def test_decide(self):
+    def test_model_batch(self):
+        model = half_bf16_model()
+        self.assertIn("bf16_ipc=1,", model)
         probs = CHANGED + UNCHANGED
         plain = {p.key(): Space(p, SCHEMA, UARCH, []) for p in probs}
-        batch = calibration.ab_batch(probs, plain, {"bf16": CAL, "s8": CAL})
+        modeled = {p.key(): Space(p, SCHEMA, UARCH.with_overrides(model), []) for p in probs}
+        # The model alone: candidates that run under it, without settings, at its plans.
+        batch = calibration.model_batch(probs, plain, modeled, {}, model)
+        self.assertEqual(sorted(batch), sorted(p.key() for p in CHANGED))
+        label = calibration.model_label(model)
+        self.assertTrue(label.startswith(MODEL_TEXT))
+        self.assertNotEqual(label, calibration.model_label(model.replace("bf16_ipc=1,", "bf16_ipc=1.5,")))
+        for p in CHANGED:
+            c = batch[p.key()][0]
+            self.assertEqual((c.text, c.settings, c.uarch, c.config), (label, "", model, {}))
+            self.assertEqual(c.sig, modeled[p.key()].default.sig)
+            self.assertNotEqual(c.sig, plain[p.key()].default.sig)
+        # With settings of the keys a calibration still sets, also under the model.
+        cfgs = {"bf16": {"cm_l2_bytes": 40}}
+        batch = calibration.model_batch(probs, plain, modeled, cfgs, model)
+        c = batch[CHANGED[0].key()][0]
+        self.assertEqual((c.text, c.settings), (label + ",cm_l2_bytes=40", "cm_l2_bytes=40"))
+        self.assertEqual(c.sig, modeled[CHANGED[0].key()].make({"cm_l2_bytes": 40}).sig)
+
+    def test_decide(self):
+        probs = CHANGED + UNCHANGED
+        model = half_bf16_model()
+        plain = {p.key(): Space(p, SCHEMA, UARCH, []) for p in probs}
+        modeled = {p.key(): Space(p, SCHEMA, UARCH.with_overrides(model), []) for p in probs}
+        batch = calibration.model_batch(probs, plain, modeled, {}, model)
         self.assertEqual(sorted(batch), sorted(p.key() for p in CHANGED))
 
         def verdict(ratio, keys=None):
@@ -384,9 +429,12 @@ class TestCalibration(unittest.TestCase):
         self.assertGreater(v["geomean_ratio"], 0.99)
 
     def test_seed_values(self):
-        cfgs = {"bf16": {"cm_fma_pipes": 2, "cm_l2_bytes": 40}, "s8": {"cm_fma_pipes": 4, "cm_l2_bytes": 40}}
+        cfgs = {"bf16": {"cm_l3_cycles": 64, "cm_l2_bytes": 40}, "s8": {"cm_l3_cycles": 32, "cm_l2_bytes": 40}}
         self.assertEqual(calibration.seed_values(["kc=512|1024", "cm_l2_bytes=8|32"], cfgs, SCHEMA),
-                         ["kc=512|1024", "cm_fma_pipes=0|1|2|3|4|5", "cm_l2_bytes=16|20|40|80"])
+                         ["kc=512|1024", "cm_l2_bytes=16|20|40|80", "cm_l3_cycles=10|16|32|64|128"])
+        # The model's terms are no settings a calibration sets.
+        self.assertEqual(calibration.KEYS, ("cm_l2_bytes", "cm_l3_cycles"))
+        self.assertEqual(calibration.seed_values(["kc=512"], {"bf16": {"cm_fma_pipes": 4}}, SCHEMA), ["kc=512"])
 
     def test_rules(self):
         from native_brgemm_tuning.rules import eval_rules
@@ -540,65 +588,105 @@ class TestCalibration(unittest.TestCase):
                              "--backend", "synthetic", "--noise", "0.001")[0], 0)
         with self.assertRaises(SystemExit):
             run("calibrate", "--workdir", wd)  # no ceilings yet
-        doc = ceilings_doc()
-        doc["uarch"]["l3_domain_cores"] = doc["run"]["domain_threads"] = 8
         src = os.path.join(tmp, "c.json")
         with open(src, "w") as f:
-            json.dump(doc, f)
+            json.dump(half_bf16_doc(), f)
         self.assertEqual(run("probe", "--workdir", wd, "--ceilings", src, "--force")[0], 0)
+        model = half_bf16_model()
         rc, out = run("calibrate", "--workdir", wd)
         self.assertEqual(rc, 0, out)
-        # No cm_l2_bytes unless named, and no cm_fma_pipes: the probe's 2 a cycle is what the
-        # campaign's schema prices with.
-        self.assertIn("bf16: cm_l3_cycles=64,cm_mem_cycles=683,cm_stream_cycles=128\n", out)
+        # The probe's model, and no cm_l2_bytes unless named.
+        self.assertIn("machine model: %s\n" % model, out)
+        self.assertIn("bf16: cm_l3_cycles=64\n", out)
+        self.assertIn("calibration round 1: 2 of 4 problems change plan", out)
         with open(os.path.join(wd, "campaign.json")) as f:
-            parallel = json.load(f)["parallel"]
+            camp = json.load(f)
+        parallel = camp["parallel"]
+        self.assertEqual("model" in camp, camp["calibration"]["accepted"])
+        with open(os.path.join(wd, "results.jsonl")) as f:
+            texts = {json.loads(line)["text"] for line in f if '"phase": "calibrate"' in line}
+        self.assertEqual(texts, {"", calibration.model_label(model) + ",cm_l3_cycles=64"})
         rc, out = run("calibrate", "--workdir", wd, "--keys", ",".join(calibration.KEYS), "--parallel", parallel + 2)
         self.assertEqual(rc, 0, out)
-        self.assertIn("calibration round 1: 2 of 4 problems change plan", out)
+        self.assertIn("bf16: cm_l2_bytes=32,cm_l3_cycles=64\n", out)
+        self.assertIn("calibration round 2: 2 of 4 problems change plan", out)
+        rc, out = run("calibrate", "--workdir", wd, "--keys", "none")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("calibration round 3: 2 of 4 problems change plan", out)
+        with self.assertRaises(SystemExit):
+            run("calibrate", "--workdir", wd, "--keys", "cm_fma_pipes")  # a term of the model
+        rc, out = run("calibrate", "--workdir", wd, "--keys", ",".join(calibration.KEYS))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("calibration round", out)  # timed already
         with open(os.path.join(wd, "campaign.json")) as f:
             camp = json.load(f)
         # The A/B's --parallel is its own; the campaign keeps its setting.
         self.assertEqual(camp["parallel"], parallel)
         cal = camp["calibration"]
         self.assertEqual((cal["problems"], cal["changed"]), (4, 2))
-        # The campaign's 32 threads share the 120 GB/s DRAM saturates at: 1024 / (120 / 32 / 2.5).
-        self.assertEqual(cal["configs"]["bf16"], {"cm_l2_bytes": 32, "cm_l3_cycles": 64, "cm_mem_cycles": 683,
-                                                   "cm_stream_cycles": 128})
-        # Whatever the synthetic A/B said, as if it kept them: the search starts from them.
+        self.assertEqual(cal["configs"]["bf16"], {"cm_l2_bytes": 32, "cm_l3_cycles": 64})
+        # Whatever the synthetic A/B said, as if it kept them: the model is the campaign's and the
+        # search starts from the values.
         camp["calibration"]["accepted"] = True
+        camp["model"] = model
         camp["values"] = calibration.seed_values([], cal["configs"], SCHEMA)
         with open(os.path.join(wd, "campaign.json"), "w") as f:
             json.dump(camp, f)
+        self.assertIn("the campaign's machine model (every run and the export take it): %s" % model,
+                      run("status", "--workdir", wd)[1])
         rc, out = run("search", "--workdir", wd, "--strategy", "grid", "--budget", 2, "--batch", 2)
         self.assertEqual(rc, 0, out)
         with open(os.path.join(wd, "results.jsonl")) as f:
-            texts = {json.loads(line)["text"] for line in f if '"phase": "search"' in line}
-        base_text = "cm_l2_bytes=32,cm_l3_cycles=64,cm_mem_cycles=683,cm_stream_cycles=128"
-        self.assertIn(base_text, texts)
-        self.assertTrue(all("cm_l2_bytes=32" in t for t in texts if t))
+            search = [json.loads(line) for line in f if '"phase": "search"' in line]
+        # Every candidate over the values (which alone, under the model, plan as the model does).
+        texts = {r["text"] for r in search}
+        self.assertTrue(texts - {""})
+        self.assertTrue(all("cm_l2_bytes=32,cm_l3_cycles=64" in t for t in texts if t))
+        # The search's built-in plans are the model's.
+        modeled = tune.Campaign(wd)
+        for r in search:
+            if r["kind"] == "probe" and not r["text"]:
+                p = modeled.by_key[r["pkey"]]
+                self.assertEqual({k: r["logged"][k] for k in r["logged"] if k not in ("source", "cfg")},
+                                 PL.plan_log_fields(PL.builtin_plan(p, modeled.uarch, SCHEMA), p))
         with self.assertRaises(SystemExit):
             run("calibrate", "--workdir", wd)  # after the search
         out_file = os.path.join(wd, "t.json")
         rc, out = run("export", "--workdir", wd, "-o", out_file, "--rules", "none", "--no-confirm")
         self.assertEqual(rc, 0, out)
+        self.assertIn("version 3: the campaign's machine model, for this CPU only", out)
         with open(out_file) as f:
             doc = json.load(f)
         self.assertEqual(E.validate_doc(doc, SCHEMA)[0], [])
+        self.assertEqual((doc["version"], doc["uarch"]), (3, E.model_block(model)))
+        self.assertEqual(E.model_block(E.file_model(doc)), doc["uarch"])
+        self.assertEqual({k: doc["hardware"][k] for k in E.MODEL_HW_KEYS},
+                         {k: SCHEMA.hw_match[k] for k in E.MODEL_HW_KEYS})
         self.assertEqual(eval_rules_of(doc, Problem("bf16", 8, 4096, 4096)),
                          E.config_json(cal["configs"]["bf16"], SCHEMA))
         self.assertTrue(doc["meta"]["op_perf"]["calibration"]["accepted"])
         self.assertEqual(doc["meta"]["op_perf"]["calibration"]["configs"], cal["configs"])
         self.assertTrue(all("cm_l2_bytes" in e["config"] for e in doc.get("entries", [])))
+        # The model binds the file to one CPU; merge leaves it in its run directory.
+        for extra in (["--hw-match", "none"], ["--hw-keys", "family,model,isa,l3_cores"],
+                      ["--hw-set", "model=0-15"]):
+            with self.assertRaises(SystemExit):
+                run("export", "--workdir", wd, "-o", out_file + ".x", "--rules", "none", "--no-confirm", *extra)
+        self.assertFalse(os.path.exists(out_file + ".x"))
+        with self.assertRaises(SystemExit) as cm:
+            run("merge", "-o", os.path.join(wd, "m.json"), out_file)
+        self.assertIn("carries a machine model", str(cm.exception))
         rc, out = run("export", "--workdir", wd, "-o", out_file, "--rules", "none", "--no-confirm",
                       "--no-calibration-rule")
         self.assertEqual(rc, 0, out)
         with open(out_file) as f:
             self.assertNotIn("rules", json.load(f))
-        # A rejected calibration's values are no settings of the file: its meta keeps the verdict.
+        # A rejected calibration's model and values are no settings of the file: its meta keeps the
+        # verdict, and the file is version 2.
         with open(os.path.join(wd, "campaign.json")) as f:
             camp = json.load(f)
         camp["calibration"]["accepted"] = False
+        del camp["model"]
         with open(os.path.join(wd, "campaign.json"), "w") as f:
             json.dump(camp, f)
         rc, out = run("export", "--workdir", wd, "-o", out_file, "--rules", "none", "--no-confirm")
@@ -606,10 +694,85 @@ class TestCalibration(unittest.TestCase):
         with open(out_file) as f:
             doc = json.load(f)
         self.assertNotIn("rules", doc)
+        self.assertEqual((doc["version"], "uarch" in doc), (2, False))
         self.assertEqual(doc["meta"]["op_perf"]["calibration"],
                          {k: v for k, v in camp["calibration"].items()
                           if k in ("accepted", "geomean_ratio", "geomean_changed", "problems", "changed",
                                    "calib_min_gain")})
+
+
+class TestModelRuns(unittest.TestCase):
+    def test_replay_runs_take_the_model(self):
+        # The A/B's model runs set ZENDNNL_MATMUL_NATIVE_UARCH in their slot alone; once the
+        # campaign keeps the model, every run of its sessions sets it and plans as the mirror
+        # does under it; the verification of a file with the model runs its built-in plans under
+        # it too.
+        tmp = tempfile.mkdtemp(prefix="nbt_model_")
+        self.addCleanup(shutil.rmtree, tmp)
+        shapes = os.path.join(tmp, "shapes.tsv")
+        with open(shapes, "w") as f:
+            f.write(SHAPES.replace("14336\t4096\ts8", "4096\t14336\tbf16"))
+        wd = os.path.join(tmp, "rp")
+        self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "8,16", "--uarch", UARCH_TEXT,
+                             "--backend", "replay", "--replay-bin", "/opt/replay", *MACHINE)[0], 0)
+        src = os.path.join(tmp, "c.json")
+        with open(src, "w") as f:
+            json.dump(half_bf16_doc(), f)
+        self.assertEqual(run("probe", "--workdir", wd, "--ceilings", src, "--force")[0], 0)
+        model = half_bf16_model()
+        rc, out = run("calibrate", "--workdir", wd, "--keys", "none", "--dry-run")
+        self.assertIn("sessions written, not launched", out)
+
+        def session(name):
+            d = os.path.join(wd, "sessions", name)
+            with open(os.path.join(d, "manifest.json")) as f:
+                man = json.load(f)
+            with open(os.path.join(d, "job.sh")) as f:
+                script = f.read()
+            self.assertEqual(subprocess.call(["bash", "-n", os.path.join(d, "job.sh")]), 0)
+            self.assertIn('[ "$ua" = - ] || export ZENDNNL_MATMUL_NATIVE_UARCH="$(cat "$S/$ua")"', script)
+            files = {}
+            for rel in man["cfgs"]:
+                with open(os.path.join(d, rel)) as f:
+                    files[rel] = f.read().strip()
+            return man, files
+
+        man, files = session("c001_0")
+        self.assertEqual(man["uarch"], "")
+        self.assertEqual(sorted(files), ["cfg/g0_s1.uarch"])
+        self.assertEqual(files["cfg/g0_s1.uarch"], model)
+        self.assertEqual({(r["slot"], r["cfg"], r["uarch"]) for r in man["runs"]},
+                         {(0, None, None), (1, None, "cfg/g0_s1.uarch")})
+        label = calibration.model_label(model)
+        self.assertEqual({e["text"] for e in man["slots"]["0"][1].values()}, {label})
+        self.assertEqual({e["settings"] for e in man["slots"]["0"][1].values()}, {""})
+        self.assertEqual(run("collect", "--workdir", wd, "--force")[0], 0)
+        with open(os.path.join(wd, "campaign.json")) as f:
+            camp = json.load(f)
+        self.assertNotIn("calibration", camp)  # a dry run decides nothing
+        camp["calibration"] = {"accepted": True, "configs": {}}
+        camp["model"] = model
+        with open(os.path.join(wd, "campaign.json"), "w") as f:
+            json.dump(camp, f)
+        rc, out = run("search", "--workdir", wd, "--strategy", "grid", "--budget", 2, "--batch", 2)
+        self.assertIn("sessions written, not launched", out)
+        man, files = session("s001_0")
+        self.assertEqual((man["uarch"], files["cfg/session.uarch"]), (model, model))
+        self.assertEqual({r["uarch"] for r in man["runs"]}, {"cfg/session.uarch"})
+        c = tune.Campaign(wd)
+        for k, e in man["slots"]["0"][0].items():
+            p = c.by_key[k]
+            self.assertEqual(e["expect"], PL.plan_log_fields(PL.builtin_plan(p, c.uarch, c.schema), p))
+        self.assertEqual(run("collect", "--workdir", wd, "--force")[0], 0)
+        out_file = os.path.join(wd, "t.json")
+        self.assertEqual(run("export", "--workdir", wd, "-o", out_file, "--rules", "none", "--no-confirm")[0], 0)
+        self.assertEqual(run("verify", out_file, "--workdir", wd, "--dry-run")[0], 0)
+        with open(os.path.join(wd, "verify", "job.sh")) as f:
+            runs = [shlex.split(line)[:4] for line in f if line.startswith("run g")]
+        builtin = [r[2:4] for r in runs if r[1].endswith("_builtin")]
+        self.assertTrue(builtin)
+        self.assertTrue(all(f == "-" and E.model_block(ua) == E.model_block(model) for f, ua in builtin))
+        self.assertEqual({tuple(r[2:4]) for r in runs if r[1].endswith("_file")}, {(out_file, "-")})
 
 
 def eval_rules_of(doc, p):

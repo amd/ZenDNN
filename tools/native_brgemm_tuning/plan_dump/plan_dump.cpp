@@ -33,8 +33,10 @@
 // threads and blocks per kernel call over the 32-column blocks of its N
 // (native_gemv_threads, native_gemv_call_blocks). The kernel registry, and
 // with it the kernels of an f16 call, is this CPU's. The compute model of
-// every case is the class default (UarchParams), with
-// ZENDNNL_MATMUL_NATIVE_UARCH's values applied (apply_native_uarch).
+// every case is the class default (UarchParams), with the machine model of
+// the version 3 tuning file ZENDNNL_MATMUL_NATIVE_TUNING_FILE names applied
+// (read by the library's loader, so it must bind to this CPU), then
+// ZENDNNL_MATMUL_NATIVE_UARCH's values over it (native_model_uarch).
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -44,6 +46,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
@@ -80,13 +83,27 @@ bool scale_type(
 } // namespace
 
 int main() {
-    nat::UarchParams model;
     const char *uarch = std::getenv("ZENDNNL_MATMUL_NATIVE_UARCH");
     std::string bad;
-    if (uarch != nullptr && !nat::apply_native_uarch(model, uarch, bad)) {
+    nat::UarchParams check;
+    if (uarch != nullptr && !nat::apply_native_uarch(check, uarch, bad)) {
         std::fprintf(stderr, "ZENDNNL_MATMUL_NATIVE_UARCH: %s\n", bad.c_str());
         return 2;
     }
+    const char *file = std::getenv("ZENDNNL_MATMUL_NATIVE_TUNING_FILE");
+    std::string file_items;
+    if (file != nullptr && *file != '\0') {
+        file_items = nat::load_native_tuning_file(file, nat::native_hw()).uarch;
+        if (file_items.empty()) {
+            std::fprintf(stderr,
+                    "ZENDNNL_MATMUL_NATIVE_TUNING_FILE: %s gives no machine "
+                    "model on this CPU\n",
+                    file);
+            return 2;
+        }
+    }
+    const nat::UarchParams model = nat::native_model_uarch(
+            nat::UarchParams {}, file_items, uarch != nullptr ? uarch : "");
     std::string line;
     while (std::getline(std::cin, line)) {
         std::istringstream is(line);

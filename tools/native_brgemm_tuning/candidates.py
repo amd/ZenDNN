@@ -286,16 +286,27 @@ def parse_values(items: Iterable[str], schema: Schema) -> Dict[str, List[Any]]:
     return out
 
 
+# The start of the text of a candidate that runs under a machine model of its own: no settings
+# text starts so.
+MODEL_TEXT = "@uarch"
+
+
 class Candidate:
-    """A canonical config, its override text, resolved plan and plan signature."""
+    """A canonical config, its text, resolved plan and plan signature.  text names the candidate in
+    the results and is its override (settings), but for a candidate that also runs under a machine
+    model of its own (uarch, the ZENDNNL_MATMUL_NATIVE_UARCH items of its process, as tune.py
+    calibrate times the probe's model), whose text starts with MODEL_TEXT."""
 
-    __slots__ = ("config", "text", "plan", "sig")
+    __slots__ = ("config", "text", "plan", "sig", "settings", "uarch")
 
-    def __init__(self, config: Dict[str, Any], text: str, plan: Plan, sig: Tuple):
+    def __init__(self, config: Dict[str, Any], text: str, plan: Plan, sig: Tuple,
+                 settings: Optional[str] = None, uarch: str = ""):
         self.config = config
         self.text = text
         self.plan = plan
         self.sig = sig
+        self.settings = text if settings is None else settings
+        self.uarch = uarch
 
     def __repr__(self) -> str:
         return "Candidate(%s)" % (self.text or "<built-in>")

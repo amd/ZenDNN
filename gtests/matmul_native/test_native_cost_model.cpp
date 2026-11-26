@@ -1338,6 +1338,12 @@ TEST(NativeMachineModel, ChainsArePipesTimesLatency) {
     EXPECT_EQ(nat::native_dot_chains({1.0, 4}), 4);
     EXPECT_EQ(nat::native_dot_chains({0.9, 4}), 4);
     EXPECT_EQ(nat::native_dot_chains({0.1, 1}), 1);
+    // A count the model gives (the probe's chain sweep measures it) wins.
+    EXPECT_EQ(nat::native_dot_chains({2.0, 4, 20}), 20);
+    EXPECT_EQ(nat::native_dot_chains({2.0, 4, 1}), 1);
+    EXPECT_EQ(nat::native_dot_chains({2.0, 4, 0}), 8);
+    for (const nat::native_dot_t &d : nat::UarchParams().dot)
+        EXPECT_EQ(d.chains, 0);
 }
 
 // ZENDNNL_MATMUL_NATIVE_UARCH sets paths item by item; a bad item (a number
@@ -1363,7 +1369,14 @@ TEST(NativeMachineModel, EnvironmentSetsPaths) {
     EXPECT_EQ(u.mem_cycles, 1200);
     EXPECT_EQ(u.stream_cycles, 300);
     EXPECT_DOUBLE_EQ(dot_ipc(u, path::int8), 4.0);
+    EXPECT_EQ(nat::native_dot_chains(dot_of(u, path::int8)), 20);
+    ASSERT_TRUE(nat::apply_native_uarch(u, "int8_chains=30", why)) << why;
+    EXPECT_EQ(dot_of(u, path::int8).chains, 30);
+    EXPECT_EQ(nat::native_dot_chains(dot_of(u, path::int8)), 30);
+    EXPECT_EQ(dot_of(u, path::int8).latency, 5);
+    EXPECT_EQ(dot_of(u, path::bf16).chains, 0);
     for (const char *bad : {"", "int8_ipc=0", "int8_ipc=65", "int9_ipc=2",
+                 "int8_chains=0", "int8_chains=65", "int8_chains=2.5",
                  "int8_lat=2.5", "int8_lat=0", "int8_lat=65", "int8=4",
                  "int8_ipc", "int8_ipc=x",
                  "fp32_ipc=2,int8_ipc=", "mem_cycles=0", "stream_cycles=1.5",
@@ -1471,6 +1484,52 @@ TEST(NativeCostModel, MemoryTermsAreTheMachines) {
     EXPECT_DOUBLE_EQ(nat::native_plan_mem_cycles(u, set), 500.0);
     EXPECT_EQ(nat::native_plan_stream_cycles(u, set), 0);
     EXPECT_FALSE(nat::native_plan_core_streams(u, set));
+}
+
+// Two near ties of the cost model among the tuner's plan cases (cases 12,621
+// and 35,375 of plan_cases.py: their problems, configs and machines, with the
+// class default's model, as plan_dump plans them): the tuner's mirror, which
+// rounds every product, plans both with 16 column groups, and so does a build
+// whose planner arithmetic is not contracted into fused multiply-adds.
+TEST(NativeCostModel, NearTiesOfThePlanCasesPlanAsTheMirror) {
+    struct near_tie_t {
+        const char *cfg;
+        int l2;
+        data_type_t dt;
+        int N, K, M, pack_nr;
+    };
+    const near_tie_t ties[] = {
+            {"", 1 << 20, data_type_t::f32, 2048, 2048, 2048, 64},
+            {"l1_pass=1,bf16_narrow_n=1,bf16_narrow_n_min_m=4096,"
+             "int8_blocks_min_m=1,decode_m=2047,mr=12,int8_kc=1024",
+                    2 << 20, data_type_t::bf16, 4096, 4096, 2048, 32},
+    };
+    for (const near_tie_t &t : ties) {
+        nat::UarchParams u;
+        u.l1d_bytes = 48 << 10;
+        u.l2_bytes = t.l2;
+        u.l3_domain_bytes = 16 << 20;
+        u.l3_detected = true;
+        u.family_l3_cores = 1;
+        u.l3_domain_cores = 32;
+        u.avx512f = u.avx512bf16 = u.avx512vnni = true;
+        nat::GemmDescriptor desc;
+        desc.M = t.M;
+        desc.N = t.N;
+        desc.K = t.K;
+        desc.src_dt = desc.wei_dt = desc.dst_dt = t.dt;
+        desc.num_threads = 48;
+        const zendnnl::lowoha::matmul::matmul_params mp;
+        nat::native_int8_decision_t decision;
+        decision.scheme = nat::native_int8_scheme_t::per_channel;
+        const nat::native_problem_t p = nat::make_native_problem(
+                desc, mp, nullptr, t.pack_nr, decision);
+        const nat::heuristic_params_t hp
+                = *t.cfg != '\0' ? params(t.cfg) : nat::heuristic_params_t {};
+        EXPECT_EQ(nat::heuristic_plan(p, u, hp).col_groups, 16)
+                << "M=" << t.M << " N=" << t.N << " K=" << t.K << " "
+                << (t.dt == data_type_t::f32 ? "f32" : "bf16");
+    }
 }
 
 } // namespace

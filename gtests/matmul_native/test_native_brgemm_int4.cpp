@@ -766,7 +766,8 @@ struct case_t {
     /// which batched raises to a count the plan takes so.
     bool batches = false, odd_batches = false;
     /// The full tiles of the call over its plain pack take its one group in
-    /// more than one K pass.
+    /// more than one K pass; K is then the least, which in_passes raises to
+    /// one the plan takes so.
     bool passes = false;
     int K() const { return gs * G; }
     bool integer_dst() const { return dst == kS8 || dst == kU8 || dst == kS32; }
@@ -1247,6 +1248,23 @@ case_t batched(case_t c, const nat::native_planner_t &planner) {
     return c;
 }
 
+/// The pass case c, one group over K, with a K that its plan by planner
+/// takes in passes as tiles_take_passes asks: K, or the least more in steps
+/// of 8 (which keep the K quads odd or even, and in_place), up to 16 times
+/// K.  The plan's budget follows the machine's caches and K, so each K is
+/// checked under its own plan.
+case_t in_passes(case_t c, const nat::native_planner_t &planner) {
+    if (!c.passes) return c;
+    const int most = 16 * c.gs;
+    nat::native_plan_t plan = process_plan(c, make_operands(c), planner);
+    while (!tiles_take_passes(c, plan) && c.gs < most) {
+        while (!tiles_take_passes(c, plan) && c.gs < most)
+            c.gs += 8;
+        plan = process_plan(c, make_operands(c), planner);
+    }
+    return c;
+}
+
 /// The call on the native BRGEMM into a copy of the initial dst, calls times
 /// (through matmul_direct under ALGO 10 unless direct); every call must be
 /// served, each with the same result.
@@ -1331,7 +1349,8 @@ protected:
 };
 
 TEST_P(NativeBrgemmInt4Calls, MatchTheirOrder) {
-    const case_t c = batched(GetParam(), nat::native_planner());
+    const nat::native_planner_t &planner = nat::native_planner();
+    const case_t c = in_passes(batched(GetParam(), planner), planner);
     const operands_t o = make_operands(c);
     if (c.batches) {
         EXPECT_TRUE(tiles_take_batches(c, process_plan(c, o), c.odd_batches));
@@ -1780,11 +1799,11 @@ std::vector<case_t> call_cases() {
     }
     // One group over K in K passes, between which C carries the exact int32
     // sum, on one thread (a group whose slab exceeds the int8_l2_pct share
-    // of L2): whole octets, and an odd number of quads over a dst of padded
-    // columns (K 65540, N 48); the fused order into a bf16 or f32 dst, from
-    // a dynamic bf16 or f32 or a static s8 source, at weight cache 2 over
-    // the image; alpha and beta before the scales, and an integer dst, in
-    // the reference order.
+    // of L2, at the K the plan's budget takes so: in_passes): whole octets,
+    // and an odd number of quads over a dst of padded columns (K 65540,
+    // N 48); the fused order into a bf16 or f32 dst, from a dynamic bf16 or
+    // f32 or a static s8 source, at weight cache 2 over the image; alpha and
+    // beta before the scales, and an integer dst, in the reference order.
     {
         case_t c;
         c.gs = 65536;
@@ -1872,8 +1891,9 @@ TEST(NativeBrgemmInt4Wide, TilesMatchTheirOrder) {
             mm::clear_matmul_weight_caches();
             WeightCacheGuard global_cache(2);
             int bad = 0, taken = 0;
+            const nat::native_planner_t &planner = nat::native_planner();
             for (const case_t &listed : cases) {
-                const case_t c = batched(listed, nat::native_planner());
+                const case_t c = in_passes(batched(listed, planner), planner);
                 if (nat::native_padded_n(c.N, nat::kNativeLayoutPackNr) % pin.nr
                         != 0)
                     continue;

@@ -123,6 +123,14 @@ struct native_cached_pack_t {
     std::unique_ptr<uint8_t, layout_free_t> buf;
     size_t source_bytes = 0;
     weight_ends_t source_ends;
+    /// A digest of every source byte as the pack read them
+    /// (weight_bytes_digest), kept when they lay in the caller's buffer
+    /// (has_sum), and the verify epoch in which they last matched it: a
+    /// lookup that the calling thread's memo does not serve reads them all
+    /// again in any other epoch (pack_verified).
+    uint64_t source_sum = 0;
+    bool has_sum = false;
+    mutable std::atomic<uint64_t> verified {0};
     /// The buffer an in-place rewrite of bytes it was packed from runs on,
     /// when the layout still matched them: it is served without its digests
     /// until the rewrite ends.
@@ -302,6 +310,16 @@ struct native_cache_state_t {
     /// while one runs, the memo checks read no weight bytes (memo_check_t).
     /// Changed under the mutex held exclusively.
     std::atomic<size_t> rewrites {0};
+    /// Bumped when the buffer of a cached layout that a lookup had served is
+    /// found to hold other bytes: weights may have been reloaded at their
+    /// addresses, so each cached layout reads every source byte again at its
+    /// next lookup that a memo does not serve (holds_locked).  A layout
+    /// packed again at every call (its buffer refilled each time) moves
+    /// nothing, so the other layouts do not read their bytes at every call.
+    /// A bump is followed by a bump of generation, which a memo entry of an
+    /// older epoch does not survive, but when the bytes hold again by the
+    /// exclusive lookup.
+    std::atomic<uint64_t> verify_epoch {1};
 };
 
 /// Never destroyed: a call, or a clear from an exit hook, may come after the
@@ -445,6 +463,57 @@ bool pack_holds(
     const auto at = reinterpret_cast<std::uintptr_t>(k.weight);
     return e.rewritten_by != nullptr
             || ends_hold(at, e.source_bytes, e.source_ends, at, owned);
+}
+
+/// A digest of every byte of [p, p + bytes): four lanes of 64-bit words,
+/// each word mixed into its lane in order, so that bytes moved within the
+/// range change it too.
+ZENDNNL_NOINLINE uint64_t weight_bytes_digest(
+        const void *p, size_t bytes) noexcept {
+    static constexpr uint64_t kMul = 0x9fb21c651e98df25ull;
+    const auto round = [](uint64_t h, uint64_t w) {
+        h = (h ^ w) * kMul;
+        return (h << 29) | (h >> 35);
+    };
+    uint64_t lane[4] = {0x243f6a8885a308d3ull ^ bytes, 0x13198a2e03707344ull,
+            0xa4093822299f31d0ull, 0x082efa98ec4e6c89ull};
+    const unsigned char *b = static_cast<const unsigned char *>(p);
+    size_t at = 0;
+    for (; at + 4 * sizeof(uint64_t) <= bytes; at += 4 * sizeof(uint64_t))
+        for (size_t i = 0; i < 4; ++i) {
+            uint64_t w = 0;
+            std::memcpy(&w, b + at + i * sizeof(w), sizeof(w));
+            lane[i] = round(lane[i], w);
+        }
+    for (size_t i = 0; at < bytes; ++i, at += sizeof(uint64_t)) {
+        uint64_t w = 0;
+        std::memcpy(&w, b + at, std::min(sizeof(w), bytes - at));
+        lane[i] = round(lane[i], w);
+    }
+    uint64_t h = bytes;
+    for (const uint64_t l : lane) {
+        h = (h ^ l) * 0xff51afd7ed558ccdull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+/// Whether every source byte of e, a cached layout at k, still has the
+/// digest its pack took: read again when the verify epoch moved since they
+/// last matched.  Only a layout packed from the bytes its request reads
+/// keeps a digest (has_sum), and those lie in any caller's buffer of the
+/// request; one packed from an image, or that a rewrite carries, keeps its
+/// end digests only.  Under the mutex, which keeps rewrites of those bytes
+/// out.
+bool pack_verified(const native_key_t &k, const native_cached_pack_t &e) {
+    if (!e.has_sum || e.rewritten_by != nullptr) return true;
+    const uint64_t epoch
+            = cache_state().verify_epoch.load(std::memory_order_relaxed);
+    if (e.verified.load(std::memory_order_relaxed) == epoch) return true;
+    if (weight_bytes_digest(k.weight, e.source_bytes) != e.source_sum)
+        return false;
+    e.verified.store(epoch, std::memory_order_relaxed);
+    return true;
 }
 
 /// Where the image of the record at it starts: before the record when the
@@ -902,7 +971,7 @@ bool part_tells(const native_image_t &img, size_t at, size_t n) {
 /// A buffer that holds no byte of the record forgets none.  False when no
 /// memory is left to keep the rest: the record stays whole, as a
 /// tombstone, and the caller is refused.  Under the mutex held exclusively.
-bool forget_image_locked(
+ZENDNNL_NOINLINE bool forget_image_locked(
         image_map_t::iterator it, std::uintptr_t lo, size_t owned) {
     auto &images = cache_state().images;
     native_image_t &img = it->second;
@@ -962,18 +1031,29 @@ bool same_layout(const native_raw_weight_t &a, const native_raw_weight_t &b) {
             && a.transB == b.transB && a.pack_nr == b.pack_nr;
 }
 
+/// held as a caller whose buffer is an AOCL prepack (prepack) takes it: its
+/// reorder writes every byte of such a buffer and no call writes part of one
+/// back, so checked bytes that show an image among other bytes are the
+/// prepack's own (the AOCL layout of a weight holds the runs of bytes of its
+/// native layout at other offsets), and the record is forgotten over it.
+held_t as_caller_sees(held_t held, bool prepack) {
+    return prepack && held == held_t::mixed ? held_t::other : held;
+}
+
 /// The record (an image, or a tombstone) whose bytes a request from p reads
 /// and that still holds, for a caller whose buffer is the owned bytes at p,
 /// under the mutex held exclusively; end() when none.  interior is set when
 /// p lies past its start, after when it starts inside the extent bytes the
 /// request reads.  A record at p is checked at its sample lines too unless
 /// it is an image of served's layout, which the call may be served.
-/// Records are settled for the buffer (settle_locked).
+/// Records are settled for the buffer (settle_locked), as an AOCL prepack
+/// sees them when served is one (as_caller_sees).
 image_map_t::iterator live_image_locked(const void *p, size_t extent,
         size_t owned, bool &interior, bool &after,
         const native_raw_weight_t *served) {
     auto &images = cache_state().images;
     const auto at = reinterpret_cast<std::uintptr_t>(p);
+    const bool prepack = served != nullptr && served->aocl_blocked;
     held_t held = held_t::none;
     const size_t reads = std::min(owned, extent);
     auto it = image_at_locked(p, owned, reads, interior, held);
@@ -981,7 +1061,8 @@ image_map_t::iterator live_image_locked(const void *p, size_t extent,
             && !it->second.tomb
             && (served == nullptr || !same_layout(it->second.layout, *served)))
         held = image_check(it, at, owned, reads, true);
-    if (it != images.end() && !settle_locked(it, at, reads, held)) {
+    if (it != images.end()
+            && !settle_locked(it, at, reads, as_caller_sees(held, prepack))) {
         it = images.end();
         interior = false;
     }
@@ -989,7 +1070,8 @@ image_map_t::iterator live_image_locked(const void *p, size_t extent,
     for (auto next = image_after_locked(p, extent); next != images.end();
             next = image_after_locked(p, extent)) {
         if (settle_locked(next, at, reads,
-                    image_check(next, at, owned, reads, true))) {
+                    as_caller_sees(image_check(next, at, owned, reads, true),
+                            prepack))) {
             after = true;
             return next;
         }
@@ -1266,6 +1348,7 @@ void refresh_rewritten_layouts_locked(
         if (done) {
             e.source_ends = weight_ends_of(kv.first.weight, e.source_bytes);
             e.image_serial = serial;
+            e.has_sum = false;
         }
         e.rewritten_by = nullptr;
     }
@@ -1289,6 +1372,21 @@ bool serves_in_image_locked(
     --it;
     return at - it->first >= it->second.bytes
             || e.image_serial == it->second.serial;
+}
+
+/// Whether e, the cached layout at k, serves a lookup whose caller's buffer
+/// is the owned bytes at k.weight: its buffer still holds what its pack
+/// read (pack_holds, then every byte: pack_verified), and it may serve
+/// there (serves_in_image_locked).  Bytes found changed move the verify
+/// epoch when a lookup had served the layout.  Under the mutex.
+ZENDNNL_NOINLINE bool holds_locked(
+        const native_key_t &k, const native_cached_pack_t &e, size_t owned) {
+    if (!pack_holds(k, e, owned) || !pack_verified(k, e)) {
+        if (e.verified.load(std::memory_order_relaxed) != 0)
+            cache_state().verify_epoch.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return serves_in_image_locked(k, e);
 }
 
 /// One warning line per process, at the first in-place rewrite: the buffer
@@ -1958,8 +2056,7 @@ bool find_layout_shared(
     if (r.weight_cache_mode != 0) {
         const auto hit = state.packs.find(r.key);
         if (hit != state.packs.end()
-                && pack_holds(hit->first, hit->second, r.owned)
-                && serves_in_image_locked(hit->first, hit->second)) {
+                && holds_locked(hit->first, hit->second, r.owned)) {
             out.data = hit->second.buf.get();
             memo_pack_locked(r.key, hit->second);
             note_layout_obtained_locked();
@@ -1994,8 +2091,7 @@ lookup_t find_layout_exclusive(const layout_request_t &r, native_image_t &image,
     if (r.weight_cache_mode != 0) {
         const auto hit = state.packs.find(r.key);
         if (hit != state.packs.end()) {
-            if (pack_holds(hit->first, hit->second, r.owned)
-                    && serves_in_image_locked(hit->first, hit->second)) {
+            if (holds_locked(hit->first, hit->second, r.owned)) {
                 out.data = hit->second.buf.get();
                 memo_pack_locked(r.key, hit->second);
                 note_layout_obtained_locked();
@@ -2049,24 +2145,29 @@ lookup_t find_layout_exclusive(const layout_request_t &r, native_image_t &image,
 
 /// Caches buf, the layout of r packed from the source_bytes at its weight
 /// (from the image numbered image_serial, or 0), whose ends had the digests
-/// source_ends, and serves r from it; past the cache capacity r owns it
-/// instead.  With the mutex held exclusively, which it releases past the
-/// capacity, as it releases packing.
+/// source_ends and every byte the digest source_sum (when has_sum), and
+/// serves r from it; past the cache capacity r owns it instead, as it does a
+/// layout packed from raw bytes without their digest.  The layout goes in no
+/// memo: the next lookup reads every source byte again
+/// (pack_verified), as the caller may write them once this call returns.
+/// With the mutex held exclusively, which it releases past the capacity, as
+/// it releases packing.
 status_t cache_layout_locked(exclusive_lock_t &lock, const layout_request_t &r,
         std::unique_ptr<void, layout_free_t> buf, size_t source_bytes,
-        const weight_ends_t &source_ends, uint64_t image_serial,
-        packing_t &packing, native_layout_t &out) {
+        const weight_ends_t &source_ends, uint64_t source_sum, bool has_sum,
+        uint64_t image_serial, packing_t &packing, native_layout_t &out) {
     native_cache_state_t &state = cache_state();
     const uint32_t capacity = get_weight_cache_capacity();
     // Dropped layouts that no call reads any more leave room before the
     // capacity turns the layout away; nothing else would free them here.
     // This call obtained no cached layout, so its thread's earlier calls
     // have returned: its lookup counts first, as a lookup that finds one.
-    if (state.packs.size() + state.retired.size() >= capacity) {
+    const bool keeps = has_sum || image_serial != 0;
+    if (!keeps || state.packs.size() + state.retired.size() >= capacity) {
         note_layout_obtained_locked();
         reclaim_retired_locked();
     }
-    if (state.packs.size() + state.retired.size() < capacity) {
+    if (keeps && state.packs.size() + state.retired.size() < capacity) {
         try {
             auto slot = state.packs.try_emplace(r.key);
             native_cached_pack_t &entry = slot.first->second;
@@ -2074,12 +2175,13 @@ status_t cache_layout_locked(exclusive_lock_t &lock, const layout_request_t &r,
                 entry.buf.reset(static_cast<uint8_t *>(buf.release()));
                 entry.source_bytes = source_bytes;
                 entry.source_ends = source_ends;
+                entry.source_sum = source_sum;
+                entry.has_sum = has_sum;
                 entry.image_serial = image_serial;
                 mark_published_layout_locked(r.key, entry);
             }
             packing.release_locked();
             out.data = entry.buf.get();
-            memo_pack_locked(r.key, entry);
             note_layout_obtained_locked();
             reclaim_retired_locked();
             log_pack(r.w, r.weight_cache_mode, "cache");
@@ -2114,6 +2216,7 @@ struct rewrite_result_t {
     rewrite_t done = rewrite_t::not_written;
     std::unique_ptr<void, layout_free_t> layout;
     weight_ends_t source_ends;
+    uint64_t source_sum = 0;
 };
 
 /// Rewrites the buffer of r's weight in place into the used bytes of its
@@ -2190,6 +2293,10 @@ rewrite_result_t rewrite_in_place(
         // Weight cache mode 2 is the caller's consent that the weight buffer
         // is writable storage read by this backend only.
         std::memcpy(const_cast<void *>(w.weight), tmp.get(), used);
+    else if (packed == status_t::success)
+        // Cached out of place, the layout needs the digest of its source,
+        // which the buffer still holds.
+        result.source_sum = weight_bytes_digest(w.weight, r.extent);
     lock.lock();
     const auto it
             = state.images.find(reinterpret_cast<std::uintptr_t>(w.weight));
@@ -2263,7 +2370,7 @@ status_t rewrite_if_fits(exclusive_lock_t &lock, const layout_request_t &r,
         done = true;
         packing_t none {cache_state()};
         return cache_layout_locked(lock, r, std::move(result.layout), r.extent,
-                result.source_ends, 0, none, out);
+                result.source_ends, result.source_sum, true, 0, none, out);
     }
     log_pack(w, r.weight_cache_mode, "in_place");
     note_first_rewrite(w.weight);
@@ -2301,6 +2408,9 @@ status_t pack_out_of_place(exclusive_lock_t &lock, const layout_request_t &r,
         log_error("native weight: no memory to pack weight=", w.weight);
         return status_t::failure;
     }
+    // While the packs fill the cache the layout cannot be kept: it reads no
+    // digest of its source (cache_layout_locked keeps none without it).
+    const bool room = state.packs.size() < get_weight_cache_capacity();
     lock.unlock();
     std::unique_ptr<void, layout_free_t> buf(alloc_layout(r.bytes));
     if (!buf) {
@@ -2312,13 +2422,68 @@ status_t pack_out_of_place(exclusive_lock_t &lock, const layout_request_t &r,
     const weight_ends_t source_ends = source_bytes <= r.owned
             ? weight_ends_of(w.weight, source_bytes)
             : weight_ends_t {};
+    const bool has_sum = image == nullptr && room;
+    const uint64_t source_sum
+            = has_sum ? weight_bytes_digest(w.weight, source_bytes) : 0;
     const status_t st
             = pack_from_source(w, image, r.owned, buf.get(), r.num_threads);
     if (st != status_t::success) return st;
     lock.lock();
     read.release_locked();
     return cache_layout_locked(lock, r, std::move(buf), source_bytes,
-            source_ends, image != nullptr ? image->serial : 0, packing, out);
+            source_ends, source_sum, has_sum,
+            image != nullptr ? image->serial : 0, packing, out);
+}
+
+/// get_native_layout for a request it takes no layout for.
+ZENDNNL_NOINLINE status_t refuse_request(
+        const native_raw_weight_t &w, int32_t weight_cache_mode) {
+    log_error("native weight: no layout for wei=", dtype_info(w.wei_dt),
+            " K=", w.K, " N=", w.N, " ldb=", w.ldb, " pack_nr=", w.pack_nr,
+            " weight=", w.weight, " weight_cache_mode=", weight_cache_mode);
+    return status_t::failure;
+}
+
+/// get_native_layout past its shared lookup: the exclusive lookup, then a
+/// rewrite in place or a pack.  Out of line, as find_or_pack_layout.
+ZENDNNL_NOINLINE status_t lock_and_pack_layout(
+        const layout_request_t &r, native_layout_t &out) {
+    const native_raw_weight_t &w = r.w;
+    native_cache_state_t &state = cache_state();
+    exclusive_lock_t lock(state.mutex);
+    state.packed.wait(lock, [&] {
+        return state.packing.count(w.weight) == 0
+                && !pack_check_waits_locked(r);
+    });
+    native_image_t image;
+    bool has_image = false;
+    switch (find_layout_exclusive(r, image, has_image, out)) {
+        case lookup_t::found: return status_t::success;
+        case lookup_t::failed: return status_t::failure;
+        case lookup_t::missing: break;
+    }
+    if (r.weight_cache_mode == 2 && !has_image) {
+        bool done = false;
+        const status_t st = rewrite_if_fits(lock, r, done, out);
+        if (done || st != status_t::success) return st;
+    }
+    return pack_out_of_place(lock, r, has_image ? &image : nullptr, out);
+}
+
+/// get_native_layout past the calling thread's memo: the shared lookup,
+/// then lock_and_pack_layout.  Out of line: the code and the stack of a
+/// call that its memo serves do not depend on these paths, nor those of a
+/// call the shared lookup serves on the exclusive one's.
+ZENDNNL_NOINLINE status_t find_or_pack_layout(
+        const layout_request_t &r, native_layout_t &out) {
+    const bool may_image = image_may_overlap(r.w.weight, r.extent);
+    // Mode 0 with no image at the buffer has nothing to find but goes on to
+    // the exclusive lookup too, which holds the bytes its pack reads against
+    // an in-place rewrite.
+    if ((r.weight_cache_mode != 0 || may_image)
+            && find_layout_shared(r, may_image, out))
+        return status_t::success;
+    return lock_and_pack_layout(r, out);
 }
 
 } // namespace
@@ -2343,12 +2508,8 @@ status_t get_native_layout(const native_raw_weight_t &w,
         native_layout_t &out, const native_image_check_t *checked) {
     out = native_layout_t {};
     if (w.weight == nullptr || w.ldb < (w.transB ? w.K : w.N)
-            || weight_cache_mode < 0 || weight_cache_mode > 2) {
-        log_error("native weight: no layout for wei=", dtype_info(w.wei_dt),
-                " K=", w.K, " N=", w.N, " ldb=", w.ldb, " pack_nr=", w.pack_nr,
-                " weight=", w.weight, " weight_cache_mode=", weight_cache_mode);
-        return status_t::failure;
-    }
+            || weight_cache_mode < 0 || weight_cache_mode > 2)
+        return refuse_request(w, weight_cache_mode);
     const layout_request_t r
             = make_request(w, weight_cache_mode, capacity_bytes, num_threads);
     // The call's own check found the image of this layout at the buffer,
@@ -2361,33 +2522,7 @@ status_t get_native_layout(const native_raw_weight_t &w,
         return status_t::success;
     }
     if (find_layout_memo(r, out)) return status_t::success;
-    const bool may_image = image_may_overlap(w.weight, r.extent);
-    // Mode 0 with no image at the buffer has nothing to find but goes on to
-    // the exclusive lookup too, which holds the bytes its pack reads against
-    // an in-place rewrite.
-    if ((weight_cache_mode != 0 || may_image)
-            && find_layout_shared(r, may_image, out))
-        return status_t::success;
-
-    native_cache_state_t &state = cache_state();
-    exclusive_lock_t lock(state.mutex);
-    state.packed.wait(lock, [&] {
-        return state.packing.count(w.weight) == 0
-                && !pack_check_waits_locked(r);
-    });
-    native_image_t image;
-    bool has_image = false;
-    switch (find_layout_exclusive(r, image, has_image, out)) {
-        case lookup_t::found: return status_t::success;
-        case lookup_t::failed: return status_t::failure;
-        case lookup_t::missing: break;
-    }
-    if (weight_cache_mode == 2 && !has_image) {
-        bool done = false;
-        const status_t st = rewrite_if_fits(lock, r, done, out);
-        if (done || st != status_t::success) return st;
-    }
-    return pack_out_of_place(lock, r, has_image ? &image : nullptr, out);
+    return find_or_pack_layout(r, out);
 }
 
 void native_free_layout(void *owned) {
@@ -2485,6 +2620,39 @@ bool native_weight_find_image(const void *weight, size_t owned_bytes,
             next = image_after_locked(weight, reads)) {
         if (settle_locked(next, at, reads,
                     image_check(next, at, owned_bytes, reads, true))) {
+            describe_record(next, weight, reads, false, true, found);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool native_weight_find_image_as_prepack(const void *weight, size_t owned_bytes,
+        native_image_check_t &found, size_t read_bytes) {
+    found = native_image_check_t {};
+    found.checked_bytes = owned_bytes;
+    if (weight == nullptr
+            || !image_may_overlap(weight, std::max<size_t>(owned_bytes, 1)))
+        return false;
+    native_cache_state_t &state = cache_state();
+    const auto at = reinterpret_cast<std::uintptr_t>(weight);
+    const size_t reads = std::min(owned_bytes, read_bytes);
+    exclusive_lock_t lock(state.mutex);
+    bool interior = false;
+    held_t held = held_t::none;
+    const auto it = image_at_locked(weight, owned_bytes, reads, interior, held);
+    if (it != state.images.end()
+            && settle_locked(it, at, reads, as_caller_sees(held, true))) {
+        note_image_locked(it, weight, reads, interior, found);
+        return true;
+    }
+    for (auto next = image_after_locked(weight, reads);
+            next != state.images.end();
+            next = image_after_locked(weight, reads)) {
+        if (settle_locked(next, at, reads,
+                    as_caller_sees(
+                            image_check(next, at, owned_bytes, reads, true),
+                            true))) {
             describe_record(next, weight, reads, false, true, found);
             return true;
         }

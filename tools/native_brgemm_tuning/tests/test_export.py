@@ -522,7 +522,7 @@ class TestValidator(unittest.TestCase):
         self.assertEqual(cfg, {"nr": 16, "tile_rows": 8})
         self.assertEqual(layers, ["rules", "table:a"])
         self.assertEqual(E.resolve_config(doc, p.with_m(64), SCHEMA, UARCH)[1], ["table:b"])
-        # The loader reads version 2 files only.
+        # The loader reads versions 2 and 3 (TestMachineModel).
         self.assertEqual(E.resolve_config(dict(doc, version=1), p, SCHEMA, UARCH), (None, []))
         doc["hardware"] = {"l2_kib": 1}
         self.assertEqual(E.resolve_config(doc, p, SCHEMA, UARCH), (None, []))
@@ -561,6 +561,115 @@ def machine(drop=(), **fields):
     s = copy.copy(SCHEMA)
     s.hw_match = {k: v for k, v in dict(SCHEMA.hw_match, **fields).items() if k not in drop}
     return s
+
+
+def example_model():
+    """The machine model of the op perf utility's synthetic machine, as tune.py calibrate takes it."""
+    from op_perf_utility.common.ceilings import Ceilings
+    from op_perf_utility.matmul.calibrate import calibrate
+    from op_perf_utility.tests.helpers import example_doc
+
+    return calibrate(Ceilings(example_doc())).uarch_override()
+
+
+class TestMachineModel(unittest.TestCase):
+    def setUp(self):
+        self.model = example_model()
+        self.entries = [{"id": "x", "match": {"dtype": "bf16", "n": 4096, "m": {"min": 2, "max": 16}},
+                         "config": {"nr": 16}}]
+        self.doc = E.build_doc(self.entries, None, SCHEMA, model=self.model)
+        self.p = Problem("bf16", 8, 4096, 4096)
+
+    def test_a_file_with_a_model(self):
+        doc = self.doc
+        self.assertEqual(doc["version"], E.MODEL_VERSION)
+        self.assertEqual(list(doc)[:4], ["format", "version", "hardware", "uarch"])
+        self.assertEqual(sorted(doc["hardware"]), sorted(E.MODEL_HW_DEFAULT_KEYS))
+        self.assertLessEqual(set(E.MODEL_HW_KEYS), set(E.MODEL_HW_DEFAULT_KEYS))
+        self.assertEqual(E.validate_doc(doc, SCHEMA), ([], []))
+        self.assertEqual(E.model_block(E.file_model(doc)), doc["uarch"])
+        self.assertEqual(sorted(doc["uarch"]), sorted(i.partition("=")[0] for i in self.model.split(",")))
+        for k, v in doc["uarch"].items():
+            self.assertIsInstance(v, float if k.endswith("_ipc") else int, k)
+        self.assertEqual(E.resolve_config(doc, self.p, SCHEMA, UARCH), ({"nr": 16}, ["table:x"]))
+        # Without a model: version 2, no model; a uarch block there is a key the loader ignores.
+        no_model = E.build_doc(self.entries, None, SCHEMA)
+        self.assertEqual((no_model["version"], "uarch" in no_model, E.file_model(no_model)), (2, False, ""))
+        errs, warns = E.validate_doc(dict(no_model, uarch=doc["uarch"]), SCHEMA)
+        self.assertEqual((errs, warns), ([], ["unknown top-level key 'uarch' (ignored by the loader)"]))
+        self.assertEqual(E.resolve_config(dict(no_model, uarch=doc["uarch"]), self.p, SCHEMA, UARCH)[1], ["table:x"])
+
+    def test_the_model_binds_to_one_cpu(self):
+        for kw in ({"hw_mode": "none"}, {"hw_keys": ["family", "model", "isa", "l3_cores"]},
+                   {"hw_values": {"model": {"min": 0}}}, {"hw_values": {"vendor": ["A", "B"]}},
+                   {"hw_values": {"l3_threads": [8, 16]}}):
+            with self.assertRaises(ValueError, msg=kw):
+                E.build_doc(self.entries, None, SCHEMA, model=self.model, **kw)
+        # Other keys may take lists and ranges.
+        doc = E.build_doc(self.entries, None, SCHEMA, model=self.model, hw_values={"l2_kib": {"min": 512}})
+        self.assertEqual(E.validate_doc(doc, SCHEMA), ([], []))
+        for k in E.MODEL_HW_KEYS:
+            d = copy.deepcopy(self.doc)
+            del d["hardware"][k]
+            self.assertIn("the machine model binds to one CPU, and hardware lacks %s" % k, E.validate_doc(d, SCHEMA)[0])
+            self.assertEqual(E.resolve_config(d, self.p, SCHEMA, UARCH), (None, []))
+        d = copy.deepcopy(self.doc)
+        d["hardware"]["family"] = [d["hardware"]["family"], 0]
+        self.assertIn("the machine model binds to one CPU, and hardware.family is a list or a range",
+                      E.validate_doc(d, SCHEMA)[0])
+        self.assertEqual(E.resolve_config(d, self.p, SCHEMA, UARCH), (None, []))
+        self.assertEqual(E.resolve_config(self.doc, self.p, machine(model=HW["model"] + 1), UARCH), (None, []))
+        # isa binds every feature of the CPU: an empty list binds none, and the model of a CPU made with a
+        # feature masked does not hold where the feature is on; version 2 keeps the features it must all have.
+        d = copy.deepcopy(self.doc)
+        d["hardware"]["isa"] = []
+        self.assertIn("the machine model binds to one CPU, and hardware.isa is empty", E.validate_doc(d, SCHEMA)[0])
+        self.assertEqual(E.resolve_config(d, self.p, SCHEMA, UARCH), (None, []))
+        masked = E.build_doc(self.entries, None, machine(isa=HW["isa"][:-1]), model=self.model)
+        self.assertEqual(E.validate_doc(masked, SCHEMA), ([], []))
+        self.assertEqual(E.hardware_mismatch(masked["hardware"], SCHEMA, whole_isa=True), "isa")
+        self.assertEqual(E.resolve_config(masked, self.p, SCHEMA, UARCH), (None, []))
+        v2 = dict({k: v for k, v in masked.items() if k != "uarch"}, version=2)
+        self.assertEqual(E.resolve_config(v2, self.p, SCHEMA, UARCH), ({"nr": 16}, ["table:x"]))
+        # merge builds committed files, which hold no model.
+        with self.assertRaises(ValueError) as e:
+            E.merge_docs([("a.json", self.doc)])
+        self.assertIn("a.json carries a machine model: it stays in its run directory", str(e.exception))
+
+    def test_a_model_the_loader_refuses(self):
+        block = E.model_block(self.model)
+        hidden = [json.dumps(block["mem_cycles"]), json.dumps(block["int8_ipc"])]
+        ipc = "uarch.int8_ipc is not a number above 0 and at most 64"
+        lat = "uarch.int8_lat is not a whole number in 1..64"
+        chains = "uarch.int8_chains is not a whole number in 1..64"
+        cycles = "uarch.mem_cycles is not a whole number in 1..1048576"
+        # A path's chains of the probe's sweep are an item too.
+        swept = E.model_items(dict(block, int8_chains=20))
+        self.assertIn("int8_chains=20", swept.split(","))
+        self.assertEqual(E.model_block(swept)["int8_chains"], 20)
+        cases = [([1], "uarch is not an object"), (dict(block, int8_rate=2), "uarch has an unknown key 'int8_rate'"),
+                 (dict(block, fma_ports=2), "uarch has an unknown key 'fma_ports'"),
+                 (dict(block, int8_ipc=0), ipc), (dict(block, int8_ipc=64.5), ipc), (dict(block, int8_ipc="2"), ipc),
+                 (dict(block, int8_ipc=True), ipc), (dict(block, int8_lat=4.5), lat), (dict(block, int8_lat=0), lat),
+                 (dict(block, int8_lat=65), lat), (dict(block, int8_chains=0), chains),
+                 (dict(block, int8_chains=65), chains), (dict(block, int8_chains=12.5), chains),
+                 (dict(block, mem_cycles=0), cycles),
+                 (dict(block, mem_cycles=(1 << 20) + 1), cycles), (dict(block, mem_cycles=1.5), cycles),
+                 ({k: v for k, v in block.items() if k != "stream_cycles"},
+                  "uarch lacks stream_cycles: a machine model gives both memory terms")]
+        for b, why in cases:
+            with self.assertRaises(ValueError) as e:
+                E.model_items(b)
+            self.assertEqual(str(e.exception), why)
+            for h in hidden:
+                self.assertNotIn(h, str(e.exception))
+            errs = E.validate_doc(dict(self.doc, uarch=b), SCHEMA)[0]
+            self.assertEqual(errs, ["the machine model is not one the loader reads: " + why])
+            self.assertEqual(E.resolve_config(dict(self.doc, uarch=b), self.p, SCHEMA, UARCH), (None, []))
+        self.assertTrue(E.validate_doc({k: v for k, v in self.doc.items() if k != "uarch"}, SCHEMA)[0])
+        for items in ("int8_ipc=x", "int8_ipc=2", ""):
+            with self.assertRaises(ValueError):
+                E.model_block(items)
 
 
 class TestInt4Entries(unittest.TestCase):

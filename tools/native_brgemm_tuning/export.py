@@ -43,7 +43,16 @@ when 0; mb only for a single-M class).
 The file is version 2: its hardware block matches CPU fields (the vendor,
 family and model, the ISA, the caches and the plan's L3 domain of the
 machine the schema was dumped on, not its core count or SMT setting), each
-key a value, a list or a {"min", "max"} range.
+key a value, a list or a {"min", "max"} range.  A campaign whose calibration
+kept the probe's machine model (tune.py calibrate) exports version 3: the
+same file with the model as a uarch block (the ZENDNNL_MATMUL_NATIVE_UARCH
+items, each a JSON number, both memory terms among them, a path's chains where
+the probe's chain sweep measured them), bound to one CPU:
+its hardware block gives MODEL_HW_KEYS, each one value, isa every feature of
+the CPU.  The library prices
+the file's plans with that model, the one their entries were confirmed under.
+Such a file is the probe's output: it stays in the run directory, and merge
+refuses it.
 """
 
 from __future__ import annotations
@@ -61,14 +70,25 @@ from .plan import gemv_schedule
 from .problems import MClass, Problem, class_of, rule_features
 from .results import measured_texts, summarize, utc_now
 from .rules import OPS, eval_rules
-from .schema import HW_KEYS, ISA_ORDER, Schema
+from .schema import (HW_KEYS, ISA_ORDER, MODEL_KEYS, MODEL_MAX_CHAINS, MODEL_MAX_CYCLES, MODEL_MAX_IPC,
+                     MODEL_MAX_LAT, MODEL_MEMORY_KEYS, Schema, SchemaError, Uarch)
 
 FORMAT = "zendnnl-native-brgemm-tuning"
+# A file without a machine model, and one with the model of one CPU.
 VERSION = 2
+MODEL_VERSION = 3
+VERSIONS = (VERSION, MODEL_VERSION)
 TOP_KEYS = ("format", "version", "hardware", "meta", "entries", "rules")
+# A version 3 file's top-level block of its machine model.
+MODEL_KEY = "uarch"
+# The hardware keys a version 3 file gives, each one value (no list or range): the core whose
+# paths the probe timed and the L3 domain whose streams set the memory terms.
+MODEL_HW_KEYS = ("vendor", "family", "model", "isa", "l3_cores", "l3_threads")
 # The version 2 hardware keys written by default: what decides how a plan
 # runs, without the core count and the SMT setting.
 HW_DEFAULT_KEYS = ("vendor", "family", "model", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores")
+# Those of a version 3 file: the binding keys among them.
+MODEL_HW_DEFAULT_KEYS = tuple(k for k in HW_KEYS if k in HW_DEFAULT_KEYS or k in MODEL_HW_KEYS)
 MATCH_NUMERIC = ("m", "n", "k", "threads", "pack_nr", "group")
 MATCH_ENUM = ("dtype", "src", "dst", "epilogue")
 MATCH_BOOL = ("trans_a", "dynamic", "has_bias")
@@ -87,29 +107,94 @@ def _geomean(xs: Sequence[float]) -> float:
 
 
 def hardware_block(schema: Schema, mode: Optional[str] = None, keys: Optional[Sequence[str]] = None,
-                   values: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   values: Optional[Dict[str, Any]] = None, model: bool = False) -> Dict[str, Any]:
     """"hardware" of a file for the schema's machine.
 
-    Mode "fields" (the default): the keys (HW_DEFAULT_KEYS unless given) at the
-    machine's values (schema.hw_match), then values (key -> JSON value) on top; a key in
-    values is written even when keys leaves it out.  Mode "none": no block, a file for
-    any CPU.
+    Mode "fields" (the default): the keys (HW_DEFAULT_KEYS unless given, MODEL_HW_DEFAULT_KEYS for
+    a file with a machine model) at the machine's values (schema.hw_match), then values (key ->
+    JSON value) on top; a key in values is written even when keys leaves it out.  Mode "none":
+    no block, a file for any CPU.  A file with a model binds to one CPU: mode "none", keys
+    without a key of MODEL_HW_KEYS and a list or a range for one of them are refused.
     """
     mode = mode or "fields"
+    if model and mode != "fields":
+        raise ValueError("a file with a machine model binds to one CPU: its hardware block is not optional")
     if mode == "none":
         return {}
     if mode != "fields":
         raise ValueError("unknown hardware match mode %r (fields, none)" % mode)
-    names = list(keys) if keys is not None else list(HW_DEFAULT_KEYS)
+    names = list(keys) if keys is not None else list(MODEL_HW_DEFAULT_KEYS if model else HW_DEFAULT_KEYS)
     names += [k for k in (values or {}) if k not in names]
     unknown = [k for k in names if k not in HW_KEYS]
     if unknown:
         raise ValueError("unknown hardware keys %s (%s)" % (", ".join(unknown), ", ".join(HW_KEYS)))
+    dropped = [k for k in MODEL_HW_KEYS if model and k not in names]
+    if dropped:
+        raise ValueError("a file with a machine model binds to one CPU: its hardware keys include %s"
+                         % ", ".join(dropped))
     missing = [k for k in names if k not in schema.hw_match and k not in (values or {})]
     if missing:
         raise ValueError("the schema gives no hardware %s (a dump from a build without hw_match): dump the "
                          "schema again, or leave them out with --hw-keys" % ", ".join(missing))
-    return {k: (values or {}).get(k, schema.hw_match.get(k)) for k in HW_KEYS if k in names}
+    block = {k: (values or {}).get(k, schema.hw_match.get(k)) for k in HW_KEYS if k in names}
+    errs = _check_binding(block) if model else []
+    if errs:
+        raise ValueError("; ".join(errs))
+    return block
+
+
+def model_items(block: Any) -> str:
+    """A version 3 file's uarch block as the ZENDNNL_MATMUL_NATIVE_UARCH items the library's loader
+    joins it into, each value read as the variable reads it (schema.Uarch.with_overrides).
+    ValueError, naming keys and ranges and never a value, when it is no complete machine model: not
+    an object, a key of no item, a value that is not a JSON number in its item's range, or a
+    memory term left out."""
+    if not isinstance(block, dict):
+        raise ValueError("%s is not an object" % MODEL_KEY)
+    items = []
+    for k, v in block.items():
+        if k not in MODEL_KEYS:
+            raise ValueError("%s has an unknown key %r" % (MODEL_KEY, k))
+        item = "%s=%s" % (k, json.dumps(v))
+        try:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise SchemaError(k)
+            Uarch(family_l3_cores=None).with_overrides(item)
+        except SchemaError:
+            if k in MODEL_MEMORY_KEYS:
+                raise ValueError("%s.%s is not a whole number in 1..%d" % (MODEL_KEY, k, MODEL_MAX_CYCLES)) from None
+            if k.endswith("_ipc"):
+                raise ValueError("%s.%s is not a number above 0 and at most %d" % (MODEL_KEY, k, MODEL_MAX_IPC)) \
+                    from None
+            raise ValueError("%s.%s is not a whole number in 1..%d" % (
+                MODEL_KEY, k, MODEL_MAX_CHAINS if k.endswith("_chains") else MODEL_MAX_LAT)) from None
+        items.append(item)
+    for k in MODEL_MEMORY_KEYS:
+        if k not in block:
+            raise ValueError("%s lacks %s: a machine model gives both memory terms" % (MODEL_KEY, k))
+    return ",".join(items)
+
+
+def model_block(items: str) -> Dict[str, Any]:
+    """The uarch block of a machine model given as ZENDNNL_MATMUL_NATIVE_UARCH items: each item's key
+    and value as a JSON number, a whole number as an integer but a path's ipc; ValueError when the
+    items are no complete model."""
+    block: Dict[str, Any] = {}
+    for item in items.split(",") if items else []:
+        k, _, v = item.partition("=")
+        try:
+            x = float(v)
+        except ValueError:
+            raise ValueError("%s=... is not a number" % k) from None
+        block[k] = int(x) if x == int(x) and not k.endswith("_ipc") else x
+    model_items(block)
+    return block
+
+
+def file_model(doc: Dict[str, Any]) -> str:
+    """The machine model of a version 3 file as ZENDNNL_MATMUL_NATIVE_UARCH items; "" for any other file
+    (ValueError for a version 3 file without a complete model)."""
+    return model_items(doc.get(MODEL_KEY)) if has_model(doc) else ""
 
 
 def parse_hw_set(items: Sequence[str]) -> Dict[str, Any]:
@@ -629,11 +714,17 @@ def exclude_entries(entries: List[Dict[str, Any]],
 
 def build_doc(entries: List[Dict[str, Any]], rules: Optional[Dict[str, Any]], schema: Schema,
               hw_mode: Optional[str] = None, meta: Optional[Dict[str, Any]] = None,
-              hw_keys: Optional[Sequence[str]] = None, hw_values: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    doc: Dict[str, Any] = {"format": FORMAT, "version": VERSION}
-    hw = hardware_block(schema, hw_mode, hw_keys, hw_values)
+              hw_keys: Optional[Sequence[str]] = None, hw_values: Optional[Dict[str, Any]] = None,
+              model: str = "") -> Dict[str, Any]:
+    """The file of entries and rules for the schema's machine: version 2, or with model (the
+    machine model the entries were confirmed under, as ZENDNNL_MATMUL_NATIVE_UARCH items)
+    version 3, its uarch block the model."""
+    doc: Dict[str, Any] = {"format": FORMAT, "version": MODEL_VERSION if model else VERSION}
+    hw = hardware_block(schema, hw_mode, hw_keys, hw_values, model=bool(model))
     if hw:
         doc["hardware"] = hw
+    if model:
+        doc[MODEL_KEY] = model_block(model)
     doc["meta"] = dict(meta or {}, tool=TOOL_NAME, created=utc_now())
     if entries:
         doc["entries"] = entries
@@ -666,13 +757,16 @@ def merge_docs(docs: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
     entries in the order build_entries sorts them, the inputs' plans (meta.plans) in meta.plans and the rest
     of their meta blocks under meta.merged.  ValueError when the hardware blocks differ, a file has rules, two
     entries share an id, two entries match one problem (the loader would apply only the first), or two files
-    name different plans for one problem."""
+    name different plans for one problem, and a file with a machine model, which stays in the run
+    directory that made it."""
     if not docs:
         raise ValueError("no file to merge")
     hw = docs[0][1].get("hardware", {})
     entries: List[Dict[str, Any]] = []
     for name, d in docs:
-        if not is_current(d):
+        if has_model(d):
+            raise ValueError("%s carries a machine model: it stays in its run directory" % name)
+        if d.get("version") != VERSION or not is_current(d):
             raise ValueError("%s is not a version %d file" % (name, VERSION))
         if d.get("hardware", {}) != hw:
             raise ValueError("%s has another hardware block than %s" % (name, docs[0][0]))
@@ -759,6 +853,23 @@ def _check_hardware(hw: Dict[str, Any]) -> List[str]:
     return errs
 
 
+def _check_binding(hw: Dict[str, Any]) -> List[str]:
+    """What keeps a version 3 file's hardware block from binding its model to one CPU: a key of
+    MODEL_HW_KEYS left out, or given as a list or a range (vendor a string, a number an integer),
+    or an isa of no feature."""
+    errs = []
+    for k in MODEL_HW_KEYS:
+        if k not in hw:
+            errs.append("the machine model binds to one CPU, and hardware lacks %s" % k)
+        elif k == "vendor" and not isinstance(hw[k], str):
+            errs.append("the machine model binds to one CPU, and hardware.vendor is a list")
+        elif k == "isa" and hw[k] == []:
+            errs.append("the machine model binds to one CPU, and hardware.isa is empty")
+        elif k not in ("vendor", "isa") and (isinstance(hw[k], bool) or not isinstance(hw[k], int)):
+            errs.append("the machine model binds to one CPU, and hardware.%s is a list or a range" % k)
+    return errs
+
+
 def _check_config_obj(obj: Any, schema: Schema, where: str) -> List[str]:
     if not isinstance(obj, dict):
         return ["%s: config is not an object" % where]
@@ -826,15 +937,23 @@ def validate_doc(doc: Any, schema: Schema) -> Tuple[List[str], List[str]]:
     if doc.get("format") != FORMAT:
         errs.append("format must be %r" % FORMAT)
     if not is_current(doc):
-        errs.append("version must be the integer %d" % VERSION)
+        errs.append("version must be the integer %d, or %d for a file with a machine model" % VERSIONS)
+    model = has_model(doc)
     for k in doc:
-        if k not in TOP_KEYS:
+        if k not in TOP_KEYS and not (model and k == MODEL_KEY):
             warns.append("unknown top-level key %r (ignored by the loader)" % k)
     hw = doc.get("hardware", {})
     if not isinstance(hw, dict):
         errs.append("hardware is not an object")
     else:
         errs.extend(_check_hardware(hw))
+        if model:
+            errs.extend(_check_binding(hw))
+    if model:
+        try:
+            model_items(doc.get(MODEL_KEY))
+        except ValueError as e:
+            errs.append("the machine model is not one the loader reads: %s" % e)
     entries = doc.get("entries", [])
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
         errs.append("entries is not a list of at most %d" % MAX_ENTRIES)
@@ -900,9 +1019,15 @@ def json_shape(text: str) -> Tuple[int, int]:
 # ---------------------------------------------------------------- loader simulation
 
 def is_current(doc: Dict[str, Any]) -> bool:
-    """The file has the version the loader reads; the loader ignores any other."""
+    """The file has a version the loader reads; the loader ignores any other."""
     v = doc.get("version")
-    return isinstance(v, int) and not isinstance(v, bool) and v == VERSION
+    return isinstance(v, int) and not isinstance(v, bool) and v in VERSIONS
+
+
+def has_model(doc: Dict[str, Any]) -> bool:
+    """The file is of the version that carries a machine model."""
+    v = doc.get("version")
+    return isinstance(v, int) and not isinstance(v, bool) and v == MODEL_VERSION
 
 
 def _in(val: Any, x: Any) -> bool:
@@ -913,10 +1038,11 @@ def _in(val: Any, x: Any) -> bool:
     return x == val
 
 
-def _mismatch(hw_block: Dict[str, Any], cpu: Dict[str, Any]) -> Optional[str]:
+def _mismatch(hw_block: Dict[str, Any], cpu: Dict[str, Any], whole_isa: bool = False) -> Optional[str]:
     """The first key of a hardware block that does not hold on the machine with the given
     hw_match: an unknown key first, then the keys in the loader's order.  A key the machine
-    does not report does not hold; isa holds when the machine has every feature it names."""
+    does not report does not hold; isa holds when the machine has every feature it names, and
+    with whole_isa (a version 3 file) only when it names every feature the machine has."""
     for k in hw_block:
         if k not in HW_KEYS:
             return k
@@ -925,7 +1051,8 @@ def _mismatch(hw_block: Dict[str, Any], cpu: Dict[str, Any]) -> Optional[str]:
             continue
         val = hw_block[k]
         if k == "isa":
-            if not set([val] if isinstance(val, str) else val) <= set(cpu.get("isa", [])):
+            names, have = set([val] if isinstance(val, str) else val), set(cpu.get("isa", []))
+            if not names <= have or (whole_isa and names != have):
                 return k
         elif k not in cpu:
             return k
@@ -937,11 +1064,12 @@ def _mismatch(hw_block: Dict[str, Any], cpu: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def hardware_mismatch(hw_block: Dict[str, Any], schema: Schema) -> Optional[str]:
-    """The first hardware key that does not match the schema's machine, or None."""
+def hardware_mismatch(hw_block: Dict[str, Any], schema: Schema, whole_isa: bool = False) -> Optional[str]:
+    """The first hardware key that does not match the schema's machine, or None (whole_isa: as
+    _mismatch)."""
     if not hw_block:
         return None
-    return _mismatch(hw_block, schema.hw_match)
+    return _mismatch(hw_block, schema.hw_match, whole_isa)
 
 
 def match_entry(match: Dict[str, Any], p: Problem) -> bool:
@@ -971,10 +1099,19 @@ def resolve_config(doc: Dict[str, Any], p: Problem, schema: Schema,
                    uarch: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """The merged config the file gives p (rules, then the first matching entry), and the layers used.
 
-    None when the file is not version 2 or the hardware does not match.
+    None when the loader ignores the file on the schema's machine: another version, a version 3
+    file whose model or binding it refuses, or a hardware block that does not match.  The plan of
+    a version 3 file's config is planned under the file's model (file_model).
     """
-    if not is_current(doc) or hardware_mismatch(doc.get("hardware", {}), schema):
+    if not is_current(doc) or hardware_mismatch(doc.get("hardware", {}), schema, has_model(doc)):
         return None, []
+    if has_model(doc):
+        try:
+            file_model(doc)
+        except ValueError:
+            return None, []
+        if _check_binding(doc.get("hardware", {})):
+            return None, []
     cfg: Dict[str, Any] = {}
     layers: List[str] = []
     if doc.get("rules"):

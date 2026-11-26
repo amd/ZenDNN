@@ -89,10 +89,11 @@ class SyntheticBackend(Backend):
             slots: List[Optional[Candidate]] = [None] + list(assignments.get(k, []))
             for j, c in enumerate(slots):
                 plan = (c or defaults[k]).plan
+                settings = c.settings if c else ""
                 recs.append(dict(base, kind="probe", pkey=k, problem=p.to_dict(), text=c.text if c else "",
                                  status="applied", reason="", slot=j, model_diff=[],
-                                 logged=dict(plan_log_fields(plan, p), source="override" if c else "heuristic",
-                                             cfg=c.text if c else "-"),
+                                 logged=dict(plan_log_fields(plan, p), source="override" if settings else "heuristic",
+                                             cfg=settings or "-"),
                                  hash="0", bits_same=True, warnings=[]))
             for rep in range(max(1, repeats)):
                 order = list(range(1, len(slots)))

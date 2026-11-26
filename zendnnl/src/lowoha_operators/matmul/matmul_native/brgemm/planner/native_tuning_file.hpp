@@ -36,8 +36,14 @@ namespace native {
 
 inline constexpr const char *kNativeTuningFormat
         = "zendnnl-native-brgemm-tuning";
-/// The tuning-file version this build reads.
+/// The tuning-file version of a file without a machine model.
 inline constexpr int64_t kNativeTuningVersion = 2;
+/// The version of a file with the machine model of one CPU: version 2 with
+/// a uarch block, which binds the file to that CPU.
+inline constexpr int64_t kNativeTuningModelVersion = 3;
+/// The versions this build reads.
+inline constexpr int64_t kNativeTuningVersions[]
+        = {kNativeTuningVersion, kNativeTuningModelVersion};
 
 /// Match keys of override clauses and table entries: the numeric ones
 /// (ranges), the named ones (sets of names), then the flags.  The n of a
@@ -112,6 +118,12 @@ inline constexpr const char *kNativeHardwareKeys[] = {"vendor", "family",
 inline constexpr const char *kNativeIsaNames[]
         = {"avx512f", "avx512bf16", "avx512vnni", "avx512fp16"};
 
+/// The hardware keys a file with a machine model gives, each one value (no
+/// list or range): the core whose paths the probe timed and the L3 domain
+/// whose streams set the memory terms.
+inline constexpr const char *kNativeModelHardwareKeys[]
+        = {"vendor", "family", "model", "isa", "l3_cores", "l3_threads"};
+
 /// The clauses of a ZENDNNL_MATMUL_NATIVE_CONFIG value; bad clauses dropped
 /// with one warning each.  nullptr when no clause is left.
 std::unique_ptr<native_config_source_t> make_native_override_source(
@@ -120,6 +132,9 @@ std::unique_ptr<native_config_source_t> make_native_override_source(
 struct native_tuning_sources_t {
     std::unique_ptr<native_config_source_t> table; ///< nullptr: no entries
     std::unique_ptr<native_config_source_t> rules; ///< nullptr: no rules
+    /// A version 3 file's machine model: its uarch items, comma separated,
+    /// as apply_native_uarch reads them; empty for a version 2 file.
+    std::string uarch;
 };
 
 /// Reads and checks a tuning file against hw; never throws.

@@ -627,19 +627,87 @@ class TestSession(unittest.TestCase):
             for p in self.probs:
                 if p.key() not in slot:
                     continue
-                text = slot[p.key()]["text"]
+                settings = slot[p.key()].get("settings", slot[p.key()]["text"])
                 if r["kind"] == "timed":
                     lines.append("RESULT shape=x N=%d K=4096 M=%d calls=90 median_ms=%.3f mean_ms=1 min_ms=1 p90_ms=1"
                                  % (p.n, p.m, times[r["slot"]]))
                     continue
-                line = {"fields": dict(slot[p.key()]["expect"]), "source": "override" if text else "heuristic",
-                        "cfg": text or "-"}
+                line = {"fields": dict(slot[p.key()]["expect"]), "source": "override" if settings else "heuristic",
+                        "cfg": settings or "-"}
                 if edit:
                     edit(r["slot"], p, line)
                 lines.append(log_line(p, line["fields"], line["source"], line["cfg"]))
                 lines.append("CHECK shape=x N=%d K=4096 M=%d hash=aaaa" % (p.n, p.m))
             with open(os.path.join(s.dir, "out", r["id"] + ".txt"), "w") as f:
                 f.write("\n".join(lines) + "\n")
+
+    def test_a_machine_model_runs_its_slot_or_every_run(self):
+        # tune.py calibrate's A/B: a slot of candidates of a model of their own sets
+        # ZENDNNL_MATMUL_NATIVE_UARCH in its runs alone and is judged by its settings; a session of
+        # a campaign's model sets it in every run.
+        from op_perf_utility.common.ceilings import Ceilings
+        from op_perf_utility.matmul.calibrate import calibrate
+        from op_perf_utility.tests.helpers import example_doc
+
+        model = calibrate(Ceilings(example_doc())).uarch_override()
+        modeled = {p.key(): C.Space(p, SCHEMA, UARCH.with_overrides(model)) for p in self.probs}
+        label = C.MODEL_TEXT + ":test"
+        assign = {}
+        for p in self.probs:
+            d = modeled[p.key()].default
+            n16 = modeled[p.key()].make({"nr": 16})
+            assign[p.key()] = [C.Candidate({}, label, d.plan, d.sig, settings="", uarch=model),
+                               C.Candidate(n16.config, label + ",nr=16", n16.plan, n16.sig, settings="nr=16",
+                                           uarch=model)]
+        be = ReplayBackend(binary="/opt/replay")
+        s = jobs.Session(os.path.join(self.tmp, "m"), be, self.probs, assign, "c001_0", phase="calibrate",
+                         repeats=2, defaults=self.defaults, schema=SCHEMA)
+        s.write()
+        man = s.manifest
+        self.assertEqual(sorted(man["cfgs"]), ["cfg/g0_s1.uarch", "cfg/g0_s2.cfg", "cfg/g0_s2.uarch"])
+        self.assertEqual(man["cfgs"]["cfg/g0_s1.uarch"], model)
+        self.assertEqual({(r["slot"], r["cfg"], r["uarch"]) for r in man["runs"]},
+                         {(0, None, None), (1, None, "cfg/g0_s1.uarch"), (2, "cfg/g0_s2.cfg", "cfg/g0_s2.uarch")})
+        self.assertEqual(subprocess.call(["bash", "-n", s.script]), 0)
+        with open(s.script) as f:
+            self.assertIn('[ "$ua" = - ] || export ZENDNNL_MATMUL_NATIVE_UARCH="$(cat "$S/$ua")"', f.read())
+        self.outputs(s, {0: 1.0, 1: 0.9, 2: 0.8})
+        recs = jobs.collect(s.dir)
+        st = {(r["pkey"], r["text"]): r["status"] for r in recs if r["kind"] == "probe"}
+        self.assertEqual(set(st.values()), {"applied"})
+        summ = R.summarize(recs, phases=["calibrate"])
+        for p in self.probs:
+            self.assertAlmostEqual(summ[p.key()].cands[label].ratio, 0.9)
+            self.assertAlmostEqual(summ[p.key()].cands[label + ",nr=16"].ratio, 0.8)
+
+        # The model's slot logged as an override, or with another model's plan, is not the model's.
+        def edit(j, p, line):
+            if j == 1 and p is self.probs[0]:
+                line["source"], line["cfg"] = "override", "nr=16"
+            if j == 1 and p is self.probs[1]:
+                line["fields"]["tiles"] = "1"
+
+        self.outputs(s, {0: 1.0, 1: 0.9, 2: 0.8}, edit)
+        st = R.probe_status(jobs.collect(s.dir))
+        self.assertEqual(st[(self.probs[0].key(), label)][0], "mismatch")
+        self.assertEqual(st[(self.probs[1].key(), label)][0], "mismatch")
+        self.assertEqual(st[(self.probs[2].key(), label)][0], "applied")
+        # One process, one model.
+        mixed = dict(assign)
+        d = self.spaces[self.probs[0].key()].default
+        mixed[self.probs[0].key()] = [C.Candidate({}, label, d.plan, d.sig, settings="nr=16")]
+        with self.assertRaises(ValueError):
+            jobs.Session(os.path.join(self.tmp, "x"), be, self.probs, mixed, "c002_0", defaults=self.defaults,
+                         schema=SCHEMA).build()
+        # A session of the campaign's model: every run under it, the slots' overrides as before.
+        s = jobs.Session(os.path.join(self.tmp, "c"), be, self.probs, self.assign, "s001_0", repeats=2,
+                         defaults=self.defaults, schema=SCHEMA, uarch=model)
+        s.write()
+        self.assertEqual(s.manifest["cfgs"]["cfg/session.uarch"], model)
+        self.assertEqual(sorted(k for k in s.manifest["cfgs"] if k.endswith(".cfg")),
+                         ["cfg/g0_s1.cfg", "cfg/g0_s2.cfg"])
+        self.assertEqual({r["uarch"] for r in s.manifest["runs"]}, {"cfg/session.uarch"})
+        self.assertEqual(subprocess.call(["bash", "-n", s.script]), 0)
 
     def test_a_plan_other_than_the_models_is_a_mismatch(self):
         # The library applied nr=16 for p1, with the built-in bits, but another tile count than

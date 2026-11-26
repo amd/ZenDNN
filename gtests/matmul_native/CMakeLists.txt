@@ -62,3 +62,11 @@ get_filename_component(native_tuner_schema
   ABSOLUTE)
 target_compile_definitions(gtests
   PRIVATE "ZENDNNL_TUNER_SCHEMA=\"${native_tuner_schema}\"")
+
+# The op perf utility's synthetic machine, whose values the machine model
+# tests of NativeConfigTuningFile read.
+get_filename_component(native_example_ceilings
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/op_perf_utility/tests/fixtures/example_ceilings.json"
+  ABSOLUTE)
+target_compile_definitions(gtests
+  PRIVATE "ZENDNNL_EXAMPLE_CEILINGS=\"${native_example_ceilings}\"")

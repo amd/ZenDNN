@@ -41,6 +41,17 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
+// Each product of the cost arithmetic is rounded on its own (never fused
+// into a multiply-add), so a plan does not depend on the compiler and
+// matches the tuner's plan mirror.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
@@ -1700,9 +1711,21 @@ std::unique_ptr<native_planner_t> make_native_planner(
     native_tuning_sources_t file;
     if (tuning_file != nullptr && *tuning_file != '\0')
         file = load_native_tuning_file(tuning_file, native_hw());
-    return std::make_unique<native_planner_t>(native_plan_uarch(),
-            std::move(override_source), std::move(file.table),
-            std::move(file.rules));
+    const UarchParams uarch = file.uarch.empty()
+            ? native_plan_uarch()
+            : native_model_uarch(native_plan_uarch(native_hw()), file.uarch,
+                      native_uarch_text());
+    return std::make_unique<native_planner_t>(uarch, std::move(override_source),
+            std::move(file.table), std::move(file.rules));
+}
+
+UarchParams native_model_uarch(UarchParams base, std::string_view file_items,
+        std::string_view variable_items) {
+    std::string why;
+    if (apply_native_uarch(base, file_items, why))
+        base.dot_source = native_dot_source_t::file;
+    if (!variable_items.empty()) apply_native_uarch(base, variable_items, why);
+    return base;
 }
 
 std::string native_plan_source_names(const native_plan_t &plan) {

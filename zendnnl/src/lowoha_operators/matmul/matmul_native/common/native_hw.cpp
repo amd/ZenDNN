@@ -312,14 +312,18 @@ bool apply_uarch_item(UarchParams &out, std::string_view item) {
     const double v = std::strtod(text, &end);
     if (end != text + value.size() || !std::isfinite(v)) return false;
     const bool whole = v == std::floor(v);
-    if ((key == "mem_cycles" || key == "stream_cycles") && whole && v >= 1
-            && v <= (1 << 20))
-        (key == "mem_cycles" ? out.mem_cycles : out.stream_cycles)
+    if ((key == kNativeUarchMemoryKeys[0] || key == kNativeUarchMemoryKeys[1])
+            && whole && v >= 1 && v <= kNativeUarchMaxCycles)
+        (key == kNativeUarchMemoryKeys[0] ? out.mem_cycles : out.stream_cycles)
                 = static_cast<int>(v);
-    else if (path >= 0 && field == "ipc" && v > 0 && v <= 64)
+    else if (path >= 0 && field == "ipc" && v > 0 && v <= kNativeUarchMaxIpc)
         out.dot[path].ipc = v;
-    else if (path >= 0 && field == "lat" && whole && v >= 1 && v <= 64)
+    else if (path >= 0 && field == "lat" && whole && v >= 1
+            && v <= kNativeUarchMaxLatency)
         out.dot[path].latency = static_cast<int>(v);
+    else if (path >= 0 && field == "chains" && whole && v >= 1
+            && v <= kNativeUarchMaxChains)
+        out.dot[path].chains = static_cast<int>(v);
     else
         return false;
     out.dot_source = native_dot_source_t::set;
@@ -330,6 +334,12 @@ bool apply_uarch_item(UarchParams &out, std::string_view item) {
 std::string &uarch_refusal() {
     static std::string why;
     return why;
+}
+
+/// The process's ZENDNNL_MATMUL_NATIVE_UARCH value, once applied.
+std::string &uarch_text() {
+    static std::string text;
+    return text;
 }
 
 } // namespace
@@ -346,7 +356,8 @@ bool apply_native_uarch(
             char text[192];
             std::snprintf(text, sizeof(text),
                     "bad item '%.*s' (<path>_ipc=(0..64], <path>_lat=1..64, "
-                    "mem_cycles=1..2^20 or stream_cycles=1..2^20)",
+                    "<path>_chains=1..64, mem_cycles=1..2^20 or "
+                    "stream_cycles=1..2^20)",
                     static_cast<int>(std::min<size_t>(item.size(), 64)),
                     item.data());
             why = text;
@@ -364,8 +375,9 @@ const UarchParams &native_plan_uarch() {
     static const UarchParams u = [] {
         UarchParams p = native_plan_uarch(native_hw());
         const char *text = std::getenv("ZENDNNL_MATMUL_NATIVE_UARCH");
-        if (text != nullptr && *text != '\0')
-            apply_native_uarch(p, text, uarch_refusal());
+        if (text != nullptr && *text != '\0'
+                && apply_native_uarch(p, text, uarch_refusal()))
+            uarch_text() = text;
         return p;
     }();
     return u;
@@ -374,6 +386,11 @@ const UarchParams &native_plan_uarch() {
 const std::string &native_uarch_refusal() {
     native_plan_uarch();
     return uarch_refusal();
+}
+
+const std::string &native_uarch_text() {
+    native_plan_uarch();
+    return uarch_text();
 }
 
 } // namespace native

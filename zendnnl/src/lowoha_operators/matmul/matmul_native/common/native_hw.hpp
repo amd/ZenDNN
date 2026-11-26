@@ -72,9 +72,27 @@ const UarchParams &native_plan_uarch();
 /// did not.
 const std::string &native_uarch_refusal();
 
+/// The ZENDNNL_MATMUL_NATIVE_UARCH value native_plan_uarch() applied; empty
+/// when it is unset or was ignored.
+const std::string &native_uarch_text();
+
+/// The bounds of the items of a machine model: a path's ipc above 0 and at
+/// most kNativeUarchMaxIpc, its latency 1 to kNativeUarchMaxLatency, its
+/// chains 1 to kNativeUarchMaxChains, the memory terms 1 to
+/// kNativeUarchMaxCycles.
+inline constexpr double kNativeUarchMaxIpc = 64;
+inline constexpr int kNativeUarchMaxLatency = 64;
+inline constexpr int kNativeUarchMaxChains = 64;
+inline constexpr int kNativeUarchMaxCycles = 1 << 20;
+
+/// The memory terms of a machine model, items of their own name.
+inline constexpr const char *kNativeUarchMemoryKeys[]
+        = {"mem_cycles", "stream_cycles"};
+
 /// Applies a ZENDNNL_MATMUL_NATIVE_UARCH value to u, item by item:
-/// "<path>_ipc=v" (dot products a cycle, above 0, at most 64) and
-/// "<path>_lat=n" (cycles, 1 to 64) for a path of kNativeDotPathNames, and
+/// "<path>_ipc=v" (dot products a cycle, above 0, at most 64),
+/// "<path>_lat=n" (cycles, 1 to 64) and "<path>_chains=n" (independent
+/// accumulators, 1 to 64) for a path of kNativeDotPathNames, and
 /// "mem_cycles=n" and "stream_cycles=n" (the memory terms, 1 to 2^20), comma
 /// separated; dot_source becomes set, so the cost model prices with the
 /// result (native_dot_prices).  On a bad item returns false with why and

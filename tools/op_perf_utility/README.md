@@ -64,16 +64,19 @@ The CPU and caches come from the library's own detection (`native_hw()`,
 `native_plan_uarch()`), named as the tuner's schema names them, and the cores of the
 team from sysfs: two threads on the siblings of one core count once. So does the
 library's machine model (`uarch.dot`: per path the dot products a cycle, the latency and
-the chains it implies, and where the model comes from; `uarch.mem_cycles` and
+the chains, the model's count where it gives one, else what those two imply, and where the
+model comes from; `uarch.mem_cycles` and
 `uarch.stream_cycles`, its memory terms, 0 where not set; `uarch.priced`, whether its
 plans price kernels at the model's rates, which takes a model `ZENDNNL_MATMUL_NATIVE_UARCH`
 sets, or else at 2 a cycle on every path): `show` prints it next to the measurement, and
 the tuner flags a path whose price is off by more than 20%.
 
-The library holds no machine's figures: without `ZENDNNL_MATMUL_NATIVE_UARCH` every CPU
-takes the class default, the prices of a planner without a model. A machine's model comes
-from this probe run on it, through `calibrate --format uarch` (below) or a tuning file
-`tune.py calibrate` exports, and stays in its run directory.
+The library holds no machine's figures: without `ZENDNNL_MATMUL_NATIVE_UARCH` or a
+version 3 tuning file every CPU takes the class default, the prices of a planner without
+a model. A machine's model comes from this probe run on it, through `calibrate --format
+uarch` (below) or the version 3 tuning file `tune.py export` writes after `tune.py
+calibrate` kept the model (its `uarch` block, bound to that CPU), and stays in its run
+directory: it is probe output.
 
 ### The ceilings file
 
@@ -176,13 +179,16 @@ what the built-in plan prices with (`uarch.dot` where `uarch.priced`, else 2 a c
 prints no model, so every path gets it. `cm_fma_lat` is not derived: the measured
 latency as the step floor made f16 calls of 16 rows slower. `--format settings` gives a
 `ZENDNNL_MATMUL_NATIVE_CONFIG` of one clause per weight type, `--format uarch` a
-`ZENDNNL_MATMUL_NATIVE_UARCH` of the measured model, each path's rate and latency and,
+`ZENDNNL_MATMUL_NATIVE_UARCH` of the measured model, each path's rate and latency, its
+chains where the probe swept them (`<path>_chains`, the fewest swept chains at which one
+core reaches 95% of the sweep's best rate, which the library's chain count reads) and,
 where the probe measured DRAM, the memory terms in the library's form (`mem_cycles`,
 `cm_mem_cycles` times the square root of the L3 domain's cores; `stream_cycles`),
-within the ranges the library takes: the model for every call, where the library's
-table lacks the machine. The values are inputs
-to try: the probe streams with every prefetcher helping and nothing else running, so
-`tune.py calibrate` keeps them only after an A/B against the built-in inputs. It leaves
+within the ranges the library takes: the model for every call of the process. The values
+are inputs to try: the probe streams with every prefetcher helping and nothing else
+running, so `tune.py calibrate` keeps the model (and the `cm_l3_cycles` it calibrates with
+it; its `cm_fma_pipes`, `cm_mem_cycles` and `cm_stream_cycles` are the model's terms) only
+after an A/B against the built-in plans under the class default. It leaves
 `cm_l2_bytes` out unless told: at the L2 streaming rate it made BF16 plans slower on
 every machine it was tried on (a call's slab re-reads share the core with its FMAs).
 The cost model refines the rules' plan only where an alternative is modeled
@@ -194,8 +200,8 @@ rows), and it prices no f32 or per-group s8 plan.
 `tune.py probe` measures the ceilings where a campaign's sessions run, `status` and
 `export` then give each problem its bound and the built-in plan's and the best
 plan's efficiency, `search --prioritize / --skip-at-pct / --stop-at-pct` spend
-the budget by headroom, and `tune.py calibrate` A/Bs the cost model's inputs. See
-[the tuner's README](../native_brgemm_tuning/README.md).
+the budget by headroom, and `tune.py calibrate` A/Bs the probe's machine model and the
+cost model's other inputs. See [the tuner's README](../native_brgemm_tuning/README.md).
 
 ## Adding an op
 
@@ -220,8 +226,10 @@ A ceilings file describes one machine at one thread count and pinning. It is wri
 the probe into the run's or the campaign's directory and stays there: keep it out of the
 repository. The test fixture is a synthetic machine. A tuning file written by the tuner
 records only percentages, bound kinds and the planner settings it exports
-(`meta.op_perf`), never a measured clock, rate or bandwidth. CI reads its probe's file
-back without printing it.
+(`meta.op_perf`), never a measured clock, rate or bandwidth; a version 3 file, whose
+`uarch` block is the machine's model, is probe output like the ceilings and stays in its
+run directory (`tune.py merge` refuses it, and the tuner's tests keep `tunings/` free of
+it). CI reads its probe's file back without printing it.
 
 The code takes a machine's identity only from what it reads at run time (the library's
 `native_hw()` and `native_plan_uarch()`, the OpenMP places), and docs describe machines

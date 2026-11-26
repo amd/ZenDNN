@@ -287,7 +287,11 @@ What a matmul call keeps across calls (extend this list when a PR adds state):
   it; a clear keeps the record as a tombstone, with the bytes it keeps (up
   to 64 KiB a record, outside the layout capacity), which no clear frees.
   Change detection reads the two 64-byte ends of the bytes a layout was
-  packed from. A call an image may serve (at its start, of its layout)
+  packed from at every hit, and all of them (a digest a layout packed from
+  the bytes its request reads keeps) at the layout's first lookup after its
+  pack and at every layout's next lookup once a lookup found a layout that
+  had served one changed (a verify epoch).
+  A call an image may serve (at its start, of its layout)
   checks two 64-byte lines only: the first and the last where the image
   differs from the weight it replaced (its own ends may hold the weight's
   bytes). Any other call on an image record or tombstone compares the bytes
