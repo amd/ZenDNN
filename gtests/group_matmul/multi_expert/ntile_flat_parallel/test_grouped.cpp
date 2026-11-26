@@ -1112,6 +1112,8 @@ TEST_F(NTileFlatParallelGrouped, DecodeSchedulesAndTeamSizesWriteTheSameBytes) {
                         mm::test_api::s_ntile_flat_parallel_own_units_override,
                         own);
                 c.threads = threads;
+                // Op1's rows are the scratch's: no call reads another's.
+                mm::ntile_flat_parallel::reset_thread_local_scratch();
                 const grouped_result r = run(c, in);
                 ASSERT_EQ(r.status, status_t::success);
                 EXPECT_EQ(r.path, "ntile_flat_parallel");
@@ -1159,6 +1161,10 @@ TEST_F(NTileFlatParallelGrouped, SettingsWriteTheSameBytes) {
             "u8_src=on",
             "u8_src=off",
             "wait_spins=0",
+            "share_mib=0",
+            "share_mib=0,share_chunks=1024",
+            "share_chunks=1",
+            "share_mib=0,share_chunks=64,sweep_rows=100000",
     };
     for (const type_case &t : kTypes) {
         if (t.wei == data_type_t::f16 && !fp16_host()) continue;
@@ -1170,6 +1176,8 @@ TEST_F(NTileFlatParallelGrouped, SettingsWriteTheSameBytes) {
             if (prompt) c.M = {70, 3, 0, 129};
             const grouped_inputs in = make_inputs(c);
             use_ntile_flat_parallel_config("");
+            // Op1's rows are the scratch's: no call reads another's.
+            mm::ntile_flat_parallel::reset_thread_local_scratch();
             const grouped_result first = run(c, in);
             ASSERT_EQ(first.status, status_t::success);
             for (const char *config : configs) {
@@ -1177,6 +1185,7 @@ TEST_F(NTileFlatParallelGrouped, SettingsWriteTheSameBytes) {
                 use_ntile_flat_parallel_config(config);
                 EXPECT_TRUE(mm::test_api::ntile_flat_parallel_config_warnings()
                                     .empty());
+                mm::ntile_flat_parallel::reset_thread_local_scratch();
                 const grouped_result r = run(c, in);
                 ASSERT_EQ(r.status, status_t::success);
                 EXPECT_EQ(r.path, "ntile_flat_parallel");
@@ -1220,6 +1229,145 @@ TEST_F(NTileFlatParallelGrouped, CallSettingsReachTheQueue) {
             queue_of("sweep_rows=1,units=8,prompt_units=12", decode).first);
     EXPECT_LT(queue_of("sweep_rows=1000,units=12,prompt_units=1", prompt).first,
             queue_of("sweep_rows=1000,units=12,prompt_units=12", prompt).first);
+}
+
+// A call that does not sweep is planned shared from share_mib MiB of weights
+// per thread, with more than one chunk a unit allowed; a sweeping call never
+// is.
+TEST_F(NTileFlatParallelGrouped, TheShareSettingsReachTheQueue) {
+    AlgoEnvGuard pin(4);
+    const config_restore restore;
+    hook_pin capture(mm::test_api::s_capture_ntile_flat_parallel, true);
+    const auto shared = [](const std::string &config, const grouped_case &c) {
+        use_ntile_flat_parallel_config(config.c_str());
+        // Values the call's plan must overwrite.
+        mm::test_api::s_ntile_flat_parallel_last_shared.store(true);
+        mm::test_api::s_ntile_flat_parallel_last_units.store(0);
+        const grouped_result r = run(c, make_inputs(c));
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_GT(mm::test_api::s_ntile_flat_parallel_last_units.load(), 0);
+        return mm::test_api::s_ntile_flat_parallel_last_shared.load();
+    };
+    grouped_case decode;
+    decode.wei = data_type_t::bf16;
+    decode.threads = 8;
+    grouped_case prompt = decode;
+    prompt.M = {70, 3, 0, 129};
+    // The decode call's weights per thread: three experts' N x K BF16
+    // weights over its threads.
+    const double mib
+            = 3.0 * decode.N * decode.K * 2 / decode.threads / (1 << 20);
+    EXPECT_TRUE(shared("share_mib=" + std::to_string(mib * 0.99), decode));
+    EXPECT_FALSE(shared("share_mib=" + std::to_string(mib * 1.01), decode));
+    EXPECT_FALSE(shared("", decode));
+    EXPECT_FALSE(shared("share_mib=0,share_chunks=1", decode));
+    EXPECT_FALSE(shared("share_mib=0", prompt));
+    EXPECT_TRUE(shared("share_mib=0,sweep_rows=1000", prompt));
+}
+
+// At one, two and three threads a shared call's units are cut into several
+// chunks, which the other threads take too, under both decode schedules:
+// every planned chunk runs once, and each call writes the bytes of the
+// unshared one.
+TEST_F(NTileFlatParallelGrouped, SharedChunksWriteTheSameBytes) {
+    AlgoEnvGuard pin(4);
+    const config_restore restore;
+    hook_pin capture(mm::test_api::s_capture_ntile_flat_parallel, true);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        SCOPED_TRACE(t.name);
+        grouped_case c = case_of(t);
+        c.fused = true;
+        const grouped_inputs in = make_inputs(c);
+        for (const int threads : {1, 2, 3}) {
+            c.threads = threads;
+            use_ntile_flat_parallel_config("share_chunks=1");
+            mm::ntile_flat_parallel::reset_thread_local_scratch();
+            const grouped_result first = run(c, in);
+            ASSERT_EQ(first.status, status_t::success);
+            for (const char *config :
+                    {"share_mib=0", "share_mib=0,share_chunks=1024"}) {
+                for (const int own : {0, 1}) {
+                    SCOPED_TRACE(std::string(config) + ", "
+                            + std::to_string(threads) + " threads"
+                            + (own ? ", own units first" : ", queue order"));
+                    hook_pin schedule(
+                            mm::test_api::
+                                    s_ntile_flat_parallel_own_units_override,
+                            own);
+                    use_ntile_flat_parallel_config(config);
+                    mm::ntile_flat_parallel::reset_thread_local_scratch();
+                    mm::test_api::s_ntile_flat_parallel_chunks_run.store(0);
+                    const grouped_result r = run(c, in);
+                    ASSERT_EQ(r.status, status_t::success);
+                    EXPECT_EQ(r.path, "ntile_flat_parallel");
+                    EXPECT_TRUE(mm::test_api::s_ntile_flat_parallel_last_shared
+                                        .load());
+                    const uint64_t planned
+                            = mm::test_api::s_ntile_flat_parallel_last_chunks
+                                      .load();
+                    EXPECT_GT(planned,
+                            static_cast<uint64_t>(
+                                    mm::test_api::
+                                            s_ntile_flat_parallel_last_units
+                                                    .load()));
+                    EXPECT_EQ(mm::test_api::s_ntile_flat_parallel_chunks_run
+                                      .load(),
+                            planned);
+                    EXPECT_EQ(r.values, first.values);
+                }
+            }
+        }
+    }
+}
+
+// A unit whose first chunk its thread holds unfinished is finished by
+// another thread, which takes its chunks still free once every unit is
+// taken, and the call writes the unshared bytes.  The call has no W2 units,
+// so no other thread waits on the held unit's run before it gets there.
+TEST_F(NTileFlatParallelGrouped, AHeldUnitIsFinishedByAnotherThread) {
+    AlgoEnvGuard pin(4);
+    const config_restore restore;
+    hook_pin capture(mm::test_api::s_capture_ntile_flat_parallel, true);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        SCOPED_TRACE(t.name);
+        grouped_case c = case_of(t);
+        c.fused = false;
+        const grouped_inputs in = make_inputs(c);
+        for (const int threads : {2, 3}) {
+            c.threads = threads;
+            use_ntile_flat_parallel_config("share_chunks=1");
+            mm::ntile_flat_parallel::reset_thread_local_scratch();
+            const grouped_result first = run(c, in);
+            ASSERT_EQ(first.status, status_t::success);
+            for (const int own : {0, 1}) {
+                SCOPED_TRACE(std::to_string(threads) + " threads"
+                        + (own ? ", own units first" : ", queue order"));
+                hook_pin schedule(
+                        mm::test_api::s_ntile_flat_parallel_own_units_override,
+                        own);
+                // The queue's first unit: with one unit per thread, the
+                // heaviest expert's W13 columns, two chunks of 128.
+                hook_pin hold(mm::test_api::s_ntile_flat_parallel_hold_unit, 0);
+                use_ntile_flat_parallel_config(
+                        "share_mib=0,share_chunks=1024,units=1");
+                mm::ntile_flat_parallel::reset_thread_local_scratch();
+                mm::test_api::s_ntile_flat_parallel_held_unit_shared.store(
+                        false);
+                mm::test_api::s_ntile_flat_parallel_chunks_run.store(0);
+                const grouped_result r = run(c, in);
+                ASSERT_EQ(r.status, status_t::success);
+                EXPECT_EQ(r.path, "ntile_flat_parallel");
+                EXPECT_TRUE(mm::test_api::s_ntile_flat_parallel_held_unit_shared
+                                    .load());
+                EXPECT_EQ(mm::test_api::s_ntile_flat_parallel_chunks_run.load(),
+                        mm::test_api::s_ntile_flat_parallel_last_chunks.load());
+                EXPECT_EQ(r.values, first.values);
+            }
+        }
+    }
 }
 
 // Where no test pin does, the u8_src setting picks DA8W8's source kernels.

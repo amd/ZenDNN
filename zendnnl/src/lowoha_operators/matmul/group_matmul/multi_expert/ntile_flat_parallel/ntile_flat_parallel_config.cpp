@@ -55,6 +55,8 @@ enum class setting : uint8_t {
     sweep_rows,
     unit_order,
     heavy_light,
+    share_mib,
+    share_chunks,
     l2_frac,
     subtile_rows,
     u8_src,
@@ -89,6 +91,10 @@ const setting_info kSettings[] = {
                 "auto|queue|own"},
         {"heavy_light", setting::heavy_light, scope::call, 0, 0, true,
                 "off|on"},
+        {"share_mib", setting::share_mib, scope::call, 0, 1 << 20, false,
+                nullptr},
+        {"share_chunks", setting::share_chunks, scope::call, 1, 1024, true,
+                nullptr},
         {"l2_frac", setting::l2_frac, scope::plan, 0.01, 1.0, false, nullptr},
         {"subtile_rows", setting::subtile_rows, scope::plan, 1, 1024, true,
                 nullptr},
@@ -250,6 +256,8 @@ void apply_call(call_knobs &k, const setting s, const double v) {
             k.order = static_cast<unit_order>(static_cast<int>(v));
             break;
         case setting::heavy_light: k.heavy_light = v != 0; break;
+        case setting::share_mib: k.share_mib = v; break;
+        case setting::share_chunks: k.share_chunks = static_cast<int>(v); break;
         default: break;
     }
 }

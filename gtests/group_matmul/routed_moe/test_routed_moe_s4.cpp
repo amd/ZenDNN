@@ -1738,10 +1738,11 @@ TEST_F(RoutedMoES4Execute, NTileFlatParallelSettingsWriteTheSameBytes) {
             mm::test_api::set_ntile_flat_parallel_config(nullptr);
         }
     } restore;
-    const char *const configs[]
-            = {"", "gather_rows=1", "sweep_rows=1", "sweep_rows=100000",
-                    "l2_frac=0.25", "subtile_rows=1", "units=1,prompt_units=1",
-                    "unit_order=own", "unit_order=queue", "heavy_light=off"};
+    const char *const configs[] = {"", "gather_rows=1", "sweep_rows=1",
+            "sweep_rows=100000", "l2_frac=0.25", "subtile_rows=1",
+            "units=1,prompt_units=1", "unit_order=own", "unit_order=queue",
+            "heavy_light=off", "share_mib=0", "share_mib=0,share_chunks=1024",
+            "share_chunks=1", "share_mib=0,share_chunks=64,sweep_rows=100000"};
     for (const int64_t tokens : {int64_t {8}, int64_t {300}}) {
         std::vector<uint16_t> first;
         for (const char *config : configs) {
@@ -1761,6 +1762,8 @@ TEST_F(RoutedMoES4Execute, NTileFlatParallelSettingsWriteTheSameBytes) {
             pb.build(tokens, 0x4a90u + static_cast<uint32_t>(tokens));
             s4_call call(pb);
             pb.poison_output();
+            // Op1's and Op2's rows are the scratch's: no call reads another's.
+            mm::ntile_flat_parallel::reset_thread_local_scratch();
             const uint64_t before = decode_pin.calls();
             ASSERT_EQ(call.run(pb, pb.dst.data()), status_t::success);
             EXPECT_EQ(decode_pin.calls(), before + 1);

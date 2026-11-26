@@ -21,8 +21,9 @@ output columns (`nr32::kNr`), which the `nr32` names refer to.
   both decide alike: the u8 sources, the plan budgets, the epilogues, the
   bias types and the decline and refusal logs.
 - `engine/` is the parallel region both APIs run. `engine.hpp` runs a call's
-  units and names no format. `schedule` cuts rows into runs and units and
-  orders their queue, and `scratch` is the per-thread scratch. `source` says
+  units and names no format. `schedule` cuts rows into runs and units,
+  orders their queue and decides whether the threads share its units'
+  column chunks, and `scratch` is the per-thread scratch. `source` says
   what each projection's kernels read (`source_spec`), holds the rows a call
   makes for them (`source_rows`) and makes, copies and views those rows; the
   fronts and the engine handle source rows only through it.

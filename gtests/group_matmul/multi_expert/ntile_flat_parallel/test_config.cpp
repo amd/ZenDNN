@@ -187,6 +187,8 @@ TEST_F(NTileFlatParallelConfig, TheDefaults) {
                 EXPECT_EQ(k.sweep_rows, mm::kDecodeMaxM);
                 EXPECT_EQ(k.order, nfp::unit_order::automatic);
                 EXPECT_TRUE(k.heavy_light);
+                EXPECT_EQ(k.share_mib, 4.0);
+                EXPECT_EQ(k.share_chunks, 4);
             }
             const nfp::plan_knobs &p = nfp::plan_knobs_for(wei, api);
             EXPECT_EQ(p.subtile_rows, 16);
@@ -235,6 +237,17 @@ TEST_F(NTileFlatParallelConfig, TheFirstMatchingClauseThatSetsASettingWins) {
                       nfp::api_kind::routed)
                       .sweep_rows,
             mm::kDecodeMaxM);
+    mm::test_api::set_ntile_flat_parallel_config(
+            "dtype=s4:share_mib=0.5,share_chunks=16;share_chunks=1");
+    EXPECT_TRUE(mm::test_api::ntile_flat_parallel_config_warnings().empty());
+    const nfp::call_knobs s4_decode = knobs(grp_matmul_phase::decode,
+            nfp::nr32::s4::kFormat, nfp::api_kind::routed);
+    EXPECT_EQ(s4_decode.share_mib, 0.5);
+    EXPECT_EQ(s4_decode.share_chunks, 16);
+    const nfp::call_knobs s8_decode = knobs(grp_matmul_phase::decode,
+            nfp::nr32::s8::kFormat, nfp::api_kind::grouped);
+    EXPECT_EQ(s8_decode.share_mib, 4.0);
+    EXPECT_EQ(s8_decode.share_chunks, 1);
 }
 
 // Plan settings follow the weight type and API; process limits take only a
@@ -284,6 +297,11 @@ TEST_F(NTileFlatParallelConfig, BadClausesAreDroppedWithOneWarningEach) {
             "units=1e100",
             "l2_frac=nan",
             "units=2,units=3",
+            "share_chunks=0",
+            "share_chunks=1025",
+            "share_chunks=1.5",
+            "share_mib=-1",
+            "share_mib=2000000",
             "u8_src=maybe",
             "phase=lunch:units=2",
             "dtype=s8,dtype=bf16:units=2",

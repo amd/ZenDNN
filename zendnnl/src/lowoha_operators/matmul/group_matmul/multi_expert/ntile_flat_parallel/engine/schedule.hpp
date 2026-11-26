@@ -21,6 +21,7 @@
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_SCHEDULE_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_SCHEDULE_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -62,7 +63,26 @@ struct queue_t {
     int chunk13 = 0;
     int chunk2 = 0;
     unit_order order = unit_order::automatic;
+    /// Its units run in chunks of their columns, at most `share_chunks` a
+    /// unit, which the threads left without units take from the units still
+    /// running.
+    bool shared = false;
+    int share_chunks = 1;
 };
+
+/// The columns of each chunk of a shared unit of `width` columns cut into at
+/// most `chunks`: whole kernel calls of `step` columns, at least two but the
+/// last, which may be one.  A unit of two kernel calls or fewer is one chunk.
+inline int share_cols(const int width, const int step, const int chunks) {
+    const int part = ((width + chunks - 1) / chunks + step - 1) / step * step;
+    return std::min(width, std::max(2 * step, part));
+}
+
+/// The threads of a team of `team` that share an L3, taking the team's
+/// threads as bound to the cores in order, as vLLM and `OMP_PROC_BIND` bind
+/// them: one L3 domain's cores, at most the team.  Only the order a shared
+/// queue's threads help in reads it.
+int l3_team_size(int team);
 
 /// Plans a call of `n` experts whose `rows[e]` rows start at `S.offset[e]`:
 /// each expert's rows in blocks of at most kDecodeMaxM rows, so an expert of a
@@ -72,9 +92,11 @@ struct queue_t {
 /// its weights once.  A W2 unit waits only for its runs' W13 units.  The unit
 /// queue: every W13 unit, then (with `p2`) every W2 unit, heaviest group
 /// first, with a sweeping call's taking turns from both ends of each
-/// projection's units.  `K13` and `K2` are the projections' K, `es` their
-/// source bytes per element; `phase` the call's, `k` its settings and
-/// `l2_budget` its weights' L2 bytes.
+/// projection's units.  A call that does not sweep shares its units when its
+/// weights come to `k.share_mib` MiB per thread of the `num_threads` it asks
+/// for.  `K13` and `K2` are the projections' K, `es` their source bytes per
+/// element; `phase` the call's, `k` its settings and `l2_budget` its
+/// weights' L2 bytes.
 queue_t plan_queue(scratch_t &S, const int *rows, const int n,
         const nr32::tile_plan &p13, const int K13, const nr32::tile_plan *p2,
         const int K2, const size_t es, const float wei_bytes,
@@ -106,39 +128,71 @@ inline void wait_for(const std::atomic<int> &flag, const int value) {
 /// replaces both.
 bool own_units_first(const int team, const bool prompt, const unit_order order);
 
+/// Thread t of T, once every unit of the shared queue `q` is taken: `run(u)`
+/// for each unit u whose chunks are not all taken, W13 units before W2 units
+/// (the end of a run's W13 units starts its W2 units), each projection's in
+/// queue order or, with `own` (the threads ran their own units first), first
+/// those whose own thread shares t's L3 (l3_team_size).
+template <typename Run>
+void share_units(const scratch_t &S, const queue_t &q, const int T, const int t,
+        const bool own, const Run &run) {
+    const int team = own ? l3_team_size(T) : T;
+    const int lo = t / team * team, hi = std::min(T, lo + team);
+    for (int proj = 0; proj < 2; ++proj) {
+        const int first = proj == 0 ? 0 : q.n13;
+        const int end = proj == 0 ? q.n13 : q.n_units;
+        for (const bool own_l3 : {true, false}) {
+            // o: the thread whose own unit u is.
+            for (int u = first, o = 0; u < end;
+                    ++u, o = o + 1 == T ? 0 : o + 1) {
+                if ((o >= lo && o < hi) != own_l3) continue;
+                if (S.progress[u].col_next.load(std::memory_order_relaxed)
+                        < S.queue[u].width) {
+                    run(u);
+                }
+            }
+        }
+    }
+}
+
 /// Runs, with every thread of the calling parallel region, each unit of the
-/// queue `q` once through `run(u)`, in queue order, or (`own_units_first`)
-/// each thread t of T first running its own units, those u with u % T == t,
-/// its W13 units before its W2 units, so a call repeated with the same plan
+/// queue `q` through `run(u)`, in queue order, or (`own_units_first`) each
+/// thread t of T first running its own units, those u with u % T == t, its
+/// W13 units before its W2 units, so a call repeated with the same plan
 /// gives each unit the thread, and the L3, that ran it last; then every
 /// thread runs the units still unclaimed.  A W2 unit's wait is on W13 units
 /// that are running or that their own thread reaches before any W2 unit, and
-/// W13 units never wait.
+/// W13 units never wait.  Each unit's `run(u)` runs once, but in a shared
+/// queue it takes the unit's chunks still free, and every thread then calls
+/// `run(u)` for the units still running (share_units), so `run(u)` may run
+/// for one unit on several threads at once, and more than once on a thread.
 template <typename Run>
 void run_units(scratch_t &S, const queue_t &q, std::atomic<int> &next_unit,
         const Run &run) {
     const int T = omp_get_num_threads(), t = omp_get_thread_num();
-    if (!own_units_first(T, q.prompt, q.order)) {
+    const bool own = own_units_first(T, q.prompt, q.order);
+    if (!own) {
         for (;;) {
             const int u = next_unit.fetch_add(1, std::memory_order_relaxed);
             if (u >= q.n_units) break;
             run(u);
         }
-        return;
+    } else {
+        const auto take = [&S](const int u) {
+            return S.claimed[u].load(std::memory_order_relaxed) == 0
+                    && S.claimed[u].exchange(1, std::memory_order_relaxed) == 0;
+        };
+        for (int u = t; u < q.n13; u += T) {
+            if (take(u)) run(u);
+        }
+        for (int u = q.n13 + t; u < q.n_units; u += T) {
+            if (take(u)) run(u);
+        }
+        for (int u = 0; u < q.n_units; ++u) {
+            if (take(u)) run(u);
+        }
     }
-    const auto take = [&S](const int u) {
-        return S.claimed[u].load(std::memory_order_relaxed) == 0
-                && S.claimed[u].exchange(1, std::memory_order_relaxed) == 0;
-    };
-    for (int u = t; u < q.n13; u += T) {
-        if (take(u)) run(u);
-    }
-    for (int u = q.n13 + t; u < q.n_units; u += T) {
-        if (take(u)) run(u);
-    }
-    for (int u = 0; u < q.n_units; ++u) {
-        if (take(u)) run(u);
-    }
+    if (q.shared) share_units(S, q, T, t, own, run);
 }
 
 } // namespace detail

@@ -885,6 +885,13 @@ takes from one queue, W13 before W2: a decode call's units each cover one
 block, and a prompt call's units cover a run of an expert's blocks (a heavily
 routed expert is cut into several runs) and sweep them against one L2-sized
 chunk of columns at a time, so a unit streams each of its weights once. A
+decode call whose weights come to 4 MiB or more per thread shares its units:
+a unit's thread takes its columns in up to four chunks of whole kernel
+calls, and a thread left without units takes the chunks still free of the
+units still running, W13 units first and, where the threads run their own
+units first, those of its own L3 domain's threads before the others' (which
+takes the team's threads as pinned to the cores in order), so the threads end
+the call closer together. A
 prompt call's queue takes turns between its heaviest and lightest experts'
 units, so compute-bound units run beside weight-streaming ones.
 On CPUs where they pay, those whose INT8 dot products issue more than 1.5

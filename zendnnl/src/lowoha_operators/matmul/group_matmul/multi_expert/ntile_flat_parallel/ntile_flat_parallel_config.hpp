@@ -64,6 +64,13 @@ struct call_knobs {
     /// Whether a sweeping call's queue alternates its heaviest and lightest
     /// experts' units.
     bool heavy_light = true;
+    /// Weight MiB per thread the call asks for from which a call that does
+    /// not sweep shares its units: its threads left without units take
+    /// chunks of the columns of the units still running.
+    double share_mib = 4.0;
+    /// The most chunks a shared unit's columns are cut into, of at least two
+    /// kernel calls each but the last; 1 shares none.
+    int share_chunks = 4;
 };
 
 /// What a weight's plans read: fixed for a (weight type, API) once read.

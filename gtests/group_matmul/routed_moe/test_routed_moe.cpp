@@ -3920,7 +3920,9 @@ TEST_F(RoutedMoENTileFlatParallel, SettingsWriteTheSameBytes) {
     const char *const configs[] = {"", "gather_rows=1", "sweep_rows=1",
             "sweep_rows=100000", "l2_frac=0.25", "subtile_rows=1", "u8_src=on",
             "u8_src=off", "units=1,prompt_units=1", "unit_order=own",
-            "unit_order=queue", "heavy_light=off"};
+            "unit_order=queue", "heavy_light=off", "share_mib=0",
+            "share_mib=0,share_chunks=1024", "share_chunks=1",
+            "share_mib=0,share_chunks=64,sweep_rows=100000"};
     const config_restore restore;
     for (const int64_t tokens : {int64_t {8}, int64_t {300}}) {
         moe_problem pb;
@@ -3937,6 +3939,8 @@ TEST_F(RoutedMoENTileFlatParallel, SettingsWriteTheSameBytes) {
                     << "tokens=" << tokens << " config='" << config << "'");
             group_matmul_routed_moe_flush_weight_cache();
             mm::test_api::set_ntile_flat_parallel_config(config);
+            // Op1's and Op2's rows are the scratch's: no call reads another's.
+            mm::ntile_flat_parallel::reset_thread_local_scratch();
             std::vector<uint16_t> out(pb.dst.size());
             poison(out);
             ASSERT_EQ(call.run(pb, out.data()), status_t::success);
@@ -3949,6 +3953,63 @@ TEST_F(RoutedMoENTileFlatParallel, SettingsWriteTheSameBytes) {
             }
         }
         EXPECT_EQ(guard.calls(), std::size(configs));
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// At one, two and three threads a shared DA8W8 decode call's units are cut
+// into several chunks, which the other threads take too, under both decode
+// schedules: every planned chunk runs once, and each call writes the bytes of
+// the unshared one.
+TEST_F(RoutedMoENTileFlatParallel, SharedChunksWriteTheSameBytes) {
+    namespace mm = zendnnl::lowoha::matmul;
+    const config_restore restore;
+    moe_problem pb;
+    pb.build(8, 256, 96, 32, 8, 0x5b0fu);
+    da8w8_call call(pb);
+    // Also turns the capture hooks on.
+    ntile_flat_parallel_decode_guard guard;
+    for (const int threads : {1, 2, 3}) {
+        call.primary.params.num_threads = threads;
+        call.secondary.params.num_threads = threads;
+        group_matmul_routed_moe_flush_weight_cache();
+        mm::test_api::set_ntile_flat_parallel_config("share_chunks=1");
+        mm::ntile_flat_parallel::reset_thread_local_scratch();
+        std::vector<uint16_t> first(pb.dst.size());
+        poison(first);
+        ASSERT_EQ(call.run(pb, first.data()), status_t::success);
+        expect_output_written(first);
+        EXPECT_LT(rel_mae(first, reference_moe(pb)), 3e-3);
+        for (const char *config :
+                {"share_mib=0", "share_mib=0,share_chunks=1024"}) {
+            for (const int own : {0, 1}) {
+                SCOPED_TRACE(::testing::Message()
+                        << config << ", " << threads
+                        << " threads, own_units_first=" << own);
+                selector_pin schedule(
+                        mm::test_api::s_ntile_flat_parallel_own_units_override,
+                        own);
+                group_matmul_routed_moe_flush_weight_cache();
+                mm::test_api::set_ntile_flat_parallel_config(config);
+                mm::ntile_flat_parallel::reset_thread_local_scratch();
+                mm::test_api::s_ntile_flat_parallel_chunks_run.store(0);
+                std::vector<uint16_t> out(pb.dst.size());
+                poison(out);
+                ASSERT_EQ(call.run(pb, out.data()), status_t::success);
+                EXPECT_TRUE(
+                        mm::test_api::s_ntile_flat_parallel_last_shared.load());
+                const uint64_t planned
+                        = mm::test_api::s_ntile_flat_parallel_last_chunks
+                                  .load();
+                EXPECT_GT(planned,
+                        static_cast<uint64_t>(
+                                mm::test_api::s_ntile_flat_parallel_last_units
+                                        .load()));
+                EXPECT_EQ(mm::test_api::s_ntile_flat_parallel_chunks_run.load(),
+                        planned);
+                EXPECT_EQ(out, first);
+            }
+        }
     }
     group_matmul_routed_moe_flush_weight_cache();
 }

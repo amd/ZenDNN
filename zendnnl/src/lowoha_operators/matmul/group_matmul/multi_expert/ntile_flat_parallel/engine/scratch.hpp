@@ -67,6 +67,15 @@ struct unit_t {
     int width;
 };
 
+/// A shared unit's progress, on a cache line of its own: the threads that
+/// share the unit write it once a chunk, and no other unit's threads.
+struct alignas(64) unit_progress_t {
+    /// The column, from the unit's first, of the next chunk a thread takes.
+    std::atomic<int> col_next {0};
+    /// The chunks not yet done.
+    std::atomic<int> chunks_left {0};
+};
+
 /// The calling thread's buffers, grown to its largest call.
 struct scratch_t {
     std::vector<int> offset, fill, row_token, row_of;
@@ -82,6 +91,8 @@ struct scratch_t {
     std::vector<unit_t> queue, planned;
     std::vector<std::atomic<int>> left, ready, gather_next, gather_done;
     std::vector<std::atomic<uint8_t>> claimed;
+    /// A shared queue's units' progress.
+    std::vector<unit_progress_t> progress;
     /// A grouped call's packs, by operation.
     std::vector<const nr32::packed_expert *> packs13, packs2;
 
@@ -96,7 +107,7 @@ struct scratch_t {
                 + tok.bytes() + src13.bytes() + src2.bytes() + kept(inter)
                 + kept(stage) + kept(queue) + kept(planned) + kept(left)
                 + kept(ready) + kept(gather_next) + kept(gather_done)
-                + kept(claimed) + kept(packs13) + kept(packs2);
+                + kept(claimed) + kept(progress) + kept(packs13) + kept(packs2);
     }
 };
 

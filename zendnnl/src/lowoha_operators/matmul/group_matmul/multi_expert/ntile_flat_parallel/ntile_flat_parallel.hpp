@@ -71,7 +71,9 @@
 ///
 /// Scratch, per calling thread: about (3H + 3I + 24) bytes per (token, slot)
 /// pair and (H + 4) per token of the largest call over s8 rows the thread has
-/// run, and (4H + 2I + 16) per pair of the largest over 16-bit rows, kept
+/// run, and (4H + 2I + 16) per pair of the largest over 16-bit rows, plus
+/// about 100 bytes per unit of its largest queue (64 of them a shared
+/// queue's unit progress), kept
 /// until the thread exits or calls `reset_thread_local_scratch()`; a call that
 /// needs more than 1 GiB frees its scratch when it returns.
 ///
@@ -307,9 +309,23 @@ inline std::atomic<uint64_t> s_ntile_flat_parallel_u8_src_calls {0};
 inline std::atomic<int> s_ntile_flat_parallel_own_units_override {-1};
 
 /// The last call's unit queue, while `s_capture_ntile_flat_parallel` is
-/// set: its units, and whether they swept L2-sized column chunks.
+/// set: its units, whether they swept L2-sized column chunks, whether it was
+/// planned shared (its units cut into chunks the threads share), and the
+/// chunks it planned: a shared unit's chunks, one for any other unit.
 inline std::atomic<int> s_ntile_flat_parallel_last_units {0};
 inline std::atomic<bool> s_ntile_flat_parallel_last_sweep {false};
+inline std::atomic<bool> s_ntile_flat_parallel_last_shared {false};
+inline std::atomic<uint64_t> s_ntile_flat_parallel_last_chunks {0};
+/// Counts, while `s_capture_ntile_flat_parallel` is set, the chunks calls
+/// run, so a test can check each planned chunk ran once.
+inline std::atomic<uint64_t> s_ntile_flat_parallel_chunks_run {0};
+/// Test-only, while `s_capture_ntile_flat_parallel` is set and this is a
+/// unit's index in a shared queue (-1: none): the thread that runs the
+/// unit's first chunk holds it, unfinished, until another thread takes one of
+/// the unit's chunks or two seconds pass, so the unit ends on that chunk;
+/// `s_ntile_flat_parallel_held_unit_shared` says whether one did.
+inline std::atomic<int> s_ntile_flat_parallel_hold_unit {-1};
+inline std::atomic<bool> s_ntile_flat_parallel_held_unit_shared {false};
 
 /// Test-only: while `s_pause_ntile_flat_parallel` is set, a routed call waits
 /// at the start of `execute`, after setting `s_ntile_flat_parallel_paused`.

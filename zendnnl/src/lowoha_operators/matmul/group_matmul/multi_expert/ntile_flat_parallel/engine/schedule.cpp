@@ -211,14 +211,55 @@ queue_t plan_queue(scratch_t &S, const int *rows, const int n,
     }
     for (int u = 0; u < q.n_units; ++u)
         S.claimed[u].store(0, std::memory_order_relaxed);
+    // Sharing pays where the threads stream enough weights that when each
+    // ends its units varies by more than the chunks cost.
+    if (!sweep && k.share_chunks > 1) {
+        double weight_bytes = 0.0;
+        for (int u = 0; u < q.n_units; ++u) {
+            weight_bytes += static_cast<double>(S.queue[u].width)
+                    * (u < q.n13 ? K13 : K2) * wei_bytes;
+        }
+        q.shared = weight_bytes >= k.share_mib * (1 << 20) * num_threads;
+    }
+    if (q.shared) {
+        q.share_chunks = k.share_chunks;
+        if (S.progress.size() < static_cast<size_t>(q.n_units)) {
+            S.progress = std::vector<unit_progress_t>(
+                    static_cast<size_t>(q.n_units));
+        }
+        for (int u = 0; u < q.n_units; ++u) {
+            const int width = S.queue[u].width;
+            const int cols = share_cols(
+                    width, u < q.n13 ? p13.step : p2->step, q.share_chunks);
+            S.progress[u].col_next.store(0, std::memory_order_relaxed);
+            S.progress[u].chunks_left.store(
+                    (width + cols - 1) / cols, std::memory_order_relaxed);
+        }
+    }
     if (test_api::s_capture_ntile_flat_parallel.load(
                 std::memory_order_relaxed)) {
         test_api::s_ntile_flat_parallel_last_units.store(
                 q.n_units, std::memory_order_relaxed);
         test_api::s_ntile_flat_parallel_last_sweep.store(
                 q.sweep, std::memory_order_relaxed);
+        test_api::s_ntile_flat_parallel_last_shared.store(
+                q.shared, std::memory_order_relaxed);
+        uint64_t chunks = 0;
+        for (int u = 0; u < q.n_units; ++u) {
+            chunks += q.shared
+                    ? static_cast<uint64_t>(S.progress[u].chunks_left.load(
+                              std::memory_order_relaxed))
+                    : 1;
+        }
+        test_api::s_ntile_flat_parallel_last_chunks.store(
+                chunks, std::memory_order_relaxed);
     }
     return q;
+}
+
+int l3_team_size(const int team) {
+    const int cores = grp_machine::machine().l3_domain_cores;
+    return cores <= 0 || cores > team ? team : cores;
 }
 
 bool own_units_first(

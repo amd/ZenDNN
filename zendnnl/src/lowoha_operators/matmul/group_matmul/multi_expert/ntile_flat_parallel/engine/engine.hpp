@@ -24,8 +24,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 
 #include <omp.h>
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/schedule.hpp"
@@ -82,7 +84,9 @@ struct engine_t {
 /// Runs `E` on the calling thread's scratch, whose `offset` the caller has
 /// set.  The front end gives the rows, on every thread of the region:
 /// `prologue()`, which may run a worksharing loop, before any unit;
-/// `before_w13(run)` before a W13 unit reads row run `run`; `w13(block)` and
+/// `before_w13(run)` before a W13 unit reads row run `run`, which in a shared
+/// queue runs on every thread that takes the unit's chunks, at once and more
+/// than once for a run; `w13(block)` and
 /// `w2(block)`, a block's tile operands; and `op1_row(e, row)`, Op1's output
 /// row, which a fused call whose W2 reads s8 rows quantizes into the
 /// scratch's once its run's W13 units are done.
@@ -108,14 +112,20 @@ status_t run_engine(const engine_t &E, const Front &front) {
 #pragma omp parallel num_threads(E.num_threads)
     {
         front.prologue();
+        const bool capture = test_api::s_capture_ntile_flat_parallel.load(
+                std::memory_order_relaxed);
+        const int hold = capture
+                ? test_api::s_ntile_flat_parallel_hold_unit.load(
+                          std::memory_order_relaxed)
+                : -1;
 
-        // Columns [c.col, c.col + c.width) of every block of `c`'s run, one
-        // chunk of columns at a time.
-        const auto run_w13 = [&](const unit_t &c) {
-            front.before_w13(c.run);
+        // Columns [col0, col1) of every block of `c`'s run, one chunk of
+        // columns at a time.
+        const auto w13_cols
+                = [&](const unit_t &c, const int col0, const int col1) {
             const row_run_t run = runs[c.run];
-            for (int col = c.col; col < c.col + c.width; col += q.chunk13) {
-                const int width = std::min(q.chunk13, c.col + c.width - col);
+            for (int col = col0; col < col1; col += q.chunk13) {
+                const int width = std::min(q.chunk13, col1 - col);
                 for (int i = run.block; i < run.block + run.blocks; ++i) {
                     const row_block_t b = blocks[i];
                     const tile_io io = front.w13(b);
@@ -125,11 +135,12 @@ status_t run_engine(const engine_t &E, const Front &front) {
                 }
             }
         };
-        const auto run_w2 = [&](const unit_t &c) {
+        const auto w2_cols
+                = [&](const unit_t &c, const int col0, const int col1) {
             const int b0 = runs[c.run].block;
             const row_run_t &last = runs[c.run + c.runs - 1];
-            for (int col = c.col; col < c.col + c.width; col += q.chunk2) {
-                const int width = std::min(q.chunk2, c.col + c.width - col);
+            for (int col = col0; col < col1; col += q.chunk2) {
+                const int width = std::min(q.chunk2, col1 - col);
                 for (int i = b0; i < last.block + last.blocks; ++i) {
                     const row_block_t b = blocks[i];
                     const tile_io io = front.w2(b);
@@ -138,12 +149,59 @@ status_t run_engine(const engine_t &E, const Front &front) {
                 }
             }
         };
+        // The test hold: a unit's first chunk of `n` columns, of a unit wider
+        // than one chunk, waits unfinished for another thread to take the
+        // next.
+        const auto hold_for_sharer
+                = [&](const unit_progress_t &p, const int n) {
+            const auto until = std::chrono::steady_clock::now()
+                    + std::chrono::seconds(2);
+            bool shared = false;
+            while (!(shared = p.col_next.load(std::memory_order_relaxed) > n)
+                    && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+            test_api::s_ntile_flat_parallel_held_unit_shared.store(
+                    shared, std::memory_order_relaxed);
+        };
+        // Takes unit u's columns through `cols`: all of them, or in a shared
+        // queue the chunks still free of it, one at a time, while any is
+        // left; true when this thread ended the unit.
+        const auto take_unit = [&](const int u, const unit_t &c, const int step,
+                                       const auto &cols) {
+            if (!q.shared) {
+                cols(c, c.col, c.col + c.width);
+                if (capture) {
+                    test_api::s_ntile_flat_parallel_chunks_run.fetch_add(
+                            1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            unit_progress_t &p = S.progress[u];
+            const int n = share_cols(c.width, step, q.share_chunks);
+            bool ended = false;
+            for (;;) {
+                const int off
+                        = p.col_next.fetch_add(n, std::memory_order_relaxed);
+                if (off >= c.width) break;
+                cols(c, c.col + off, c.col + std::min(c.width, off + n));
+                if (capture) {
+                    test_api::s_ntile_flat_parallel_chunks_run.fetch_add(
+                            1, std::memory_order_relaxed);
+                    if (u == hold && off == 0 && n < c.width)
+                        hold_for_sharer(p, n);
+                }
+                if (p.chunks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    ended = true;
+            }
+            return ended;
+        };
 
         run_units(S, q, next_unit, [&](const int u) {
             const unit_t c = plan[u];
             if (u < q.n13) {
-                run_w13(c);
-                if (E.fused
+                front.before_w13(c.run);
+                if (take_unit(u, c, E.p13->step, w13_cols) && E.fused
                         && S.left[c.run].fetch_sub(1, std::memory_order_acq_rel)
                                 == 1) {
                     const row_run_t run = runs[c.run];
@@ -162,7 +220,7 @@ status_t run_engine(const engine_t &E, const Front &front) {
             for (int r = c.run; r < c.run + c.runs; ++r) {
                 wait_for(S.ready[r], 1);
             }
-            run_w2(c);
+            take_unit(u, c, E.p2->step, w2_cols);
         });
 
         if (E.reduce != nullptr) {
