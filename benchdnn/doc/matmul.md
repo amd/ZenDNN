@@ -173,11 +173,13 @@ Use `--cache_mode=<value>` on the command line. The value is case-insensitive an
 
 - **`hot`** (default): Single weight buffer; no extra cache flush between measured iterations. Typical “steady state” timing.
 - **`cold`**: Flushes the CPU cache before each measured iteration so each timed run starts from a cold-cache state.
-- **`warm`**: Allocates a pool of weight tensors sized from the detected cache and rotates which buffer is used across iterations (so the same weight bytes are not reused every iteration). The cache is flushed once before the warmup loop; measured iterations use the rotating buffers without a per-iteration flush.
+- **`warm`**: Allocates a pool of weight tensors sized from the detected cache and rotates which buffer is used across iterations (so the same weight bytes are not reused every iteration). The cache is flushed once before the warmup loop, and the matmul is then run once on every weight buffer, outside the timed region, to populate pointer-keyed packed-weight/operator caches. Measured iterations then use the rotating, prewarmed buffers without a per-iteration flush. Warm-mode timings therefore no longer include first-use weight packing, so they are not comparable with warm results from earlier builds.
 
 #### `--num_weight_buffers` (warm mode only)
 
-Use `--num_weight_buffers=<n>` with `--cache_mode=warm` to control how many distinct weight tensor copies are allocated and rotated. In `cold` and `hot` modes this option has no effect.
+Use `--num_weight_buffers=<n>` with `--cache_mode=warm` to control how many distinct weight tensor copies are allocated and rotated. In `cold` and `hot` modes this option has no effect. For LOWOHA constant-weight runs, persistent weight caching must be enabled and `ZENDNNL_LRU_CACHE_CAPACITY` must hold at least `num_weight_buffers * number_of_layers` entries; incompatible settings are rejected before warmup so timed iterations cannot repack or consume an evicted in-place weight.
+
+Automatic pool sizing uses the cache hierarchy reported for CPU 0, not the aggregate LLC capacity across every CCD used by the OpenMP team. On multi-CCD runs, use `--num_weight_buffers` when the intended experiment requires the rotating pool's total weight bytes to exceed aggregate LLC; otherwise warm results describe the residency produced by the automatically sized pool and may remain close to hot latency.
 
 **Example usage:**
 ```sh

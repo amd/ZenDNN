@@ -15,6 +15,8 @@
 # *******************************************************************************/
 
 #include "matmul_lowoha.hpp"
+#include "common/op_config.hpp"
+#include "common/zendnnl_global.hpp"
 #include "utils/perf_counters.hpp"
 
 #ifdef _OPENMP
@@ -441,37 +443,71 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 }
             }
 
+            if (cfg.cache_mode == CacheMode::WARM && is_weights_const) {
+                // Ensure environment/JSON configuration has populated the
+                // process-wide matmul cache settings before inspecting them.
+                (void)zendnnl::common::zendnnl_global_block();
+                auto &runtime_config
+                        = zendnnl::common::matmul_config_t::instance();
+                const uint64_t required_entries
+                        = static_cast<uint64_t>(num_weight_buffers)
+                        * cfg.n_values.size();
+                if (runtime_config.get_weight_cache() == 0) {
+                    commonlog_error(
+                            "--cache_mode=warm requires persistent weight "
+                            "caching; ZENDNNL_MATMUL_WEIGHT_CACHE=0 is "
+                            "incompatible.");
+                    log_benchmark_failure(cfg);
+                    return NOT_OK;
+                }
+                if (static_cast<uint64_t>(
+                            runtime_config.get_lru_cache_capacity())
+                        < required_entries) {
+                    commonlog_error(
+                            "--cache_mode=warm requires "
+                            "ZENDNNL_LRU_CACHE_CAPACITY >= ",
+                            required_entries, " for ", num_weight_buffers,
+                            " weight buffers x ", cfg.n_values.size(),
+                            " layer(s).");
+                    log_benchmark_failure(cfg);
+                    return NOT_OK;
+                }
+            }
+
+            const tensor_t no_bias;
+            auto run_layer = [&](int weight_idx, size_t i) -> status_t {
+                const int K = (i == 0) ? cfg.k : cfg.n_values[i - 1];
+                const int N = cfg.n_values[i];
+                const tensor_t &input_tensor_
+                        = (i == 0) ? input_tensor : output_tensor[i - 1];
+                const tensor_t &weight_tensor_
+                        = weights_buffer_pool[weight_idx][i];
+                const tensor_t &output_tensor_ = output_tensor[i];
+                const tensor_t &bias_tensor
+                        = cfg.isBiasEnabled ? bias[i] : no_bias;
+
+                int lda, ldb, ldc;
+                matmul_params params;
+                set_lowoha_matmul_params(params, lda, ldb, ldc, input_tensor_,
+                        weight_tensor_, output_tensor_, bias_tensor,
+                        binary_post_ops_tensors[i], cfg);
+
+                void *bias_data = cfg.isBiasEnabled
+                        ? bias_tensor.get_raw_handle_unsafe()
+                        : nullptr;
+                return matmul_direct('r', // layout: row-major
+                        cfg.isTransA, cfg.isTransB, static_cast<int>(M), N, K,
+                        alpha, input_tensor_.get_raw_handle_unsafe(), lda,
+                        weight_tensor_.get_raw_handle_unsafe(), ldb, bias_data,
+                        beta, output_tensor_.get_raw_handle_unsafe(), ldc,
+                        is_weights_const, batch_params, params);
+            };
+
             if (cfg.cache_mode == CacheMode::WARM) { flush_cache(cache_size); }
             // warm-up iterations
             for (auto j = 0; j < cfg.warmup_iters && !skip; j++) {
-                for (auto i = 0; i < cfg.n_values.size(); i++) {
-
-                    const int K = (i == 0) ? cfg.k : cfg.n_values[i - 1];
-                    const int N = cfg.n_values[i];
-                    auto input_tensor_
-                            = (i == 0) ? input_tensor : output_tensor[i - 1];
-                    auto weight_tensor_ = weights_buffer_pool[0][i];
-                    auto output_tensor_ = output_tensor[i];
-                    int lda, ldb, ldc;
-                    matmul_params params;
-                    set_lowoha_matmul_params(params, lda, ldb, ldc,
-                            input_tensor_, weight_tensor_, output_tensor_,
-                            bias[i], binary_post_ops_tensors[i], cfg);
-
-                    void *A_data = input_tensor_.get_raw_handle_unsafe();
-                    void *B_data = weight_tensor_.get_raw_handle_unsafe();
-                    void *C_data = output_tensor_.get_raw_handle_unsafe();
-                    void *bias_data = nullptr;
-                    if (cfg.isBiasEnabled) {
-                        bias_data = bias[i].get_raw_handle_unsafe();
-                    }
-
-                    status_t status = matmul_direct('r', // layout: row-major
-                            cfg.isTransA, cfg.isTransB, static_cast<int>(M),
-                            static_cast<int>(N), static_cast<int>(K), alpha,
-                            A_data, lda, B_data, ldb, bias_data, beta, C_data,
-                            ldc, is_weights_const, batch_params, params);
-                    if (status != status_t::success) {
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    if (run_layer(/*weight_idx=*/0, i) != status_t::success) {
                         testlog_error("LOWOHA: Matmul execution failed.");
                         skip = true;
                         break;
@@ -483,6 +519,31 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 }
             }
             if (skip) { continue; }
+
+            // Warm mode rotates distinct weight pointers during measurement.
+            // Run once with every weight buffer outside the
+            // timed/perf-counter region so first-use weight packing is not
+            // charged to warm-cache latency. Follow the measured rotation
+            // order and finish on buffer 0; buffer 1 is then the least
+            // recently touched entry and remains the first buffer used by the
+            // timed loop.
+            if (cfg.cache_mode == CacheMode::WARM) {
+                for (int p = 0; p < num_weight_buffers && !skip; ++p) {
+                    const int weight_idx = (1 + p) % num_weight_buffers;
+                    for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                        if (run_layer(weight_idx, i) != status_t::success) {
+                            testlog_error(
+                                    "LOWOHA: weight-pool prewarm failed.");
+                            skip = true;
+                            break;
+                        }
+                    }
+                }
+                if (skip) {
+                    log_benchmark_failure(cfg);
+                    continue;
+                }
+            }
 
             std::vector<TimingStats> time_stats_layer(cfg.n_values.size());
             std::vector<double> elapsed_ms_layer(cfg.n_values.size(), 0.0);
@@ -496,43 +557,13 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 if (cfg.cache_mode == CacheMode::COLD) {
                     flush_cache(cache_size);
                 }
-                for (auto i = 0; i < cfg.n_values.size(); i++) {
-                    const int K = (i == 0) ? cfg.k : cfg.n_values[i - 1];
-                    const int N = cfg.n_values[i];
-                    auto input_tensor_
-                            = (i == 0) ? input_tensor : output_tensor[i - 1];
-                    auto weight_tensor_ = (cfg.cache_mode == CacheMode::WARM)
-                            ? weights_buffer_pool[(1 + j) % num_weight_buffers]
-                                                 [i]
-                            : weights_buffer_pool[0][i];
-                    auto output_tensor_ = output_tensor[i];
-                    auto input_dim = input_tensor_.get_dim();
-                    auto weight_dim = weight_tensor_.get_dim();
-                    auto output_dim = output_tensor_.get_dim();
-
-                    int lda, ldb, ldc;
-                    matmul_params params;
-                    set_lowoha_matmul_params(params, lda, ldb, ldc,
-                            input_tensor_, weight_tensor_, output_tensor_,
-                            bias[i], binary_post_ops_tensors[i], cfg);
-
-                    void *A_data = input_tensor_.get_raw_handle_unsafe();
-                    void *B_data = weight_tensor_.get_raw_handle_unsafe();
-                    void *C_data = output_tensor_.get_raw_handle_unsafe();
-                    void *bias_data = nullptr;
-                    if (cfg.isBiasEnabled) {
-                        bias_data = bias[i].get_raw_handle_unsafe();
-                    }
-
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    const int weight_idx = (cfg.cache_mode == CacheMode::WARM)
+                            ? (1 + j) % num_weight_buffers
+                            : 0;
                     auto start_layer
                             = std::chrono::high_resolution_clock::now();
-                    TimingStats time_stats;
-                    status_t status = matmul_direct('r', cfg.isTransA,
-                            cfg.isTransB, static_cast<int>(M),
-                            static_cast<int>(N), static_cast<int>(K), alpha,
-                            A_data, lda, B_data, ldb, bias_data, beta, C_data,
-                            ldc, is_weights_const, batch_params, params);
-                    if (status != status_t::success) {
+                    if (run_layer(weight_idx, i) != status_t::success) {
                         testlog_error("LOWOHA: Matmul execution failed.");
                         skip = true;
                         break;

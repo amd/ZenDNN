@@ -52,6 +52,7 @@ int run_matmul(tensor_t output_tensor, tensor_t input_tensor, tensor_t weights,
         auto matmul_operator = matmul_operator_t()
                                        .set_name("matmul")
                                        .set_context(matmul_context)
+                                       .cache(cfg.cache_mode == CacheMode::WARM)
                                        .create();
 
         if (matmul_operator.is_bad_object()) {
@@ -121,6 +122,7 @@ int run_matmul(tensor_t output_tensor, tensor_t input_tensor, tensor_t weights,
         auto matmul_operator = matmul_operator_t()
                                        .set_name("matmul")
                                        .set_context(matmul_context)
+                                       .cache(cfg.cache_mode == CacheMode::WARM)
                                        .create();
         auto end_operator_creation = std::chrono::high_resolution_clock::now();
 
@@ -320,6 +322,37 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
             if (skip) {
                 log_benchmark_failure(cfg);
                 continue;
+            }
+
+            // Warm mode rotates distinct weight pointers during measurement.
+            // Run once with every weight buffer outside the timed loop so the
+            // timings measure steady-state reuse rather than first-use
+            // operator or packed-weight cache misses. Follow the measured
+            // rotation order; buffer 0 is last so buffer 1 (the first measured
+            // buffer) is the least recently touched when the pool exceeds the
+            // CPU cache.
+            if (cfg.cache_mode == CacheMode::WARM) {
+                for (int p = 0; p < num_weight_buffers && !skip; ++p) {
+                    const int weight_idx = (1 + p) % num_weight_buffers;
+                    for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                        TimingStats prewarm_stats;
+                        const int ret = run_matmul(output_tensor[i],
+                                (i == 0) ? input_tensor : output_tensor[i - 1],
+                                weights_buffer_pool[weight_idx][i],
+                                (bias.empty() ? tensor_t() : bias[i]), cfg,
+                                binary_post_ops_tensors[i], prewarm_stats);
+                        if (ret != OK) {
+                            testlog_error(
+                                    "run_matmul weight-pool prewarm failed.");
+                            skip = true;
+                            break;
+                        }
+                    }
+                }
+                if (skip) {
+                    log_benchmark_failure(cfg);
+                    continue;
+                }
             }
 
             std::vector<TimingStats> time_stats_layer(cfg.n_values.size());
