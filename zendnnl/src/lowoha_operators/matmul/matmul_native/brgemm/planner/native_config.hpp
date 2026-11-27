@@ -175,6 +175,13 @@ struct heuristic_params_t {
     /// its grid.
     int bf16_narrow_n = 1;
     int bf16_narrow_n_min_m = 1024;
+    /// A BF16 slice above decode_m of no more columns than rows, of several
+    /// row blocks and column tiles and K at most 8192, walks the columns of
+    /// each row block (n_inner) where an L3 domain does not keep its source
+    /// (a quarter of one at K up to 1024, two at any K) or where N is at
+    /// most 2048 from 4096 rows.  The rule reads traversal at m_inner, its
+    /// default: such a call keeps m_inner only with bf16_traversal=0.
+    int bf16_traversal = 1;
     /// F16_PH tiles of 64 columns, two pack blocks of 32 under one source
     /// broadcast, from f16_wide_min_m rows where N is whole tiles of 64;
     /// tiles of 32 below.  Narrowing for the threads applies to both.
@@ -186,9 +193,10 @@ struct heuristic_params_t {
     /// the rows of a full L3 domain's share of the source (M * domain_threads
     /// / threads) fit the l3_pct share of its L3: in place of the
     /// schedule of a BF16 plan whose B slab over all of K exceeds the
-    /// bf16_l2_pct share of L2, of a BF16 slice of 32-column tiles with at
-    /// most two column tiles per L3 domain that bf16_narrow_n leaves, or of
-    /// the slice of an INT8 plan.
+    /// bf16_l2_pct share of L2, of a BF16 slice of 2048 to 8191 rows and N
+    /// of 384 to 3072, of a BF16 slice of 32-column tiles with at most two
+    /// column tiles per L3 domain that bf16_narrow_n leaves, or of the slice
+    /// of an INT8 plan.
     int blocks = 1;
     int bf16_blocks_min_m = 1024;
     int int8_blocks_min_m = -1;
@@ -349,7 +357,7 @@ struct native_config_t {
     std::optional<int> l1_pass, l1_pct, l1_pass_max_mb;
     std::optional<int> traffic_groups;
     std::optional<int> bf16_alias, bf16_alias_mr;
-    std::optional<int> bf16_narrow_n, bf16_narrow_n_min_m;
+    std::optional<int> bf16_narrow_n, bf16_narrow_n_min_m, bf16_traversal;
     std::optional<int> f16_wide_min_m;
     std::optional<int> blocks, bf16_blocks_min_m, int8_blocks_min_m;
     std::optional<int> cost_model, cm_gain_pct, cm_short_rows, cm_fma_pipes;

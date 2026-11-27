@@ -219,7 +219,7 @@ const char *const kSameBitsSettings[] = {"nr=16", "nr=32", "mr=1", "mr=4",
         "l3_pct=1,domain_threads=2,threads_cap=7", "bf16_alias=0",
         "makespan=0,l1_pass=0,traffic_groups=0,bf16_narrow_n=0,blocks=0,"
         "bf16_alias=1",
-        "bf16_alias_mr=1", "bf16_narrow_n=0",
+        "bf16_alias_mr=1", "bf16_narrow_n=0", "bf16_traversal=0",
         "bf16_narrow_n_min_m=1,domain_threads=1",
         "makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,blocks=0,"
         "bf16_narrow_n=1,bf16_narrow_n_min_m=1,domain_threads=1",

@@ -228,7 +228,7 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
         "makespan": [0, 1], "l1_pass": [0, 1], "traffic_groups": [0, 1],
         "min_gain_pct": [0, 2, 10, 20], "idle_pct": [5, 25, 50],
         "l1_pct": [50, 75, 100, 150, 200], "l1_pass_max_mb": [32, 128, 192],
-        "bf16_alias": [0, 1], "bf16_alias_mr": [4, 6, 12], "bf16_narrow_n": [0, 1],
+        "bf16_alias": [0, 1], "bf16_alias_mr": [4, 6, 12], "bf16_narrow_n": [0, 1], "bf16_traversal": [0, 1],
         # The narrow-N, F16_PH wide-tile and blocks rules take calls from these Ms: 1 turns
         # them on at every M, 2^30 off.
         "bf16_narrow_n_min_m": [1], "f16_wide_min_m": [1, 64, 1 << 30], "blocks": [0, 1],

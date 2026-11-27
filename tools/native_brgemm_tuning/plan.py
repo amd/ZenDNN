@@ -17,7 +17,7 @@
 
 heuristic_plan() is the library's heuristic_plan (native_planner.cpp) line for
 line, integer arithmetic as in C++: rules_plan() (the tile grid, the rules
-behind makespan, l1_pass, traffic_groups, bf16_alias, bf16_narrow_n and blocks,
+behind makespan, l1_pass, traffic_groups, bf16_alias, bf16_narrow_n, bf16_traversal and blocks,
 the F16_PH tiles and blocks of K, the INT8 and INT4 tile fields), then with
 cost_model the model's choice among the rules' variants (model_plan for BF16
 and F16, int8_model_plan for per-channel INT8, int4_model_plan and
@@ -59,7 +59,7 @@ BUILTIN_PARAMS: Dict[str, Any] = {
     "bf16_copy_par_min": 0, "int8_copy_par_min": 65536,
     "makespan": 1, "min_gain_pct": 5, "idle_pct": 10, "decode_m": 128,
     "l1_pass": 1, "l1_pct": -1, "l1_pass_max_mb": 64, "traffic_groups": 1,
-    "bf16_alias": 1, "bf16_alias_mr": 8, "bf16_narrow_n": 1, "bf16_narrow_n_min_m": 1024,
+    "bf16_alias": 1, "bf16_alias_mr": 8, "bf16_narrow_n": 1, "bf16_narrow_n_min_m": 1024, "bf16_traversal": 1,
     "f16_wide_min_m": 192, "blocks": 1, "bf16_blocks_min_m": 1024, "int8_blocks_min_m": -1,
     "cost_model": 1, "cm_gain_pct": 5, "cm_short_rows": 8, "cm_fma_pipes": 0, "cm_fma_lat": 6,
     "cm_call_cycles": 800, "cm_tall_pct": -1, "cm_l2_bytes": 16, "cm_l3_cycles": 10,
@@ -74,13 +74,21 @@ AUTO_PINS = ("nr", "mr", "mb", "nb", "kc", "col_groups", "unit_tiles", "threads_
 # Keys whose built-in value a rule or the hardware decides (an auto value in the schema).
 AUTO_KEYS = AUTO_PINS + ("row_unit", "int4_l1_pct", "cm_fma_pipes", "cm_tall_pct", "cm_mem_cycles",
                          "cm_stream_cycles", "l1_pct", "int8_blocks_min_m")
-RULE_SWITCHES = ("makespan", "l1_pass", "traffic_groups", "bf16_alias", "bf16_narrow_n", "blocks", "cost_model")
+RULE_SWITCHES = ("makespan", "l1_pass", "traffic_groups", "bf16_alias", "bf16_narrow_n", "bf16_traversal", "blocks",
+                 "cost_model")
 # Keys whose rule a build without them does not have: their value that leaves it out.
 RULE_OFF_VALUES = {"int4_l1_pct": 0, "cm_int4_min_m": 0, "f16_wide_min_m": (1 << 31) - 1, "cm_block_k": 0}
 # row_unit has no auto value in the planner: a unit other than this one is a pin.
 BUILTIN_ROW_UNIT = 12
 # Column tiles per unit of the blocks schedule without a pin.
 BLOCKS_TILES = 1
+# The rows and columns of a BF16 slice the blocks schedule replaces, and the key of the build
+# that brought the rule.
+SLICE_BLOCKS_MIN_M, SLICE_BLOCKS_MAX_M = 2048, 8191
+SLICE_BLOCKS_MIN_N, SLICE_BLOCKS_MAX_N = 384, 3072
+SLICE_BLOCKS_KEY = "bf16_traversal"
+# The longest K of a BF16 slice the traversal rule walks by columns.
+TRAVERSAL_MAX_K = 8192
 CW_BITS = {16: 1, 32: 2}
 # Rows per call of the tallest kernels.
 MAX_CALL_ROWS = 12
@@ -274,12 +282,13 @@ class Rules(NamedTuple):
     traffic: bool
     bf16_alias: bool
     bf16_narrow_n: bool
+    bf16_traversal: bool
     blocks: bool
 
 
 def rule_switches(hp: Dict[str, Any]) -> Rules:
     """The rules hp turns on: each one whose switch is not 0."""
-    return Rules(*(hp[s] != 0 for s in RULE_SWITCHES[:6]))
+    return Rules(*(hp[s] != 0 for s in RULE_SWITCHES[:7]))
 
 
 def call_rows(hp: Dict[str, Any], int8: bool, nr: int) -> int:
@@ -714,6 +723,17 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
                 and (q.col_groups == 0 if int8 else slab_bytes * 100 > uarch.l2_bytes * hp["bf16_l2_pct"])
                 and share_bytes <= l3_share):
             take_blocks()
+        # A BF16 slice of 2048 to 8191 rows, and at least bf16_blocks_min_m, and N of 384 to
+        # 3072: the workers of each domain start their column tiles at different row blocks,
+        # so the domain reads the whole source once per column tile it takes.  Under the same
+        # L3 bound it takes the blocks schedule; row groups an earlier rule chose stay, and a
+        # narrower N is left to the narrow-N rules below.  A build whose schema lacks
+        # SLICE_BLOCKS_KEY does not have the rule.
+        if (on.blocks and kind == "bf16" and domains > 1 and q.unit_tiles == 0 and q.col_groups == 0
+                and SLICE_BLOCKS_KEY in schema.key_map
+                and max(SLICE_BLOCKS_MIN_M, hp["bf16_blocks_min_m"]) <= m <= SLICE_BLOCKS_MAX_M
+                and SLICE_BLOCKS_MIN_N <= n <= SLICE_BLOCKS_MAX_N and share_bytes <= l3_share):
+            take_blocks()
         # A non-INT8 slice of 32-column tiles with at most two column tiles per domain
         # takes the blocks schedule under the same bounds, unless bf16_narrow_n widens
         # the tiles of a BF16 plan (below).
@@ -721,6 +741,21 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
                          and q.unit_tiles == 0 and q.col_groups == 0 and q.nr == MAX_TILE_COLS
                          and q.n_tiles <= 2 * domains and share_bytes <= l3_share)
     q.traversal = hp["traversal"]
+    # A BF16 call above decode rows, of no more columns than rows, whose source an L3 domain
+    # does not keep (a quarter of one at K up to 1024, two at any K) or whose few column tiles
+    # leave each worker of a slice a column of many rows (N up to 2048, M from 4096): walking
+    # the columns of each row block reads each source row once.  Only a slice of several row
+    # blocks and column tiles reads the traversal.
+    # A K above TRAVERSAL_MAX_K keeps m_inner: there walking the columns of each row block is not
+    # faster for every N.
+    source_bytes = m * k * esz
+    domain_l3 = uarch.l3_bytes
+    if (on.bf16_traversal and kind == "bf16" and hp["traversal"] == "m_inner" and m > hp["decode_m"]
+            and q.col_groups == 0 and q.unit_tiles == 0 and not narrow_blocks
+            and q.m_blocks > 1 and q.n_tiles > 1 and n <= m and k <= TRAVERSAL_MAX_K and domain_l3 > 0
+            and ((k <= 1024 and 4 * source_bytes >= domain_l3) or source_bytes >= 2 * domain_l3
+                 or (n <= 2048 and m >= 4096))):
+        q.traversal = "n_inner"
     q.scratch_floats = scratch_floats(q, p)
     # An INT8 call takes the rows per call of its route's kernels.
     group_kernel = route.cls == "group"

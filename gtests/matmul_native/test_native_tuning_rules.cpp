@@ -173,10 +173,11 @@ enum field_t : unsigned {
     kScratch = 8, ///< scratch_floats
     kRowUnit = 16, ///< row_unit
     kBudget = 32, ///< int8_pass_budget
+    kTraversal = 64, ///< traversal
 };
 
 /// The fields in which a and b differ, as a mask; other fields that differ
-/// set every bit above kRowUnit.
+/// set every bit above kTraversal.
 unsigned plan_fields(const nat::native_plan_t &a, const nat::native_plan_t &b) {
     unsigned m = 0;
     if (a.nr != b.nr || a.mr != b.mr || a.mb != b.mb || a.m_blocks != b.m_blocks
@@ -189,14 +190,14 @@ unsigned plan_fields(const nat::native_plan_t &a, const nat::native_plan_t &b) {
     if (a.scratch_floats != b.scratch_floats) m |= kScratch;
     if (a.row_unit != b.row_unit) m |= kRowUnit;
     if (a.int8_pass_budget != b.int8_pass_budget) m |= kBudget;
-    if (a.traversal != b.traversal || a.int8_rows_nv1 != b.int8_rows_nv1
-            || a.int8_rows_nv2 != b.int8_rows_nv2
+    if (a.traversal != b.traversal) m |= kTraversal;
+    if (a.int8_rows_nv1 != b.int8_rows_nv1 || a.int8_rows_nv2 != b.int8_rows_nv2
             || a.int8_cw_mask != b.int8_cw_mask
             || a.int8_direct_store != b.int8_direct_store
             || a.int8_bias_in_dequant != b.int8_bias_in_dequant
             || a.copy_block != b.copy_block || a.copy_par_min != b.copy_par_min
             || a.sources != b.sources)
-        m |= ~0u << 6;
+        m |= ~0u << 7;
     return m;
 }
 
@@ -351,6 +352,7 @@ TEST(NativeTuningRules, EachRuleChangesOnlyItsFields) {
             {only("traffic_groups"), kGroups},
             {only("bf16_alias"), kGrid | kPass | kScratch},
             {only("bf16_narrow_n"), kGrid | kPass | kGroups | kScratch},
+            {only("bf16_traversal"), kTraversal},
             {only("blocks"), kGroups},
             {only("cost_model"), kGrid | kPass | kGroups | kScratch | kRowUnit},
     };

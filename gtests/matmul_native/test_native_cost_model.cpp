@@ -37,6 +37,7 @@
 // switch keep their meaning; every plan stays legal.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -738,6 +739,118 @@ TEST(NativeCostModel, LongStreamRulesKeepTheBlocksSchedule) {
                     lm, domains32(), params("schedule=blocks,cost_model=0"))))
             << text(q);
     EXPECT_GT(q.unit_tiles, 0);
+}
+
+// A BF16 slice of 2048 to 8191 rows and N of 384 to 3072 takes the blocks
+// schedule on 31 threads of the 8-core domains: M 2048 of N 768, K 3072 and
+// M 4096 and 8191 of N 3072, K 768; M 1024, M 8192, N 288, N 4096, a
+// bf16_blocks_min_m above M and blocks=0 keep the slice, and the row groups
+// an earlier rule gives (the traffic rule's at M 6144 of N 768, K 3072, and
+// those of 32 threads without the makespan and traffic rules) stay.
+TEST(NativeCostModel, MidRowsNarrowBf16TakesTheBlocksSchedule) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
+    const auto at = [](int M, int N, int K, const std::string &pin) {
+        return nat::heuristic_plan(problem(M, N, K, 31, true), domains8(),
+                pin.empty() ? nat::heuristic_params_t {} : params(pin));
+    };
+    for (const auto &s : {std::array<int, 3> {2048, 768, 3072},
+                 std::array<int, 3> {8191, 3072, 768},
+                 std::array<int, 3> {4096, 3072, 768}}) {
+        const nat::native_plan_t q = at(s[0], s[1], s[2], "");
+        EXPECT_GT(q.unit_tiles, 0) << s[0] << " " << text(q);
+        EXPECT_EQ(q.col_groups, 0) << s[0];
+        EXPECT_EQ(nat::validate_native_plan(
+                          q, problem(s[0], s[1], s[2], 31, true)),
+                nullptr)
+                << s[0];
+        EXPECT_EQ(at(s[0], s[1], s[2], "blocks=0").unit_tiles, 0) << s[0];
+    }
+    EXPECT_EQ(at(1024, 768, 3072, "").unit_tiles, 0);
+    EXPECT_EQ(at(8192, 768, 3072, "").unit_tiles, 0);
+    EXPECT_EQ(at(4096, 288, 1536, "").unit_tiles, 0);
+    EXPECT_EQ(at(2048, 4096, 1024, "").unit_tiles, 0);
+    EXPECT_EQ(at(2048, 768, 3072, "bf16_blocks_min_m=4096").unit_tiles, 0);
+    EXPECT_GT(at(4096, 3072, 768, "bf16_blocks_min_m=4096").unit_tiles, 0);
+    const nat::native_plan_t traffic = at(6144, 768, 3072, "");
+    EXPECT_GT(traffic.col_groups, 0) << text(traffic);
+    EXPECT_EQ(traffic.unit_tiles, 0) << text(traffic);
+    const nat::native_plan_t groups
+            = nat::heuristic_plan(problem(4096, 768, 4096, 32, true),
+                    domains8(), params("makespan=0,traffic_groups=0"));
+    EXPECT_GT(groups.col_groups, 0) << text(groups);
+    EXPECT_EQ(groups.unit_tiles, 0) << text(groups);
+}
+
+// The traversal rule of a BF16 slice, case by case on the 8-core domains:
+// each trigger at its bound and just past it, on a slice (31 threads, or 32
+// threads without the makespan, traffic and blocks rules), the ViT FFN down
+// projection, K at 8192 and above it, and the plans it leaves at m_inner:
+// decode rows, N above M, row groups, the blocks schedule and its narrow-N
+// case, no L3, the switch off.  m_inner pinned is the default the rule
+// reads; n_inner pinned stays.
+TEST(NativeCostModel, TraversalRuleCases) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
+    using tr = nat::native_traversal_t;
+    enum schedule_t { slice, row_groups, blocks };
+    const std::string iso = "makespan=0,traffic_groups=0,blocks=0";
+    const struct {
+        const char *what;
+        int M, N, K, threads;
+        std::string pin;
+        bool l3;
+        schedule_t schedule;
+        tr want;
+    } cases[] = {
+            {"K up to 1024, 4 sources fill a domain", 4096, 4096, 1024, 31, "",
+                    true, slice, tr::n_inner},
+            {"4 sources just short of a domain", 4096, 4096, 1022, 31, "", true,
+                    slice, tr::m_inner},
+            {"source of 2 domains", 16384, 4096, 2048, 32, iso, true, slice,
+                    tr::n_inner},
+            {"source just short of 2 domains", 16368, 4096, 2048, 32, iso, true,
+                    slice, tr::m_inner},
+            {"N 2048 from 4096 rows", 4096, 2048, 2048, 32, iso, true, slice,
+                    tr::n_inner},
+            {"N 2048 below 4096 rows", 4064, 2048, 2048, 32, iso, true, slice,
+                    tr::m_inner},
+            {"N above 2048 at 4096 rows", 4096, 2080, 2048, 32, iso, true,
+                    slice, tr::m_inner},
+            {"ViT FFN down projection", 25088, 768, 3072, 31, "", true, slice,
+                    tr::n_inner},
+            {"K 8192", 16384, 4096, 8192, 31, "", true, slice, tr::n_inner},
+            {"K above 8192", 16384, 4096, 8224, 31, "", true, slice,
+                    tr::m_inner},
+            {"an LLM FFN down projection of K 18944", 16384, 3584, 18944, 31,
+                    "", true, slice, tr::m_inner},
+            {"decode rows", 128, 128, 16384, 31, "", true, slice, tr::m_inner},
+            {"N above M", 4096, 8192, 1024, 31, "", true, slice, tr::m_inner},
+            {"row groups of the traffic rule", 8192, 768, 3072, 31, "", true,
+                    row_groups, tr::m_inner},
+            {"blocks schedule", 2048, 768, 3072, 31, "", true, blocks,
+                    tr::m_inner},
+            {"narrow-N blocks schedule", 4096, 96, 1536, 16, "", true, blocks,
+                    tr::m_inner},
+            {"no L3", 4096, 4096, 1024, 31, "", false, slice, tr::m_inner},
+            {"switch off", 4096, 4096, 1024, 31, "bf16_traversal=0", true,
+                    slice, tr::m_inner},
+            {"m_inner pinned", 4096, 4096, 1024, 31, "traversal=m_inner", true,
+                    slice, tr::n_inner},
+            {"n_inner pinned, switch off", 4096, 4096, 1024, 31,
+                    "bf16_traversal=0,traversal=n_inner", true, slice,
+                    tr::n_inner},
+    };
+    const nat::UarchParams no_l3 = caches(0, 8);
+    for (const auto &c : cases) {
+        const nat::native_plan_t q = nat::heuristic_plan(
+                problem(c.M, c.N, c.K, c.threads, true),
+                c.l3 ? domains8() : no_l3,
+                c.pin.empty() ? nat::heuristic_params_t {} : params(c.pin));
+        const schedule_t got = q.unit_tiles > 0 ? blocks
+                : q.col_groups > 0              ? row_groups
+                                                : slice;
+        EXPECT_EQ(got, c.schedule) << c.what << " " << text(q);
+        EXPECT_EQ(q.traversal, c.want) << c.what << " " << text(q);
+    }
 }
 
 // The long K pass needs one core to stream slower than its share of the

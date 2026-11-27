@@ -299,7 +299,7 @@ class TestBf16RuleSpace(unittest.TestCase):
         # Slabs of a wide tile lie inside pack blocks: none on 16-column blocks.
         self.assertEqual(C.value_choices("nr", Problem("bf16", 64, 4096, 4096, pack_nr=16), SCHEMA), [16])
         for key, values in (("bf16_alias", [0]), ("bf16_alias_mr", [4, 6, 12]), ("bf16_narrow_n", [0]),
-                            ("bf16_narrow_n_min_m", [1])):
+                            ("bf16_narrow_n_min_m", [1]), ("bf16_traversal", [0])):
             self.assertEqual(C.value_choices(key, b, SCHEMA), values, key)
             self.assertIn(key, C.search_keys(SCHEMA, "bf16"))
             self.assertNotIn(key, C.search_keys(SCHEMA, "s8"))

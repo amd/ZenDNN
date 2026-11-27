@@ -336,6 +336,7 @@ struct rule_switches_t {
     bool traffic = false;
     bool bf16_alias = false;
     bool bf16_narrow_n = false;
+    bool bf16_traversal = false;
     bool blocks = false;
 };
 
@@ -346,6 +347,7 @@ rule_switches_t rule_switches(const heuristic_params_t &hp) {
     r.traffic = hp.traffic_groups != 0;
     r.bf16_alias = hp.bf16_alias != 0;
     r.bf16_narrow_n = hp.bf16_narrow_n != 0;
+    r.bf16_traversal = hp.bf16_traversal != 0;
     r.blocks = hp.blocks != 0;
     return r;
 }
@@ -954,6 +956,20 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
                           : q.col_groups == 0)
                 && share_bytes <= l3_share)
             take_blocks();
+        // A BF16 slice of 2048 to 8191 rows, and at least bf16_blocks_min_m,
+        // and N of 384 to 3072: the workers of each domain start their
+        // column tiles at different row blocks, so the domain reads the
+        // whole source once per column tile it takes.  Under the same L3
+        // bound it takes the blocks schedule; row groups an earlier rule
+        // chose stay, and a narrower N is left to the narrow-N rules below.
+        constexpr int kSliceBlocksMinM = 2048, kSliceBlocksMaxM = 8191,
+                      kSliceBlocksMinN = 384, kSliceBlocksMaxN = 3072;
+        if (on.blocks && rd.family == native_kernel_kind_t::bf16 && domains > 1
+                && q.unit_tiles == 0 && q.col_groups == 0
+                && M >= std::max(kSliceBlocksMinM, hp.bf16_blocks_min_m)
+                && M <= kSliceBlocksMaxM && N >= kSliceBlocksMinN
+                && N <= kSliceBlocksMaxN && share_bytes <= l3_share)
+            take_blocks();
         // A BF16 or FP32 slice of 32-column tiles with at most two column
         // tiles per domain: the threads of every domain share column tiles
         // over all the rows, so every domain reads the whole source.  Under
@@ -965,6 +981,27 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
                 && q.n_tiles <= 2 * domains && share_bytes <= l3_share;
     }
     q.traversal = hp.traversal;
+    // A BF16 call above decode rows, of no more columns than rows, whose
+    // source an L3 domain does not keep (a quarter of one at K up to 1024,
+    // two at any K) or whose few column tiles leave each worker of a slice a
+    // column of many rows (N up to 2048, M from 4096): walking the columns of
+    // each row block reads each source row once, where walking the rows of
+    // each column tile reads the source again for every tile.  Only a slice
+    // of several row blocks and column tiles reads the traversal.
+    // A K above 8192 keeps m_inner: there walking the columns of each row
+    // block is not faster for every N.
+    constexpr int kTraversalMaxK = 8192;
+    const int64_t source_bytes = static_cast<int64_t>(M) * K * esz;
+    const int64_t domain_bytes = static_cast<int64_t>(uarch.l3_domain_bytes);
+    if (on.bf16_traversal && rd.family == native_kernel_kind_t::bf16
+            && hp.traversal == native_traversal_t::m_inner && M > hp.decode_m
+            && q.col_groups == 0 && q.unit_tiles == 0 && !narrow_blocks
+            && q.m_blocks > 1 && q.n_tiles > 1 && N <= M && K <= kTraversalMaxK
+            && domain_bytes > 0
+            && ((K <= 1024 && 4 * source_bytes >= domain_bytes)
+                    || source_bytes >= 2 * domain_bytes
+                    || (N <= 2048 && M >= 4096)))
+        q.traversal = native_traversal_t::n_inner;
     q.scratch_floats = native_plan_scratch_floats(q, p);
     // An INT8 call takes the rows per call of its route's kernels.
     const bool group_kernel = rd.cls == native_route_class_t::group;

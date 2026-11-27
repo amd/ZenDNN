@@ -466,6 +466,217 @@ void store_tile(const native_epilogue_t &ep, const float *C, int ldc_acc,
     }
 }
 
+/// The post-op of a fused tile store (native_epilogue_t::fused).
+enum class fused_op_t { none, relu, gelu_erf, gelu_tanh, add_f32, add_bf16 };
+
+/// Bytes of an f32 or bf16 element.
+template <data_type_t Dt>
+constexpr size_t kFusedEsz = Dt == data_type_t::f32 ? 4 : 2;
+
+/// v + the f32 or bf16 (Dt) values at p of the lanes of k, widened exactly.
+template <data_type_t Dt>
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,fma")
+inline __m512 add_values(__m512 v, const char *p, __mmask16 k) {
+    if constexpr (Dt == data_type_t::f32)
+        return _mm512_add_ps(v, _mm512_maskz_loadu_ps(k, p));
+    else
+        return _mm512_add_ps(
+                v, avx512_bf16_to_f32(_mm256_maskz_loadu_epi16(k, p)));
+}
+
+/// Columns j .. j + lanes of a row of a fused tile store: the bias, then the
+/// post-op, then the store, as pre<false> and emit order them.
+template <data_type_t Bias, fused_op_t Op, data_type_t Dst>
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
+inline void fused_vector(const float *acc, const char *bias, const char *add,
+        char *out, int j, __mmask16 k) {
+    __m512 v = _mm512_maskz_loadu_ps(k, acc + j);
+    if constexpr (Bias != data_type_t::none)
+        v = add_values<Bias>(
+                v, bias + static_cast<size_t>(j) * kFusedEsz<Bias>, k);
+    if constexpr (Op == fused_op_t::add_f32)
+        v = add_values<data_type_t::f32>(
+                v, add + static_cast<size_t>(j) * 4, k);
+    if constexpr (Op == fused_op_t::add_bf16)
+        v = add_values<data_type_t::bf16>(
+                v, add + static_cast<size_t>(j) * 2, k);
+    if constexpr (Op == fused_op_t::relu)
+        v = _mm512_max_ps(v, _mm512_setzero_ps());
+    if constexpr (Op == fused_op_t::gelu_erf) v = avx512_gelu_erf(v);
+    if constexpr (Op == fused_op_t::gelu_tanh) v = gelu_tanh(v);
+    if constexpr (Dst == data_type_t::f32)
+        _mm512_mask_storeu_ps(out + static_cast<size_t>(j) * 4, k, v);
+    else
+        _mm256_mask_storeu_epi16(
+                out + static_cast<size_t>(j) * 2, k, avx512_f32_to_bf16_rne(v));
+}
+
+/// apply_epilogue_tile's general path for an epilogue whose fused is set.
+template <data_type_t Bias, fused_op_t Op, data_type_t Dst>
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
+void fused_tile(const native_epilogue_t &ep, const float *C, int ldc_acc,
+        int m0, int mr, int n0, int nr) {
+    // The fields are read before the stores: a store through dst may alias
+    // ep, which would have the compiler read them again at every vector.
+    const char *bias = nullptr;
+    if constexpr (Bias == data_type_t::f32)
+        bias = reinterpret_cast<const char *>(ep.bias + n0);
+    else if constexpr (Bias == data_type_t::bf16)
+        bias = static_cast<const char *>(ep.bias_raw)
+                + static_cast<size_t>(n0) * 2;
+    const char *add = nullptr;
+    size_t add_ld = 0;
+    if constexpr (Op == fused_op_t::add_f32 || Op == fused_op_t::add_bf16) {
+        const native_operand_t &o = ep.ops[0].operand;
+        add_ld = static_cast<size_t>(o.ld) * o.esz;
+        add = static_cast<const char *>(o.buf) + m0 * add_ld
+                + static_cast<size_t>(n0) * o.esz;
+    }
+    const size_t dst_ld = static_cast<size_t>(ep.ldc) * kFusedEsz<Dst>;
+    char *dst = static_cast<char *>(ep.dst) + m0 * dst_ld
+            + static_cast<size_t>(n0) * kFusedEsz<Dst>;
+    const int full = nr & ~15;
+    const __mmask16 tail = lane_mask(nr - full);
+    for (int i = 0; i < mr; ++i) {
+        const float *acc = C + static_cast<size_t>(i) * ldc_acc;
+        const char *add_row = add + i * add_ld;
+        char *out = dst + i * dst_ld;
+        for (int j = 0; j < full; j += 16)
+            fused_vector<Bias, Op, Dst>(acc, bias, add_row, out, j, 0xFFFF);
+        if (full < nr)
+            fused_vector<Bias, Op, Dst>(acc, bias, add_row, out, full, tail);
+    }
+}
+
+using fused_tile_fn = void (*)(
+        const native_epilogue_t &, const float *, int, int, int, int, int);
+
+template <data_type_t Bias, fused_op_t Op>
+fused_tile_fn fused_tile_for(data_type_t dst) {
+    return dst == data_type_t::f32 ? &fused_tile<Bias, Op, data_type_t::f32>
+                                   : &fused_tile<Bias, Op, data_type_t::bf16>;
+}
+
+template <data_type_t Bias>
+fused_tile_fn fused_tile_for(fused_op_t op, data_type_t dst) {
+    switch (op) {
+        case fused_op_t::none:
+            return fused_tile_for<Bias, fused_op_t::none>(dst);
+        case fused_op_t::relu:
+            return fused_tile_for<Bias, fused_op_t::relu>(dst);
+        case fused_op_t::gelu_erf:
+            return fused_tile_for<Bias, fused_op_t::gelu_erf>(dst);
+        case fused_op_t::gelu_tanh:
+            return fused_tile_for<Bias, fused_op_t::gelu_tanh>(dst);
+        case fused_op_t::add_f32:
+            return fused_tile_for<Bias, fused_op_t::add_f32>(dst);
+        case fused_op_t::add_bf16:
+            return fused_tile_for<Bias, fused_op_t::add_bf16>(dst);
+    }
+    return nullptr;
+}
+
+/// Post-ops the fast tile store takes at most.
+constexpr size_t kFastTileOps = 4;
+
+/// apply_epilogue_tile's general path for an epilogue of no gated
+/// activation, requantization or softmax and at most kFastTileOps post-ops:
+/// alpha, beta, the bias, the post-ops and the store per vector of a row, as
+/// pre<false> and emit order them.
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
+void fast_tile(const native_epilogue_t &ep, const float *C, int ldc_acc, int m0,
+        int mr, int n0, int nr) {
+    // Copies, read before the stores: a store through dst may alias ep.
+    const float alpha = ep.alpha;
+    const float beta = ep.beta;
+    const float *bias = ep.bias;
+    const char *bias_raw = static_cast<const char *>(ep.bias_raw);
+    const data_type_t bias_dt = ep.bias_dt;
+    const size_t bias_esz = static_cast<size_t>(ep.bias_esz);
+    const size_t n_ops = ep.ops.size();
+    native_postop_t ops[kFastTileOps];
+    std::copy(ep.ops.begin(), ep.ops.end(), ops);
+    const int n_out = ep.n_out;
+    char *const dst = static_cast<char *>(ep.dst);
+    const data_type_t dst_dt = ep.dst_dt;
+    const size_t dst_esz = static_cast<size_t>(ep.dst_esz);
+    const size_t ldc = static_cast<size_t>(ep.ldc);
+    for (int i = 0; i < mr; ++i) {
+        const int m = m0 + i;
+        const float *acc = C + static_cast<size_t>(i) * ldc_acc;
+        char *row = dst + static_cast<size_t>(m) * ldc * dst_esz;
+        for (int j = 0; j < nr; j += 16) {
+            const int lanes = std::min(16, nr - j);
+            const __mmask16 k = lane_mask(lanes);
+            const int p = n0 + j;
+            __m512 v = _mm512_maskz_loadu_ps(k, acc + j);
+            if (alpha != 1.0f) v = avx512_mul_unfused(v, _mm512_set1_ps(alpha));
+            if (beta != 0.0f)
+                v = _mm512_add_ps(v,
+                        avx512_mul_unfused(
+                                load_f32(row + p * dst_esz, dst_dt, k),
+                                _mm512_set1_ps(beta)));
+            if (bias != nullptr)
+                v = _mm512_add_ps(v, _mm512_maskz_loadu_ps(k, bias + p));
+            else if (bias_raw != nullptr)
+                v = _mm512_add_ps(
+                        v, load_f32(bias_raw + p * bias_esz, bias_dt, k));
+            for (size_t o = 0; o < n_ops; ++o) {
+                const native_postop_t &op = ops[o];
+                if (op.type == post_op_type_t::binary_add)
+                    v = _mm512_add_ps(
+                            v, load_operand(op.operand, m, p, n_out, k, lanes));
+                else if (op.type == post_op_type_t::binary_mul)
+                    v = _mm512_mul_ps(
+                            v, load_operand(op.operand, m, p, n_out, k, lanes));
+                else
+                    v = eltwise(op, v, lanes);
+            }
+            store_f32(row + p * dst_esz, dst_dt, v, k);
+        }
+    }
+}
+
+/// native_epilogue_t::fused of a prepared epilogue: a templated store for a
+/// bias and at most one common post-op, else fast_tile.
+fused_tile_fn fused_tile_of(const native_epilogue_t &ep) {
+    if (ep.store_only || ep.gated != matmul_gated_act_t::none || ep.requant
+            || ep.softmax_at < ep.ops.size() || ep.ops.size() > kFastTileOps)
+        return nullptr;
+    if (ep.alpha != 1.0f || ep.beta != 0.0f || ep.ops.size() > 1
+            || (ep.dst_dt != data_type_t::f32
+                    && ep.dst_dt != data_type_t::bf16))
+        return &fast_tile;
+    fused_op_t op = fused_op_t::none;
+    if (!ep.ops.empty()) {
+        const native_postop_t &po = ep.ops[0];
+        switch (po.type) {
+            case post_op_type_t::relu: op = fused_op_t::relu; break;
+            case post_op_type_t::gelu_erf: op = fused_op_t::gelu_erf; break;
+            case post_op_type_t::gelu_tanh: op = fused_op_t::gelu_tanh; break;
+            case post_op_type_t::binary_add:
+                if (po.operand.kind != native_operand_t::kind_t::matrix
+                        || po.operand.as_int)
+                    return &fast_tile;
+                if (po.operand.dt == data_type_t::f32)
+                    op = fused_op_t::add_f32;
+                else if (po.operand.dt == data_type_t::bf16)
+                    op = fused_op_t::add_bf16;
+                else
+                    return &fast_tile;
+                break;
+            default: return &fast_tile;
+        }
+    }
+    if (ep.bias != nullptr)
+        return fused_tile_for<data_type_t::f32>(op, ep.dst_dt);
+    if (ep.bias_raw == nullptr)
+        return fused_tile_for<data_type_t::none>(op, ep.dst_dt);
+    if (ep.bias_dt == data_type_t::bf16)
+        return fused_tile_for<data_type_t::bf16>(op, ep.dst_dt);
+    return &fast_tile;
+}
+
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
 inline __m512 gated_value(matmul_gated_act_t gated, __m512 g, __m512 u) {
     switch (gated) {
@@ -753,6 +964,7 @@ status_t prepare_epilogue(const GemmDescriptor &desc,
             && !ep.requant
             && (ep.dst_dt == data_type_t::f32 || ep.dst_dt == data_type_t::bf16
                     || ep.dst_dt == data_type_t::f16);
+    ep.fused = fused_tile_of(ep);
     return status_t::success;
 }
 
@@ -762,6 +974,10 @@ void apply_epilogue_tile(const native_epilogue_t &ep, float *C, int ldc_acc,
     if (mr <= 0 || nr <= 0) return;
     if (ep.store_only) {
         store_tile(ep, C, ldc_acc, m0, mr, n0, nr);
+        return;
+    }
+    if (ep.fused != nullptr) {
+        ep.fused(ep, C, ldc_acc, m0, mr, n0, nr);
         return;
     }
     const bool gated = ep.gated != matmul_gated_act_t::none;

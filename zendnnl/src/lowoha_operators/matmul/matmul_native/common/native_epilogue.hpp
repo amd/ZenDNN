@@ -99,6 +99,15 @@ struct native_epilogue_t {
     /// Only the store: an f32, bf16 or f16 dst, alpha 1, beta 0, and no
     /// bias, post-op, requantization or gated activation.
     bool store_only = false;
+    /// The tile store of an epilogue of no gated activation, requantization
+    /// or softmax and at most four post-ops: the general path's operations,
+    /// in its order, with the fields read once a tile (templated for alpha 1,
+    /// beta 0, a bias of none, f32 or bf16, at most one relu, gelu_erf,
+    /// gelu_tanh or binary_add of an f32 or bf16 [M, N] matrix, and an f32 or
+    /// bf16 dst).  Null otherwise.
+    void (*fused)(const native_epilogue_t &ep, const float *C, int ldc_acc,
+            int m0, int mr, int n0, int nr)
+            = nullptr;
     std::vector<native_postop_t> ops;
 
     /// INT8 calls with a dst scale store v * dst_scale + dst_zp.

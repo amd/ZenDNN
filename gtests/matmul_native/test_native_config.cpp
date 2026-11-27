@@ -342,6 +342,8 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::bf16_narrow_n>},
         {"bf16_narrow_n_min_m", kFloatFamilies, true, false, "1024",
                 &field_value<int, &hp_t::bf16_narrow_n_min_m>},
+        {"bf16_traversal", kFloatFamilies, true, false, "1",
+                &field_value<int, &hp_t::bf16_traversal>},
         {"f16_wide_min_m", kFloatFamilies, true, false, "192",
                 &field_value<int, &hp_t::f16_wide_min_m>},
         {"blocks", kAllFamilies, true, false, "1",
@@ -540,13 +542,14 @@ TEST(NativeConfigText, RejectsBadTokensAndRanges) {
                  "bf16_alias=2", "bf16_alias=-1", "bf16_alias_mr=0",
                  "bf16_alias_mr=13", "bf16_narrow_n=2", "bf16_narrow_n=-1",
                  "bf16_narrow_n_min_m=0", "bf16_narrow_n_min_m=1073741825",
-                 "f16_wide_min_m=0", "f16_wide_min_m=1073741825",
-                 "unit_tiles=0", "unit_tiles=4097", "nb=0", "nb=8", "nb=24",
-                 "nb=-16", "nb=1048592", "blocks=2", "blocks=-1",
-                 "bf16_blocks_min_m=0", "int8_blocks_min_m=1073741825",
-                 "gemv=2", "gemv=auto", "gemv=-1", "gemv_blocks=0",
-                 "gemv_blocks=5", "gemv_blocks=x", "gemv_one_thread_pct=-1",
-                 "gemv_one_thread_pct=1001", "gemv_one_thread_pct=25%"}) {
+                 "bf16_traversal=2", "bf16_traversal=-1", "f16_wide_min_m=0",
+                 "f16_wide_min_m=1073741825", "unit_tiles=0", "unit_tiles=4097",
+                 "nb=0", "nb=8", "nb=24", "nb=-16", "nb=1048592", "blocks=2",
+                 "blocks=-1", "bf16_blocks_min_m=0",
+                 "int8_blocks_min_m=1073741825", "gemv=2", "gemv=auto",
+                 "gemv=-1", "gemv_blocks=0", "gemv_blocks=5", "gemv_blocks=x",
+                 "gemv_one_thread_pct=-1", "gemv_one_thread_pct=1001",
+                 "gemv_one_thread_pct=25%"}) {
         EXPECT_FALSE(parses(bad)) << bad;
     }
     // Every integer key rejects one past each end of its range.
@@ -645,6 +648,7 @@ TEST(NativeConfigText, RuleSwitchesSetOff) {
     EXPECT_EQ(off.traffic_groups, 0);
     EXPECT_EQ(off.bf16_alias, 0);
     EXPECT_EQ(off.bf16_narrow_n, 0);
+    EXPECT_EQ(off.bf16_traversal, 0);
     EXPECT_EQ(off.blocks, 0);
     // The rule constants take any legal value; the switches stay as they
     // are.
@@ -3442,7 +3446,8 @@ TEST(NativeConfigSchema, SchemaDump) {
             = native_brgemm_test::native_rule_switches();
     EXPECT_EQ(switches,
             (std::vector<std::string> {"makespan", "l1_pass", "traffic_groups",
-                    "bf16_alias", "bf16_narrow_n", "blocks", "cost_model"}));
+                    "bf16_alias", "bf16_narrow_n", "bf16_traversal", "blocks",
+                    "cost_model"}));
     for (const std::string &name : switches) {
         EXPECT_EQ(key(name).value("default", json()), 1) << name;
         EXPECT_FALSE(key(name).contains("auto")) << name;

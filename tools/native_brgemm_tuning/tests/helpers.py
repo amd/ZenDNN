@@ -47,9 +47,10 @@ MACHINE = ["--schema", schema_mod.FIXTURE]
 DESIGN = schema_mod.load_schema(os.path.join(os.path.dirname(schema_mod.FIXTURE), "schema_design.json"))
 
 # Every rule switch off.
-RULES_OFF = "makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,bf16_narrow_n=0,blocks=0,cost_model=0"
+RULES_OFF = ("makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,bf16_narrow_n=0,bf16_traversal=0,blocks=0,"
+             "cost_model=0")
 
-BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr", "bf16_narrow_n", "bf16_narrow_n_min_m")
+BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr", "bf16_narrow_n", "bf16_narrow_n_min_m", "bf16_traversal")
 BLOCKS_RULE_KEYS = ("blocks", "bf16_blocks_min_m", "int8_blocks_min_m")
 
 

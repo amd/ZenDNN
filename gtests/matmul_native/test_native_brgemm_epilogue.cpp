@@ -974,6 +974,179 @@ TEST(NativeBrgemmEpilogue, StoresRoundHalfToEven) {
     }
 }
 
+// The fused tile store gives the general path's bits for every bias, post-op
+// and dst it takes, over whole vectors and a tail, with padded rows, on
+// tiles that start at row 0 and below it.
+TEST(NativeBrgemmEpilogue, FusedTileStoreKeepsBits) {
+    SKIP_WITHOUT_AVX512();
+    const int M = 5, N = 40, ldc = N + 3;
+    const std::vector<po_spec_t> ops = {eltwise(post_op_type_t::none),
+            eltwise(post_op_type_t::relu), eltwise(post_op_type_t::gelu_erf),
+            eltwise(post_op_type_t::gelu_tanh),
+            binary(post_op_type_t::binary_add, data_type_t::f32, {M, N}, N + 7),
+            binary(post_op_type_t::binary_add, data_type_t::bf16, {M, N},
+                    N + 7)};
+    std::mt19937 rng(21);
+    std::uniform_real_distribution<float> dist(-6.0f, 6.0f);
+    std::vector<float> acc(static_cast<size_t>(M) * N);
+    for (float &x : acc)
+        x = dist(rng);
+    for (data_type_t bias_dt :
+            {data_type_t::none, data_type_t::f32, data_type_t::bf16})
+        for (const po_spec_t &op : ops)
+            for (data_type_t dst_dt : {data_type_t::f32, data_type_t::bf16}) {
+                SCOPED_TRACE(::testing::Message()
+                        << "bias " << zendnnl::common::dtype_info(bias_dt)
+                        << " post-op " << static_cast<int>(op.type) << " "
+                        << zendnnl::common::dtype_info(op.dt) << " dst "
+                        << zendnnl::common::dtype_info(dst_dt));
+                buf_t bias;
+                bias.init(bias_dt == data_type_t::none ? data_type_t::f32
+                                                       : bias_dt,
+                        N);
+                bias.fill(rng, -1.0f, 1.0f);
+                std::vector<buf_t> bin;
+                std::vector<mm::matmul_post_op> postops;
+                make_postops({op}, M, N, rng, bin, postops);
+                mm::matmul_params p;
+                p.dtypes.dst = dst_dt;
+                p.dtypes.bias = bias_dt;
+                p.postop_ = postops;
+                nat::GemmDescriptor d;
+                d.M = M;
+                d.N = N;
+                d.ldc = ldc;
+                d.dst_dt = dst_dt;
+                const void *b
+                        = bias_dt == data_type_t::none ? nullptr : bias.data();
+                buf_t fused_dst, general_dst;
+                fused_dst.init(dst_dt, static_cast<int64_t>(M) * ldc);
+                general_dst.init(dst_dt, static_cast<int64_t>(M) * ldc);
+                nat::native_epilogue_t fused, general;
+                ASSERT_EQ(nat::prepare_epilogue(
+                                  d, p, b, fused_dst.data(), false, fused),
+                        status_t::success);
+                ASSERT_EQ(nat::prepare_epilogue(
+                                  d, p, b, general_dst.data(), false, general),
+                        status_t::success);
+                EXPECT_EQ(fused.fused == nullptr,
+                        bias_dt == data_type_t::none
+                                && op.type == post_op_type_t::none);
+                general.fused = nullptr;
+                std::vector<float> c_fused = acc, c_general = acc;
+                for (const auto &[m0, mr] :
+                        {std::pair {0, 3}, std::pair {3, M - 3}})
+                    for (const auto &[n0, nr] :
+                            {std::pair {0, 32}, std::pair {32, 8}}) {
+                        const size_t at = static_cast<size_t>(m0) * N + n0;
+                        nat::apply_epilogue_tile(
+                                fused, c_fused.data() + at, N, m0, mr, n0, nr);
+                        nat::apply_epilogue_tile(general, c_general.data() + at,
+                                N, m0, mr, n0, nr);
+                    }
+                EXPECT_EQ(std::memcmp(fused_dst.data(), general_dst.data(),
+                                  fused_dst.bytes.size()),
+                        0);
+            }
+}
+
+// The generic fused store gives the general path's bits for chains, the
+// other eltwise ops, column and scalar operands, alpha, beta, other bias and
+// dst types (u8 and s8 past their range), on tiles that start at row 0 and
+// below it.
+TEST(NativeBrgemmEpilogue, FastTileStoreKeepsBits) {
+    SKIP_WITHOUT_AVX512();
+    const int M = 4, N = 56, ldc = N + 5;
+    using pt = post_op_type_t;
+    using dt = data_type_t;
+    struct case_t {
+        std::vector<po_spec_t> ops;
+        float alpha = 1.0f, beta = 0.0f;
+        dt bias = dt::bf16, dst = dt::bf16;
+    };
+    const std::vector<case_t> cases = {
+            {{eltwise(pt::gelu_erf),
+                    binary(pt::binary_add, dt::bf16, {M, N}, N + 3)}},
+            {{binary(pt::binary_mul, dt::f32, {M, N}),
+                    binary(pt::binary_add, dt::bf16, {M, N})}},
+            {{binary(pt::binary_add, dt::bf16, {M, N}),
+                    binary(pt::binary_add, dt::f32, {M, N})}},
+            {{eltwise(pt::relu), binary(pt::binary_add, dt::bf16, {M, N})}},
+            {{eltwise(pt::swish, 1.0f)}}, {{eltwise(pt::sigmoid)}},
+            {{eltwise(pt::tanh)}, 1.0f, 0.0f, dt::f32, dt::f32},
+            {{eltwise(pt::leaky_relu, 0.1f)}},
+            {{eltwise(pt::clip, -0.5f, 0.5f)}},
+            {{eltwise(pt::elu, 0.7f), eltwise(pt::mish)}},
+            {{binary(pt::binary_add, dt::bf16, {1, N})}},
+            {{binary(pt::binary_mul, dt::f32, {1})}},
+            {{eltwise(pt::gelu_tanh)}, 1.25f},
+            {{binary(pt::binary_add, dt::bf16, {M, N})}, 1.0f, 0.5f},
+            {{eltwise(pt::relu)}, 1.0f, 0.0f, dt::f16},
+            {{}, 1.0f, 0.0f, dt::f16},
+            {{eltwise(pt::gelu_erf)}, 1.0f, 0.0f, dt::bf16, dt::f16},
+            {{eltwise(pt::relu)}, 40.0f, 0.0f, dt::bf16, dt::u8},
+            {{binary(pt::binary_add, dt::f32, {M, N})}, 40.0f, 0.0f, dt::f32,
+                    dt::s8},
+            {{}, 1.0f, 0.5f, dt::bf16, dt::s32},
+            {{eltwise(pt::swish, 1.0f),
+                     binary(pt::binary_mul, dt::bf16, {M, N}),
+                     eltwise(pt::sigmoid),
+                     binary(pt::binary_add, dt::f32, {1, N})},
+                    0.75f, 0.25f, dt::f32, dt::f32}};
+    std::mt19937 rng(33);
+    std::uniform_real_distribution<float> dist(-6.0f, 6.0f);
+    std::vector<float> acc(static_cast<size_t>(M) * N);
+    for (float &x : acc)
+        x = dist(rng);
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const case_t &c = cases[ci];
+        SCOPED_TRACE(::testing::Message() << "case " << ci);
+        buf_t bias;
+        bias.init(c.bias, N);
+        bias.fill(rng, -1.0f, 1.0f);
+        std::vector<buf_t> bin;
+        std::vector<mm::matmul_post_op> postops;
+        make_postops(c.ops, M, N, rng, bin, postops);
+        mm::matmul_params p;
+        p.dtypes.dst = c.dst;
+        p.dtypes.bias = c.bias;
+        p.postop_ = postops;
+        nat::GemmDescriptor d;
+        d.M = M;
+        d.N = N;
+        d.ldc = ldc;
+        d.dst_dt = c.dst;
+        d.alpha = c.alpha;
+        d.beta = c.beta;
+        buf_t fused_dst, general_dst;
+        fused_dst.init(c.dst, static_cast<int64_t>(M) * ldc);
+        fused_dst.fill(rng, -1.0f, 1.0f);
+        general_dst = fused_dst;
+        nat::native_epilogue_t fused, general;
+        ASSERT_EQ(nat::prepare_epilogue(
+                          d, p, bias.data(), fused_dst.data(), false, fused),
+                status_t::success);
+        ASSERT_EQ(nat::prepare_epilogue(d, p, bias.data(), general_dst.data(),
+                          false, general),
+                status_t::success);
+        ASSERT_NE(fused.fused, nullptr);
+        general.fused = nullptr;
+        std::vector<float> c_fused = acc, c_general = acc;
+        for (const auto &[m0, mr] : {std::pair {0, 3}, std::pair {3, M - 3}})
+            for (const auto &[n0, nr] :
+                    {std::pair {0, 48}, std::pair {48, 8}}) {
+                const size_t at = static_cast<size_t>(m0) * N + n0;
+                nat::apply_epilogue_tile(
+                        fused, c_fused.data() + at, N, m0, mr, n0, nr);
+                nat::apply_epilogue_tile(
+                        general, c_general.data() + at, N, m0, mr, n0, nr);
+            }
+        EXPECT_EQ(std::memcmp(fused_dst.data(), general_dst.data(),
+                          fused_dst.bytes.size()),
+                0);
+    }
+}
+
 /// Sets the MXCSR rounding mode while it lives.
 class rounding_mode_pin_t {
 public:

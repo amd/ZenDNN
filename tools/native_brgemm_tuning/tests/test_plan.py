@@ -171,12 +171,14 @@ class TestRules(unittest.TestCase):
         def rules(text, schema=SCHEMA):
             return tuple(PL.rule_switches(PL.params_from_config(parse_settings(text, schema), schema)))
 
-        self.assertEqual(PL.rule_switches(PL.BUILTIN_PARAMS), (True,) * 6)
-        self.assertEqual(rules(""), (True,) * 6)
-        self.assertEqual(rules(RULES_OFF), (False,) * 6)
-        self.assertEqual(rules("l1_pass=0"), (True, False, True, True, True, True))
-        self.assertEqual(rules(only("traffic_groups")), (False, False, True, False, False, False))
-        self.assertEqual(rules("bf16_narrow_n=0,blocks=0"), (True, True, True, True, False, False))
+        self.assertEqual(PL.rule_switches(PL.BUILTIN_PARAMS), (True,) * 7)
+        self.assertEqual(rules(""), (True,) * 7)
+        self.assertEqual(rules(RULES_OFF), (False,) * 7)
+        self.assertEqual(rules("l1_pass=0"), (True, False, True, True, True, True, True))
+        self.assertEqual(rules(only("traffic_groups")), (False, False, True, False, False, False, False))
+        self.assertEqual(rules("bf16_narrow_n=0,blocks=0"), (True, True, True, True, False, True, False))
+        # A pinned traversal leaves the switches as they are.
+        self.assertEqual(rules("traversal=m_inner"), (True,) * 7)
         # The switches, the cost model's included, default to 1; a rule whose switch the schema lacks is
         # one its build does not have.
         self.assertEqual([SCHEMA.key(s).default for s in PL.RULE_SWITCHES], [1] * len(PL.RULE_SWITCHES))
@@ -444,10 +446,47 @@ class TestRules(unittest.TestCase):
 
 class TestBf16Rules(unittest.TestCase):
     """Tiles of several slabs (BF16's, and every other type's), the rules
-    bf16_alias and bf16_narrow_n, as the library's rule tests state them."""
+    bf16_alias, bf16_narrow_n and bf16_traversal, as the library's rule tests state them."""
 
     def plan(self, text, m, n, k, dtype="bf16", uarch=SMALL, threads=32):
         return plan_of(text, Problem(dtype, m, n, k, threads=threads), uarch, SCHEMA)
+
+    def test_traversal_rule(self):
+        # As NativeCostModel.TraversalRuleCases states them: each trigger at its bound and just
+        # past it, on a slice (31 threads, or 32 threads without the makespan, traffic and blocks
+        # rules), the ViT FFN down projection, K at 8192 and above it, and the plans the rule
+        # leaves at m_inner: decode rows, N above M, row groups, the blocks schedule and its
+        # narrow-N case, no L3, the switch off.  m_inner pinned is the default the rule reads;
+        # n_inner pinned stays.
+        iso = "makespan=0,traffic_groups=0,blocks=0"
+        no_l3 = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=0, family_l3_cores=1, l3_domain_cores=8)
+        cases = (
+            ("K up to 1024, 4 sources fill a domain", 4096, 4096, 1024, 31, "", SMALL, "slice", "n_inner"),
+            ("4 sources just short of a domain", 4096, 4096, 1022, 31, "", SMALL, "slice", "m_inner"),
+            ("source of 2 domains", 16384, 4096, 2048, 32, iso, SMALL, "slice", "n_inner"),
+            ("source just short of 2 domains", 16368, 4096, 2048, 32, iso, SMALL, "slice", "m_inner"),
+            ("N 2048 from 4096 rows", 4096, 2048, 2048, 32, iso, SMALL, "slice", "n_inner"),
+            ("N 2048 below 4096 rows", 4064, 2048, 2048, 32, iso, SMALL, "slice", "m_inner"),
+            ("N above 2048 at 4096 rows", 4096, 2080, 2048, 32, iso, SMALL, "slice", "m_inner"),
+            ("ViT FFN down projection", 25088, 768, 3072, 31, "", SMALL, "slice", "n_inner"),
+            ("K 8192", 16384, 4096, 8192, 31, "", SMALL, "slice", "n_inner"),
+            ("K above 8192", 16384, 4096, 8224, 31, "", SMALL, "slice", "m_inner"),
+            ("an LLM FFN down projection of K 18944", 16384, 3584, 18944, 31, "", SMALL, "slice", "m_inner"),
+            ("decode rows", 128, 128, 16384, 31, "", SMALL, "slice", "m_inner"),
+            ("N above M", 4096, 8192, 1024, 31, "", SMALL, "slice", "m_inner"),
+            ("row groups of the traffic rule", 8192, 768, 3072, 31, "", SMALL, "row_groups", "m_inner"),
+            ("blocks schedule", 2048, 768, 3072, 31, "", SMALL, "blocks", "m_inner"),
+            ("narrow-N blocks schedule", 4096, 96, 1536, 16, "", SMALL, "blocks", "m_inner"),
+            ("no L3", 4096, 4096, 1024, 31, "", no_l3, "slice", "m_inner"),
+            ("switch off", 4096, 4096, 1024, 31, "bf16_traversal=0", SMALL, "slice", "m_inner"),
+            ("m_inner pinned", 4096, 4096, 1024, 31, "traversal=m_inner", SMALL, "slice", "n_inner"),
+            ("n_inner pinned, switch off", 4096, 4096, 1024, 31, "bf16_traversal=0,traversal=n_inner", SMALL,
+             "slice", "n_inner"),
+        )
+        for what, m, n, k, threads, pin, uarch, schedule, want in cases:
+            q = self.plan(pin, m, n, k, uarch=uarch, threads=threads)
+            got = "blocks" if q.unit_tiles > 0 else "row_groups" if q.col_groups > 0 else "slice"
+            self.assertEqual((got, q.traversal), (schedule, want), what)
 
     def test_wide_tiles(self):
         for pack in (32, 64):
@@ -554,7 +593,8 @@ class TestBf16Rules(unittest.TestCase):
 
     def test_each_rule_changes_only_its_fields(self):
         rules = ((only("bf16_alias"), set(GRID + PASS + ("scratch_floats",))),
-                 (only("bf16_narrow_n"), set(GRID + PASS + ("col_groups", "scratch_floats"))))
+                 (only("bf16_narrow_n"), set(GRID + PASS + ("col_groups", "scratch_floats"))),
+                 (only("bf16_traversal"), {"traversal"}))
         changed = {r: 0 for r, _ in rules}
         for uarch in (SMALL, LARGE):
             for threads in (8, 32, 64):
@@ -582,6 +622,27 @@ class TestBlocks(unittest.TestCase):
     @staticmethod
     def blocks(q):
         return q.unit_tiles == 1 and q.col_groups == 0 and q.domain_threads == 8
+
+    def test_slice_rule(self):
+        # As NativeCostModel.MidRowsNarrowBf16TakesTheBlocksSchedule states it: a BF16 slice of
+        # 2048 to 8191 rows and N of 384 to 3072 takes the blocks schedule on 31 threads; not
+        # from a bf16_blocks_min_m above M, over the row groups an earlier rule gives (the
+        # traffic rule's at M 6144 of N 768, K 3072, and those of 32 threads without the
+        # makespan and traffic rules), or on a build without the rule.
+        for m, n, k in ((2048, 768, 3072), (8191, 3072, 768), (4096, 3072, 768)):
+            self.assertGreater(self.plan("", m, n, k, threads=31).unit_tiles, 0, (m, n, k))
+        for m, n, k in ((1024, 768, 3072), (8192, 768, 3072), (4096, 288, 1536), (2048, 4096, 1024)):
+            self.assertEqual(self.plan("", m, n, k, threads=31).unit_tiles, 0, (m, n, k))
+        self.assertEqual(self.plan("bf16_blocks_min_m=4096", 2048, 768, 3072, threads=31).unit_tiles, 0)
+        self.assertGreater(self.plan("bf16_blocks_min_m=4096", 4096, 3072, 768, threads=31).unit_tiles, 0)
+        traffic = self.plan("", 6144, 768, 3072, threads=31)
+        self.assertGreater(traffic.col_groups, 0)
+        self.assertEqual(traffic.unit_tiles, 0)
+        groups = self.plan("makespan=0,traffic_groups=0", 4096, 768, 4096)
+        self.assertGreater(groups.col_groups, 0)
+        self.assertEqual(groups.unit_tiles, 0)
+        older = plan_of("", Problem("bf16", 2048, 768, 3072, threads=31), SMALL, OLDER)
+        self.assertEqual(older.unit_tiles, 0)
 
     def test_rule_examples(self):
         # 32 threads over 8-core domains are 4 domains.  BF16, K = 14336: a quarter of
