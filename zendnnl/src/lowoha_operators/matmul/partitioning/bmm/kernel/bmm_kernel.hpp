@@ -70,7 +70,7 @@ struct BmmKernelContext {
 
 /// Execute a single BMM tile: compute A/C sub-matrix pointers, apply
 /// per-batch and per-row post-op offsets, then dispatch to the selected
-/// backend (libxsmm, oneDNN, or AOCL DLP).
+/// backend (oneDNN, AOCL DLP, or reference).
 ///
 /// This is the BMM equivalent of a GEMM microkernel call: it processes
 /// one (batch_idx, m_start, m_len) work item with no threading or

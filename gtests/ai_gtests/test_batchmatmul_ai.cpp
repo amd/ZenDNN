@@ -30,9 +30,6 @@ using namespace zendnnl::lowoha::matmul;
 
 /** @brief AI Test class for comprehensive ZenDNNL batch matmul testing */
 class TestBatchMatmulAI : public ::testing::TestWithParam<BatchMatmulParamsAI> {
-    bool mask_libxsmm_postops_ = false;
-    bool skip_libxsmm_bf16_bias_ = false;
-
     // -----------------------------------------------------------------------------
     // CreatedTensors
     //
@@ -352,8 +349,7 @@ protected:
                         = BatchMatmulTestUtils::run_reference_batchmatmul(
                                 tensors.input, tensors.weights, tensors.bias,
                                 tensors.reference_output, params.post_op_config,
-                                ref_binary_post_op_tensors,
-                                mask_libxsmm_postops_, skip_libxsmm_bf16_bias_);
+                                ref_binary_post_op_tensors);
                 AITestUtils::debug_print(
                         "[AI_BATCH_DEBUG] Reference implementation finished.");
                 EXPECT_EQ(ref_status, status_t::success)
@@ -367,8 +363,7 @@ protected:
                     bool comparison_result
                             = BatchMatmulTestUtils::compare_batch_tensors(
                                     tensors.output, tensors.reference_output,
-                                    params.k, rel_tolerance, epsilon,
-                                    mask_libxsmm_postops_);
+                                    params.k, rel_tolerance, epsilon, false);
                     EXPECT_TRUE(comparison_result)
                             << "ZenDNNL output must match reference within "
                                "abs_bound + rtol*|ref|, where abs_bound "
@@ -596,8 +591,6 @@ private:
             tensor_t &bias, tensor_t &output, const BatchMatmulParamsAI &params,
             std::vector<std::pair<std::string, tensor_t>>
                     &binary_post_op_tensors) {
-        mask_libxsmm_postops_ = false;
-        skip_libxsmm_bf16_bias_ = false;
         try {
             // Check if LOWOHA mode is enabled
             if (is_lowoha_mode_enabled()) {
@@ -706,42 +699,13 @@ private:
 
                 // S4 quantized weights require weight reordering when is_weights_const is true
                 bool is_weights_const = (matmul_dtypes.wei == data_type_t::s4);
-                const int batch_count = std::max(batchA, batchB);
-                const matmul_algo_t lowoha_algo = kernel_select(
-                        matmul_params_obj, batchA, batchB, batch_count, M, N, K,
-                        matmul_params_obj.num_threads,
-                        bias.get_raw_handle_unsafe(), is_weights_const);
-                const bool is_libxsmm_kernel = (lowoha_algo
-                                == matmul_algo_t::libxsmm
-                        || lowoha_algo == matmul_algo_t::libxsmm_blocked);
-                mask_libxsmm_postops_ = is_libxsmm_kernel;
-                // LIBXSMM matmul: bias is not supported currently due to accuracy issues (bf16)
-                const bool skip_bias = (is_libxsmm_kernel
-                        && output.get_data_type() == data_type_t::bf16);
-                skip_libxsmm_bf16_bias_ = skip_bias;
-                void *bias_data
-                        = skip_bias ? nullptr : bias.get_raw_handle_unsafe();
-                matmul_dtypes.bias
-                        = skip_bias ? data_type_t::f32 : bias.get_data_type();
+                void *bias_data = bias.get_raw_handle_unsafe();
+                matmul_dtypes.bias = bias.get_data_type();
                 matmul_params_obj.dtypes = matmul_dtypes;
 
                 for (size_t i = 0; i < params.post_op_config.post_ops.size();
                         ++i) {
                     auto post_op_type = params.post_op_config.post_ops[i];
-                    // gelu_erf: LIBXSMM UNARY_GELU misses the erf reference
-                    // tolerance (same accuracy gate as gelu_tanh).
-                    if (mask_libxsmm_postops_
-                            && (post_op_type == post_op_type_t::gelu_tanh
-                                    || post_op_type == post_op_type_t::gelu_erf
-                                    || post_op_type
-                                            == post_op_type_t::binary_mul
-                                    || post_op_type
-                                            == post_op_type_t::binary_add
-                                    || post_op_type == post_op_type_t::swish
-                                    || post_op_type == post_op_type_t::clip)) {
-                        continue;
-                    }
-
                     matmul_post_op postop_item;
                     postop_item.po_type = post_op_type;
 

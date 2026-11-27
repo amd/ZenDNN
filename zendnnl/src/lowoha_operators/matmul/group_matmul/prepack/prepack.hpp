@@ -36,7 +36,7 @@
 ///      set, else `active_matmul` when only that is set, else
 ///      `M.size()` for legacy callers).  AOCL DLP blocked is the
 ///      only inner kernel this module knows about today; oneDNN /
-///      libxsmm / native are no-ops, preserving "old functionality"
+///      native are no-ops, preserving "old functionality"
 ///      for those backends.
 ///   4. ALGO 3 additionally warms the custom-kernel pack cache when
 ///      `ZENDNNL_GRP_MATMUL_CUSTOM_KERNEL=1` and the call is CK-
@@ -658,7 +658,7 @@ inline PrepackRequest build_prepack_params(
 //     configuration (idempotent across calls and across threads —
 //     see Fix A in prepack.cpp), OR
 //   * the inner kernel resolved by `resolve_matmul_backend()` is not one this
-//     module knows about (oneDNN / libxsmm / native).
+//     module knows about (oneDNN / native).
 //
 // Otherwise eagerly warms `p.num_ops_total` experts before the
 // matmul kicks off.  `num_ops_total` is resolved in
@@ -798,7 +798,7 @@ struct LastInvocationStats {
     /// Inner kernel resolved by `prelude(...)::resolve_matmul_backend()` for
     /// this invocation.  Lets tests distinguish "AOCL DLP warm path
     /// was eligible (= `aocl_dlp_blocked`)" from "inner kernel is
-    /// oneDNN / libxsmm / native, no AOCL DLP warm path taken".
+    /// oneDNN / native, no AOCL DLP warm path taken".
     zendnnl::common::matmul_algo_t inner_kernel
             = zendnnl::common::matmul_algo_t::none;
 

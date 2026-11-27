@@ -13,7 +13,7 @@ flowchart TD
     G1 -->|"No - did not match any"| ST1["STOP: re-confirm the exact branch / tag / PR with the user<br/>never continue on a stale checkout"]
     G1 -->|"Yes"| S2
 
-    S2["Step 2 - Configure, zendnn-only<br/>rm -rf build first, stale cache defeats the OFF flags<br/>4 alternate backends OFF: ONEDNN, LIBXSMM, PARLOOPER, FBGEMM<br/>keep AOCLDLP ON, it is the GEMM backend zendnnl links against<br/>no -DCMAKE_INSTALL_PREFIX, the build sets build/install"]
+    S2["Step 2 - Configure, zendnn-only<br/>rm -rf build first, stale cache defeats the OFF flags<br/>3 alternate backends OFF: ONEDNN, PARLOOPER, FBGEMM<br/>keep AOCLDLP ON, it is the GEMM backend zendnnl links against<br/>no -DCMAKE_INSTALL_PREFIX, the build sets build/install"]
     S2 --> G2{"cmake configure ok?"}
     G2 -->|"No"| ST2["STOP: fix compiler / OpenMP / CMake 3.26+ / stale cache,<br/>then re-run from the rm -rf build line"]
     G2 -->|"Yes"| S3

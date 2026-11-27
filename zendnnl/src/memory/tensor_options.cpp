@@ -76,7 +76,7 @@ bool tensor_option_t::is_blocked() const {
     return ((layout & uint16_t(tensor_layout_t::blocked))
             | (layout & uint16_t(tensor_layout_t::blocked_aocl))
             | (layout & uint16_t(tensor_layout_t::blocked_onednn))
-            | (layout & uint16_t(tensor_layout_t::blocked_libxsmm)));
+            | (layout & uint16_t(tensor_layout_t::blocked_native_brgemm)));
 }
 
 bool tensor_option_t::is_oblique() const {

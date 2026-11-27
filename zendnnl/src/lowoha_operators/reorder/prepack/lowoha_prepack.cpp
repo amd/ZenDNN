@@ -249,9 +249,8 @@ status_t validate_prepack_params(
         return status_t::success;
     }
 
-    // Prepack only supports the AOCL DLP blocked layout. (libxsmm_blocked
-    // and onednn_blocked were intentionally dropped -- see lowoha_prepack.hpp
-    // for the rationale.)
+    // Prepack only supports the AOCL DLP blocked layout. Other blocked
+    // layouts are intentionally unsupported; see lowoha_prepack.hpp.
     if (params.algo != matmul_algo_t::aocl_dlp_blocked) {
         apilog_error(caller, ": prepack.algo must be aocl_dlp_blocked (got ",
                 kernel_to_string(params.algo), ")");
@@ -317,7 +316,7 @@ status_t validate_unreorder_params(
     if (params.algo != matmul_algo_t::aocl_dlp_blocked) {
         apilog_error(caller, ": unreorder.algo must be aocl_dlp_blocked (got ",
                 kernel_to_string(params.algo),
-                "); custom-kernel / onednn / libxsmm layouts have no "
+                "); custom-kernel / oneDNN / native layouts have no "
                 "unreorder API");
         return status_t::unimplemented;
     }

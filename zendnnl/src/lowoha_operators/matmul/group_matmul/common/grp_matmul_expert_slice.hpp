@@ -41,13 +41,16 @@ namespace matmul {
 
 /// Resolves the effective matmul algo ID from the runtime config,
 /// falling back to AOCL DLP blocked (or reference when AOCL is absent)
-/// when the config is unset/invalid.  ALGO 10 selects the native BRGEMM of
-/// matmul_direct only: group matmul resolves it as unset.
+/// when the config is unset/invalid. Native BRGEMM modes are implemented by
+/// matmul_direct only, so group matmul resolves them as unset.
 inline matmul_algo_t resolve_matmul_backend() {
     static const matmul_algo_t algo = []() {
         int32_t a = matmul_config_t::instance().get_algo();
         matmul_algo_t kernel;
         if (a <= 0 || !is_valid_matmul_algo(a)
+                || a
+                        == static_cast<int32_t>(
+                                matmul_algo_t::native_brgemm_blocked)
                 || a == static_cast<int32_t>(matmul_algo_t::native_brgemm)) {
 #if ZENDNNL_DEPENDS_AOCLDLP
             kernel = matmul_algo_t::aocl_dlp_blocked;
@@ -70,12 +73,13 @@ inline matmul_algo_t resolve_matmul_backend() {
 }
 
 /// The lowoha_algo an op of group matmul selects its kernel with (through
-/// kernel_select): native_brgemm, on the op or from ZENDNNL_MATMUL_ALGO=10,
-/// selects the native BRGEMM of matmul_direct only, so the op takes the
-/// kernel it takes without it.
+/// kernel_select). Process-wide native modes apply only to matmul_direct, so
+/// group matmul takes its normal fallback backend.
 inline matmul_algo_t grp_matmul_lowoha_algo(const matmul_params &params) {
     matmul_algo_t algo = params.lowoha_algo;
-    if (algo == matmul_algo_t::native_brgemm) algo = matmul_algo_t::none;
+    if (algo == matmul_algo_t::native_brgemm_blocked
+            || algo == matmul_algo_t::native_brgemm)
+        algo = matmul_algo_t::none;
     if (algo == matmul_algo_t::none && matmul_config_t::is_native_brgemm_algo())
         algo = matmul_algo_t::aocl_dlp_blocked;
     return algo;
@@ -103,7 +107,7 @@ inline matmul_algo_t resolve_expert_backend(int group_schedule,
         matmul_algo_t inner_kernel, const matmul_params &params) {
     // A reordered weight with AOCL (or legacy unset) provenance must remain
     // on AOCL even when the process-wide backend resolves differently.
-    // Reinterpreting those blocked bytes as oneDNN/libxsmm/raw is invalid.
+    // Reinterpreting those blocked bytes as oneDNN/native/raw is invalid.
     if (params.mem_format_b == 'r'
             && (params.lowoha_algo == matmul_algo_t::none
                     || params.lowoha_algo == matmul_algo_t::aocl_dlp_blocked)) {

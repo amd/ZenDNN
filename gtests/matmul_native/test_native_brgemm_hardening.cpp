@@ -384,7 +384,7 @@ nt::buffer_t copy_buffer(const nt::buffer_t &b) {
 // A buffer rewritten in place and then overwritten with another raw weight
 // (a reload, or the memory freed and reused) is read as that raw weight.
 TEST_F(NativeBrgemmHardeningInPlace, OverwrittenImageIsReadAsRaw) {
-    pin(matmul_algo_t::native_brgemm);
+    pin(matmul_algo_t::native_brgemm_blocked);
     for (bool trans_b : {false, true}) {
         SCOPED_TRACE(trans_b ? "transB" : "no transB");
         bf16_dense_t d(4, 64, 64, trans_b);
@@ -412,7 +412,7 @@ TEST_F(NativeBrgemmHardeningInPlace, OverwrittenImageIsReadAsRaw) {
 // A request that starts below an image and reads into it fails instead of
 // reading the image bytes as raw weight.
 TEST_F(NativeBrgemmHardeningInPlace, ViewReadingIntoImageFails) {
-    pin(matmul_algo_t::native_brgemm);
+    pin(matmul_algo_t::native_brgemm_blocked);
     const int K = 64;
     const nt::buffer_t raw = raw_bf16(2 * 64 * K, 31);
     nt::buffer_t w = copy_buffer(raw);
@@ -436,7 +436,8 @@ TEST_F(NativeBrgemmHardeningInPlace, PerCallSelectionNeverRewritesInPlace) {
     bf16_dense_t d(4, 64, 64, false);
     const nt::buffer_t a = raw_bf16(64 * 64, 41);
     nt::buffer_t w = copy_buffer(a);
-    ASSERT_EQ(nt::run_matmul(d.call(w.get(), 2, matmul_algo_t::native_brgemm)),
+    ASSERT_EQ(nt::run_matmul(
+                      d.call(w.get(), 2, matmul_algo_t::native_brgemm_blocked)),
             status_t::success);
     EXPECT_EQ(nt::native_layouts(w.get()), 1u) << "one layout, cached";
     EXPECT_TRUE(d.matches(a));
@@ -444,10 +445,10 @@ TEST_F(NativeBrgemmHardeningInPlace, PerCallSelectionNeverRewritesInPlace) {
     EXPECT_EQ(std::memcmp(w.get(), a.get(), a.bytes), 0);
 }
 
-// Under ALGO 10 a call that selects another algorithm on an image is served
+// Under ALGO 3 a call that selects another algorithm on an image is served
 // from the image.
 TEST_F(NativeBrgemmHardeningInPlace, OtherAlgorithmOnImageIsServedFromIt) {
-    pin(matmul_algo_t::native_brgemm);
+    pin(matmul_algo_t::native_brgemm_blocked);
     bf16_dense_t d(4, 64, 64, false);
     const nt::buffer_t a = raw_bf16(64 * 64, 51);
     nt::buffer_t w = copy_buffer(a);
@@ -971,7 +972,7 @@ TEST(NativeBrgemmHardeningTeam,
                 c.params.num_threads = 8;
                 c.params.weight_cache_type = 1;
                 c.params.lowoha_algo
-                        = zendnnl::common::matmul_algo_t::native_brgemm;
+                        = zendnnl::common::matmul_algo_t::native_brgemm_blocked;
                 if (int8) {
                     auto &q = c.params.quant_params;
                     q.src_scale.buff = &src_scale;
@@ -1096,7 +1097,7 @@ nt::call_t staged_call(int M, int N, int K, const nt::buffer_t &src,
 // activation of the same call's f32 pre-activation.
 TEST_F(NativeBrgemmHardeningEpilogue,
         StagedRowsAboveTheBoundLastUntilACallFits) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int N = 4100, K = 64;
     ASSERT_EQ(nat::native_paired_width(N, 32, 1, 32), 0);
     const nt::buffer_t wei = nt::random_buffer(
@@ -1154,7 +1155,7 @@ TEST_F(NativeBrgemmHardeningEpilogue,
 // once, another thread's at its next staged call, which takes rows of its
 // own size where it would have kept larger ones.
 TEST_F(NativeBrgemmHardeningEpilogue, TheClearsReleaseStagedRows) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int N = 4100, K = 64;
     const nt::buffer_t wei = nt::random_buffer(
             kBf16, static_cast<size_t>(N) * K, 9200, -0.5f, 0.5f);
@@ -1278,7 +1279,7 @@ TEST(NativeBrgemmHardeningBf16Kernel, KAndSourceRowsWithinTheKernelsInt) {
         c.params.dtypes.src = kBf16;
         c.params.dtypes.wei = kBf16;
         c.params.dtypes.dst = kBf16;
-        c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         std::string reason;
         const status_t st = nt::refusal_of(c, &reason);
         if (M == 1) {
@@ -1330,7 +1331,7 @@ size_t far_dst_bytes(int M, int N, int ldc) {
 /// far_dst_rows_off's calls under the plan of kc K values a pass: the
 /// failures, each described on stderr.
 int far_dst_rows_off(int kc) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 12, N = 32, K = 64;
     std::vector<uint16_t> a(static_cast<size_t>(M) * K);
     std::vector<uint16_t> b(static_cast<size_t>(K) * N);

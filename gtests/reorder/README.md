@@ -124,7 +124,7 @@ Validation is a separate `TEST(AoclUnreorderGuard, …)` suite with a fixed `8×
 | Test | What it covers |
 |---|---|
 | `BothFlagsFail` | `is_prepack && is_unreorder` → `failure` |
-| `UnsupportedAlgoSizeZero` | custom-kernel / onednn / libxsmm → `weight_unreorder_size == 0` |
+| `UnsupportedAlgoSizeZero` | custom-kernel / oneDNN → `weight_unreorder_size == 0` |
 | `UnsupportedDtypeSizeZero` | unsupported symmetric dtype/source pairs, oversized groups, and misaligned groups → size `0` without reading the dummy source |
 | `PrepackRejectsMismatchedSymmetricIdentity` | prepack and inverse reject the same unsupported source families and bad groups |
 | `BadParamsFail` | `ldb < N`, `K`/`N` ≤ 0, null `packed` or `dst` → `failure` |

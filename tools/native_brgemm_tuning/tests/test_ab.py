@@ -142,13 +142,13 @@ class TestCompare(unittest.TestCase):
 class TestRun(unittest.TestCase):
     """ab.py run on two stand-in binaries that print fixed outputs."""
 
-    def binary(self, folder, name, texts):
+    def binary(self, folder, name, texts, algo="3"):
         for mode, text in texts.items():
             with open(os.path.join(folder, f"{name}.{mode}"), "w") as f:
                 f.write(text)
         path = os.path.join(folder, name)
         with open(path, "w") as f:
-            f.write(f'#!/bin/sh\n[ "$ZENDNNL_MATMUL_ALGO" = 10 ] || exit 3\ncat "{path}.$1"\n')
+            f.write(f'#!/bin/sh\n[ "$ZENDNNL_MATMUL_ALGO" = {algo} ] || exit 3\ncat "{path}.$1"\n')
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         return path
 
@@ -172,6 +172,16 @@ class TestRun(unittest.TestCase):
             status, out = self.run_ab(a, c, os.path.join(d, "out"))
             self.assertEqual(status, 1, out)
             self.assertIn("layout: 2 layout, 1 unpack: 1 differ", out)
+
+    def test_legacy_binary_uses_its_id10_sidecar(self):
+        with tempfile.TemporaryDirectory() as d:
+            texts = {"calls": CALLS, "layout": LAYOUT, "rules": RULES}
+            legacy = self.binary(d, "legacy", texts, algo="10")
+            with open(legacy + ".native_algo_id", "w", encoding="utf-8") as f:
+                f.write("10\n")
+            status, out = self.run_ab(
+                    legacy, legacy, os.path.join(d, "out"), "--modes", "calls")
+            self.assertEqual(status, 0, out)
 
     def test_a_run_that_compares_nothing_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -353,7 +363,10 @@ class TestCorpusRun(unittest.TestCase):
 
     def test_a_filter_selects_verdicts_by_their_names(self):
         name = "wei=s8/src=u8/dst=f32/q=none/K64/sg1"
-        for text, names in ((name, [name, name + "/algo10"]), (name + "/algo10", [name + "/algo10"])):
+        for text, names in (
+            (name, [name, name + "/algo3"]),
+            (name + "/algo3", [name + "/algo3"]),
+        ):
             self.assertEqual([n for _, n in self.records("rules", text)], names)
 
     def test_weight_scale_groups_that_do_not_split_k_are_refused(self):

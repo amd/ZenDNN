@@ -37,6 +37,5 @@ endif()
 # enable dependency injection
 enable_dependency_injection(AOCLDLP)
 enable_dependency_injection(ONEDNN)
-enable_dependency_injection(LIBXSMM)
 enable_dependency_injection(PARLOOPER)
 enable_dependency_injection(FBGEMM)

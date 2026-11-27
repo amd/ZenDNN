@@ -73,16 +73,15 @@ enum class matmul_algo_t : int32_t {
     dynamic_dispatch = 0, /*!< Dynamic dispatch */
     aocl_dlp_blocked = 1, /*!< Blocked AOCL */
     onednn_blocked = 2, /*!< Blocked OneDNN */
-    libxsmm_blocked = 3, /*!< Blocked LIBXSMM */
+    native_brgemm_blocked = 3, /*!< Former ID-10 native BRGEMM, with caching */
     aocl_dlp = 4, /*!< AOCL */
     onednn = 5, /*!< OneDNN */
-    libxsmm = 6, /*!< LIBXSMM */
+    native_brgemm = 6, /*!< Native BRGEMM with transient weight packing */
     batched_sgemm = 7, /*!< Batched SGEMM */
     auto_tuner = 8, /*!< Auto Tuner */
     reference = 9, /*!< Reference */
-    native_brgemm = 10, /*!< Native BRGEMM microkernel */
     moe_custom_kernel = 11, /*!< group_matmul MoE custom-kernel */
-    algo_count /*!< Algo count */
+    algo_count = 12 /*!< Algo count */
 };
 
 /** @brief True when algo is the value of a matmul algorithm.
@@ -94,14 +93,13 @@ constexpr bool is_valid_matmul_algo(int32_t algo) {
         case matmul_algo_t::dynamic_dispatch:
         case matmul_algo_t::aocl_dlp_blocked:
         case matmul_algo_t::onednn_blocked:
-        case matmul_algo_t::libxsmm_blocked:
+        case matmul_algo_t::native_brgemm_blocked:
         case matmul_algo_t::aocl_dlp:
         case matmul_algo_t::onednn:
-        case matmul_algo_t::libxsmm:
+        case matmul_algo_t::native_brgemm:
         case matmul_algo_t::batched_sgemm:
         case matmul_algo_t::auto_tuner:
         case matmul_algo_t::reference:
-        case matmul_algo_t::native_brgemm:
         case matmul_algo_t::moe_custom_kernel: return true;
         case matmul_algo_t::none:
         case matmul_algo_t::algo_count: break;
@@ -164,13 +162,21 @@ public:
    */
     int32_t get_algo();
 
-    /** @brief True when the matmul algo is native_brgemm.
+    /** @brief Process-wide native BRGEMM algorithm, or none.
    *
-   * A copy set_algo() keeps, read without the singleton: one relaxed load,
-   * for the route decision every matmul_direct call makes.
+   * A copy set_algo() keeps, read without the singleton for the route
+   * decision every matmul_direct call makes.
    */
+    static matmul_algo_t get_native_brgemm_algo() {
+        return static_cast<matmul_algo_t>(
+                matmul_algo_native_brgemm.load(std::memory_order_relaxed));
+    }
+
+    /** @brief True when the process-wide algorithm is either native mode. */
     static bool is_native_brgemm_algo() {
-        return matmul_algo_native_brgemm.load(std::memory_order_relaxed);
+        const matmul_algo_t algo = get_native_brgemm_algo();
+        return algo == matmul_algo_t::native_brgemm_blocked
+                || algo == matmul_algo_t::native_brgemm;
     }
 
     /** @brief Sets bmm algo.
@@ -259,40 +265,22 @@ public:
    */
     uint32_t get_lru_cache_capacity();
 
-    /** @brief Sets mm_partitioner_enabled flag.
-  *
-  * @param enabled Whether to enable MM partitioner.
-  */
+    /** Set whether the optional 2D matmul partitioner is enabled. */
     void set_mm_partitioner_enabled(bool enabled);
 
-    /** @brief Get mm_partitioner_enabled flag.
-   *
-   * @return true if MM partitioner is enabled.
-   */
+    /** Return whether the optional 2D matmul partitioner is enabled. */
     bool get_mm_partitioner_enabled();
 
-    /** @brief Sets tile_m size.
-  *
-  * @param size The tile size for M dimension.
-  */
+    /** Set the requested M tile size; zero selects the implementation default. */
     void set_tile_m(int32_t size);
 
-    /** @brief Get tile_m size.
-   *
-   * @return tile_m size.
-   */
+    /** Return the requested M tile size. */
     int32_t get_tile_m();
 
-    /** @brief Sets tile_n size.
-  *
-  * @param size The tile size for N dimension.
-  */
+    /** Set the requested N tile size; zero selects the implementation default. */
     void set_tile_n(int32_t size);
 
-    /** @brief Get tile_n size.
-   *
-   * @return tile_n size.
-   */
+    /** Return the requested N tile size. */
     int32_t get_tile_n();
 
     /** @brief Sets AOCL DLP GEMM m_hint (0 = disabled, pass nullptr metadata).
@@ -333,8 +321,8 @@ private:
     matmul_config_t() = default;
 
     int32_t matmul_algo; /**< Matmul runtime algorithm. */
-    /** matmul_algo == native_brgemm. */
-    ZENDNNL_API static std::atomic<bool> matmul_algo_native_brgemm;
+    /** Native process-wide algorithm, or none. */
+    ZENDNNL_API static std::atomic<int32_t> matmul_algo_native_brgemm;
     int32_t bmm_algo; /**< Batched Matmul algorithm. */
     data_type_t
             matmul_accum_type; /**< Accumulation type for reference kernel. */
@@ -366,9 +354,9 @@ private:
     bool zp_comp_cache; /**< Enable zero-point compensation caching. */
     uint32_t lru_cache_capacity
             = std::numeric_limits<uint32_t>::max(); /**< LRU cache capacity. */
-    bool mm_partitioner_enabled; /**< Enable MM partitioner. */
-    int32_t tile_m; /**< Tile size for M dimension. */
-    int32_t tile_n; /**< Tile size for N dimension. */
+    bool mm_partitioner_enabled = false; /**< Enable the 2D MM partitioner. */
+    int32_t tile_m = 0; /**< Requested tile size for the M dimension. */
+    int32_t tile_n = 0; /**< Requested tile size for the N dimension. */
     int64_t dlp_m_hint = 0; /**< AOCL DLP m_hint; 0 disables gemm_hints. */
 };
 

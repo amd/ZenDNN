@@ -38,7 +38,7 @@ sub-skill is only ever opened through this file.
 ## Sub-skills
 
 ### [build-zendnn](building/build-zendnn/SUBSKILL.md)
-- **For:** building zendnnl with oneDNN, LibXSMM, parlooper and FBGEMM off
+- **For:** building zendnnl with oneDNN, parlooper and FBGEMM off
   (AOCL DLP stays on), to hand to zentorch or vLLM.
 - **Inputs:** the shared inputs.
 - **Side effects:** checks out the ZenDNN ref in the ZenDNN checkout (a PR

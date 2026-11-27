@@ -1397,7 +1397,8 @@ void note_first_rewrite(const void *weight) {
             || s_noted.exchange(true, std::memory_order_relaxed))
         return;
     apilog_warning(
-            "matmul_direct: under ZENDNNL_MATMUL_ALGO=10 the native "
+            "matmul_direct: under process-wide native_brgemm_blocked the "
+            "native "
             "BRGEMM rewrote the weight buffer at ",
             weight,
             " in place (weight cache mode 2): from that call the buffer "

@@ -15,6 +15,7 @@
 # *******************************************************************************/
 
 #include "common/op_config.hpp"
+#include <cstdio>
 #include <cstring>
 #include "common/zendnnl_global.hpp"
 
@@ -34,6 +35,9 @@ void matmul_config_t::set_default_config() {
     set_otf_bpack(0);
     set_zp_comp_cache(true); // Enable ZP compensation caching by default
     set_accum_type(data_type_t::f32); // Default to F32 accumulation
+    set_mm_partitioner_enabled(false);
+    set_tile_m(0);
+    set_tile_n(0);
     set_dlp_m_hint(0);
 }
 
@@ -49,6 +53,9 @@ status_t matmul_config_t::set_user_config(json config_json) {
     bool zp_comp_cache_enabled = true; // Default enabled
     bool custom_kernel_route = true;
     uint32_t lru_cache_capacity = std::numeric_limits<uint32_t>::max();
+    bool mm_partitioner_enabled = false;
+    int32_t tile_m = 0;
+    int32_t tile_n = 0;
     int64_t dlp_m_hint = 0;
     auto matmul_json = runtime_variables_json["matmul"];
     if (!matmul_json.empty()) {
@@ -60,21 +67,19 @@ status_t matmul_config_t::set_user_config(json config_json) {
                         str_to_matmul_algo(matmul_algo_str));
             }
         }
-        // Read MM partitioner setting from JSON
         auto mm_partitioner_json = matmul_json["mm_partitioner_enabled"];
         if (!mm_partitioner_json.empty()) {
             auto mm_partitioner_str
                     = mm_partitioner_json.template get<std::string>();
             if (!mm_partitioner_str.empty()) {
-                std::string value_str = mm_partitioner_str;
-                std::transform(value_str.begin(), value_str.end(),
-                        value_str.begin(),
+                std::transform(mm_partitioner_str.begin(),
+                        mm_partitioner_str.end(), mm_partitioner_str.begin(),
                         [](unsigned char c) { return std::tolower(c); });
-                mm_partitioner_enabled = (value_str == "true"
-                        || value_str == "1" || value_str == "on");
+                mm_partitioner_enabled = (mm_partitioner_str == "true"
+                        || mm_partitioner_str == "1"
+                        || mm_partitioner_str == "on");
             }
         }
-        // Read tile sizes from JSON
         auto tile_m_json = matmul_json["tile_m"];
         if (!tile_m_json.empty()) {
             tile_m = tile_m_json.template get<int32_t>();
@@ -215,6 +220,11 @@ void matmul_config_t::set_env_config() {
                 if (is_valid_matmul_algo(algo)) {
                     matmul_algo = static_cast<int32_t>(matmul_algo_t(algo));
                 } else {
+                    if (algo == 10) {
+                        std::fprintf(stderr,
+                                "ZenDNN warning: ZENDNNL_MATMUL_ALGO=10 is "
+                                "retired; use 3 (native_brgemm_blocked).\n");
+                    }
                     matmul_algo
                             = static_cast<int32_t>(matmul_algo_t::algo_count);
                 }
@@ -241,6 +251,12 @@ void matmul_config_t::set_env_config() {
                 if (is_valid_matmul_algo(algo)) {
                     bmm_algo = static_cast<int32_t>(matmul_algo_t(algo));
                 } else {
+                    if (algo == 10) {
+                        std::fprintf(stderr,
+                                "ZenDNN warning: ZENDNNL_BMM_ALGO=10 is "
+                                "retired; native BRGEMM is not supported "
+                                "for BMM.\n");
+                    }
                     bmm_algo = static_cast<int32_t>(matmul_algo_t::algo_count);
                 }
             } catch (const std::invalid_argument &e) {
@@ -324,33 +340,24 @@ void matmul_config_t::set_env_config() {
     }
     set_lru_cache_capacity(lru_cache_capacity);
 
-    // Read MM partitioner enable setting from environment
     char *mm_partitioner_env = std::getenv("ZENDNN_ENABLE_MM_PARTITIONER");
-    bool mm_partitioner_enabled = false; // Default disabled
+    bool mm_partitioner_enabled = false;
     if (mm_partitioner_env) {
         std::string value_str(mm_partitioner_env);
         std::transform(value_str.begin(), value_str.end(), value_str.begin(),
                 [](unsigned char c) { return std::tolower(c); });
-
-        if (value_str == "true" || value_str == "1" || value_str == "on") {
-            mm_partitioner_enabled = true;
-        } else if (value_str == "false" || value_str == "0"
-                || value_str == "off") {
-            mm_partitioner_enabled = false;
-        }
+        mm_partitioner_enabled
+                = value_str == "true" || value_str == "1" || value_str == "on";
     }
     set_mm_partitioner_enabled(mm_partitioner_enabled);
 
-    // Read tile size settings from environment
     char *tile_m_env = std::getenv("ZENDNN_MM_TILE_M");
     int32_t tile_m = 0;
     if (tile_m_env) {
         try {
-            int32_t value = std::stoi(tile_m_env);
+            const int32_t value = std::stoi(tile_m_env);
             if (value > 0) { tile_m = value; }
-        } catch (const std::exception &e) {
-            // Keep default value on error
-        }
+        } catch (const std::exception &) {}
     }
     set_tile_m(tile_m);
 
@@ -358,11 +365,9 @@ void matmul_config_t::set_env_config() {
     int32_t tile_n = 0;
     if (tile_n_env) {
         try {
-            int32_t value = std::stoi(tile_n_env);
+            const int32_t value = std::stoi(tile_n_env);
             if (value > 0) { tile_n = value; }
-        } catch (const std::exception &e) {
-            // Keep default value on error
-        }
+        } catch (const std::exception &) {}
     }
     set_tile_n(tile_n);
 
@@ -397,12 +402,16 @@ data_type_t matmul_config_t::get_accum_type() {
     return matmul_accum_type;
 }
 
-std::atomic<bool> matmul_config_t::matmul_algo_native_brgemm {false};
+std::atomic<int32_t> matmul_config_t::matmul_algo_native_brgemm {
+        static_cast<int32_t>(matmul_algo_t::none)};
 
 void matmul_config_t::set_algo(int32_t algo) {
     matmul_algo = algo;
+    const bool native
+            = algo == static_cast<int32_t>(matmul_algo_t::native_brgemm_blocked)
+            || algo == static_cast<int32_t>(matmul_algo_t::native_brgemm);
     matmul_algo_native_brgemm.store(
-            algo == static_cast<int32_t>(matmul_algo_t::native_brgemm),
+            native ? algo : static_cast<int32_t>(matmul_algo_t::none),
             std::memory_order_relaxed);
 }
 
@@ -472,6 +481,7 @@ void matmul_config_t::set_lru_cache_capacity(uint32_t capacity) {
 uint32_t matmul_config_t::get_lru_cache_capacity() {
     return lru_cache_capacity;
 }
+
 void matmul_config_t::set_mm_partitioner_enabled(bool enabled) {
     mm_partitioner_enabled = enabled;
 }
@@ -529,10 +539,8 @@ matmul_algo_t matmul_config_t::str_to_matmul_algo(std::string algo) {
         return matmul_algo_t::onednn;
     } else if (algo == "onednn_blocked") {
         return matmul_algo_t::onednn_blocked;
-    } else if (algo == "libxsmm") {
-        return matmul_algo_t::libxsmm;
-    } else if (algo == "libxsmm_blocked") {
-        return matmul_algo_t::libxsmm_blocked;
+    } else if (algo == "native_brgemm_blocked") {
+        return matmul_algo_t::native_brgemm_blocked;
     } else if (algo == "reference") {
         return matmul_algo_t::reference;
     } else if (algo == "batched_sgemm") {

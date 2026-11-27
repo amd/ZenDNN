@@ -14,7 +14,7 @@
  * limitations under the License.
  ******************************************************************************/
 
-// F16 in the native BRGEMM (ALGO 10): the kernels of every row count and
+// F16 in blocked native BRGEMM (ALGO 3): the kernels of every row count and
 // width over K tails against a scalar model (on a CPU with AVX512-FP16 also
 // the F16_PH kernels, against the model of their blocked f16 sums and their
 // error bound), the f16 native layout and the raw weight rebuilt from it,
@@ -673,7 +673,7 @@ TEST(NativeBrgemmF16Layout, KWhoseStepsExceedAnInt) {
         p.dtypes.src = kF16;
         p.dtypes.wei = kF16;
         p.dtypes.dst = kF16;
-        p.lowoha_algo = matmul_algo_t::native_brgemm;
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         status_t status = status_t::success;
         const char *why = nullptr;
         EXPECT_TRUE(nat::native_layout_check('r', false, true, M, N, K, 1.0f,
@@ -1575,7 +1575,7 @@ TEST(NativeBrgemmF16, TheLastBlockOfAWidenedSourceEndsAtM) {
 }
 #endif
 
-// ── matmul_direct under ALGO 10 ──────────────────────────────────────────
+// ── matmul_direct under ALGO 3 ───────────────────────────────────────────
 
 /// An F16 call of matmul_direct on a weight of its own, and its operands.
 struct direct_t {
@@ -1677,26 +1677,28 @@ std::vector<f16_call_t> route_calls() {
     return v;
 }
 
-// Under ALGO 10, and per call with lowoha_algo = native_brgemm, F16 calls
+// Under ALGO 3, and per call with lowoha_algo = native_brgemm_blocked, F16 calls
 // run on the native BRGEMM, on a CPU with or without AVX512-FP16, with the
 // bits of the scalar model: a weight in whole blocks and one padded past
 // N, one row, a few and a few hundred, transposed sources, f16 and f32
 // dsts, f16 and f32 biases.
-TEST(NativeBrgemmF16Route, Algo10AndPerCallServeF16Calls) {
+TEST(NativeBrgemmF16Route, Algo3AndPerCallServeF16Calls) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
     // The layout check needs a cached layout whatever the process's mode.
     const WeightCacheGuard cache(2);
     for (const bool per_call : {false, true}) {
-        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm" : "ALGO 10");
-        const nt::algo_pin_t pin(
-                per_call ? matmul_algo_t::none : matmul_algo_t::native_brgemm);
+        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm_blocked" : "ALGO 3");
+        const nt::algo_pin_t pin(per_call
+                        ? matmul_algo_t::none
+                        : matmul_algo_t::native_brgemm_blocked);
         uint32_t seed = 70;
         for (const f16_call_t &s : route_calls()) {
             SCOPED_TRACE(str(s));
             direct_t d = make_direct(s, seed += 3);
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             ASSERT_EQ(nt::run_matmul(d.call), status_t::success);
             EXPECT_TRUE(same_bits(s, d.dst, model_of(d)));
             EXPECT_NE(nt::native_layouts(d.wei.get()), 0u);
@@ -1712,7 +1714,7 @@ TEST(NativeBrgemmF16Route, Algo10AndPerCallServeF16Calls) {
 TEST(NativeBrgemmF16Route, GatedActivationsAndPostOpsWithinTheBand) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     uint32_t seed = 1300;
     for (const gated_t act : {gated_t::silu_and_mul, gated_t::gelu_and_mul,
                  gated_t::swiglu_oai_mul, gated_t::none})
@@ -1793,14 +1795,14 @@ TEST(NativeBrgemmF16Route, GatedActivationsAndPostOpsWithinTheBand) {
 }
 
 // The weight cache serves an f16 weight as a bf16 one: mode 1 keeps one
-// layout out of place and the raw weight as it was; under ALGO 10 mode 2
+// layout out of place and the raw weight as it was; under ALGO 3 mode 2
 // rewrites a contiguous weight of whole blocks in place, and caches a
 // weight padded past N out of place; mode 0 keeps none.  Every call gives
 // the model's bits.
 TEST(NativeBrgemmF16Route, WeightCacheModesKeepTheBits) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     uint32_t seed = 90;
     for (const int32_t wc : {0, 1, 2})
         for (const int N : {128, 100})
@@ -1833,13 +1835,13 @@ TEST(NativeBrgemmF16Route, WeightCacheModesKeepTheBits) {
 }
 
 // A non-transposed f16 weight of N and ldb 32 is its own layout: under ALGO
-// 10 weight cache mode 2 does not rewrite it in place, caches its layout out
+// 3 weight cache mode 2 does not rewrite it in place, caches its layout out
 // of place and keeps the buffer as it was, and after a clear and a reload of
 // the raw weight the next call gives the model's bits.
 TEST(NativeBrgemmF16Route, AWeightThatIsItsOwnLayoutIsNotRewritten) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     direct_t d = make_contiguous(4, kNr, 256, false, kF32, 1450, 2);
     const std::vector<float> want = model_of(d);
@@ -1865,7 +1867,7 @@ TEST(NativeBrgemmF16Route, AWeightThatIsItsOwnLayoutIsNotRewritten) {
 TEST(NativeBrgemmF16Route, InPlaceImageServesAGatedCall) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     direct_t d = make_contiguous(6, 128, 192, true, kF16, 1500, 2);
     ASSERT_EQ(nt::run_matmul(d.call), status_t::success);
@@ -1896,7 +1898,7 @@ TEST(NativeBrgemmF16Route, InPlaceImageServesAGatedCall) {
 TEST(NativeBrgemmF16Route, AViewOfAnImageIsPackedFromTheWeightItHolds) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     const int M = 4, K = 64, N = 64;
     direct_t whole = make_contiguous(M, N, K, false, kF32, 1550, 2);
@@ -1944,7 +1946,7 @@ TEST(NativeBrgemmF16Route, AViewOfAnImageIsPackedFromTheWeightItHolds) {
 TEST(NativeBrgemmF16Route, AViewInsideAnImageIsServedItsCachedLayout) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     const int M = 4, K = 128, N = 64;
     direct_t whole = make_contiguous(M, N, K, false, kF32, 1560, 2);
@@ -1992,7 +1994,7 @@ TEST(NativeBrgemmF16Route, AViewInsideAnImageIsServedItsCachedLayout) {
 TEST(NativeBrgemmF16Route, ARawWeightWrittenBackOverItsImageIsReadAsRaw) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     uint32_t seed = 1570;
     for (const int K : {64, 1024})
@@ -2024,7 +2026,7 @@ TEST(NativeBrgemmF16Route, ARawWeightWrittenBackOverItsImageIsReadAsRaw) {
 TEST(NativeBrgemmF16Route, AWrittenBackSuffixLeavesNoPartAReloadCannotChange) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     for (const int K : {64, 1024})
         for (const bool cleared : {false, true}) {
@@ -2074,15 +2076,17 @@ TEST(NativeBrgemmF16Route, F16NeedsAvx512Fp16OnlyOffTheNativeBrgemm) {
     s.binary = 1;
     s.threads = 4;
     for (const bool per_call : {true, false}) {
-        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm" : "ALGO 10");
-        const nt::algo_pin_t pin(
-                per_call ? matmul_algo_t::none : matmul_algo_t::native_brgemm);
+        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm_blocked" : "ALGO 3");
+        const nt::algo_pin_t pin(per_call
+                        ? matmul_algo_t::none
+                        : matmul_algo_t::native_brgemm_blocked);
         direct_t d = make_direct(s, 1700);
-        if (per_call) d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        if (per_call)
+            d.call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         ASSERT_EQ(nt::run_matmul(d.call), status_t::success);
         EXPECT_TRUE(same_bits(s, d.dst, model_of(d)));
     }
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     for (const matmul_algo_t other :
             {matmul_algo_t::reference, matmul_algo_t::aocl_dlp_blocked}) {
         direct_t d = make_direct(s, 1710);
@@ -2145,7 +2149,7 @@ bool dst_untouched(const direct_t &d) {
 TEST(NativeBrgemmF16Route, AShortWeightAtAnImagesStartIsCheckedAtItsBytes) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     WeightCacheGuard cache(2);
     for (const bool same_thread : {true, false}) {
         SCOPED_TRACE(same_thread ? "the thread that wrote the image"
@@ -2181,7 +2185,7 @@ TEST(NativeBrgemmF16Route, AShortWeightAtAnImagesStartIsCheckedAtItsBytes) {
 
 // A call that asks for the native BRGEMM takes an f16 bias, binary operand
 // or dst of a bf16, s8 or f32 weight on a CPU without AVX512-FP16 too:
-// under ZENDNNL_MATMUL_ALGO=10 and with lowoha_algo native_brgemm, bf16 x
+// under ZENDNNL_MATMUL_ALGO=3 and with lowoha_algo native_brgemm_blocked, bf16 x
 // bf16, u8 x s8 and f32 x f32 calls with an f16 bias or an f16 binary_add
 // operand give the bits of the same call with the operand widened to f32,
 // and u8 x s8 and bf16 x bf16 calls into an f16 dst those bits rounded to
@@ -2252,7 +2256,8 @@ TEST(NativeBrgemmF16Route, F16OperandsOfOtherCallsNeedNoAvx512Fp16) {
             po.leading_dim = N;
             c.params.postop_.push_back(po);
         }
-        if (k.per_call) c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        if (k.per_call)
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         dst = nt::make_buffer(static_cast<size_t>(k.M) * N
                 * (c.params.dtypes.dst == kF16 ? 2 : 4));
         c.dst = dst.get();
@@ -2279,12 +2284,12 @@ TEST(NativeBrgemmF16Route, F16OperandsOfOtherCallsNeedNoAvx512Fp16) {
                                 + std::to_string(static_cast<int>(wei))
                                 + " what "
                                 + std::to_string(static_cast<int>(what))
-                                + (per_call ? " per call" : " ALGO 10") + " M "
+                                + (per_call ? " per call" : " ALGO 3") + " M "
                                 + std::to_string(M) + " weight cache "
                                 + std::to_string(wc));
                         const nt::algo_pin_t pin(per_call
                                         ? matmul_algo_t::none
-                                        : matmul_algo_t::native_brgemm);
+                                        : matmul_algo_t::native_brgemm_blocked);
                         WeightCacheGuard cache(wc);
                         // A weight of its own: a call at mode 2 may rewrite
                         // it in place.
@@ -2314,9 +2319,9 @@ TEST(NativeBrgemmF16Route, F16OperandsOfOtherCallsNeedNoAvx512Fp16) {
 
 // The f16 calls the native BRGEMM does not serve, each with the status the
 // tests of the native suites take from native_brgemm_refusal, and dst and
-// the weight untouched.  With lowoha_algo native_brgemm: an f16 source
+// the weight untouched. With lowoha_algo native_brgemm_blocked: an f16 source
 // quantized to s8 for an s8 weight and an f16 weight with a bf16 source
-// (unimplemented, with their reasons); under ZENDNNL_MATMUL_ALGO=10 too: an
+// (unimplemented, with their reasons); under ZENDNNL_MATMUL_ALGO=3 too: an
 // f16 call into an s8 dst and a column-major call on a constant weight,
 // whose errors the hand-back keeps (unimplemented), and a batched call that
 // names the native BRGEMM (unimplemented).  matmul_direct's checks refuse
@@ -2325,7 +2330,7 @@ TEST(NativeBrgemmF16Route, F16OperandsOfOtherCallsNeedNoAvx512Fp16) {
 TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     f16_call_t s;
     s.M = 4;
     s.N = 64;
@@ -2338,7 +2343,7 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
                 static_cast<size_t>(s.K) * s.ldb(), 3, -127, 127);
         std::vector<float> wscale;
         quantize_source(d, data_type_t::s8, w8, wscale);
-        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         std::string why;
         EXPECT_EQ(nt::refusal_of(d.call, &why), status_t::unimplemented);
         EXPECT_EQ(why, "s8 weight with a source other than u8 / s8");
@@ -2355,7 +2360,7 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
                 kBf16, static_cast<size_t>(q.M) * q.lda(), 5, -1, 1);
         d.call.src = src.get();
         d.call.params.dtypes.src = kBf16;
-        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         std::string why;
         EXPECT_EQ(nt::refusal_of(d.call, &why), status_t::unimplemented);
         EXPECT_EQ(why, "f16 weight with a non-f16 source");
@@ -2363,7 +2368,7 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
         EXPECT_TRUE(dst_untouched(d));
     }
     for (const bool per_call : {false, true}) {
-        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm" : "ALGO 10");
+        SCOPED_TRACE(per_call ? "lowoha_algo=native_brgemm_blocked" : "ALGO 3");
         {
             // An s8 dst.
             f16_call_t q = s;
@@ -2373,7 +2378,8 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             d.call.dst = dst.data();
             d.call.params.dtypes.dst = data_type_t::s8;
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             std::string why;
             EXPECT_EQ(nt::refusal_of(d.call, &why), status_t::unimplemented);
             EXPECT_EQ(why, "an f16 call into a dst other than f16 or f32");
@@ -2385,7 +2391,8 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             // Column-major on a constant weight.
             direct_t d = make_direct(s, 1830);
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             const status_t refused = column_major_refusal(d);
             EXPECT_EQ(refused, status_t::unimplemented);
             EXPECT_EQ(run_column_major(d), refused);
@@ -2405,7 +2412,7 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             batch.Batch_A = 2;
             batch.Batch_B = 1;
             mm::matmul_params p = d.call.params;
-            p.lowoha_algo = matmul_algo_t::native_brgemm;
+            p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             const status_t refused = mm::native_brgemm_refusal('r', false,
                     false, s.M, s.N, s.K, 1.0f, src.data(), s.lda(),
                     d.wei.get(), s.ldb(), nullptr, 0.0f, dst.data(), s.ldc(),
@@ -2428,7 +2435,8 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             quantize_source(d, data_type_t::s4, w4, wscale);
             d.call.ldb = s.N;
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             EXPECT_EQ(nt::refusal_of(d.call), status_t::success);
             EXPECT_EQ(nt::run_matmul(d.call), status_t::failure);
             EXPECT_TRUE(dst_untouched(d));
@@ -2442,7 +2450,8 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             d.call.params.quant_params.wei_zp.dt = data_type_t::s8;
             d.call.params.quant_params.wei_zp.dims = {1, 1};
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             EXPECT_EQ(nt::refusal_of(d.call), status_t::success);
             EXPECT_EQ(nt::run_matmul(d.call), status_t::failure);
             EXPECT_TRUE(dst_untouched(d));
@@ -2456,7 +2465,8 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             d.call.dst = dst.data();
             d.call.params.dtypes.dst = kBf16;
             if (per_call)
-                d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                d.call.params.lowoha_algo
+                        = matmul_algo_t::native_brgemm_blocked;
             EXPECT_EQ(nt::refusal_of(d.call), status_t::success);
             EXPECT_EQ(nt::run_matmul(d.call), status_t::failure);
             EXPECT_TRUE(std::all_of(dst.begin(), dst.end(),
@@ -2466,7 +2476,7 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
     mm::clear_matmul_weight_caches();
 }
 
-// Under ZENDNNL_MATMUL_ALGO=10 the native BRGEMM hands the f16 calls it does
+// Under ZENDNNL_MATMUL_ALGO=3 native BRGEMM hands the f16 calls it does
 // not implement, and that the default route computes correctly, back to the
 // default route (native_brgemm_refusal gives success): a column-major call
 // on a weight that changes returns the status and dst of the same call with
@@ -2517,7 +2527,7 @@ TEST(NativeBrgemmF16Route, HandedBackCallsMeetTheDefaultRoutesIsa) {
             unset_dst.assign(
                     d.dst.as<uint8_t>(), d.dst.as<uint8_t>() + d.dst.bytes);
         }
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         const bool kept = !column_major || !ZENDNNL_DEPENDS_AOCLDLP;
         EXPECT_EQ(
                 column_major ? column_major_refusal(d) : nt::refusal_of(d.call),
@@ -2545,13 +2555,13 @@ TEST(NativeBrgemmF16Route, HandedBackCallsMeetTheDefaultRoutesIsa) {
 // weight cache mode 2 on a 16 x 64 f16 weight 4,096 bytes into the buffer
 // waits to rewrite it in place, and every byte of the span reads as it
 // was.  Once that weight is an image, the hold finds it and fails, and the
-// call under ZENDNNL_MATMUL_ALGO=10, which reads into the image, fails with
+// call under ZENDNNL_MATMUL_ALGO=3, which reads into the image, fails with
 // dst untouched: no route reads it, in every build and on every CPU.
 TEST(NativeBrgemmF16Route, AHandedBackColumnMajorCallHoldsAllItsBytes) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
     WeightCacheGuard cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 4, K = 32, N = 96, ldb = 32, VK = 16, VN = 64;
     const size_t span = static_cast<size_t>(N) * ldb * 2, offset = 4096;
     ASSERT_EQ(offset + static_cast<size_t>(VK) * VN * 2, span);
@@ -2638,7 +2648,7 @@ TEST(NativeBrgemmF16Route, WidenedSourcesAreBoundedAndReleased) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
     EXPECT_EQ(nat::native_f16_kept_source_bytes(), 0u);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     f16_call_t s;
     s.M = 64;
     s.N = 64;
@@ -2708,7 +2718,7 @@ TEST(NativeBrgemmF16Route, AKeptBufferHoldsTheWidenedRows) {
             std::fprintf(stderr, "f16 calls are not on the widening kernels\n");
             return 1;
         }
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         struct rows_t {
             int M, K;
             bool transA;
@@ -2803,7 +2813,7 @@ TEST(NativeBrgemmF16Route, AWidenedCallTakesTheStackOfOtherCalls) {
         return used;
     };
     nt::expect_in_child({{"ZENDNNL_MATMUL_NATIVE_F16_ACCUM", "f32"}}, [&] {
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         f16_call_t s;
         s.M = 1;
         s.N = 64;
@@ -2937,7 +2947,7 @@ TEST(NativeBrgemmF16Route, ABufferHeldAcrossAReleaseIsFreedWhenItGoesBack) {
 // CPU with AVX512-FP16 in a build that has them, with the bits of the
 // blocked sums, and is ignored elsewhere; another value keeps the default
 // with one warning.  The [MATMUL.NATIVE_BRGEMM] line of a call names its
-// kernels, and calls through matmul_direct under ZENDNNL_MATMUL_ALGO=10 run
+// kernels, and calls through matmul_direct under ZENDNNL_MATMUL_ALGO=3 run
 // on them.
 TEST(NativeBrgemmF16Route, TheAccumulationFollowsItsVariable) {
     SKIP_WITHOUT_NATIVE_ISA();
@@ -2967,7 +2977,7 @@ TEST(NativeBrgemmF16Route, TheAccumulationFollowsItsVariable) {
             c.threads = 4;
             c.bias_dt = kF16;
             const f16_operands_t o = operands_of(c, 3300);
-            const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+            const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
             direct_t d = make_direct(c, 3301);
             const status_t st = nt::run_matmul(d.call);
             const std::string log = ::testing::internal::GetCapturedStdout();

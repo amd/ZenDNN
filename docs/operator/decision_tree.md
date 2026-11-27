@@ -70,7 +70,7 @@ The Decision Tree currently picks one of the following high-performance backends
    - Tailored for AMD CPU architectures
    - Excellent performance for specific problem sizes and data layouts
 
-> **Scope note:** The two backends above are what the ML-generated 2D BF16 tree (`select_algo_by_heuristics_bf16_mm`) chooses between. `ZENDNNL_MATMUL_ALGO=0` (`dynamic_dispatch`) is a broader router that also covers batched (BMM), weight-only-quant (S4/U4), and GEMV shapes via separate hand-written heuristics, so it can additionally resolve to `aocl_dlp`, `libxsmm`, `libxsmm_blocked`, or the native BRGEMM kernel. The ML tree described here governs the BF16 2D matmul case and runs on the LowOHA `matmul_direct` path (group-matmul does not route through it).
+> **Scope note:** The two backends above are what the ML-generated 2D BF16 tree (`select_algo_by_heuristics_bf16_mm`) chooses between. `ZENDNNL_MATMUL_ALGO=0` (`dynamic_dispatch`) is a broader router that also covers batched (BMM), weight-only-quant (S4/U4), and GEMV shapes via separate hand-written heuristics, so it can additionally resolve to `aocl_dlp`, `native_brgemm_blocked`, or `native_brgemm`. The ML tree described here governs the BF16 2D matmul case and runs on the LowOHA `matmul_direct` path (group-matmul does not route through it).
 
 ---
 

@@ -95,8 +95,9 @@ enum class q_t {
 
 /// How the call reaches the native BRGEMM: native_brgemm_execute on the
 /// weight reference matmul_direct builds; matmul_direct under
-/// ZENDNNL_MATMUL_ALGO=10; or matmul_direct with lowoha_algo = native_brgemm.
-enum class route_t { execute, algo10, per_call };
+/// ZENDNNL_MATMUL_ALGO=3; or matmul_direct with lowoha_algo =
+/// native_brgemm_blocked.
+enum class route_t { execute, algo3, per_call };
 
 /// The group size of per-group weight or source scales.
 constexpr int kGroup = 32;
@@ -547,10 +548,10 @@ TEST_P(NativeBrgemmAnyN, MatchesTheReferenceAndStaysInItsBuffers) {
     if (dst_zp) qp.dst_zp.buff = dst_zp->get();
     if (po_buf) call.params.postop_[0].buff = po_buf->get();
     if (c.route == route_t::per_call)
-        call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     std::unique_ptr<nt::algo_pin_t> pin;
-    if (c.route == route_t::algo10)
-        pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+    if (c.route == route_t::algo3)
+        pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm_blocked));
 
     // The destination: the initial values, which beta reads (over a gated
     // call's N pre-activation columns), and sentinels in the columns past
@@ -671,7 +672,7 @@ TEST(NativeBrgemmAnyNPlan, PlanLineNamesThePaddedWidth) {
             c.params.dtypes.wei = kBf16;
             c.params.dtypes.dst = kF32;
             c.params.num_threads = 4;
-            c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             ::testing::internal::CaptureStdout();
             const status_t st = nt::run_matmul(c);
             const std::string log = ::testing::internal::GetCapturedStdout();
@@ -907,8 +908,8 @@ std::vector<ncase_t> every_fifth_n(std::vector<ncase_t> v) {
     return v;
 }
 
-INSTANTIATE_TEST_SUITE_P(EveryNAlgo10, NativeBrgemmAnyN,
-        ::testing::ValuesIn(every_n_cases(route_t::algo10, 5)),
+INSTANTIATE_TEST_SUITE_P(EveryNAlgo3, NativeBrgemmAnyN,
+        ::testing::ValuesIn(every_n_cases(route_t::algo3, 5)),
         [](const ::testing::TestParamInfo<ncase_t> &info) {
             return info.param.name;
         });
@@ -920,20 +921,20 @@ INSTANTIATE_TEST_SUITE_P(EveryFifthNPerCall, NativeBrgemmAnyN,
             return info.param.name;
         });
 
-INSTANTIATE_TEST_SUITE_P(LargeNAlgo10, NativeBrgemmAnyN,
-        ::testing::ValuesIn(large_n_cases(route_t::algo10)),
+INSTANTIATE_TEST_SUITE_P(LargeNAlgo3, NativeBrgemmAnyN,
+        ::testing::ValuesIn(large_n_cases(route_t::algo3)),
         [](const ::testing::TestParamInfo<ncase_t> &info) {
             return info.param.name;
         });
 
-INSTANTIATE_TEST_SUITE_P(GatedAlgo10, NativeBrgemmAnyN,
-        ::testing::ValuesIn(gated_cases(route_t::algo10)),
+INSTANTIATE_TEST_SUITE_P(GatedAlgo3, NativeBrgemmAnyN,
+        ::testing::ValuesIn(gated_cases(route_t::algo3)),
         [](const ::testing::TestParamInfo<ncase_t> &info) {
             return info.param.name;
         });
 
-INSTANTIATE_TEST_SUITE_P(RepeatAlgo10, NativeBrgemmAnyN,
-        ::testing::ValuesIn(repeat_cases(route_t::algo10)),
+INSTANTIATE_TEST_SUITE_P(RepeatAlgo3, NativeBrgemmAnyN,
+        ::testing::ValuesIn(repeat_cases(route_t::algo3)),
         [](const ::testing::TestParamInfo<ncase_t> &info) {
             return info.param.name;
         });

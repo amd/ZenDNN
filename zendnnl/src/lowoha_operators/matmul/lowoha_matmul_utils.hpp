@@ -152,8 +152,7 @@ void apply_bmm_postop_offsets(
 /**
 * @brief Validates the parameters of a call on s4 weights for the W4A8 path.
 *
-* @param native The call asks for the native BRGEMM (ZENDNNL_MATMUL_ALGO=10 or
-*        lowoha_algo native_brgemm, native_brgemm_requested), which also takes
+* @param native The call asks for either native BRGEMM mode, which also takes
 *        f16 weight and source scales.
 * @return status_t::failure for s4-weight parameters the W4A8 path does not
 *         take, status_t::success otherwise
@@ -649,7 +648,7 @@ inline matmul_algo_t select_algo_by_heuristics_bf16_mm(int M, int N, int K);
 * @param is_weights_const Indicates if the weights are constant
 * @param beta The call's beta, which decides whether oneDNN takes a sum
 *        post-op (onednn_takes_sum)
-* @return matmul_algo_t The selected kernel algorithm (e.g., AOCL DLP, OneDNN, LibXSMM)
+* @return matmul_algo_t The selected kernel algorithm
 */
 matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
         int batch_count, int M, int N, int K, int num_threads, const void *bias,
@@ -666,15 +665,10 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
 unsigned int get_auto_tuner_ver();
 
 /**
- * @brief Check if MM partitioner should be enabled
+ * @brief Check whether the optional 2D matmul partitioner is enabled.
  *
- * Returns true if either the runtime environment variable
- * ZENDNN_ENABLE_MM_PARTITIONER is set, or the selected kernel
- * is libxsmm or libxsmm_blocked (which require the partitioner
- * for tiled M/N execution).
- *
- * @param kernel The selected matmul algorithm
- * @return true if MM partitioner should be used, false otherwise
+ * @param kernel Selected backend. The partitioner preserves explicit backend
+ *        selection and does not force a backend.
  */
 bool should_use_mm_partitioner(const matmul_algo_t &kernel);
 

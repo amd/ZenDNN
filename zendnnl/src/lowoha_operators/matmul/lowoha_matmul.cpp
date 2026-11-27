@@ -32,7 +32,6 @@
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "lowoha_operators/matmul/backends/aocl/aocl_postop.hpp"
 #endif
-#include "lowoha_operators/matmul/backends/libxsmm/libxsmm_kernel.hpp"
 #include "lowoha_operators/matmul/backends/onednn/onednn_kernel.hpp"
 #include "lowoha_operators/matmul/backends/reference/reference_kernel.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
@@ -61,16 +60,7 @@ void matmul_kernel_wrapper(char layout, char transA, char transB, int M, int N,
         zendnnl::common::matmul_algo_t &kernel, char mem_format_a,
         char mem_format_b, matmul_params &lowoha_param,
         matmul_batch_params_t &batch_params, const void *bias,
-        bool is_weights_const, int num_threads) {
-#if ZENDNNL_DEPENDS_LIBXSMM
-    if (kernel == matmul_algo_t::libxsmm) {
-        log_info("Using libxsmm kernel");
-        if (run_libxsmm_std(transA, transB, M, N, K, beta, lda, ldb, ldc, A, B,
-                    C, dtypes, lowoha_param, bias)) {
-            return;
-        }
-    }
-#endif
+        bool is_weights_const) {
 #if ZENDNNL_DEPENDS_ONEDNN
     if (kernel == matmul_algo_t::onednn
             || kernel == matmul_algo_t::onednn_blocked) {
@@ -129,9 +119,7 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
         return;
     }
 
-    // Currently supported only for LIBXSMM BACKEND
     if (should_use_mm_partitioner(kernel)) {
-        // Setup partition configuration
         matmul_partition_config_t part_config;
         part_config.M = M;
         part_config.N = N;
@@ -175,7 +163,7 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
     matmul_kernel_wrapper(layout, trans_input, trans_weight, M, N, K, alpha,
             src, lda, weight, ldb, beta, dst, ldc, params.dtypes, kernel,
             params.mem_format_a, params.mem_format_b, params, batch_params,
-            bias, is_weights_const, num_threads);
+            bias, is_weights_const);
 }
 
 // The kernel runs a call off AOCL-DLP: the reference kernel, or oneDNN in a
@@ -774,10 +762,9 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     const int32_t num_threads
             = resolve_num_threads(exec_params.num_threads, omp_mt);
     // The native BRGEMM takes the calls that ask for it: it serves them or
-    // returns their error, except the calls of ZENDNNL_MATMUL_ALGO=10 it
-    // hands back (native_layout_matmul); those and the others continue below
-    // as without it. MXFP4 is never among them: its one backend is the custom
-    // kernel.
+    // returns their error, except process-wide native calls it hands back
+    // (native_layout_matmul); those and the others continue below as without
+    // it. MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
     if (!mxfp4 && native::native_brgemm_selected(exec_params)) {
         status_t native_status = status_t::success;
@@ -826,8 +813,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     if (call.native_only_act) {
         log_error(
                 "matmul_direct: gelu_tanh_and_mul runs only on the native "
-                "BRGEMM (ZENDNNL_MATMUL_ALGO=10, or lowoha_algo "
-                "native_brgemm)");
+                "BRGEMM (native_brgemm_blocked or native_brgemm)");
         return status_t::unimplemented;
     }
 
@@ -1104,7 +1090,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     static unsigned int auto_version = get_auto_tuner_ver();
 
     // TODO: Add memory unreordering logic
-    // Unreorder if onednn/ libxsmm is used
+    // Unreorder if oneDNN is used
     // Implement the necessary logic for memory reordering here
     // if (params.mem_format_b) {}
     if (kernel == matmul_algo_t::reference && exec_params.mem_format_b == 'r') {

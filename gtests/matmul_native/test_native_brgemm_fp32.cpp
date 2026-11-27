@@ -14,7 +14,7 @@
  * limitations under the License.
  ******************************************************************************/
 
-// FP32 in the native BRGEMM (ALGO 10): the kernels of every row count and
+// FP32 in blocked native BRGEMM (ALGO 3): the kernels of every row count and
 // width over K tails against a scalar model, the f32 native layout, the
 // plans of FP32 problems, the outputs bit for bit as the products added in K
 // order, and the FP32 calls matmul_direct takes to the native BRGEMM and the
@@ -501,7 +501,7 @@ TEST(NativeBrgemmFp32, OutputsAddProductsInKOrder) {
     }
 }
 
-// ── matmul_direct under ALGO 10 ──────────────────────────────────────────
+// ── matmul_direct under ALGO 3 ───────────────────────────────────────────
 
 /// An FP32 call of matmul_direct on a weight of its own.
 struct direct_t {
@@ -528,14 +528,14 @@ direct_t make_direct(
     return d;
 }
 
-// Under ALGO 10 an FP32 call runs on the native BRGEMM, within the FP32
+// Under ALGO 3 an FP32 call runs on blocked native BRGEMM, within the FP32
 // band of the reference algorithm, on the native layout's blocks and on a
 // layout padded past N.
-TEST(NativeBrgemmFp32Route, Algo10ServesFp32Calls) {
+TEST(NativeBrgemmFp32Route, Algo3ServesFp32Calls) {
     SKIP_WITHOUT_FP32_ISA();
     const WeightCacheGuard mode(2);
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     struct route_t {
         int M, N, K;
     };
@@ -600,7 +600,7 @@ TEST(NativeBrgemmFp32Route, Bf16DstRoundsTheF32Output) {
 
 // The native BRGEMM turns an FP32 call with a dst other than f32 / bf16
 // away before any work: unimplemented, and dst untouched, also through
-// matmul_direct, with lowoha_algo native_brgemm, for the s8, u8 and s32 dsts
+// matmul_direct, with lowoha_algo native_brgemm_blocked, for integer dsts
 // it takes with an f32 source.
 TEST(NativeBrgemmFp32Route, OtherDstTypesAreTurnedAway) {
     SKIP_WITHOUT_FP32_ISA();
@@ -626,12 +626,12 @@ TEST(NativeBrgemmFp32Route, OtherDstTypesAreTurnedAway) {
         EXPECT_TRUE(std::all_of(out.begin(), out.end(),
                 [](float v) { return v == kUnwritten; }));
     }
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     for (const data_type_t dst :
             {data_type_t::s8, data_type_t::u8, data_type_t::s32}) {
         SCOPED_TRACE(zendnnl::common::dtype_info(dst));
         direct_t d = make_direct(c.M, c.N, c.K, dst, 43);
-        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        d.call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         EXPECT_TRUE(nt::refused_with(d.call, status_t::unimplemented));
     }
 }
@@ -642,7 +642,7 @@ TEST(NativeBrgemmFp32Route, OtherDstTypesAreTurnedAway) {
 TEST(NativeBrgemmFp32Route, WeightCacheKeepsTheLayoutOutOfPlace) {
     SKIP_WITHOUT_FP32_ISA();
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     for (const int32_t wc : {0, 1, 2}) {
         SCOPED_TRACE("weight cache " + std::to_string(wc));
         WeightCacheGuard cache(wc);

@@ -17,8 +17,9 @@
 // The A/B corpus of the native BRGEMM: the same calls, layouts and layout
 // rule verdicts on any build, for ab.py to compare two builds by.
 //
-// calls   Dense calls through matmul_direct with lowoha_algo native_brgemm,
-//         under ZENDNNL_MATMUL_ALGO=10 (which lets weight cache mode 2
+// calls   Dense calls through matmul_direct with lowoha_algo
+//         native_brgemm_blocked, under ZENDNNL_MATMUL_ALGO=3 (which lets
+//         weight cache mode 2
 //         rewrite a weight in place), on every route: bf16, f32, f16, s8
 //         with per-channel and with per-group weight scales, s4 in groups
 //         and s4 of one group over K.  Around a base call per route it
@@ -30,7 +31,7 @@
 //         per-tensor weight scale, the scale types, the weight cache mode,
 //         a weight buffer larger than the weight (an in-place image of its
 //         capacity) and the thread count.  A few calls leave lowoha_algo
-//         none, which ZENDNNL_MATMUL_ALGO=10 alone brings to the native
+//         none, which ZENDNNL_MATMUL_ALGO=3 alone brings to the blocked native
 //         BRGEMM: a call it refuses goes back to the default route or keeps
 //         its error.  Each case runs twice on the same buffers (the second
 //         call reads the layout the first cached or wrote in place) and
@@ -59,8 +60,8 @@
 //         check up to the weight's layout, matmul_direct's own checks left
 //         out) over source, weight and dst types, static and dynamic
 //         quantization, weight scale groups, K bounds and ldb; each call
-//         with lowoha_algo native_brgemm, then with lowoha_algo none
-//         (<case>/algo10), whose refusal may hand it back to the default
+//         with lowoha_algo native_brgemm_blocked, then with lowoha_algo none
+//         (<case>/algo3), whose refusal may hand it back to the default
 //         route (taken=0); --filter selects verdicts by these names:
 //           RULE <case> taken=<0|1> st=<status> why=<reason>
 // pack    The prepack time of native_pack_weight per format on weights of
@@ -94,6 +95,7 @@
 #include <vector>
 #include <type_traits>
 
+#include "native_algo_compat.hpp"
 #include "zendnnl.hpp"
 
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
@@ -401,8 +403,9 @@ struct call_case_t {
     /// A weight buffer of the layout's size (wei_buffer_capacity_bytes),
     /// when larger than the weight.
     bool capacity = false;
-    /// lowoha_algo none: the native BRGEMM through ZENDNNL_MATMUL_ALGO=10.
-    bool algo10 = false;
+    /// lowoha_algo none: the blocked native BRGEMM through
+    /// ZENDNNL_MATMUL_ALGO=3.
+    bool algo3 = false;
 
     std::string name() const {
         char s[512];
@@ -424,7 +427,7 @@ struct call_case_t {
         if (wei_scale_1x1) out += "/ws1x1";
         if (src_zp) out += "/src_zp";
         if (capacity) out += "/capacity";
-        if (algo10) out += "/algo10";
+        if (algo3) out += "/algo3";
         return out;
     }
 };
@@ -533,7 +536,7 @@ int run_call_case(const call_case_t &c) {
     p.dtypes.compute = c.compute;
     p.dynamic_quant = c.dynamic;
     p.lowoha_algo
-            = c.algo10 ? matmul_algo_t::none : matmul_algo_t::native_brgemm;
+            = c.algo3 ? matmul_algo_t::none : native_brgemm_blocked_compat();
     p.num_threads = c.threads;
     p.weight_cache_type = c.wc;
     if (c.capacity) p.wei_buffer_capacity_bytes = owned;
@@ -955,11 +958,11 @@ std::vector<call_case_t> call_cases() {
         for (const int M : {1, 8}) {
             call_case_t c = base;
             c.M = M;
-            c.algo10 = true;
+            c.algo3 = true;
             add(c);
             c.po = po_t::sum;
             add(c);
-            c.algo10 = false;
+            c.algo3 = false;
             add(c);
         }
         if (!q) continue;
@@ -1198,8 +1201,8 @@ int run_rules(const char *filter) {
         // The verdicts with lowoha_algo native_brgemm and none, by the names
         // the filter selects them by; the inputs are seeded by name.
         const matmul_algo_t algos[2]
-                = {matmul_algo_t::native_brgemm, matmul_algo_t::none};
-        const std::string names[2] = {name, name + "/algo10"};
+                = {native_brgemm_blocked_compat(), matmul_algo_t::none};
+        const std::string names[2] = {name, name + "/algo3"};
         bool kept[2];
         for (int i = 0; i < 2; ++i)
             kept[i] = filter == nullptr
@@ -1247,7 +1250,8 @@ int run_rules(const char *filter) {
             set_quant(p.quant_params.src_scale, ss.get(), kF32, {1, 1});
         }
         // The verdict on a call that asks for the native BRGEMM (lowoha_algo
-        // native_brgemm), then on the same call that ZENDNNL_MATMUL_ALGO=10
+        // native_brgemm_blocked), then on the same call that
+        // ZENDNNL_MATMUL_ALGO=3
         // alone selects (lowoha_algo none), which a refusal may hand back
         // to the default route (taken=0).
         for (int i = 0; i < 2; ++i) {

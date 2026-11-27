@@ -1,6 +1,6 @@
 ---
 name: build-zendnn
-description: Build the standalone ZenDNN native library (zendnnl) from source with the alternate compute backends OFF (no oneDNN, libxsmm, parlooper, fbgemm), keeping AOCL DLP, which is the GEMM backend zendnnl links against. Use when asked to build ZenDNN alone, produce the zendnnl install tree for zentorch/vLLM, or set up the "zendnn-only" backend. This is the single source of truth for ZenDNN backend build steps — the zentorch repo reaches it through the zendnn-skills master skill in its third_party/ZenDNN checkout.
+description: Build the standalone ZenDNN native library (zendnnl) from source with the alternate compute backends OFF (no oneDNN, parlooper, fbgemm), keeping AOCL DLP, which is the GEMM backend zendnnl links against. Use when asked to build ZenDNN alone, produce the zendnnl install tree for zentorch/vLLM, or set up the "zendnn-only" backend. This is the single source of truth for ZenDNN backend build steps — the zentorch repo reaches it through the zendnn-skills master skill in its third_party/ZenDNN checkout.
 version: 1.2.0
 ---
 
@@ -62,14 +62,13 @@ tree and record the source hash for provenance.
    `couldn't find remote ref`): stop. Do not continue with a stale checkout.
    Re-confirm the exact branch/tag/PR number with the user and re-run this step.
 
-2. **Configure (zendnn-only)** — turn off the four *alternate* compute backends
+2. **Configure (zendnn-only)** — turn off the three *alternate* compute backends
    and keep AOCL DLP. The options are defined in
    `cmake/ZenDnnlDependenciesDefaults.cmake`:
    ```bash
    cd <ZenDNN>
    rm -rf build && mkdir build && cd build
    cmake -DZENDNNL_DEPENDS_ONEDNN=OFF \
-         -DZENDNNL_DEPENDS_LIBXSMM=OFF \
          -DZENDNNL_DEPENDS_PARLOOPER=OFF \
          -DZENDNNL_DEPENDS_FBGEMM=OFF ..
    ```
@@ -135,10 +134,10 @@ tree and record the source hash for provenance.
   dependency flags, defeating the zendnn-only intent.
 - The `ZENDNNL_DEPENDS_*` **defaults vary** in
   `cmake/ZenDnnlDependenciesDefaults.cmake`: `AOCLDLP` and `ONEDNN` default
-  **ON**, while `LIBXSMM`, `PARLOOPER` and `FBGEMM` default **OFF**. Pass the four
+  **ON**, while `PARLOOPER` and `FBGEMM` default **OFF**. Pass the three
   alternate backends OFF explicitly rather than relying on the defaults, so the
   result does not drift if a default changes.
-- "zendnn-only" means *no oneDNN / libxsmm / parlooper / fbgemm*. It does **not**
+- "zendnn-only" means *no oneDNN / parlooper / fbgemm*. It does **not**
   mean zero dependencies: a correct zendnn-only build still pulls AOCL DLP,
   AOCL UTILS and JSON, and you can confirm that afterwards —
   `ls build/install/deps` shows exactly `aocldlp aoclutils json`.

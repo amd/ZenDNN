@@ -2,7 +2,8 @@
 # s4 weights with bf16 scales per group of 128 along K, a bf16 dst; the shapes
 # of s8s8_per_token_generative_models_eval.txt.
 # The kernel field is none, so the library selects the route: the default route
-# with ZENDNNL_MATMUL_ALGO unset, the native BRGEMM with ZENDNNL_MATMUL_ALGO=10.
+# with ZENDNNL_MATMUL_ALGO unset, the blocked native BRGEMM with
+# ZENDNNL_MATMUL_ALGO=3.
 1, 4096, 12288, 1000, bf16:s4:bf16, false, , , , none, true, false, false, 1.0, 0.0, group, 128, bf16, 1000, true, per-token, 0, bf16
 1, 4096, 4096, 1000, bf16:s4:bf16, false, , , , none, true, false, false, 1.0, 0.0, group, 128, bf16, 1000, true, per-token, 0, bf16
 1, 4096, 11008, 1000, bf16:s4:bf16, false, , , , none, true, false, false, 1.0, 0.0, group, 128, bf16, 1000, true, per-token, 0, bf16

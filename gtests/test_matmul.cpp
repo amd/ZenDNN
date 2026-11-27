@@ -53,7 +53,8 @@ namespace {
 /// takes K * epsilon for that term.
 float f16_epsilon(matmul_algo_t algo, uint64_t K, float max_ab, float epsilon) {
     namespace nat = zendnnl::lowoha::matmul::native;
-    if (algo != matmul_algo_t::native_brgemm
+    if ((algo != matmul_algo_t::native_brgemm
+                && algo != matmul_algo_t::native_brgemm_blocked)
             || nat::native_kernel_registry().f16_kind()
                     != nat::native_kernel_kind_t::f16_ph)
         return epsilon;
@@ -207,9 +208,8 @@ TEST_P(TestMatmul, F32_F32) {
     if (native_refusal_verified()) return;
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked
-            || algo == matmul_algo_t::native_brgemm);
+    bool enable_f32_relaxation = (algo == matmul_algo_t::native_brgemm
+            || algo == matmul_algo_t::native_brgemm_blocked);
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
@@ -922,9 +922,8 @@ TEST_P(TestMatmul, BF16_F32) {
     if (native_refusal_verified()) return;
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked
-            || algo == matmul_algo_t::native_brgemm);
+    bool enable_f32_relaxation = (algo == matmul_algo_t::native_brgemm
+            || algo == matmul_algo_t::native_brgemm_blocked);
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
@@ -1157,9 +1156,8 @@ TEST_P(TestMatmul, F32_F32_Stride) {
     if (native_refusal_verified()) return;
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked
-            || algo == matmul_algo_t::native_brgemm);
+    bool enable_f32_relaxation = (algo == matmul_algo_t::native_brgemm
+            || algo == matmul_algo_t::native_brgemm_blocked);
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
@@ -1224,9 +1222,8 @@ TEST_P(TestMatmul, BF16_F32_Stride) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked
-            || algo == matmul_algo_t::native_brgemm);
+    bool enable_f32_relaxation = (algo == matmul_algo_t::native_brgemm
+            || algo == matmul_algo_t::native_brgemm_blocked);
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
@@ -3708,7 +3705,7 @@ TEST(MatmulSumPostOp, BatchedAddsEachMatrixDst) {
 
 /** @brief A call with a sum post-op that asks for a kernel which does not
  *  apply it runs on AOCL-DLP, keeps its weight raw, and adds the dst once:
- *  libxsmm, the batched SGEMM on one matrix and on three, the auto tuner,
+ *  the batched SGEMM on one matrix and on three, the auto tuner,
  *  and a call dynamic dispatch sends to oneDNN beside a nonzero beta with a
  *  sum oneDNN cannot merge.  An f16 batch on the batched SGEMM, which the
  *  F16 rule moves first, keeps its weight raw too (kernel selection only).
@@ -3779,8 +3776,6 @@ TEST(MatmulSumPostOp, KernelsThatDoNotApplyItRunOnAoclDlp) {
             }
         }
     };
-    check("libxsmm", matmul_algo_t::libxsmm, 1, data_type_t::f32, 4, 16, 8,
-            0.0f, false, ZENDNNL_DEPENDS_LIBXSMM);
     check("batched SGEMM on one matrix", matmul_algo_t::batched_sgemm, 1,
             data_type_t::f32, 4, 16, 8, 0.0f, false, true);
     check("batched SGEMM on three", matmul_algo_t::batched_sgemm, 3,

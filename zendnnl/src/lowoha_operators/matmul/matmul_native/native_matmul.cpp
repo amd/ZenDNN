@@ -149,14 +149,15 @@ ZENDNNL_NOINLINE void note_other_default_route(const char *reason) {
         if (known) return;
     }
     apilog_warning(
-            "matmul_direct: under ZENDNNL_MATMUL_ALGO=10 a call the native "
+            "matmul_direct: under a process-wide native matmul algorithm a "
+            "call the native "
             "BRGEMM does not serve (",
             reason, ") takes the default route (logged once per reason)");
 }
 
 /// One warning line per process for each reason of the calls without
-/// lowoha_algo that ZENDNNL_MATMUL_ALGO=10 brings to the native BRGEMM and
-/// that it hands to the default route.
+/// lowoha_algo that a process-wide native algorithm brings to the native
+/// BRGEMM and that it hands to the default route.
 ZENDNNL_ALWAYS_INLINE inline void note_default_route(const char *reason) {
     if (last_default_route.load(std::memory_order_relaxed) != reason)
         note_other_default_route(reason);
@@ -190,8 +191,8 @@ bool default_route_has_kernel(
     }
 }
 
-/// Why a call of ZENDNNL_MATMUL_ALGO=10 the native BRGEMM does not serve
-/// keeps its error instead of taking the default route: for these the
+/// Why a process-wide native call the native BRGEMM does not serve keeps its
+/// error instead of taking the default route: for these the
 /// default route returns success with a dst that is wrong or not written,
 /// or it does not implement the activation.  Null for any other call.
 const char *kept_from_default_route(char layout, int M, int N, float alpha,
@@ -469,7 +470,7 @@ ZENDNNL_NOINLINE bool prepack_holds_no_image(const matmul_params &params,
 /// is what its check for an in-place image found.
 ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
         const matmul_params &params, const void *weight, int K, int N, int ldb,
-        bool transB, int batch_count, bool requested, bool process_native,
+        bool transB, int batch_count, bool requested, bool process_blocked,
         int32_t wc, size_t owned, size_t reads, int &pack_nr,
         const char *&reason, status_t &status, native_image_check_t &image) {
     // A native in-place image has this route as its only reader, whatever
@@ -507,13 +508,20 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
     };
     bool aocl = false;
     if (params.mem_format_b == 'r') {
-        if (!process_native)
-            return refuse("a reordered weight without ZENDNNL_MATMUL_ALGO=10",
+        // Only blocked process mode owns AOCL prepacks: it may retain their
+        // inverse in the native cache or rewrite them in place. Transient
+        // process mode leaves an untagged AOCL prepack on its AOCL route.
+        if (!process_blocked && params.lowoha_algo == matmul_algo_t::none)
+            return native_source_t::none;
+        if (!process_blocked)
+            return refuse(
+                    "a reordered weight without process-wide "
+                    "native_brgemm_blocked",
                     status_t::unimplemented);
         if (!aocl_prepacked_weight(params))
             return refuse(
                     "a reordered weight other than an AOCL-DLP blocked one "
-                    "under ZENDNNL_MATMUL_ALGO=10",
+                    "under process-wide native_brgemm_blocked",
                     status_t::unimplemented);
         aocl = true;
     } else if (!requested) {
@@ -556,13 +564,19 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         matmul_gated_act_t gated_act, const matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
         const char *&reason, const matmul_batch_params_t *batch) {
-    const bool requested = native_brgemm_requested(params, batch_count);
-    const bool process_native = matmul_config_t::is_native_brgemm_algo();
-    // A call that ZENDNNL_MATMUL_ALGO=10 alone brings here goes to the
-    // default route when the native BRGEMM does not implement what it
-    // carries, unless its shape or ldb describe no matmul or the default
-    // route does not compute it correctly (kept says why); a call with
-    // lowoha_algo native_brgemm gets the error.
+    const matmul_algo_t requested_algo
+            = native_brgemm_requested_algo(params, batch_count);
+    const bool requested = requested_algo != matmul_algo_t::none;
+    const matmul_algo_t process_algo
+            = matmul_config_t::get_native_brgemm_algo();
+    const bool process_native = is_native_brgemm_algo(process_algo);
+    const bool process_blocked
+            = process_algo == matmul_algo_t::native_brgemm_blocked;
+    // A call that a process-wide native mode alone brings here goes to the
+    // default route when the native BRGEMM does not implement what it carries,
+    // unless its shape or ldb describe no matmul or the default route does not
+    // compute it correctly (kept says why); an explicit native lowoha_algo
+    // gets the error.
     const char *kept = nullptr;
     const bool row_major = layout == 'r' || layout == 'R';
     // ldb spans a weight row as the caller lays the weight out: K elements
@@ -596,24 +610,28 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     const size_t reads = weight_read_bytes(layout, params, K, N, ldb, transB);
     const size_t owned = std::max(reads, params.wei_buffer_capacity_bytes);
     native_weight_ref_t ref;
-    // A buffer rewritten in place must have no other reader, which only the
-    // process-wide ALGO 10 guarantees (every call then reaches the image
-    // check of classify_source); a call that selects the native BRGEMM by
-    // itself caches the layout out of place instead.
+    // The transient native mode never retains a packed weight. A buffer
+    // rewritten in place must have no other reader, which only process-wide
+    // blocked mode guarantees (every call reaches classify_source's image
+    // check); a per-call blocked selection caches out of place instead.
     ref.weight_cache_mode = 0;
-    if (is_weights_const) {
+    const matmul_algo_t effective_cache_algo
+            = requested ? requested_algo : process_algo;
+    if (is_weights_const
+            && effective_cache_algo == matmul_algo_t::native_brgemm_blocked) {
         const int32_t mode
                 = effective_weight_cache_type(params.weight_cache_type);
-        ref.weight_cache_mode = mode == 2 && !process_native ? 1 : mode;
+        ref.weight_cache_mode = mode == 2 && !process_blocked ? 1 : mode;
     }
     const native_source_t source
             = classify_source(params, weight, K, N, ldb, transB, batch_count,
-                    requested, process_native, ref.weight_cache_mode, owned,
+                    requested, process_blocked, ref.weight_cache_mode, owned,
                     reads, pack_nr, reason, status, ref.image);
     if (source == native_source_t::none) {
-        // ZENDNNL_MATMUL_ALGO=10 does not select the kernel of a batched call.
+        // A process-wide native matmul algorithm does not select BMM.
         if (!CheckOnly && process_native
-                && params.lowoha_algo == matmul_algo_t::none)
+                && params.lowoha_algo == matmul_algo_t::none
+                && batch_count != 1)
             note_default_route("a batched call");
         return false;
     }
@@ -651,9 +669,9 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
 
     // A concurrent first call may have rewritten the buffer since it was
     // classified; then no other route may read it either.  A call that does
-    // not ask for the native BRGEMM (an AOCL prepack under
-    // ZENDNNL_MATMUL_ALGO=10 that names its backend) keeps its own route
-    // when the native BRGEMM does not serve it.
+    // not ask for the native BRGEMM (an AOCL prepack under a process-wide
+    // native mode that names its backend) keeps its own route when the native
+    // BRGEMM does not serve it.
     const auto image_now = [&]() {
         return in_place
                 || native_weight_packed_in_place(weight,
@@ -729,8 +747,12 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
            << ", Batch_B=" << (batch ? batch->Batch_B : batch_count)
            << ", plugin_op=" << params.plugin_op
            << ", dynamic_quant=" << (params.dynamic_quant ? "true" : "false")
-           << ", kernel=native_brgemm, layout=native_nr" << pack_nr
-           << ", weight_cache=";
+           << ", kernel="
+           << ((requested ? requested_algo : process_algo)
+                                      == matmul_algo_t::native_brgemm_blocked
+                              ? "native_brgemm_blocked"
+                              : "native_brgemm")
+           << ", layout=native_nr" << pack_nr << ", weight_cache=";
         // A weight inside an image reads the layout cached for it.
         if (in_place && !ref.image.interior)
             ss << "inplace";
@@ -748,6 +770,12 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     }
     if (status != status_t::success) {
         if (in_place) kept = nullptr;
+        const char *explicit_algo
+                = params.lowoha_algo == matmul_algo_t::native_brgemm_blocked
+                ? "native_brgemm_blocked"
+                : params.lowoha_algo == matmul_algo_t::native_brgemm
+                ? "native_brgemm"
+                : "";
         std::string record;
         if (in_place
                 && (ref.image.tomb || ref.image.interior || ref.image.after)) {
@@ -759,10 +787,14 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         apilog_error("matmul_direct: native BRGEMM did not serve the call (",
                 reason, record, ")",
                 in_place ? "; no other route reads a buffer it rewrote"
-                        : params.lowoha_algo == matmul_algo_t::native_brgemm
-                        ? "; lowoha_algo native_brgemm takes no other route"
+                        : is_native_brgemm_algo(params.lowoha_algo)
+                        ? "; lowoha_algo "
                         : kept != nullptr ? "; not handed back: "
                                           : "",
+                explicit_algo,
+                is_native_brgemm_algo(params.lowoha_algo)
+                        ? " takes no other route"
+                        : "",
                 kept != nullptr ? kept : "");
     }
     return true;

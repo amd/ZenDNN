@@ -24,7 +24,7 @@
 # OMP_WAIT_POLICY.  The caller's ZENDNNL_* and
 # KMP_* variables are cleared first.  Use it for A/B checks, e.g. the built-in
 # plan against a tuning file:
-#   run_replay.sh out/check base:./replay:10,tuned:./replay:10:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=/path/t.json \
+#   run_replay.sh out/check base:./replay:3,tuned:./replay:3:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=/path/t.json \
 #       -- --wei s8 --shapes qkv:6144:4096 --ms 1,8,32 --check 1
 # Usage: run_replay.sh <out_prefix> <item>[,<item>...] -- <replay args>
 #   item: <label>:<binary>:<algo>[:<NAME=VALUE>[+<NAME=VALUE>...]]  (empty algo: ZENDNNL_MATMUL_ALGO unset)

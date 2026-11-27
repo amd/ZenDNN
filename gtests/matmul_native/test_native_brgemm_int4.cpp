@@ -17,7 +17,7 @@
 // s4 weights on the native BRGEMM (DA8W4: a bf16 / f32 source quantized in
 // the call, or a static s8 source, times symmetric s4 weights with {G, N}
 // weight scales): the s4 group kernel against a scalar model of its orders,
-// bit for bit; matmul_direct calls under ALGO 10 against a model of the
+// bit for bit; matmul_direct calls under ALGO 3 against a model of the
 // call's order (the fused order of a per-token or per-group source, the
 // reference order of alpha / beta or an integer dst), bit for bit, against
 // the reference algorithm (ALGO 9) in its order and against the default
@@ -1266,10 +1266,10 @@ case_t in_passes(case_t c, const nat::native_planner_t &planner) {
 }
 
 /// The call on the native BRGEMM into a copy of the initial dst, calls times
-/// (through matmul_direct under ALGO 10 unless direct); every call must be
+/// (through matmul_direct under ALGO 3 unless direct); every call must be
 /// served, each with the same result.
 buffer_t run_native(const case_t &c, const operands_t &o) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     buffer_t dst, first;
     for (int i = 0; i < c.calls; ++i) {
         dst = copy_of(o.init);
@@ -1294,7 +1294,7 @@ buffer_t run_native(const case_t &c, const operands_t &o) {
 }
 
 /// The call rewrites its weight in place: weight cache 2 under the
-/// process-wide ALGO 10 (run_native pins it), on a contiguous weight whose
+/// process-wide ALGO 3 (run_native pins it), on a contiguous weight whose
 /// layout is its own size (K a multiple of 8, N of 32).
 bool in_place(const case_t &c) {
     return !c.direct && c.wc == 2 && c.ldb_pad == 0 && c.N % 32 == 0
@@ -2197,9 +2197,9 @@ TEST(NativeBrgemmInt4LayoutRule, TakesAndDeclines) {
 }
 
 // matmul_direct's checks take f16 weight scales of a DA8W4 call only when
-// the call asks for the native BRGEMM (the process-wide ALGO 10, or
-// lowoha_algo native_brgemm on one call): every other call is refused, a
-// batched call or one that names another algorithm under ALGO 10 too.  An
+// the call asks for blocked native BRGEMM (the process-wide ALGO 3, or
+// lowoha_algo native_brgemm_blocked on one call): every other call is refused, a
+// batched call or one that names another algorithm under ALGO 3 too. An
 // f32 source or dst is taken on every route; an f32 source with a bf16 dst
 // on none, as for any call.
 TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
@@ -2235,10 +2235,11 @@ TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
             const bool process = route == route_t::process
                     || route == route_t::batched
                     || route == route_t::other_algo;
-            const nt::algo_pin_t pin(process ? matmul_algo_t::native_brgemm
-                                             : matmul_algo_t::none);
+            const nt::algo_pin_t pin(process
+                            ? matmul_algo_t::native_brgemm_blocked
+                            : matmul_algo_t::none);
             if (route == route_t::per_call)
-                p.lowoha_algo = matmul_algo_t::native_brgemm;
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             if (route == route_t::other_algo)
                 p.lowoha_algo = matmul_algo_t::reference;
             const int batch = route == route_t::batched ? 2 : 1;
@@ -2253,7 +2254,7 @@ TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
 }
 
 // At weight cache 2 the first call on a constant s4 weight whose layout is
-// its own size rewrites it in place under the process-wide ALGO 10; a call
+// its own size rewrites it in place under the process-wide ALGO 3; a call
 // that asks for the native BRGEMM by itself caches the layout out of place
 // and leaves the weight raw, and so does any call on a layout larger than
 // the buffer (K an odd number of quads, N not a multiple of 32, rows past
@@ -2284,21 +2285,22 @@ TEST(NativeBrgemmInt4InPlace, OnlyUnderTheProcessWideAlgorithm) {
             const buffer_t raw = copy_of(o.wei);
             buffer_t want = copy_of(o.init);
             {
-                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
                 const buffer_t w = nt::kept_until_exit(copy_of(raw));
                 const buffer_t scale = copy_of(o.src_scale);
                 nt::call_t k = make_call(c, o, w.get(), want.get(), scale);
                 k.params.weight_cache_type = 1;
                 ASSERT_EQ(nt::run_matmul(k), status_t::success);
             }
-            const nt::algo_pin_t pin(per_call ? matmul_algo_t::none
-                                              : matmul_algo_t::native_brgemm);
+            const nt::algo_pin_t pin(per_call
+                            ? matmul_algo_t::none
+                            : matmul_algo_t::native_brgemm_blocked);
             for (int call = 0; call < 2; ++call) {
                 buffer_t got = copy_of(o.init);
                 const buffer_t scale = copy_of(o.src_scale);
                 nt::call_t k = make_call(c, o, o.wei.get(), got.get(), scale);
                 if (per_call)
-                    k.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                    k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
                 ASSERT_EQ(nt::run_matmul(k), status_t::success) << call;
                 EXPECT_TRUE(nt::within_steps(got.get(), o.ldc, want.get(),
                         o.ldc, c.dst, c.M, c.N, 0))
@@ -2331,7 +2333,7 @@ TEST(NativeBrgemmInt4InPlace, StatedCapacityTakesALargerLayout) {
     if (!vnni()) GTEST_SKIP() << "no AVX-512 VNNI";
     mm::clear_matmul_weight_caches();
     const WeightCacheGuard cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     case_t c;
     c.M = 8;
     c.N = 64;
@@ -2393,7 +2395,7 @@ TEST(NativeBrgemmInt4InPlace, TheImageHasNoOtherReader) {
     if (!vnni()) GTEST_SKIP() << "no AVX-512 VNNI";
     mm::clear_matmul_weight_caches();
     const WeightCacheGuard cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     case_t c;
     c.name = "image_readers";
     c.M = 4;
@@ -2457,12 +2459,12 @@ TEST(NativeBrgemmInt4InPlace, TheImageHasNoOtherReader) {
 
 // The calls with an s4 weight that the native BRGEMM takes and does not
 // serve: each returns unimplemented from matmul_direct with lowoha_algo
-// native_brgemm, with dst untouched and its reason logged (refused_with);
-// under ALGO 10 without lowoha_algo the native BRGEMM hands it back.
+// native_brgemm_blocked, with dst untouched and its reason logged (refused_with);
+// under ALGO 3 without lowoha_algo the native BRGEMM hands it back.
 TEST(NativeBrgemmInt4Refusal, UnservedCallsReturnUnimplemented) {
     if (!vnni()) GTEST_SKIP() << "no AVX-512 VNNI";
     mm::clear_matmul_weight_caches();
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     case_t c;
     c.name = "refused";
     c.M = 4;
@@ -2560,19 +2562,19 @@ TEST(NativeBrgemmInt4Refusal, UnservedCallsReturnUnimplemented) {
         nt::call_t k = good;
         k.params.packing.pack_format_b = 1;
         EXPECT_EQ(nt::refusal_of(k), handed_back);
-        k.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         EXPECT_TRUE(nt::refused_with(k, status_t::unimplemented));
     }
     {
         nt::call_t k = good;
         k.params.mem_format_b = 'r';
         EXPECT_EQ(nt::refusal_of(k), handed_back);
-        k.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         EXPECT_TRUE(nt::refused_with(k, status_t::unimplemented));
     }
     {
         nt::call_t k = good;
-        k.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         mm::matmul_batch_params_t batch;
         batch.Batch_A = 2;
         batch.Batch_B = 2;

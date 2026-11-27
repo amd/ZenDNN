@@ -161,10 +161,6 @@ nothing without `ZENDNNL_DLL`.
   `/DNONAMELESSUNION` (it names the union and breaks direct access → `C2039`).
 
 ## Backends on Windows (dependency-level)
-- **libxsmm**: bf16 matmul crashes on Windows (JIT stack overflow, or the
-  reference-GEMM fallback over-reads). The `can_use_libxsmm` guard rejects all
-  `src=bf16` on Windows so it falls back to AOCL-DLP. `_WIN32`-only; Linux JITs
-  these fine.
 - **oneDNN**: enabled on Windows with two Windows-only fixes — `int64_t` dims,
   and stripping the compiled `version.rc.res` from static `dnnl.lib` (else
   `LNK1241` under `/WHOLEARCHIVE`). It builds with vcomp like the rest of the

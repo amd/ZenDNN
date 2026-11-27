@@ -456,7 +456,6 @@ custom-kernel (CK) VNNI** layout:
 |----------------|-----------|-------|
 | `matmul_algo_t::aocl_dlp_blocked` | ✅ Yes | f32 / bf16 / f16 / s8 (+ s8 sym-quant variant) / s4 / u4 |
 | `matmul_algo_t::moe_custom_kernel` | ✅ Yes | bf16 (VDPBF16PS) / f16 (AVX-512-FP16 slab) / s8 (DQ-INT8 VPDPBUSD). Packs into the caller `dst`; consumed by `group_matmul` with `mem_format_b='r'` (see *Custom-Kernel (group_matmul) Prepack*). |
-| `matmul_algo_t::libxsmm_blocked`  | ❌ No  | Layout would mis-match if the matmul-side partitioner falls back to AOCL DLP — silent wrong results. |
 | `matmul_algo_t::onednn_blocked`   | ❌ No  | OneDNN's blocked layout depends on (M, K, N, dtypes, post-ops, ISA) — the prepack can't reproduce the matmul-time layout. |
 | Anything else                     | ❌ No  | Non-blocked variants consume raw weights; no prepack needed. |
 
@@ -795,7 +794,7 @@ Only `matmul_algo_t::aocl_dlp_blocked` is invertible, and only for the dtypes AO
 
 Everything else is rejected — `weight_unreorder_size` returns `0` and `reorder_direct` returns `status_t::unimplemented`:
 
-- `matmul_algo_t::moe_custom_kernel` / `onednn_blocked` / `libxsmm_blocked`
+- `matmul_algo_t::moe_custom_kernel` / `onednn_blocked`
 - a positive `sym_group_size` on any family other than symmetric S8 or native
   S8×S4
 
@@ -2159,7 +2158,7 @@ Unreorder validation runs **unconditionally** (not diagnostic-gated), because it
 
 29. **Mutual exclusion:** `is_prepack` and `is_unreorder` must not both be set — `reorder_direct` returns `status_t::failure`
 30. **Dimensions / leading dimension:** `prepack.K > 0`, `prepack.N > 0`, and `prepack.ldb` ≥ `prepack.K` (transposed) or ≥ `prepack.N` (non-transposed) → else `status_t::failure`
-31. **Algo:** `prepack.algo` must be `matmul_algo_t::aocl_dlp_blocked` (custom-kernel / onednn / libxsmm have no unreorder API) → else `status_t::unimplemented` / size `0`
+31. **Algo:** `prepack.algo` must be `matmul_algo_t::aocl_dlp_blocked` (custom-kernel / oneDNN have no unreorder API) → else `status_t::unimplemented` / size `0`
 32. **dtype:** `prepack.wei_dtype` must be `f32` / `bf16` / `f16` / `s8` / `s4` / `u4`
 33. **symmetric group:** a positive `sym_group_size` is valid only for S8 with effective BF16/S8 source or S4 with effective S8 source; it must be ≤ K and either equal K or be divisible by 4 → otherwise failure / size `0`
 34. **m_hint:** default `consider_m_hint` forwards `ZENDNNL_DLP_M_HINT` and `num_threads` for bf16 and plain s8 with `src_dtype` s8 or u8. Symmetric S8/S4 remains unhinted. AOCL derives NR from hints, so hinted pack and inverse must agree.

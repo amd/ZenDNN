@@ -1244,7 +1244,7 @@ bool AITestUtils::compare_sampled_tensors_matmul(const tensor_t &test_tensor,
     // ToDo: Add P value according to the postop currently, same value is used for all.
     constexpr int P = 15; // to handle postop accumulation error
     constexpr int scale_factor = 4; // scale factor
-    // LIBXSMM meltw vs reference eltwise slack (matches gtest_utils.cpp)
+    // Extra absolute slack for fused eltwise operations near zero.
     constexpr float ABS_ZERO_TOL_F32 = 8e-4f;
     constexpr float ZERO_REF_THRESH = 1e-6f;
     constexpr float F32_EPS_SLACK = 9e-4f;
@@ -1352,8 +1352,7 @@ bool AITestUtils::compare_sampled_tensors_matmul(const tensor_t &test_tensor,
 // -----------------------------------------------------------------------------
 status_t AITestUtils::run_reference_matmul(tensor_t &input, tensor_t &weights,
         tensor_t &bias, tensor_t &output, const PostOpConfig &post_op_config,
-        std::vector<tensor_t> &binary_postop_tensors, bool mask_libxsmm_postops,
-        bool skip_libxsmm_bf16_bias) {
+        std::vector<tensor_t> &binary_postop_tensors) {
     try {
         // Prepare input and output maps for the reference kernel
         tensor_map_type inputs;
@@ -1368,20 +1367,8 @@ status_t AITestUtils::run_reference_matmul(tensor_t &input, tensor_t &weights,
         bias_copy.set_name("bias");
         auto matmul_context
                 = matmul_context_t().set_param("weights", weights_copy);
-        //TODO: For LIBXSMM matmul, bias is not supported currently due to accuracy issues
-        if (!skip_libxsmm_bf16_bias) {
-            matmul_context = matmul_context.set_param("bias", bias_copy);
-        }
+        matmul_context = matmul_context.set_param("bias", bias_copy);
         for (const auto &post_op_type : post_op_config.post_ops) {
-            if (mask_libxsmm_postops
-                    && (post_op_type == post_op_type_t::gelu_tanh
-                            || post_op_type == post_op_type_t::gelu_erf
-                            || post_op_type == post_op_type_t::binary_mul
-                            || post_op_type == post_op_type_t::binary_add
-                            || post_op_type == post_op_type_t::swish
-                            || post_op_type == post_op_type_t::clip)) {
-                continue;
-            }
             post_op_t post_op {post_op_type};
             matmul_context = matmul_context.set_post_op(post_op);
         }
@@ -1392,15 +1379,6 @@ status_t AITestUtils::run_reference_matmul(tensor_t &input, tensor_t &weights,
         size_t binary_tensor_idx = 0;
         for (size_t i = 0; i < post_op_config.post_ops.size(); ++i) {
             auto post_op_type = post_op_config.post_ops[i];
-            if (mask_libxsmm_postops
-                    && (post_op_type == post_op_type_t::gelu_tanh
-                            || post_op_type == post_op_type_t::gelu_erf
-                            || post_op_type == post_op_type_t::binary_mul
-                            || post_op_type == post_op_type_t::binary_add
-                            || post_op_type == post_op_type_t::swish
-                            || post_op_type == post_op_type_t::clip)) {
-                continue;
-            }
             if ((post_op_type == post_op_type_t::binary_add
                         || post_op_type == post_op_type_t::binary_mul)
                     && binary_tensor_idx < binary_postop_tensors.size()) {

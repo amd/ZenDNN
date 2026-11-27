@@ -62,18 +62,25 @@ NATIVE_DIR = os.sep + "matmul_native" + os.sep
 KERNEL_DIR = os.sep + os.path.join("matmul_native", "brgemm", "kernel") + os.sep
 
 
-def corpus_env(threads: int) -> Dict[str, str]:
+def corpus_env(binary: str, threads: int) -> Dict[str, str]:
     """The environment of a corpus run: the caller's without its ZENDNNL_* settings, the native BRGEMM
     selected for the process (weight cache mode 2 then rewrites weights in place), verbose log lines
     and a fixed thread count."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZENDNNL_")}
-    env.update({"ZENDNNL_MATMUL_ALGO": "10", "ZENDNNL_API_LOG_LEVEL": "4", "OMP_NUM_THREADS": str(threads)})
+    algo_file = binary + ".native_algo_id"
+    algo = "3"
+    if os.path.isfile(algo_file):
+        with open(algo_file, encoding="utf-8") as f:
+            candidate = f.read().strip()
+        if candidate in {"3", "10"}:
+            algo = candidate
+    env.update({"ZENDNNL_MATMUL_ALGO": algo, "ZENDNNL_API_LOG_LEVEL": "4", "OMP_NUM_THREADS": str(threads)})
     return env
 
 
 def run_corpus(binary: str, mode: str, threads: int, extra: Sequence[str] = ()) -> str:
     """The output of one corpus run; raises when the run fails or stops early."""
-    proc = subprocess.run([binary, mode, *extra], env=corpus_env(threads), stdout=subprocess.PIPE,
+    proc = subprocess.run([binary, mode, *extra], env=corpus_env(binary, threads), stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, universal_newlines=True)
     if proc.returncode != 0 or (mode in MODES and f"SUMMARY {mode} " not in proc.stdout):
         tail = "\n".join(proc.stdout.splitlines()[-5:])

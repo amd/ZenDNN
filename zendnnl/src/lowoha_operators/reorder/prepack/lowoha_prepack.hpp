@@ -290,7 +290,7 @@ status_t weight_prepack_into(
 // except packed s4/u4 outputs, which occupy ceil(rows*ldb/2) bytes.
 //
 // NOT supported (return status_t::unimplemented / size 0):
-//   - matmul_algo_t::moe_custom_kernel / onednn_blocked / libxsmm_blocked
+//   - matmul_algo_t::moe_custom_kernel / onednn_blocked / native BRGEMM modes
 //   - sym_group_size > 0 for a dtype other than s8 or native s8xs4
 //
 // consider_m_hint: see prepack_params_t. Pack and unpack must agree.

@@ -19,7 +19,7 @@ ZenDNN GTest provides flexibility in configuring tests through command-line argu
 - **Filter Tests**: Run specific test suites or cases using `--gtest_filter`.
 - **Set Random Seed**: Provide a seed value for reproducible random test data generation.
 - **Specify Post-Operations**: Apply post-operations like `relu`, `gelu_tanh`, etc., during matrix multiplication tests.
-- **Backend Selection**: Choose specific computational backends using `--backend` parameter to control algorithm selection (e.g., `aocl_dlp`, `onednn`, `libxsmm`).
+- **Backend Selection**: Choose specific computational backends using `--backend` parameter to control algorithm selection (e.g., `aocl_dlp`, `onednn`, `native_brgemm_blocked`).
 - **LOWOHA (LOA)**: This gtest suite is **LOWOHA-only**. By default every test runs with the LOWOHA (LOA) API. The `--lowoha` token is parsed **case-insensitively**: `true` / `True` / `TRUE` / `1` enable LOWOHA; `false` / `False` / `FALSE` / `0` (or any other non-empty token such as `maybe`) are treated as LOWOHA-disabled. A disabled value causes fixtures that expose a non-LOWOHA path (matmul, batch matmul, embedding, embedding-bag, reorder) to mask the test in their `SetUp()` with `GTEST_SKIP()` and the message `Skipping: please use LOA (LOWOHA) API. Omit --lowoha or pass --lowoha true to run these tests.`. LOWOHA-only fixtures (`TestNormalization`, `TestSoftmax`, `TestSdpa`, `TestOmpApi`, `TestPostopCache*` (all `TestPostopCache`, `TestPostopCacheZpCompNegative`, `TestPostopCacheEnableFlag`, `TestPostopCacheClearMechanism`), all `group_matmul/*` fixtures — `TestGroupMatmul*`, `TestFusedMoE*`, `TestGatedAct`, `TestMoEPostop`, `TestPrepack*`, `TestDispatcherActiveTotalNegative`, `TestGroupMatmulHelperParity` — plus `Ck*` micro-kernel fixtures under `group_matmul/custom_kernel/`, `TestGroupEmbag`, and `TestGroupEmbedding`) ignore the flag and continue to run on the LOWOHA path. Omitting `--lowoha`, or passing any case-insensitive `true`/`1`, is equivalent to the default.
 - **Thread Control**: Specify the number of threads for parallel execution using `--num_threads` parameter.
 - **Input File Support**: Use `--input_file` with `--op` (and `--ndims 3` for batch matmul, or `--lowoha` for reorder) to read per-line test configurations from a file instead of random generation. Supported operators: `matmul`, `reorder`, `embeddingbag`, `embedding`, and `normalization`.
@@ -98,7 +98,6 @@ Some tensors are initialized with a single constant value (all elements set to t
 ### **Alpha and Beta Parameters**
 - **Alpha**: Uniformly distributed in `[0.0, 10.0]`
 - **Beta**: Uniformly distributed in `[0.0, 10.0]`
-- **Note**: For LIBXSMM backends, alpha is fixed to `1.0` and beta is `0` or `1`.
 
 ## **Accuracy Validation**
 
@@ -125,7 +124,8 @@ Where `k` is the inner matrix dimension that determines accumulation error scali
 - **Zero-reference tolerance**: `8e-4` for near-zero reference values (`< 1e-6`)
 - **Additional slack**: `9e-4` buffer for F32 operations
 
-**Note**: Relaxation can be enabled via `ENABLE_F32_RELAXATION` macro in `gtest_utils.hpp` and is enabled by default for LIBXSMM backends.
+**Note**: Relaxation can be enabled through the comparison helper's
+`enable_f32_relaxation` argument and is used for native BRGEMM coverage.
 
 ### **Configuration**
 Key tolerance parameters in `gtest_main.cpp`:
@@ -163,15 +163,17 @@ The following post-operations are supported for matmul and its variations:
 - a second `sum` is dropped, and so is every `sum` under `--lowoha false` (the operator API does not apply it);
 - on oneDNN a test with a `sum` and no `--beta` runs with beta 0 half the time; otherwise, beside a nonzero beta, the `sum` moves to the head of the chain, the only place oneDNN takes it there.
 
-A `sum` on the native BRGEMM (`--backend native_brgemm`, or `ZENDNNL_MATMUL_ALGO=10`) is refused, and the test checks the refusal; libxsmm, the batched SGEMM and the auto tuner run such a call on AOCL-DLP instead. The `MatmulSumPostOp.*` tests check these paths, and AOCL-DLP and oneDNN, against exact host values.
+A `sum` on the blocked native BRGEMM (`--backend native_brgemm_blocked`, or
+`ZENDNNL_MATMUL_ALGO=3`) is refused, and the test checks the refusal. The
+batched SGEMM and auto tuner run such a call on AOCL-DLP instead. The
+`MatmulSumPostOp.*` tests check these paths, and AOCL-DLP and oneDNN, against
+exact host values.
 
 **Post-op chain length:** At most `POST_OPS_LIMIT` post-ops may appear in one chain (see **Configurable Parameters**). Longer chains from `--postop` or an input file are rejected.
 
 ## **Bias Support**
 - **Default Behavior**: Bias is enabled by default for all matrix multiplication tests
 - **Data Types**: Bias tensors support both F32 and BF16 data types, randomly selected during test execution
-
-**Note**: GTest currently excludes bias operations for LIBXSMM BF16 backends
 
 ## **Directory Structure**
 
@@ -348,7 +350,7 @@ Shared flags for `--op matmul` (2D or 3D) and `--op reorder`:
 | `--alpha`, `--beta` | Float scalars |
 | `--src_dtype`, `--dst_dtype` | Lowercase dtype strings (see **Dtypes** below) |
 | `--postop` | Post-op or **`:`**-separated chain (max **`POST_OPS_LIMIT`**, default `3`). |
-| `--backend` | Kernel backend (`aocl_dlp`, `onednn`, `libxsmm`, …). Overridden by `ZENDNNL_MATMUL_ALGO` / `ZENDNNL_BMM_ALGO` when set — see [Backend selection precedence](#backend-selection-precedence). |
+| `--backend` | Kernel backend (`aocl_dlp`, `onednn`, `native_brgemm_blocked`, `native_brgemm`, …). Overridden by `ZENDNNL_MATMUL_ALGO` / `ZENDNNL_BMM_ALGO` when set — see [Backend selection precedence](#backend-selection-precedence). |
 | `--lowoha` | `true`/`false`/`1`/`0` (case-insensitive — see global **Booleans** rule above). Default is **LOWOHA on** for every suite. Any value that does not parse as `true`/`1` (e.g. `false`, `0`, or any other non-empty token such as `maybe`) is treated as LOWOHA-disabled and causes fixtures that expose a non-LOWOHA path (matmul, batch matmul, embedding, embedding-bag, reorder) to skip with `please use LOA (LOWOHA) API`. LOWOHA-only fixtures — `TestNormalization`, `TestSoftmax`, `TestSdpa`, `TestOmpApi`, the `TestPostopCache*` family (`TestPostopCache`, `TestPostopCacheZpCompNegative`, `TestPostopCacheEnableFlag`, `TestPostopCacheClearMechanism`), all `group_matmul/*` fixtures (`TestGroupMatmul*`, `TestFusedMoE*`, `TestGatedAct`, `TestMoEPostop`, `TestPrepack*`, `TestDispatcherActiveTotalNegative`, `TestGroupMatmulHelperParity`), the `Ck*` micro-kernel fixtures under `group_matmul/custom_kernel/`, `TestGroupEmbag`, and `TestGroupEmbedding` — ignore the flag and always run on the LOWOHA path. **Required** with `--input_file --op reorder` to select the line layout. |
 
 **Matmul / batch matmul** — `--op matmul`; `--ndims` selects 2D vs 3D:
@@ -426,18 +428,19 @@ Example: `--input_file matmul.txt --op matmul --m 64 --postop relu` does not set
 
 Matmul / batch matmul only:
 
-1. `ZENDNNL_MATMUL_ALGO` (2D) or `ZENDNNL_BMM_ALGO` (3D) if set (enum `0`–`10` or `auto`)
+1. `ZENDNNL_MATMUL_ALGO` (2D) or `ZENDNNL_BMM_ALGO` (3D) if set
 2. File **`kernel`** column (or `--backend` in random mode)
 3. Random among backends enabled in the build
 
 `ZENDNNL_MATMUL_ALGO=4` forces AOCL DLP for every line, even when the file names another `kernel`.
 
-`ZENDNNL_MATMUL_ALGO=10` (or a `native_brgemm` kernel) runs the BF16, INT8 and FP32 cases the native BRGEMM serves on
-it, in the native VNNI layout. The other cases are expected to return the error status `native_brgemm_refusal` gives
+`ZENDNNL_MATMUL_ALGO=3` (or a `native_brgemm_blocked` kernel) runs the BF16, INT8 and FP32 cases blocked native BRGEMM serves,
+using its cached native VNNI layout. The other cases are expected to return the error status `native_brgemm_refusal` gives
 them, with dst untouched, as `matmul_direct` turns them away: no other backend runs them (`run_matmul_direct` checks
 both and logs one `NATIVE_REFUSAL` line per case). In `gtests/matmul_native/`, `NativeLayoutRule*` covers the layout rule and the route,
 `NativeBrgemm*` the native BRGEMM, `NativeConfig*` and `NativeTuning*` its planner and tuning inputs, and
-`NativeWeightLifetime*` its weight lifetime.
+`NativeWeightLifetime*` its weight lifetime. ID 6 (`native_brgemm`) is the
+transient/nonblocked route; neither native ID is valid for BMM.
 
 ### **Matmul (2D) Input File Format**
 
@@ -467,7 +470,7 @@ Same dtype rules as 2D matmul.
 
 ```
 32,128,256,512,relu,aocl_dlp,false,false,1.0,0.0,,,
-16,64,128,256,,libxsmm,false,true,1.0,0.0,s8,bf16,channel
+16,64,128,256,,aocl_dlp,false,true,1.0,0.0,s8,bf16,channel
 ```
 
 ### **Reorder Input File Format**
@@ -552,7 +555,7 @@ fusedlayeradd,4:4096,true,true,f32,f32
 | **M, K, N** | Positive integers |
 | **BS** | Batch matmul or LOWOHA reorder batch size |
 | **postOp** | Chain with `:` (`relu:gelu_tanh`). Tokens: `relu`, `gelu_tanh`, `gelu_erf`, `sigmoid`, `swish`, `tanh`, `clip`, `mish`, `binary_add`, `binary_mul`, `sum`, empty/`none`. Max length `POST_OPS_LIMIT` (default 3) |
-| **kernel** | `aocl_dlp`, `aocl_dlp_blocked`, `onednn`, `onednn_blocked`, `libxsmm`, `libxsmm_blocked`, `native_brgemm`. Overridden by matmul env vars above |
+| **kernel** | `aocl_dlp`, `aocl_dlp_blocked`, `onednn`, `onednn_blocked`, `native_brgemm_blocked`, `native_brgemm`. Native algorithms are for 2D matmul only. Overridden by matmul env vars above |
 | **Booleans** | `true`/`1`, `false`/`0`, or empty (random). Other values skip the line |
 | **alpha, beta** | Float GEMM scales |
 | **src_dtype** | Matmul: `s8`, `u8`. LOWOHA reorder: also `f32`, `bf16` |

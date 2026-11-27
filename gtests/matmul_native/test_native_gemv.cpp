@@ -18,7 +18,7 @@
 // reads the weight's one layout on the GEMV kernels; their results must be
 // the tiles' bit for bit: each case runs on the tiles
 // (native_brgemm_execute_on_tiles, over a copy of the raw weight packed for
-// the call) and through matmul_direct under ZENDNNL_MATMUL_ALGO=10 at the
+// the call) and through matmul_direct under ZENDNNL_MATMUL_ALGO=3 at the
 // case's weight cache mode (a first call that packs, caches or rewrites the
 // weight in place, then a second that reads what the first left), over every
 // type the native BRGEMM serves, K tails, groups of an odd number of K quads,
@@ -471,13 +471,13 @@ size_t dst_bytes(const gcase_t &c) {
 class NativeGemvBits : public ::testing::TestWithParam<gcase_t> {};
 
 // The GEMV kernels give the tiles' bits: through matmul_direct under
-// ZENDNNL_MATMUL_ALGO=10 at the case's weight cache mode, twice on one
+// ZENDNNL_MATMUL_ALGO=3 at the case's weight cache mode, twice on one
 // weight, against the tiles on a raw copy of it.
 TEST_P(NativeGemvBits, EqualTheTiles) {
     const gcase_t &c = GetParam();
     if (!cpu_serves(c.form)) GTEST_SKIP() << "the CPU lacks the kernels' ISA";
     const WeightCacheGuard mode(2);
-    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
     const operands_t o = make_operands(c);
     const buffer_t raw = copy_of(o.wei);
     const buffer_t tiles = copy_of(o.init);
@@ -945,7 +945,7 @@ class NativeGemvModel : public ::testing::TestWithParam<gcase_t> {};
 TEST_P(NativeGemvModel, MatchesAnF64Model) {
     const gcase_t &c = GetParam();
     if (!cpu_serves(c.form)) GTEST_SKIP() << "the CPU lacks the kernels' ISA";
-    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
     operands_t o = make_operands(c);
     make_same_sign(c, o);
     const buffer_t wei = nt::kept_until_exit(copy_of(o.wei));
@@ -1055,7 +1055,7 @@ TEST(NativeGemv, PlanLineNamesTheGemvKernels) {
                                             : kBf16;
             c.name = std::string("plan_") + form_name(c.form);
             operands_t o = make_operands(c);
-            o.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            o.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             const buffer_t wei = nt::kept_until_exit(copy_of(o.wei));
             const buffer_t dst = copy_of(o.init);
             std::string gemv, tiles_gemv;
@@ -1156,7 +1156,7 @@ TEST(NativeGemv, EveryBitCaseRunsItsGemvKernels) {
     if (!nat::native_base_isa()) GTEST_SKIP() << "needs AVX-512 and FMA";
     auto body = [] {
         const WeightCacheGuard mode(2);
-        const nt::algo_pin_t algo(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
         const bool ph = nat::native_kernel_registry().f16_kind()
                 == nat::native_kernel_kind_t::f16_ph;
         int bad = 0, checked = 0;
@@ -1214,7 +1214,7 @@ TEST(NativeGemv, OneLayoutServesM1AndLargerCalls) {
     if (!cpu_serves(form_t::bf16) || !cpu_serves(form_t::st_s8))
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512";
     const WeightCacheGuard mode(2);
-    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
     for (const form_t f :
             {form_t::bf16, form_t::dyn_s8, form_t::s4, form_t::f16}) {
         for (const int wc : {1, 2}) {
@@ -1297,7 +1297,7 @@ TEST(NativeGemv, OneLayoutServesM1AndLargerCalls) {
 TEST(NativeGemv, WidenedF16SourceKeepsItsRow) {
     if (!cpu_serves(form_t::f16)) GTEST_SKIP() << "needs AVX-512";
     auto body = [] {
-        const nt::algo_pin_t algo(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
         if (nat::native_kernel_registry().f16_kind()
                 != nat::native_kernel_kind_t::f16) {
             std::fprintf(stderr, "f16 calls are not on the widening kernels\n");

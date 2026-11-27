@@ -48,7 +48,6 @@ ZenDNN depends on the following third party libraries (TPL), referred in this do
 | aocl-utils | To detect runtime system information | Mandatory |
 | aocl-dlp | BLAS backend. | Mandatory |
 | onednn | In an unlikely situation of onednn kernels doing better than ZenDNN | Optional |
-| libxsmm         | Optimized small matrix multiplication library | Optional |
 | parlooper       | Parallel loop abstraction library             | Optional |
 | fbgemm          | A low-precision, high-performance matrix multiplication and embedding bag library | Optional |
 
@@ -135,7 +134,6 @@ In **standalone** builds, injected dependencies are linked with `WHOLE_ARCHIVE` 
 | ZENDNNL_STANDALONE_BUILD | Standalone build mode. This is ON by default and is automatically OFF when `ZENDNNL_FWK_BUILD=ON`. | BOOL | ON |
 | ZENDNNL_AOCLDLP_INJECT_DIR | Path to a pre-built AOCL-DLP install directory. If provided, ZenDNN skips building AOCL-DLP and uses this installation. The directory must contain `include/` and `lib/` subdirectories. | PATH | (empty) |
 | ZENDNNL_ONEDNN_INJECT_DIR | Same as ZENDNNL_AOCLDLP_INJECT_DIR but for oneDNN. | PATH | (empty) |
-| ZENDNNL_LIBXSMM_INJECT_DIR | Same as ZENDNNL_AOCLDLP_INJECT_DIR but for LIBXSMM. | PATH | (empty) |
 | ZENDNNL_PARLOOPER_INJECT_DIR | Same as ZENDNNL_AOCLDLP_INJECT_DIR but for PARLOOPER. | PATH | (empty) |
 | ZENDNNL_FBGEMM_INJECT_DIR | Same as ZENDNNL_AOCLDLP_INJECT_DIR but for FBGEMM. | PATH | (empty) |
 
@@ -147,7 +145,6 @@ In **standalone** builds, injected dependencies are linked with `WHOLE_ARCHIVE` 
 |--------|-------------|------|---------|
 | ZENDNNL_DEPENDS_AOCLDLP | Enable AOCL-DLP as the BLAS backend. Mandatory; defaults ON and configuring with it OFF fails with a CMake error. | BOOL | ON |
 | ZENDNNL_DEPENDS_ONEDNN | ONEDNN is a backend of ZenDNN | BOOL | ON |
-| ZENDNNL_DEPENDS_LIBXSMM | LIBXSMM is an optional backend for optimized small matrix multiplication. Off by default; set it ON (build script: `--enable-libxsmm`) to build with LIBXSMM. | BOOL | OFF |
 | ZENDNNL_DEPENDS_PARLOOPER | PARLOOPER is a parallel loop abstraction library used by ZenDNN | BOOL | OFF |
 | ZENDNNL_DEPENDS_FBGEMM | FBGEMM is a backend for embedding_bag in ZenDNN. Off by default; set it ON (build script: `--enable-fbgemm`) to build with FBGEMM. It must also be ON for `ZENDNNL_LOCAL_FBGEMM` and `ZENDNNL_FBGEMM_INJECT_DIR` to take effect. | BOOL | OFF |
 | ZENDNNL_DEPENDS_AOCLUTILS | Enable aocl-utils for hardware identification. CMake forces this ON. | BOOL | ON |
@@ -156,7 +153,6 @@ In **standalone** builds, injected dependencies are linked with `WHOLE_ARCHIVE` 
 | ZENDNNL_LOCAL_AOCLUTILS | Same as ZENDNNL_LOCAL_AOCLDLP but for AOCL-UTILS. | BOOL | OFF |
 | ZENDNNL_LOCAL_JSON | Same as ZENDNNL_LOCAL_AOCLDLP but for JSON (nlohmann-json). | BOOL | OFF |
 | ZENDNNL_LOCAL_ONEDNN | Same as ZENDNNL_LOCAL_AOCLDLP but for oneDNN. Custom path: `-DONEDNN_ROOT_DIR=<path>`. | BOOL | OFF |
-| ZENDNNL_LOCAL_LIBXSMM | Same as ZENDNNL_LOCAL_AOCLDLP but for LIBXSMM. Custom path: `-DLIBXSMM_ROOT_DIR=<path>`. | BOOL | OFF |
 | ZENDNNL_LOCAL_PARLOOPER | Same as ZENDNNL_LOCAL_AOCLDLP but for PARLOOPER. Custom path: `-DPARLOOPER_ROOT_DIR=<path>`. | BOOL | OFF |
 | ZENDNNL_LOCAL_FBGEMM | Same as ZENDNNL_LOCAL_AOCLDLP but for FBGEMM. Custom path: `-DFBGEMM_ROOT_DIR=<path>`. | BOOL | OFF |
 
@@ -256,7 +252,6 @@ cmake .. -DZENDNNL_AOCLDLP_INJECT_DIR=<path-to-aocldlp-install>
 cmake .. \
   -DZENDNNL_AOCLDLP_INJECT_DIR=<path-to-aocldlp-install> \
   -DZENDNNL_ONEDNN_INJECT_DIR=<path-to-onednn-install> \
-  -DZENDNNL_LIBXSMM_INJECT_DIR=<path-to-libxsmm-install> \
   -DZENDNNL_FBGEMM_INJECT_DIR=<path-to-fbgemm-install>
 ```
 
@@ -303,10 +298,9 @@ cmake -DZENDNNL_BUILD_TYPE=Debug \
       -DZENDNNL_LIB_BUILD_SHARED=ON \
       ..
 
-# Build without optional dependencies (onednn, libxsmm, fbgemm)
+# Build without optional dependencies (onednn, fbgemm)
 cmake -DZENDNNL_BUILD_TYPE=Release \
       -DZENDNNL_DEPENDS_ONEDNN=OFF \
-      -DZENDNNL_DEPENDS_LIBXSMM=OFF \
       -DZENDNNL_DEPENDS_FBGEMM=OFF \
       ..
 ```
@@ -339,7 +333,7 @@ To assist the build process a bash script **ZenDNN/scripts/zendnnl_build.sh** is
 
 ##### Build Script Options
 
-> **Important**: `--all` builds the library together with gtests, examples, benchdnn, doxygen, and parlooper. FBGEMM and LIBXSMM are not enabled by `--all`; add `--enable-fbgemm` and/or `--enable-libxsmm` to build them. The default BLAS backend remains AOCL-DLP. Component targets (`--zendnnl-gtest`, `--examples`, `--benchdnn`) depend on the `zendnnl` library target, which is built automatically.
+> **Important**: `--all` builds the library together with gtests, examples, benchdnn, doxygen, and parlooper. FBGEMM is not enabled by `--all`; add `--enable-fbgemm` to build it. The default BLAS backend remains AOCL-DLP. Component targets (`--zendnnl-gtest`, `--examples`, `--benchdnn`) depend on the `zendnnl` library target, which is built automatically.
 
 | Option | Description |
 |--------|-------------|
@@ -355,7 +349,7 @@ To assist the build process a bash script **ZenDNN/scripts/zendnnl_build.sh** is
 | `--clean-all` | Clean dependencies and build folders |
 | **Dependency Options** | |
 | `--no-deps` | Don't rebuild (or clean) dependencies |
-| `--enable-<dep>` | Enable a dependency (e.g., `--enable-parlooper`, `--enable-fbgemm`, `--enable-libxsmm`) |
+| `--enable-<dep>` | Enable a dependency (e.g., `--enable-parlooper`, `--enable-fbgemm`) |
 | **Local Dependency Options** | Build from source in `dependencies/<name>/` |
 | `--local-<dep>` | Use local source from `dependencies/<dep>/` (e.g., `--local-aocldlp`, `--local-onednn`) |
 | **Local Dependency with Custom Path** | Build from source at specified directory |
@@ -384,9 +378,6 @@ source zendnnl_build.sh --all --nproc 8
 # Build all targets with FBGEMM enabled
 source zendnnl_build.sh --all --enable-fbgemm
 
-# Build all targets with LIBXSMM enabled
-source zendnnl_build.sh --all --enable-libxsmm
-
 # Build library only
 source zendnnl_build.sh --zendnnl
 
@@ -408,7 +399,6 @@ source zendnnl_build.sh --zendnnl --local-aocldlp-dir <path-to-aocldlp-source>
 # Inject pre-built dependencies (no compilation)
 source zendnnl_build.sh --zendnnl \
   --inject-aocldlp <path-to-aocldlp-install> \
-  --inject-libxsmm <path-to-libxsmm-install> \
   --nproc 16
 
 # Debug build with ASAN
@@ -457,7 +447,6 @@ ZenDNN build can be integrated to the framework build using these files as follo
   | ZENDNNL_INSTALL_PREFIX | Where ZenDNN will be installed. If unsure set ${CMAKE_INSTALL_PREFIX}/zendnnl. |
   | ZENDNNL_AOCLDLP_INJECT_DIR | Install path of aocl-dlp if framework is building it and wants to inject it to ZenDNN build. |
   | ZENDNNL_ONEDNN_INJECT_DIR | Install path of onednn if framework is building it and wants to inject it to ZenDNN build. |
-  | ZENDNNL_LIBXSMM_INJECT_DIR | Install path of libxsmm if framework is building it and wants to inject it to ZenDNN build. |
   | ZENDNNL_PARLOOPER_INJECT_DIR | Install path of parlooper if framework is building it and wants to inject it to ZenDNN build. |
   | ZENDNNL_FBGEMM_INJECT_DIR | Install path of fbgemm if framework is building it and wants to inject it to ZenDNN build. |
   | ZENDNNL_AOCLDLP_SOURCE_DIR | Source path of aocl-dlp if framework provides it, so ZenDNN builds it from there instead of downloading it. |

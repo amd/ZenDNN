@@ -57,7 +57,6 @@ The foundation of the kernel factory are **low-level computational libraries** t
 - **AOCL (AMD Optimized CPU Libraries)**: Offers high-performance math routines for AMD CPUs.
 - **FBGEMM**: A low-precision, high-performance matrix multiplication and embedding bag library.
 - **OneDNN** – oneAPI Deep Neural Network Library provides highly optimized building blocks for deep learning applications.
-- **LibXSMM**: Optimized for small matrix multiplications, often used in deep learning and HPC applications. 
 
 These libraries are abstracted by the kernel factory, allowing ZenDNN to remain hardware-agnostic while still benefiting from platform-specific optimizations.
 
@@ -91,7 +90,6 @@ This is the **central orchestration unit** responsible for managing kernel selec
   - **AOCL** – AMD Optimized CPU Libraries for high-performance math routines.
   - **FBGEMM** – A low-precision, high-performance matrix multiplication and embedding bag library.
   - **OneDNN** – oneAPI Deep Neural Network Library provides highly optimized building blocks for deep learning applications.
-  - **LibXSMM** – Specialized in small matrix multiplications, often used in HPC and ML workloads.
   
 
 #### 2. Tensor Conversion Layer

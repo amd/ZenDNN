@@ -128,13 +128,6 @@ protected:
                 stride_in[1] += stride_in_inc;
             }
 
-            // Same bias-skip predicate as in the non-strided path / the kernel
-            // helpers in gtest_utils: libxsmm doesn't accept bias for bf16 dst.
-            const bool is_libxsmm_kernel = (algo == matmul_algo_t::libxsmm
-                    || algo == matmul_algo_t::libxsmm_blocked);
-            const bool skip_bias
-                    = (is_libxsmm_kernel && dst_dt == data_type_t::bf16);
-
             std::vector<tensor_t> inp(num_ops), wt(num_ops), bias(num_ops),
                     out(num_ops), out_ref(num_ops);
             for (size_t i = 0; i < num_ops; ++i) {
@@ -142,9 +135,8 @@ protected:
                         {m, k}, stride_in, src_dt, 2.0, transA);
                 wt[i] = tensor_factory.uniform_dist_strided_tensor(
                         {k, n}, stride_wt, wei_dt, 2.0, transB);
-                bias[i] = skip_bias ? tensor_t {}
-                                    : tensor_factory.uniform_dist_tensor(
-                                              {1, n}, bias_dt, 2.0);
+                bias[i] = tensor_factory.uniform_dist_tensor(
+                        {1, n}, bias_dt, 2.0);
                 out[i] = tensor_factory.uniform_dist_strided_tensor(
                         {m, n}, stride_dst, dst_dt, 2.0);
                 out_ref[i] = tensor_factory.uniform_dist_strided_tensor(
@@ -169,12 +161,11 @@ protected:
 
             bool ok = (status == status_t::success
                     && ref_status == status_t::success);
-            // F32 relaxation only matters when accumulating into an f32 destination
-            // on the libxsmm / native kernels; bf16 has its own bf16-tolerance path.
+            // F32 relaxation only matters on native kernels; bf16 has its own
+            // bf16-tolerance path.
             const bool enable_f32_relaxation = (dst_dt == data_type_t::f32)
-                    && (algo == matmul_algo_t::libxsmm
-                            || algo == matmul_algo_t::libxsmm_blocked
-                            || algo == matmul_algo_t::native_brgemm);
+                    && (algo == matmul_algo_t::native_brgemm
+                            || algo == matmul_algo_t::native_brgemm_blocked);
             if (ok) {
                 for (size_t i = 0; i < num_ops && ok; ++i)
                     compare_tensor_2D_matrix(out[i], out_ref[i], m, n, k,
@@ -241,21 +232,6 @@ protected:
             params[i].dtypes.dst = dst_dt;
             params[i].dtypes.bias = bias_dt;
             params[i].num_threads = num_threads;
-        }
-
-        // libxsmm doesn't accept bias for bf16 dst. matmul_kernel_test
-        // applies the same condition, so we must drop bias here too to keep
-        // kernel-under-test and reference in sync.
-        {
-            const bool is_libxsmm_kernel = (algo == matmul_algo_t::libxsmm
-                    || algo == matmul_algo_t::libxsmm_blocked);
-            const bool skip_bias
-                    = (is_libxsmm_kernel && dst_dt == data_type_t::bf16);
-            if (skip_bias) {
-                for (auto &b : biases) {
-                    b = nullptr;
-                }
-            }
         }
 
         // Build MoE post-op with top-2 uniform-weight routing.

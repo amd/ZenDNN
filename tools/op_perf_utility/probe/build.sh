@@ -21,7 +21,7 @@
 # kernels carry their ISA as function attributes and run only where the CPU has
 # it, so one binary serves every machine.
 # deps/aoclutils is required; the dependencies a build can leave out
-# (deps/aocldlp, deps/onednn, deps/libxsmm, deps/parlooper) are linked when
+# (deps/aocldlp, deps/onednn, deps/parlooper) are linked when
 # installed.
 # Usage: build.sh <worktree or build dir> <out-binary>     env: CXX (c++)
 set -euo pipefail
@@ -44,7 +44,7 @@ for f in "$LIB" "$UTILS" "$REPO/zendnnl/src/lowoha_operators/matmul/matmul_nativ
     [ -f "$f" ] || { echo "no $f: build zendnnl first (and run this script from a ZenDNN checkout)" >&2; exit 1; }
 done
 extra=()
-for a in "$D/aocldlp/lib/libaocl-dlp.a" "$D/onednn/lib/libdnnl.a" "$D/libxsmm/lib/libxsmm.a" \
+for a in "$D/aocldlp/lib/libaocl-dlp.a" "$D/onednn/lib/libdnnl.a" \
          "$D/parlooper/lib/libparlooper.a"; do
     [ -f "$a" ] && extra+=("$a")
 done

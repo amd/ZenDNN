@@ -223,10 +223,11 @@ matmul_algo_t strToAlgo(std::string str) {
     if (str == "dynamic_dispatch") { return matmul_algo_t::dynamic_dispatch; }
     if (str == "aocl_dlp_blocked") { return matmul_algo_t::aocl_dlp_blocked; }
     if (str == "onednn_blocked") { return matmul_algo_t::onednn_blocked; }
-    if (str == "libxsmm_blocked") { return matmul_algo_t::libxsmm_blocked; }
+    if (str == "native_brgemm_blocked") {
+        return matmul_algo_t::native_brgemm_blocked;
+    }
     if (str == "aocl_dlp") { return matmul_algo_t::aocl_dlp; }
     if (str == "onednn") { return matmul_algo_t::onednn; }
-    if (str == "libxsmm") { return matmul_algo_t::libxsmm; }
     if (str == "batched_sgemm") { return matmul_algo_t::batched_sgemm; }
     if (str == "auto" || str == "auto_tuner") {
         return matmul_algo_t::auto_tuner;
@@ -241,10 +242,10 @@ std::string algoToStr(matmul_algo_t algo) {
         case matmul_algo_t::dynamic_dispatch: return "dynamic_dispatch";
         case matmul_algo_t::aocl_dlp_blocked: return "aocl_dlp_blocked";
         case matmul_algo_t::onednn_blocked: return "onednn_blocked";
-        case matmul_algo_t::libxsmm_blocked: return "libxsmm_blocked";
+        case matmul_algo_t::native_brgemm_blocked:
+            return "native_brgemm_blocked";
         case matmul_algo_t::aocl_dlp: return "aocl_dlp";
         case matmul_algo_t::onednn: return "onednn";
-        case matmul_algo_t::libxsmm: return "libxsmm";
         case matmul_algo_t::batched_sgemm: return "batched_sgemm";
         case matmul_algo_t::auto_tuner: return "auto";
         case matmul_algo_t::reference: return "reference";

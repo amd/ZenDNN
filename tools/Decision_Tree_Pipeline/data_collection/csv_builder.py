@@ -26,7 +26,7 @@ from collections import defaultdict
 from .profiler_parser import process_txt
 from .utils import time_converter, MIN_SELF_CPU_RATIO
 
-ALGO_LABELS = {1: "AOCL", 2: "BRGEMM", 3: "LIBXSMM"}
+ALGO_LABELS = {1: "AOCL", 2: "BRGEMM", 3: "NATIVE_BRGEMM_BLOCKED"}
 DEFAULT_RATIO_SCALE = 1
 
 

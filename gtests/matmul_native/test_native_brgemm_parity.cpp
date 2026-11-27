@@ -14,9 +14,9 @@
  * limitations under the License.
  ******************************************************************************/
 
-// Feature parity of the native BRGEMM (ALGO 10) over native-layout weights
+// Feature parity of blocked native BRGEMM (ALGO 3) over native-layout weights
 // with the single-expert custom-kernel route.  Every case runs the call
-// under ALGO 10 and checks that the native BRGEMM served it, then compares the
+// under ALGO 3 and checks that native BRGEMM served it, then compares the
 // result with the reference algorithm and, when the custom kernel serves the
 // same call on the default route, with that result (INT8 bit-identical or
 // within one u8 step; BF16 within the BF16 band, bit identity reported).
@@ -83,7 +83,7 @@ struct pcase_t {
     gated_t gated = gated_t::none;
     int wc = 1; ///< per-call weight cache mode for a raw weight
     int calls = 1; ///< native calls on the same weight
-    bool per_call = false; ///< lowoha_algo = native_brgemm, no process pin
+    bool per_call = false; ///< lowoha_algo = native_brgemm_blocked
     bool per_token = false; ///< static INT8: source scale / zp per token
     bool wei_per_channel = true;
     data_type_t scale_dt = kF32;
@@ -392,7 +392,8 @@ TEST_P(NativeBrgemmParity, Matches) {
     nt::call_t call = make_call(c, o);
     call.dst = dst.get();
     call.params.weight_cache_type = c.wc;
-    if (c.per_call) call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+    if (c.per_call)
+        call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     // reference algorithm (gated: pre-activation, then the activation here)
     buffer_t ref = copy_of(init);
     nt::call_t rc = make_call(c, o);
@@ -421,25 +422,25 @@ TEST_P(NativeBrgemmParity, Matches) {
     {
         std::unique_ptr<nt::algo_pin_t> pin;
         if (!c.per_call)
-            pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+            pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm_blocked));
         for (int i = 0; i < c.calls; ++i) {
             std::memcpy(dst.get(), init.get(), init.bytes);
             ASSERT_EQ(nt::run_matmul(call), status_t::success)
-                    << "ALGO 10 call " << i;
+                    << "ALGO 3 call " << i;
             if (c.wc != 0) {
                 ASSERT_GE(nt::native_layouts(o.wei.get()), 1u)
-                        << "ALGO 10 call " << i
+                        << "ALGO 3 call " << i
                         << " was not served by the native BRGEMM over the "
                            "native VNNI layout";
             }
             if (int_dst) {
                 EXPECT_TRUE(nt::within_steps(dst.get(), o.ldc, ref.get(), o.ldc,
                         c.dst, c.M, cols, 1))
-                        << "ALGO 10 call " << i << " vs reference";
+                        << "ALGO 3 call " << i << " vs reference";
             } else {
                 EXPECT_TRUE(nt::within_band(dst.get(), o.ldc, ref.get(), o.ldc,
                         c.dst, c.M, cols, rtol, abs_bound))
-                        << "ALGO 10 call " << i << " vs reference";
+                        << "ALGO 3 call " << i << " vs reference";
             }
         }
     }

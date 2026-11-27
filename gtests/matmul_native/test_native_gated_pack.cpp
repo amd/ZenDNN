@@ -17,7 +17,7 @@
 // The native layout of a weight depends on the weight alone: a gated call
 // reads the layout a plain call on the same weight left (cached, or written
 // in place over the weight's buffer), and the two share it.  Under the
-// process-wide ZENDNNL_MATMUL_ALGO=10, for a BF16 weight, an s8 weight of a
+// process-wide ZENDNNL_MATMUL_ALGO=3, for a BF16 weight, an s8 weight of a
 // per-token quantized bf16 source (DA8W8) and an s4 one (DA8W4): a plain
 // call first, then silu_and_mul, gelu_and_mul and swiglu_oai_mul calls on
 // the same buffer, at weight cache modes 1 and 2, for N whose halves pair
@@ -188,7 +188,7 @@ TEST(NativeGatedPack, PlainLayoutServesLaterGatedCalls) {
                 const std::string name = std::string(wei_name(wei_dt)) + " wc="
                         + std::to_string(wc) + " N=" + std::to_string(N);
                 SCOPED_TRACE(name);
-                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
                 const operands_t o = make_operands(wei_dt, M, N, K, seed++);
                 // The buffer the calls share; a weight cache 2 call may
                 // rewrite it in place.
@@ -237,7 +237,7 @@ TEST(NativeGatedPack, PlainLayoutServesLaterGatedCalls) {
 // reference algorithm's f32 pre-activation, then the activation in f32.
 TEST(NativeGatedPack, Bf16GatedEveryNTailMatchesModel) {
     if (!cpu_ok(kBf16)) GTEST_SKIP() << "needs AVX512-BF16";
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 6, K = 96;
     uint32_t seed = 7300;
     for (int N = 2; N <= 130; N += 2)
@@ -407,7 +407,7 @@ TEST(NativeGatedPack, UpRunsPastTheIntRangeAreReadWhereTheyLie) {
 // 4100): each gives the activation of the same call's f32 pre-activation
 // without the gated activation, within the rounding of its bf16 dst.
 TEST(NativeGatedPack, PairedRunsOfEveryWidthMatchThePlainCall) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int K = 128;
     struct shape_t {
         int M, N;
@@ -463,7 +463,7 @@ TEST(NativeGatedPack, PlanLineNamesThePairingTheCallRan) {
                                 {"ZENDNNL_MATMUL_NATIVE_CONFIG", nullptr},
                                 {"ZENDNNL_MATMUL_NATIVE_TUNING_FILE", nullptr}},
             [] {
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         struct case_t {
             int M, N;
             const char *int8, *bf16;
@@ -559,7 +559,7 @@ TEST(NativeGatedPack, PlanLineNamesThePairingTheCallRan) {
 // (12288, 1024) their slabs are whole blocks of each half; elsewhere the pin
 // does not apply.
 int float_halves_off() {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     struct case_t {
         int M, N, K;
         bool staged, float_staged;
@@ -722,15 +722,17 @@ TEST(NativeGatedPack, GeluTanhOnlyOnTheNativeBrgemm) {
     }
     for (int route = 0; route < 3; ++route) {
         SCOPED_TRACE("route " + std::to_string(route));
-        const nt::algo_pin_t pin(route == 2 ? matmul_algo_t::native_brgemm
-                                            : matmul_algo_t::none);
+        const nt::algo_pin_t pin(route == 2
+                        ? matmul_algo_t::native_brgemm_blocked
+                        : matmul_algo_t::none);
         buffer_t dst = nt::make_buffer(out * 2);
         std::memset(dst.get(), 0x5a, out * 2);
         const buffer_t before = copy_of(dst);
         buffer_t src_scale;
         nt::call_t c = make_call(kBf16, M, N, K, 0, gated_t::gelu_tanh_and_mul,
                 o, o.raw.get(), dst.get(), src_scale);
-        if (route == 1) c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        if (route == 1)
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         if (route == 0) {
             if (!nt::default_route_reachable()) continue;
             EXPECT_EQ(nt::run_matmul(c), status_t::unimplemented);

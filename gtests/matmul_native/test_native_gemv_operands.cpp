@@ -61,7 +61,7 @@ bool gemv_isa() {
 
 /// An M = 1 call on one thread on a constant [K, N] weight (or [N, K] with
 /// transB), at weight cache mode 1, through matmul_direct with lowoha_algo
-/// native_brgemm.  The weight stays allocated until the process exits, so
+/// native_brgemm_blocked. The weight stays allocated until process exit, so
 /// that no later weight takes its address in the pointer-keyed layout
 /// cache.  INT8: a per-tensor f32 source scale (and an s32 zero point for a
 /// u8 source) and f32 weight scales per column.
@@ -95,7 +95,7 @@ struct gemv_call_t {
         c.params.dtypes.wei = wei_dt;
         c.params.dtypes.dst = dst_dt;
         c.params.num_threads = 1;
-        c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         c.params.weight_cache_type = 1;
         if (int8) {
             wei_scales.resize(N);
@@ -341,8 +341,8 @@ TEST(NativeGemvOperands, GemvCallsPastTheCacheCapacityPackForTheCall) {
 // A constant weight whose buffer takes a new weight between calls, at
 // weight cache mode 1 per call: the M = 1 calls, bf16 and INT8 with u8 and
 // s8 sources, get the new weight's result, on the calling thread and on
-// another one, as the calls of M > 1 do (with lowoha_algo native_brgemm and
-// under ZENDNNL_MATMUL_ALGO=10).
+// another one, as the calls of M > 1 do (with lowoha_algo native_brgemm_blocked and
+// under ZENDNNL_MATMUL_ALGO=3).
 TEST(NativeGemvOperands, GemvLayoutsFollowNewBytesOfTheirWeight) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
     const config_restore_t restore;
@@ -353,17 +353,18 @@ TEST(NativeGemvOperands, GemvLayoutsFollowNewBytesOfTheirWeight) {
             {kS8, kS8, "s8 x s8"}};
     const int N = 64, K = 128, rows = 4;
     uint32_t seed = 8200;
-    for (const bool algo10 : {false, true})
+    for (const bool algo3 : {false, true})
         for (const auto &cs : cases) {
             SCOPED_TRACE(std::string(cs.name)
-                    + (algo10 ? ", ZENDNNL_MATMUL_ALGO=10"
-                              : ", lowoha_algo native_brgemm"));
+                    + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
+                             : ", lowoha_algo native_brgemm_blocked"));
             restore.cfg.set_weight_cache(2);
             std::unique_ptr<nt::algo_pin_t> pin;
             gemv_call_t call(cs.src, cs.wei, kF32, N, K, seed += 8);
-            if (algo10) {
+            if (algo3) {
                 call.c.params.lowoha_algo = matmul_algo_t::none;
-                pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+                pin.reset(new nt::algo_pin_t(
+                        matmul_algo_t::native_brgemm_blocked));
             }
             const bool int8 = cs.wei == kS8;
             const auto refill = [&](uint32_t s) {
@@ -442,11 +443,11 @@ struct rows_call_t {
     }
 };
 
-/// Under ZENDNNL_MATMUL_ALGO=10 at weight cache mode 2 a first call on a
+/// Under ZENDNNL_MATMUL_ALGO=3 at weight cache mode 2 a first call on a
 /// bf16 weight rewrites its buffer in place.
 struct in_place_mode_t {
     const config_restore_t restore;
-    const nt::algo_pin_t pin {matmul_algo_t::native_brgemm};
+    const nt::algo_pin_t pin {matmul_algo_t::native_brgemm_blocked};
     in_place_mode_t() { restore.cfg.set_weight_cache(2); }
 };
 
@@ -582,7 +583,7 @@ std::vector<double> model_of(const nt::call_t &c, const void *raw) {
 }
 
 /// A kind of M = 1 call and what the first call on its weight does at
-/// weight cache mode 2 under ZENDNNL_MATMUL_ALGO=10.
+/// weight cache mode 2 under ZENDNNL_MATMUL_ALGO=3.
 struct mode_two_case_t {
     data_type_t src;
     int N;
@@ -595,37 +596,39 @@ const mode_two_case_t kModeTwoCases[] = {{kBf16, 64, true, "bf16, N 64"},
         {kS8, 64, false, "s8 x s8, N 64"}};
 
 /// A call of g's kind, at weight cache mode wc, with lowoha_algo
-/// native_brgemm or (algo10) without lowoha_algo, for a process at
-/// ZENDNNL_MATMUL_ALGO=10 then.
-void set_route(gemv_call_t &g, int32_t wc, bool algo10) {
+/// native_brgemm_blocked or (algo3) without lowoha_algo, for a process at
+/// ZENDNNL_MATMUL_ALGO=3 then.
+void set_route(gemv_call_t &g, int32_t wc, bool algo3) {
     g.c.params.weight_cache_type = wc;
-    if (algo10) g.c.params.lowoha_algo = matmul_algo_t::none;
+    if (algo3) g.c.params.lowoha_algo = matmul_algo_t::none;
 }
 
 // M = 1 calls of the kinds of kModeTwoCases at weight cache modes 0, 1 and
-// 2, with lowoha_algo native_brgemm and under ZENDNNL_MATMUL_ALGO=10, read
+// 2, with lowoha_algo native_brgemm_blocked and under
+// ZENDNNL_MATMUL_ALGO=3, read
 // the weight's one layout.  The first and the next call get the f64 model's
 // result; the weight has one native layout (none at mode 0), an image in
 // place only for a bf16 weight of whole column blocks at mode 2 under
-// ZENDNNL_MATMUL_ALGO=10, and its buffer keeps its bytes otherwise.
+// ZENDNNL_MATMUL_ALGO=3, and its buffer keeps its bytes otherwise.
 TEST(NativeGemvOperands, GemvCallsReadOneLayoutAtEveryMode) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
     const config_restore_t restore;
     restore.cfg.set_weight_cache(2);
     const int K = 256;
     uint32_t seed = 9500;
-    for (const bool algo10 : {false, true})
+    for (const bool algo3 : {false, true})
         for (const int32_t wc : {0, 1, 2})
             for (const mode_two_case_t &cs : kModeTwoCases) {
                 SCOPED_TRACE(std::string(cs.name)
-                        + (algo10 ? ", ZENDNNL_MATMUL_ALGO=10"
-                                  : ", lowoha_algo native_brgemm")
+                        + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
+                                 : ", lowoha_algo native_brgemm_blocked")
                         + ", weight cache mode " + std::to_string(wc));
-                const nt::algo_pin_t pin(algo10 ? matmul_algo_t::native_brgemm
-                                                : matmul_algo_t::none);
+                const nt::algo_pin_t pin(algo3
+                                ? matmul_algo_t::native_brgemm_blocked
+                                : matmul_algo_t::none);
                 gemv_call_t call(cs.src, cs.src == kBf16 ? kBf16 : kS8, kF32,
                         cs.N, K, seed += 4);
-                set_route(call, wc, algo10);
+                set_route(call, wc, algo3);
                 const nt::buffer_t raw = nt::make_buffer(call.wei.bytes);
                 std::memcpy(raw.get(), call.wei.get(), call.wei.bytes);
                 for (const char *which : {"the first call", "the next call"}) {
@@ -633,7 +636,7 @@ TEST(NativeGemvOperands, GemvCallsReadOneLayoutAtEveryMode) {
                             << which;
                     EXPECT_TRUE(matches_model(call.c, raw.get())) << which;
                 }
-                const bool in_place = cs.in_place && algo10 && wc == 2;
+                const bool in_place = cs.in_place && algo3 && wc == 2;
                 EXPECT_EQ(
                         std::memcmp(call.wei.get(), raw.get(), raw.bytes) != 0,
                         in_place);
@@ -656,22 +659,22 @@ TEST(NativeGemvOperands, GemvCallsLogTheNativeLine) {
         restore.cfg.set_weight_cache(2);
         uint32_t seed = 9600;
         const std::string log = stdout_of([&] {
-            for (const bool algo10 : {false, true})
+            for (const bool algo3 : {false, true})
                 for (const int32_t wc : {0, 1, 2})
                     for (const mode_two_case_t &cs : kModeTwoCases) {
-                        const nt::algo_pin_t pin(algo10
-                                        ? matmul_algo_t::native_brgemm
+                        const nt::algo_pin_t pin(algo3
+                                        ? matmul_algo_t::native_brgemm_blocked
                                         : matmul_algo_t::none);
                         gemv_call_t call(cs.src, cs.src == kBf16 ? kBf16 : kS8,
                                 kF32, cs.N, 256, seed += 4);
-                        set_route(call, wc, algo10);
+                        set_route(call, wc, algo3);
                         for (int i = 0; i < 2; ++i, ++calls)
                             if (nt::run_matmul(call.c) != status_t::success)
                                 ++bad;
                     }
         });
-        const size_t native_lines
-                = count_of(log, "kernel=native_brgemm, layout=native_nr");
+        const size_t native_lines = count_of(
+                log, "kernel=native_brgemm_blocked, layout=native_nr");
         if (native_lines != calls) {
             std::fprintf(stderr, "%zu native lines (%zu expected)\n",
                     native_lines, calls);

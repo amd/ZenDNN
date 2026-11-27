@@ -15,11 +15,11 @@
  ******************************************************************************/
 
 // What matmul_direct's checks take only for a call that asks for the native
-// BRGEMM (lowoha_algo native_brgemm, or ZENDNNL_MATMUL_ALGO=10): such a call
+// BRGEMM (lowoha_algo native_brgemm_blocked, or ZENDNNL_MATMUL_ALGO=3):
 // runs on the native BRGEMM with the result of the same call on its own;
 // with the algorithm unset the checks refuse it, and so do the default
 // route's checks of a call the native BRGEMM hands back under
-// ZENDNNL_MATMUL_ALGO=10.
+// ZENDNNL_MATMUL_ALGO=3.
 
 #include <cmath>
 #include <cstdint>
@@ -197,7 +197,7 @@ nt::call_t with_dst(const qcall_t &q, void *dst, buffer_t &scale) {
 }
 
 /// c as a gated call (silu_and_mul) with beta over its dst of N / 2
-/// columns, which the native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=10.
+/// columns, which native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3.
 nt::call_t gated_with_beta(nt::call_t c) {
     c.gated = mm::matmul_gated_act_t::silu_and_mul;
     c.beta = 0.5f;
@@ -240,25 +240,26 @@ float mish_of(float x) {
 }
 
 /// The two ways a call asks for the native BRGEMM: with lowoha_algo, or
-/// under ZENDNNL_MATMUL_ALGO=10 without it.
+/// under ZENDNNL_MATMUL_ALGO=3 without it.
 struct request_t {
     const char *name;
     bool per_call;
 };
-const request_t kRequests[] = {
-        {"lowoha_algo native_brgemm", true}, {"ZENDNNL_MATMUL_ALGO=10", false}};
+const request_t kRequests[] = {{"lowoha_algo native_brgemm_blocked", true},
+        {"ZENDNNL_MATMUL_ALGO=3", false}};
 
 /// c asking for the native BRGEMM as r says, under the process-wide
 /// algorithm of r (pin_of).
 nt::call_t asking(const nt::call_t &c, const request_t &r) {
     nt::call_t a = c;
-    a.params.lowoha_algo
-            = r.per_call ? matmul_algo_t::native_brgemm : matmul_algo_t::none;
+    a.params.lowoha_algo = r.per_call ? matmul_algo_t::native_brgemm_blocked
+                                      : matmul_algo_t::none;
     return a;
 }
 
 matmul_algo_t pin_of(const request_t &r) {
-    return r.per_call ? matmul_algo_t::none : matmul_algo_t::native_brgemm;
+    return r.per_call ? matmul_algo_t::none
+                      : matmul_algo_t::native_brgemm_blocked;
 }
 
 // mish on the quantized calls of the native BRGEMM: matmul_direct takes it
@@ -266,7 +267,7 @@ matmul_algo_t pin_of(const request_t &r) {
 // result of the same call without it (an f32 dst, within the band of the
 // epilogue's mish); with the algorithm unset, on a GGML pack that names the
 // native BRGEMM, and on a gated call with beta over a dst of N / 2 columns
-// the native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=10, the checks
+// native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks
 // refuse it, dst untouched.
 TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
     if (!native_isa())
@@ -308,11 +309,11 @@ TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
             EXPECT_EQ(nt::run_matmul(c), status_t::failure);
             nt::call_t ggml = c;
             ggml.params.packing.pack_format_b = 1;
-            ggml.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            ggml.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             EXPECT_EQ(nt::run_matmul(ggml), status_t::failure);
         }
         {
-            const nt::algo_pin_t algo10(matmul_algo_t::native_brgemm);
+            const nt::algo_pin_t algo3(matmul_algo_t::native_brgemm_blocked);
             EXPECT_EQ(nt::run_matmul(gated_with_beta(c)), status_t::failure);
         }
         EXPECT_EQ(std::memcmp(q->dst.get(), q->prior.get(), q->prior.bytes), 0)
@@ -326,7 +327,7 @@ TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
 // per group, or a static s8 source); a static source has the bits of the
 // same call with f32 scales of the same values.  With the algorithm unset,
 // and on a gated call with beta over a dst of N / 2 columns the native
-// BRGEMM hands back under ZENDNNL_MATMUL_ALGO=10, the checks refuse them,
+// BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks refuse them,
 // dst untouched.
 TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
     if (!native_isa())
@@ -380,7 +381,8 @@ TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
                 EXPECT_EQ(nt::run_matmul(c), status_t::failure);
             }
             {
-                const nt::algo_pin_t algo10(matmul_algo_t::native_brgemm);
+                const nt::algo_pin_t algo3(
+                        matmul_algo_t::native_brgemm_blocked);
                 EXPECT_EQ(
                         nt::run_matmul(gated_with_beta(c)), status_t::failure);
             }
@@ -399,7 +401,7 @@ TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
 // per token, over per-column or per-group weight scales, and a static s8
 // source per group, with and without a dst scale and zero point.  With the
 // algorithm unset, and on a gated call with beta over a dst of N / 2 columns
-// the native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=10, the checks
+// native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks
 // refuse them; an f16 dst stays refused.
 TEST(NativeBrgemmChecks, IntegerDestinationsOfPerTokenAndPerGroupCalls) {
     if (!native_isa())
@@ -487,7 +489,8 @@ TEST(NativeBrgemmChecks, IntegerDestinationsOfPerTokenAndPerGroupCalls) {
                     // Without AOCL-DLP, weight groups over a per-token
                     // source keep the native error: the reference kernel
                     // does not compute them.
-                    const nt::algo_pin_t algo10(matmul_algo_t::native_brgemm);
+                    const nt::algo_pin_t algo3(
+                            matmul_algo_t::native_brgemm_blocked);
                     EXPECT_EQ(nt::run_matmul(gated_with_beta(c)),
                             !ZENDNNL_DEPENDS_AOCLDLP && k.wei_groups
                                             && k.form != form_t::st_s8_group

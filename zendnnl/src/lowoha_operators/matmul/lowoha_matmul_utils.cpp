@@ -745,13 +745,13 @@ const char *kernel_to_string(matmul_algo_t kernel) {
         case matmul_algo_t::aocl_dlp_blocked: return "aocl_dlp_blocked";
         case matmul_algo_t::onednn: return "onednn";
         case matmul_algo_t::onednn_blocked: return "onednn_blocked";
-        case matmul_algo_t::libxsmm: return "libxsmm";
-        case matmul_algo_t::libxsmm_blocked: return "libxsmm_blocked";
+        case matmul_algo_t::native_brgemm_blocked:
+            return "native_brgemm_blocked";
+        case matmul_algo_t::native_brgemm: return "native_brgemm";
         case matmul_algo_t::batched_sgemm: return "batched_sgemm";
         case matmul_algo_t::dynamic_dispatch: return "dynamic_dispatch";
         case matmul_algo_t::reference: return "reference";
         case matmul_algo_t::auto_tuner: return "auto_tuner";
-        case matmul_algo_t::native_brgemm: return "native_brgemm";
         case matmul_algo_t::moe_custom_kernel: return "moe_custom_kernel";
         default: return "none";
     }
@@ -836,44 +836,6 @@ inline matmul_algo_t select_algo_by_heuristics_woq_int4_mm(
             // AOCL BF16 Kernel with ZenDNN Weight Conversion
             // TODO: Implement Blocked BRGEMM BF16 with ZenDNN Weight Conversion for N > K case
             return matmul_algo_t::aocl_dlp;
-        }
-    }
-}
-
-// TODO: Further tune the heuristics based on num_threads and other params
-inline matmul_algo_t select_algo_by_heuristics_bf16_bmm(
-        int BS, int M, int N, int K, int num_threads) {
-    if (BS <= 512) {
-        if (N <= 512) {
-            if (N <= 48) {
-                if (M <= 196) {
-                    return matmul_algo_t::libxsmm;
-                } else {
-                    return matmul_algo_t::aocl_dlp;
-                }
-            } else {
-                return matmul_algo_t::libxsmm;
-            }
-        } else {
-            if (K <= 512) {
-                return matmul_algo_t::libxsmm;
-            } else {
-                return matmul_algo_t::aocl_dlp;
-            }
-        }
-    } else {
-        if (K <= 48) {
-            return matmul_algo_t::libxsmm;
-        } else {
-            if (K < 50) {
-                return matmul_algo_t::aocl_dlp;
-            } else {
-                if (K <= 196) {
-                    return matmul_algo_t::libxsmm;
-                } else {
-                    return matmul_algo_t::aocl_dlp;
-                }
-            }
         }
     }
 }
@@ -980,7 +942,7 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
                 ? (matmul_config.get_bmm_algo()
                                           == static_cast<int>(
                                                   matmul_algo_t::none)
-                                  ? static_cast<int>(matmul_algo_t::libxsmm)
+                                  ? static_cast<int>(matmul_algo_t::aocl_dlp)
                                   : matmul_config.get_bmm_algo())
                 : static_cast<int>(params.lowoha_algo);
     } else {
@@ -990,7 +952,7 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
         algo = params.lowoha_algo == matmul_algo_t::none
                 ? matmul_config.get_algo()
                 : static_cast<int>(params.lowoha_algo);
-        if (algo == static_cast<int>(matmul_algo_t::native_brgemm)) {
+        if (native::is_native_brgemm_algo(static_cast<matmul_algo_t>(algo))) {
             algo = static_cast<int>(matmul_algo_t::none);
         }
     }
@@ -999,6 +961,18 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
     matmul_algo_t kernel = (algo == static_cast<int>(matmul_algo_t::none))
             ? matmul_algo_t::aocl_dlp_blocked
             : static_cast<matmul_algo_t>(algo);
+
+    // Native BRGEMM supports one matrix only. A native ID supplied through
+    // the BMM configuration follows the normal BMM fallback backend.
+    if (batch_count > 1 && native::is_native_brgemm_algo(kernel)) {
+#if ZENDNNL_DEPENDS_AOCLDLP
+        kernel = matmul_algo_t::aocl_dlp;
+#else
+        kernel = matmul_algo_t::reference;
+#endif
+        log_info("Native BRGEMM does not support BMM; switching to ",
+                kernel_to_string(kernel));
+    }
 
     // AOCL-prepacked weights (mem_format_b == 'r') — from GGML unpack or
     // reorder_direct prepack — are only consumable by aocl_dlp_blocked when
@@ -1074,27 +1048,23 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
     const bool dispatched = kernel == matmul_algo_t::dynamic_dispatch;
     if (kernel == matmul_algo_t::dynamic_dispatch) {
         if (batch_count > 1) {
-            if (params.dtypes.wei == data_type_t::bf16) {
-                kernel = select_algo_by_heuristics_bf16_bmm(
-                        batch_count, M, N, K, num_threads);
-            } else {
-                kernel = matmul_algo_t::aocl_dlp;
-            }
+            kernel = matmul_algo_t::aocl_dlp;
         } else if (is_woq) {
             kernel = select_algo_by_heuristics_woq_int4_mm(
                     M, N, K, num_threads);
+        } else if (!is_weights_const && M >= 4096 && M <= 8192 && K == 1024
+                && N == 1024) {
+            // Preserve this large nonconstant-weight shape's historical
+            // AOCL-DLP fast route rather than sending it through blocked
+            // dispatch.
+            kernel = matmul_algo_t::aocl_dlp;
         } else {
-            if (is_weights_const == false && M >= 4096 && M <= 8192 && K == 1024
-                    && N == 1024) {
-                kernel = matmul_algo_t::libxsmm_blocked;
+            // The native BRGEMM runs only the calls that ask for it, so the
+            // decode shapes (M <= 8) take AOCL-DLP blocked.
+            if (params.dtypes.wei == data_type_t::bf16 && M > 8) {
+                kernel = select_algo_by_heuristics_bf16_mm(M, N, K);
             } else {
-                // The native BRGEMM runs only the calls that ask for it, so
-                // the decode shapes (M <= 8) take AOCL-DLP blocked.
-                if (params.dtypes.wei == data_type_t::bf16 && M > 8) {
-                    kernel = select_algo_by_heuristics_bf16_mm(M, N, K);
-                } else {
-                    kernel = matmul_algo_t::aocl_dlp_blocked;
-                }
+                kernel = matmul_algo_t::aocl_dlp_blocked;
             }
         }
     }
@@ -1221,9 +1191,6 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
     if ((!ZENDNNL_DEPENDS_ONEDNN
                 && (kernel == matmul_algo_t::onednn
                         || kernel == matmul_algo_t::onednn_blocked))
-            || (!ZENDNNL_DEPENDS_LIBXSMM
-                    && (kernel == matmul_algo_t::libxsmm
-                            || kernel == matmul_algo_t::libxsmm_blocked))
             || !is_valid_matmul_algo(static_cast<int32_t>(kernel))) {
 #if ZENDNNL_DEPENDS_AOCLDLP
         kernel = matmul_algo_t::aocl_dlp;
@@ -1275,12 +1242,8 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
     return kernel;
 }
 
-bool should_use_mm_partitioner(const matmul_algo_t &kernel) {
-    matmul_config_t &matmul_config = matmul_config_t::instance();
-    //Facing Segmentation Fault issue with libxsmm kernel, using partitioner for now.
-    auto is_libxsmm = (kernel == matmul_algo_t::libxsmm
-            || kernel == matmul_algo_t::libxsmm_blocked);
-    return matmul_config.get_mm_partitioner_enabled() || is_libxsmm;
+bool should_use_mm_partitioner(const matmul_algo_t &) {
+    return matmul_config_t::instance().get_mm_partitioner_enabled();
 }
 
 } // namespace matmul

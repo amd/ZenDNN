@@ -240,12 +240,12 @@ protected:
                     }
                     mp.num_threads = std::max(1, gemv_nt);
                 }
-                // Algo 10 (native_brgemm) for the three paths: a constant
+                // Algo 3 (native_brgemm_blocked) for the three paths: a constant
                 // weight (paths 2 and 3) from the cached layout, a weight
                 // that is not constant (path 1) from a per-call pack.  So the
                 // cross-check compares the per-call pack with the cached
                 // layout.
-                mp.lowoha_algo = matmul_algo_t::native_brgemm;
+                mp.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
 
                 for (size_t i = 0; i < params.post_op_config.post_ops.size();
                         ++i) {

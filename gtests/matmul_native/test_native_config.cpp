@@ -3351,7 +3351,7 @@ status_t run_line_call(const line_call_t &l) {
     p.dtypes.dst = src_dt;
     p.num_threads = 4;
     p.weight_cache_type = 1;
-    p.lowoha_algo = zendnnl::common::matmul_algo_t::native_brgemm;
+    p.lowoha_algo = zendnnl::common::matmul_algo_t::native_brgemm_blocked;
     if (int8) {
         p.dtypes.compute = data_type_t::s8;
         p.dynamic_quant = true;

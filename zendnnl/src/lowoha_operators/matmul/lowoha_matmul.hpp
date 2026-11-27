@@ -40,15 +40,14 @@ void matmul_kernel_wrapper(char layout, char transA, char transB, int M, int N,
         zendnnl::common::matmul_algo_t &kernel, char mem_format_a,
         char mem_format_b, matmul_params &lowoha_param,
         matmul_batch_params_t &batch_params, const void *bias,
-        bool is_weights_const, int num_threads);
+        bool is_weights_const);
 
 /**
  * @brief Execute single Matrix Multiplication (Matmul) for batch_count == 1
  *
  * This function handles all single matrix multiplication scenarios including:
  * - Auto-tuner based kernel selection
- * - LIBXSMM blocked execution with tiling
- * - BRGEMM kernel execution
+ * - Native BRGEMM routing
  * - Standard matmul kernel execution
  */
 void matmul_execute(const char layout, const bool transA, const bool transB,
@@ -101,18 +100,21 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  *       @c quant_params.src_scale.buff / @c quant_params.src_zp.buff) are
  *       thread-local, or left nullptr so the library allocates per-call scratch.
  *
- * @note ZENDNNL_MATMUL_ALGO=10 (for a call without @c lowoha_algo), or
- *       @c lowoha_algo == native_brgemm for the call: the call asks for the
- *       native BRGEMM, which serves it over the native VNNI weight layout or
- *       returns an error status for it (unimplemented for what it does not
- *       implement, isa_unsupported for a CPU without the instruction set the
- *       call's data types need, failure for a weight buffer it cannot
- *       read), with dst untouched and one error line naming the reason; no
- *       other backend runs the call.  A weight buffer it rewrote in place
- *       (weight cache mode 2, ZENDNNL_MATMUL_ALGO=10 only) has it as its
- *       only reader.  Every call on one weight buffer must take the same
- *       route (the same API and algorithm selection): the native BRGEMM
- *       reads a buffer that another route rewrote in place as a raw weight.
+ * @note native_brgemm_blocked uses the native kernels with persistent weight
+ *       packing; process-wide selection may use weight cache mode 2 in place.
+ *       native_brgemm uses the same kernels but always packs transiently.
+ *       Both native algorithms support only a single matrix. An explicit
+ *       per-call native algorithm returns an error when unsupported; a
+ *       process-wide native selection may hand unsupported calls to the
+ *       normal fallback route.
+ *
+ * @warning A weight buffer rewritten in place by process-wide
+ *       native_brgemm_blocked may thereafter be read only by matmul_direct
+ *       routes that perform the native image checks. Do not pass that buffer
+ *       to the Tensor Operator API, group_matmul_direct, backend entry points,
+ *       or any other API/route that bypasses those checks: it can interpret
+ *       the packed image as a raw weight. Replace or restore the weight before
+ *       changing routes.
  *
  * @return status_t::success on successful execution; otherwise an error
  *         status: status_t::isa_unsupported on a CPU without the instruction
@@ -246,9 +248,9 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
  *                         region instead, or fails as below.
  *                         nullptr disables (default).
  *
- * @note ZENDNNL_MATMUL_ALGO=10 selects the native BRGEMM of matmul_direct
- *       only: the ops run as without it, and so does an op with a raw
- *       weight whose @c lowoha_algo is native_brgemm.
+ * @note Process-wide native BRGEMM modes apply to matmul_direct only, so
+ *       grouped operations run on their normal backend. A native
+ *       per-operation algorithm is likewise treated as unset.
  *
  * @return status_t::success if all operations succeed, status_t::failure if
  *         any operation fails. Under an N-tile flat parallel request, a call of
@@ -344,8 +346,7 @@ ZENDNNL_API void clear_matmul_native_weight_caches();
  * @ref group_matmul_routed_moe_flush_weight_cache does.
  *
  * Does not clear the routed fast executor's packed weights
- * (@ref group_matmul_routed_moe_flush_weight_cache) or LibXSMM
- * blocked weights.
+ * (@ref group_matmul_routed_moe_flush_weight_cache).
  *
  * @note Same quiescent-window contract as @ref clear_matmul_aocl_weight_caches.
  */
@@ -368,8 +369,7 @@ ZENDNNL_API void clear_grp_matmul_weight_caches();
  * Also drops the prepack fingerprint, and every N-tile flat parallel pack and
  * routed layer state, via @ref clear_grp_matmul_weight_caches. Does not clear
  * the routed fast executor's packed weights
- * (@ref group_matmul_routed_moe_flush_weight_cache) or LibXSMM blocked
- * weights.
+ * (@ref group_matmul_routed_moe_flush_weight_cache).
  *
  * @note Same quiescent-window contract as @ref clear_matmul_aocl_weight_caches.
  */

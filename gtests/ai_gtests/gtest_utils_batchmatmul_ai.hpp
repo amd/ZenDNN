@@ -87,9 +87,7 @@ public:
     static status_t run_reference_batchmatmul(tensor_t &input,
             tensor_t &weights, tensor_t &bias, tensor_t &output,
             const PostOpConfig &post_op_config,
-            std::vector<tensor_t> &binary_postop_tensors,
-            bool mask_libxsmm_postops = false,
-            bool skip_libxsmm_bf16_bias = false);
+            std::vector<tensor_t> &binary_postop_tensors);
 
     // Get expected tensor dimensions based on broadcasting
     static std::vector<uint64_t> get_input_dims(

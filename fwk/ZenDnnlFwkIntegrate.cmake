@@ -181,12 +181,6 @@ zendnnl_add_option(NAME ZENDNNL_DEPENDS_ONEDNN
   CACHE_STRING "zendnnl onednn dependency"
   COMMAND_LIST ZNL_CMAKE_ARGS)
 
-zendnnl_add_option(NAME ZENDNNL_DEPENDS_LIBXSMM
-  VALUE OFF
-  TYPE BOOL
-  CACHE_STRING "zendnnl libxsmm dependency"
-  COMMAND_LIST ZNL_CMAKE_ARGS)
-
 zendnnl_add_option(NAME ZENDNNL_DEPENDS_PARLOOPER
   VALUE OFF
   TYPE BOOL
@@ -212,12 +206,6 @@ zendnnl_add_option(NAME ZENDNNL_ONEDNN_INJECT_DIR
   VALUE ""
   TYPE PATH
   CACHE_STRING "zendnnl onednn injection path"
-  COMMAND_LIST ZNL_CMAKE_ARGS)
-
-zendnnl_add_option(NAME ZENDNNL_LIBXSMM_INJECT_DIR
-  VALUE ""
-  TYPE PATH
-  CACHE_STRING "zendnnl libxsmm injection path"
   COMMAND_LIST ZNL_CMAKE_ARGS)
 
 zendnnl_add_option(NAME ZENDNNL_PARLOOPER_INJECT_DIR
@@ -396,20 +384,6 @@ if(ZENDNNL_DEPENDS_ONEDNN)
   endif()
 endif()
 
-if(ZENDNNL_DEPENDS_LIBXSMM)
-  zendnnl_add_dependency(NAME libxsmm
-    PATH "${ZENDNNL_INSTALL_PREFIX}/deps/libxsmm"
-    ARCHIVE_FILE "${CMAKE_STATIC_LIBRARY_PREFIX}xsmm${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    ALIAS "libxsmm::libxsmm_archive")
-
-  if(ZENDNNL_LIB_BUILD_ARCHIVE)
-    target_link_libraries(zendnnl_library INTERFACE "$<LINK_LIBRARY:WHOLE_ARCHIVE,libxsmm::libxsmm_archive>")
-  endif()
-  if(ZENDNNL_LIB_BUILD_SHARED)
-    target_link_libraries(zendnnl_shared_library INTERFACE libxsmm::libxsmm_archive)
-  endif()
-endif()
-
 if(ZENDNNL_DEPENDS_PARLOOPER)
   zendnnl_add_dependency(NAME parlooper
     PATH "${ZENDNNL_INSTALL_PREFIX}/deps/parlooper"
@@ -493,7 +467,7 @@ set_target_properties(fwk_zendnnl
   ADDITIONAL_CLEAN_FILES "${ZENDNNL_CLEAN_FILES}")
 
 # Reminder only: fwk_zendnnl cannot have dependencies yet at this point.
-if(ZENDNNL_AOCLDLP_INJECT_DIR OR ZENDNNL_ONEDNN_INJECT_DIR OR ZENDNNL_LIBXSMM_INJECT_DIR
+if(ZENDNNL_AOCLDLP_INJECT_DIR OR ZENDNNL_ONEDNN_INJECT_DIR
    OR ZENDNNL_PARLOOPER_INJECT_DIR OR ZENDNNL_FBGEMM_INJECT_DIR)
   message(AUTHOR_WARNING "(ZENDNNL) dependencies are injected; make fwk_zendnnl depend on the targets that build them.")
 endif()
@@ -514,10 +488,6 @@ endif()
 
 if(ZENDNNL_DEPENDS_ONEDNN)
   add_dependencies(zendnnl_onednn_deps fwk_zendnnl)
-endif()
-
-if(ZENDNNL_DEPENDS_LIBXSMM)
-  add_dependencies(zendnnl_libxsmm_deps fwk_zendnnl)
 endif()
 
 if(ZENDNNL_DEPENDS_PARLOOPER)

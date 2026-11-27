@@ -348,8 +348,7 @@ TEST_P(TestBatchMatmul, F32_3D) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
 
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
@@ -405,8 +404,7 @@ TEST_P(TestBatchMatmul, F32_2D_WEI) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,
@@ -461,8 +459,7 @@ TEST_P(TestBatchMatmul, F32_2D_INP) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,
@@ -509,8 +506,7 @@ TEST_P(TestBatchMatmul, BF16_F32_3D) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,
@@ -566,8 +562,7 @@ TEST_P(TestBatchMatmul, BF16_F32_2D_WEI) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,
@@ -623,8 +618,7 @@ TEST_P(TestBatchMatmul, BF16_F32_2D_INP) {
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = (algo == matmul_algo_t::libxsmm
-            || algo == matmul_algo_t::libxsmm_blocked);
+    bool enable_f32_relaxation = false;
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,

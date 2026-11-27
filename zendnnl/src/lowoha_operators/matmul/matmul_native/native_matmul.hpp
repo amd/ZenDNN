@@ -32,42 +32,52 @@ namespace native {
 native_layout_query_t native_layout_query_for(
         const matmul_params &params, int K, int N, int ldb, bool transB);
 
-/// The native BRGEMM looks at the call: under ZENDNNL_MATMUL_ALGO=10 every
-/// call, whatever it selects (a buffer it rewrote in place has no other
-/// reader), else a call with lowoha_algo == native_brgemm.
+inline bool is_native_brgemm_algo(matmul_algo_t algo) {
+    return algo == matmul_algo_t::native_brgemm_blocked
+            || algo == matmul_algo_t::native_brgemm;
+}
+
+/// The native BRGEMM looks at the call when either native algorithm is
+/// selected per call or process-wide. The process-wide blocked mode examines
+/// every call so no other route can read a buffer it rewrote in place.
 inline bool native_brgemm_selected(const matmul_params &params) {
-    return params.lowoha_algo == matmul_algo_t::native_brgemm
+    return is_native_brgemm_algo(params.lowoha_algo)
             || matmul_config_t::is_native_brgemm_algo();
 }
 
-/// The call asks for the native BRGEMM as its kernel: lowoha_algo ==
-/// native_brgemm, or a single call (batch_count 1) with no lowoha_algo
-/// under ZENDNNL_MATMUL_ALGO=10, which selects the kernel of single calls
-/// (a batched call takes its kernel from ZENDNNL_BMM_ALGO).
+/// The native algorithm requested by this call. A per-call algorithm wins;
+/// otherwise a process-wide native algorithm applies only to a single matmul.
+inline matmul_algo_t native_brgemm_requested_algo(
+        const matmul_params &params, int batch_count) {
+    if (is_native_brgemm_algo(params.lowoha_algo)) return params.lowoha_algo;
+    if (params.lowoha_algo == matmul_algo_t::none && batch_count == 1)
+        return matmul_config_t::get_native_brgemm_algo();
+    return matmul_algo_t::none;
+}
+
 inline bool native_brgemm_requested(
         const matmul_params &params, int batch_count) {
-    return params.lowoha_algo == matmul_algo_t::native_brgemm
-            || (params.lowoha_algo == matmul_algo_t::none && batch_count == 1
-                    && matmul_config_t::is_native_brgemm_algo());
+    return native_brgemm_requested_algo(params, batch_count)
+            != matmul_algo_t::none;
 }
 
 /// Runs a matmul_direct call that selects the native BRGEMM
 /// (native_brgemm_selected) on it when the call is the native BRGEMM's:
-///   * a call with lowoha_algo == native_brgemm, whatever it carries;
-///   * a single call without lowoha_algo under ZENDNNL_MATMUL_ALGO=10
+///   * a call with either native lowoha_algo, whatever it carries;
+///   * a single call without lowoha_algo under a process-wide native algorithm
 ///     (native_brgemm_requested), unless the native BRGEMM does not
 ///     implement what it carries or the CPU lacks the instruction set it
 ///     needs (unimplemented, isa_unsupported), with N and K of at least 1
 ///     and ldb at least the weight row: that call goes back to the caller
 ///     for the default route, with one warning line per process for each
-///     reason (a batched call without lowoha_algo too, which
-///     ZENDNNL_MATMUL_ALGO=10 does not select), unless the default route
+///     reason (a batched call without lowoha_algo too, which a process-wide
+///     native matmul algorithm does not select), unless the default route
 ///     returns success for its form with a wrong or unwritten dst or does
 ///     not implement its activation (gelu_tanh_and_mul): that call keeps
 ///     its error, whose line says why it is not handed back;
 ///   * a call on a buffer an earlier native call rewrote in place (whatever
 ///     algorithm the call selects);
-///   * a call on an aocl_dlp_blocked prepack under ZENDNNL_MATMUL_ALGO=10
+///   * a call on an aocl_dlp_blocked prepack under a process-wide native mode
 ///     whose pack has an inverse, when the native BRGEMM serves it.
 /// Returns false for any other call, with the weight and dst untouched: the
 /// caller continues on its other routes.  Returns true otherwise, with
@@ -82,11 +92,10 @@ inline bool native_brgemm_requested(
 /// need; failure for a buffer rewritten in place, which no other route
 /// reads, or for bad arguments), checked before any work, with dst and the
 /// weight untouched, and one line at the error level names the reason (and,
-/// with lowoha_algo == native_brgemm, that no other route takes the call).
+/// with a native lowoha_algo, that no other route takes the call).
 /// Weight cache mode 2 rewrites a buffer in place only under
-/// ZENDNNL_MATMUL_ALGO=10; with lowoha_algo == native_brgemm alone it caches
-/// out of place.  A call it takes logs the line matmul_direct logs, batch
-/// giving its batch fields (batch_count both when null).
+/// process-wide native_brgemm_blocked; a per-call blocked selection alone
+/// caches out of place. native_brgemm always forces transient packing.
 bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         int K, float alpha, const void *src, int lda, const void *weight,
         int ldb, const void *bias, float beta, void *dst, int ldc,

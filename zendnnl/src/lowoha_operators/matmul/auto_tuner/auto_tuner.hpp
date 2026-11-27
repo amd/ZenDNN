@@ -66,9 +66,9 @@ namespace matmul {
  * during its evaluation phase.
  *
  * When ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES is set to a comma-separated list
- * of algo integer ids (e.g. "1,2,6" for aocl_dlp_blocked, onednn_blocked,
- * libxsmm), that list is used. matmul_algo_t::dynamic_dispatch,
- * matmul_algo_t::auto_tuner and matmul_algo_t::native_brgemm are ignored.
+ * of algo integer ids (e.g. "1,2,4" for aocl_dlp_blocked, onednn_blocked,
+ * aocl_dlp), that list is used. matmul_algo_t::dynamic_dispatch,
+ * matmul_algo_t::auto_tuner and both native BRGEMM modes are ignored.
  * Otherwise the default {aocl_dlp_blocked, onednn_blocked} is used.
  *
  * @note The env var is parsed and validated exactly once on the first call;

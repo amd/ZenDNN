@@ -34,7 +34,8 @@ SRC=$(dirname "$(readlink -f "$0")")/ab_corpus.cpp
 [ -f "$LIB" ] || { echo "no $LIB: build zendnnl first" >&2; exit 1; }
 extra=()
 for a in "$D/aoclutils/lib/libaoclutils.a" "$D/aocldlp/lib/libaocl-dlp.a" "$D/onednn/lib/libdnnl.a" \
-         "$D/libxsmm/lib/libxsmm.a" "$D/parlooper/lib/libparlooper.a"; do
+         "$D/parlooper/lib/libparlooper.a" \
+         "$D/libxsmm/lib/libxsmm.a"; do
     [ -f "$a" ] && extra+=("$a")
 done
 inc=()
@@ -42,7 +43,15 @@ for d in "$I/zendnnl/include" "$D/aoclutils/include" "$D/json/include" "$D/aocld
          "$D/onednn/include" "$D/libxsmm/include"; do
     [ -d "$d" ] && inc+=("-I$d")
 done
-"${CXX:-c++}" -std=c++17 -O2 -fopenmp -D_GLIBCXX_USE_CXX11_ABI=1 -I"$WT/zendnnl/src" "${inc[@]}" \
+defs=()
+native_algo_id=10
+if grep -q 'native_brgemm_blocked' "$WT/zendnnl/src/common/op_config.hpp"; then
+    defs+=("-DZENDNNL_HAS_NATIVE_BRGEMM_BLOCKED=1")
+    native_algo_id=3
+fi
+"${CXX:-c++}" -std=c++17 -O2 -fopenmp -D_GLIBCXX_USE_CXX11_ABI=1 "${defs[@]}" \
+    -I"$WT/zendnnl/src" "${inc[@]}" \
     "$SRC" -o "$OUT" "$LIB" -Wl,--push-state,--whole-archive "${extra[@]}" -Wl,--pop-state -ldl -lpthread
+printf '%s\n' "$native_algo_id" > "$OUT.native_algo_id"
 echo "built $OUT from $WT ($(git -C "$WT" rev-parse --short=8 HEAD 2> /dev/null || echo "no git"), \
 $(git -C "$WT" status --porcelain --untracked-files=no 2> /dev/null | wc -l) dirty) and $B"

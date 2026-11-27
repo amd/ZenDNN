@@ -93,10 +93,7 @@ struct ReorderType {
     bool use_col_variant = false; // quant scale/zp shape: per-col vs per-row
     uint64_t row_padding = 0; // strided: extra row padding (0 = contiguous)
 
-    /// @param test_index Index of current test (for partitioning)
-    /// @param total_tests Total number of tests
-    ReorderType(const ReorderInput &reorder_input = ReorderInput(),
-            uint32_t test_index = 0, uint32_t total_tests = 1);
+    ReorderType(const ReorderInput &reorder_input = ReorderInput());
 };
 
 /// Global vector populated once by `gtest_main.cpp::main()`; consumed by

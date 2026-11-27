@@ -28,7 +28,7 @@ Expected parent directory layout:
     parent_dir/
     ├── aocl/       (required)
     ├── brgemm/     (required)
-    ├── libxsmm/    (optional)
+    ├── native_brgemm_blocked/ (optional)
     └── native/     (optional)
 """
 
@@ -43,7 +43,7 @@ from data_collection.csv_builder import build_csv, DEFAULT_RATIO_SCALE
 SUBFOLDER_MAP = {
     "aocl": 1,
     "brgemm": 2,
-    "libxsmm": 3,
+    "native_brgemm_blocked": 3,
 }
 
 
@@ -56,7 +56,7 @@ def main() -> None:
             "  parent_dir/\n"
             "  ├── aocl/       (required)\n"
             "  ├── brgemm/     (required)\n"
-            "  ├── libxsmm/    (optional)\n"
+            "  ├── native_brgemm_blocked/ (optional)\n"
             "  └── native/     (optional)\n"
         ),
     )
@@ -99,7 +99,7 @@ def main() -> None:
         print(f"  aocl/    -> algo 1 (AOCL)")
         print(f"  brgemm/  -> algo 2 (BRGEMM)")
         if 3 in algo_paths:
-            print(f"  libxsmm/ -> algo 3 (LIBXSMM)")
+            print("  native_brgemm_blocked/ -> algo 3 (Native BRGEMM blocked)")
         if native_path:
             print(f"  native/  -> baseline (Native)")
         print()

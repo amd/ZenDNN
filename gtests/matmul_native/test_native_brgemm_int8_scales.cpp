@@ -129,7 +129,7 @@ operands_t make_operands(const scales_case_t &c) {
     return o;
 }
 
-/// One call under ALGO 10 with weight scales of wei_dt and source scales of
+/// One call under ALGO 3 with weight scales of wei_dt and source scales of
 /// src_dt, in scale (given) or allocated by the quantization (scale empty).
 nt::buffer_t run(const scales_case_t &c, const operands_t &o,
         data_type_t wei_dt, data_type_t src_dt, const nt::buffer_t &scale) {
@@ -156,7 +156,7 @@ nt::buffer_t run(const scales_case_t &c, const operands_t &o,
     p.quant_params.wei_scale.buff = o.scale(wei_dt);
     p.quant_params.wei_scale.dt = wei_dt;
     p.quant_params.wei_scale.dims = {1, c.N};
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     // Every call must leave a layout of its own.
     mm::clear_matmul_weight_caches();
     EXPECT_EQ(nt::run_matmul(call), status_t::success);

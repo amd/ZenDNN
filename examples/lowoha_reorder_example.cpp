@@ -6565,7 +6565,7 @@ int run_lowoha_weight_prepack_f32_test() {
     using zendnnl::lowoha::matmul::kernel_to_string;
 
     // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (libxsmm_blocked / onednn_blocked are not supported by the prepack
+    // (onednn_blocked is not supported by the prepack
     // API -- see lowoha_prepack.hpp).
     const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
     const data_type_t wei_dtype = data_type_t::f32;
@@ -6645,7 +6645,7 @@ int run_lowoha_weight_prepack_bf16_test() {
     using zendnnl::lowoha::matmul::kernel_to_string;
 
     // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (libxsmm_blocked / onednn_blocked are not supported by the prepack
+    // (onednn_blocked is not supported by the prepack
     // API -- see lowoha_prepack.hpp).
     const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
     const data_type_t wei_dtype = data_type_t::bf16;
@@ -6732,7 +6732,7 @@ int run_lowoha_weight_prepack_s8_test() {
     using zendnnl::lowoha::matmul::kernel_to_string;
 
     // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (libxsmm_blocked / onednn_blocked are not supported by the prepack
+    // (onednn_blocked is not supported by the prepack
     // API -- see lowoha_prepack.hpp).
     //   src_dtype:      s8 / bf16 / f32 -> s8s8 reorder; u8 -> u8s8 reorder.
     //   sym_group_size: > 0 selects the AOCL DLP s8s8 sym-quant variant;

@@ -14,7 +14,7 @@
  * limitations under the License.
  ******************************************************************************/
 
-// The routes of calls whose kernel is native_brgemm: the algorithm values
+// The routes of calls whose kernel is native_brgemm_blocked: the algorithm values
 // that select it, and the entry and the kernels a call takes.
 
 #include <cstdio>
@@ -31,6 +31,7 @@
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "native_brgemm_test_utils.hpp"
 
@@ -148,7 +149,7 @@ void expect_served_on_a_layout(route_call_t &r) {
 
 // A call that asks for the native BRGEMM at M = 1 with N <= 4 on a [K, N]
 // weight reads the native layout at weight cache mode 1, per call and under
-// ZENDNNL_MATMUL_ALGO=10: a layout of its weight, within the band of the
+// ZENDNNL_MATMUL_ALGO=3: a layout of its weight, within the band of the
 // reference.
 TEST(NativeMatmulDispatch, RequestedNarrowCallsReadTheNativeLayout) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
@@ -168,13 +169,15 @@ TEST(NativeMatmulDispatch, RequestedNarrowCallsReadTheNativeLayout) {
     uint32_t seed = 6500;
     for (const bool per_call : {true, false})
         for (const case_t &cs : cases) {
-            SCOPED_TRACE(std::string(per_call ? "lowoha_algo native_brgemm"
-                                              : "ZENDNNL_MATMUL_ALGO=10")
+            SCOPED_TRACE(
+                    std::string(per_call ? "lowoha_algo native_brgemm_blocked"
+                                         : "ZENDNNL_MATMUL_ALGO=3")
                     + " N " + std::to_string(cs.N) + " K "
                     + std::to_string(cs.K));
             std::unique_ptr<nt::algo_pin_t> pin;
             if (!per_call)
-                pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+                pin.reset(new nt::algo_pin_t(
+                        matmul_algo_t::native_brgemm_blocked));
             route_call_t r(
                     bf16, bf16, cs.dst, 1, cs.N, cs.K, cs.threads, seed += 4);
             r.c.params.weight_cache_type = 1;
@@ -196,14 +199,15 @@ TEST(NativeMatmulDispatch, RequestedNarrowCallsReadTheNativeLayout) {
                         cs.dst, cs.N, seed + 3, -1.0f, 1.0f);
                 std::memcpy(r.dst.get(), prior.get(), r.dst.bytes);
             }
-            if (per_call) r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            if (per_call)
+                r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             expect_served_on_a_layout(r);
         }
 }
 
 // A call that asks for the native BRGEMM at M = 1, bf16 or INT8, of 64 to
 // 128 columns on one thread or eight, reads the native layout at weight
-// cache mode 1, per call and under ZENDNNL_MATMUL_ALGO=10: a layout of its
+// cache mode 1, per call and under ZENDNNL_MATMUL_ALGO=3: a layout of its
 // weight, within the band of the reference.
 TEST(NativeMatmulDispatch, RequestedOneRowCallsReadTheNativeLayout) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
@@ -224,14 +228,16 @@ TEST(NativeMatmulDispatch, RequestedOneRowCallsReadTheNativeLayout) {
     uint32_t seed = 6700;
     for (const bool per_call : {true, false})
         for (const case_t &cs : cases) {
-            SCOPED_TRACE(std::string(per_call ? "lowoha_algo native_brgemm"
-                                              : "ZENDNNL_MATMUL_ALGO=10")
+            SCOPED_TRACE(
+                    std::string(per_call ? "lowoha_algo native_brgemm_blocked"
+                                         : "ZENDNNL_MATMUL_ALGO=3")
                     + " " + cs.name + " N " + std::to_string(cs.N) + " K "
                     + std::to_string(cs.K) + " threads "
                     + std::to_string(cs.threads));
             std::unique_ptr<nt::algo_pin_t> pin;
             if (!per_call)
-                pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+                pin.reset(new nt::algo_pin_t(
+                        matmul_algo_t::native_brgemm_blocked));
             const bool int8 = cs.src != bf16;
             route_call_t r(cs.src, int8 ? s8 : bf16, cs.dst, 1, cs.N, cs.K,
                     cs.threads, seed += 4);
@@ -248,14 +254,15 @@ TEST(NativeMatmulDispatch, RequestedOneRowCallsReadTheNativeLayout) {
                 relu.alpha = 0.0f;
                 r.c.params.postop_ = {relu};
             }
-            if (per_call) r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            if (per_call)
+                r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             expect_served_on_a_layout(r);
         }
 }
 
 // A u8 / s8 call that asks for the native BRGEMM at M = 1 with bf16 or f16
 // weight scales (per tensor or of N elements), per call and under
-// ZENDNNL_MATMUL_ALGO=10, is served with a layout cached for its weight and
+// ZENDNNL_MATMUL_ALGO=3, is served with a layout cached for its weight and
 // gives the reference's output within the INT8 band.
 TEST(NativeMatmulDispatch, RequestedInt8CallsWithF16OrBf16ScalesAreServed) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
@@ -269,19 +276,21 @@ TEST(NativeMatmulDispatch, RequestedInt8CallsWithF16OrBf16ScalesAreServed) {
                     {data_type_t::bf16, data_type_t::f16})
                 for (const int scales : {1, N}) {
                     SCOPED_TRACE(
-                            std::string(per_call ? "lowoha_algo native_brgemm, "
-                                                 : "ZENDNNL_MATMUL_ALGO=10, ")
+                            std::string(per_call ? "lowoha_algo "
+                                                   "native_brgemm_blocked, "
+                                                 : "ZENDNNL_MATMUL_ALGO=3, ")
                             + (src == s8 ? "s8" : "u8") + " x s8, "
                             + (scale_dt == data_type_t::bf16 ? "bf16" : "f16")
                             + " weight scales: " + std::to_string(scales));
                     std::unique_ptr<nt::algo_pin_t> pin;
                     if (!per_call)
                         pin.reset(new nt::algo_pin_t(
-                                matmul_algo_t::native_brgemm));
+                                matmul_algo_t::native_brgemm_blocked));
                     route_call_t r(src, s8, f32, 1, N, K, 1, seed += 4);
                     if (scales == N) r.wei_scale_cols(N);
                     if (per_call)
-                        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                        r.c.params.lowoha_algo
+                                = matmul_algo_t::native_brgemm_blocked;
                     const nt::buffer_t wei_scales = nt::random_buffer(scale_dt,
                             static_cast<size_t>(scales), seed + 2, 0.125f,
                             0.5f);
@@ -302,7 +311,7 @@ TEST(NativeMatmulDispatch, RequestedInt8CallsWithF16OrBf16ScalesAreServed) {
 
 // A u8 / s8 call that asks for the native BRGEMM at M = 1 on a constant
 // weight with alpha other than 1 or beta other than 0, per call and under
-// ZENDNNL_MATMUL_ALGO=10, is served with a layout cached for its weight and
+// ZENDNNL_MATMUL_ALGO=3, is served with a layout cached for its weight and
 // the bits of the same call on a weight that is not constant, and gives the
 // reference's output within the INT8 band.  The calls carry a bias, source
 // and weight scales other than 1, a dst that beta reads, and with a u8
@@ -323,8 +332,9 @@ TEST(NativeMatmulDispatch, RequestedInt8CallsWithAlphaOrBetaAreServed) {
             for (const data_type_t dst : {f32, bf16})
                 for (const auto &ab : scalars) {
                     SCOPED_TRACE(
-                            std::string(per_call ? "lowoha_algo native_brgemm, "
-                                                 : "ZENDNNL_MATMUL_ALGO=10, ")
+                            std::string(per_call ? "lowoha_algo "
+                                                   "native_brgemm_blocked, "
+                                                 : "ZENDNNL_MATMUL_ALGO=3, ")
                             + (src == s8 ? "s8" : "u8") + " x s8 to "
                             + (dst == f32 ? "f32" : "bf16") + ", alpha "
                             + std::to_string(ab.alpha) + ", beta "
@@ -332,10 +342,11 @@ TEST(NativeMatmulDispatch, RequestedInt8CallsWithAlphaOrBetaAreServed) {
                     std::unique_ptr<nt::algo_pin_t> pin;
                     if (!per_call)
                         pin.reset(new nt::algo_pin_t(
-                                matmul_algo_t::native_brgemm));
+                                matmul_algo_t::native_brgemm_blocked));
                     route_call_t r(src, s8, dst, 1, N, K, 1, seed += 4);
                     if (per_call)
-                        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                        r.c.params.lowoha_algo
+                                = matmul_algo_t::native_brgemm_blocked;
                     const nt::buffer_t bias
                             = nt::random_buffer(f32, N, seed + 2, -1.0f, 1.0f);
                     r.c.bias = bias.get();
@@ -377,17 +388,55 @@ TEST(NativeMatmulDispatch, RequestedInt8CallsWithAlphaOrBetaAreServed) {
                 }
 }
 
-// A call that asks for the native BRGEMM (lowoha_algo native_brgemm) at M = 1
+// A call that asks for native BRGEMM (lowoha_algo native_brgemm_blocked) at M = 1
 // on a team of eight caches a layout of its weight.
 TEST(NativeMatmulDispatch, RequestedCallsCacheTheNativeLayout) {
     if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
     const WeightCacheGuard mode(2);
     route_call_t asked(data_type_t::bf16, data_type_t::bf16, data_type_t::f32,
             1, 96, 128, 8, 5800);
-    asked.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+    asked.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     asked.c.params.weight_cache_type = 1;
     ASSERT_EQ(nt::run_matmul(asked.c), status_t::success);
     EXPECT_GE(nt::native_layouts(asked.c.wei), 1u);
+}
+
+// Process-wide blocked mode keeps the former cached implementation's
+// effective cache mode even though the call itself leaves lowoha_algo unset.
+TEST(NativeMatmulDispatch, ProcessBlockedModeRetainsEffectiveCacheMode) {
+    if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
+    mm::clear_matmul_weight_caches();
+    const WeightCacheGuard mode(2);
+    const nt::algo_pin_t algo(matmul_algo_t::native_brgemm_blocked);
+    route_call_t r(data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 4,
+            96, 128, 4, 5900);
+    ASSERT_EQ(r.c.params.lowoha_algo, matmul_algo_t::none);
+    ASSERT_EQ(nt::run_matmul(r.c), status_t::success);
+    EXPECT_TRUE(nat::native_weight_packed_in_place(r.c.wei, r.wei.bytes));
+}
+
+// ID 6 uses the native kernels without retaining or rewriting the packed
+// weight, both when selected per call and process-wide.
+TEST(NativeMatmulDispatch, TransientModePacksPerCallOnly) {
+    if (!gemv_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
+    const WeightCacheGuard mode(2);
+    uint32_t seed = 6000;
+    for (const bool per_call : {true, false}) {
+        SCOPED_TRACE(per_call ? "per call" : "process-wide");
+        mm::clear_matmul_weight_caches();
+        std::unique_ptr<nt::algo_pin_t> pin;
+        if (!per_call)
+            pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+        route_call_t r(data_type_t::bf16, data_type_t::bf16, data_type_t::f32,
+                4, 96, 128, 4, seed += 4);
+        if (per_call) r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        const std::vector<uint8_t> raw(
+                r.wei.as<uint8_t>(), r.wei.as<uint8_t>() + r.wei.bytes);
+        ASSERT_EQ(nt::run_matmul(r.c), status_t::success);
+        EXPECT_EQ(nt::native_layouts(r.c.wei), 0u);
+        EXPECT_FALSE(nat::native_weight_packed_in_place(r.c.wei, r.wei.bytes));
+        EXPECT_EQ(std::memcmp(r.c.wei, raw.data(), raw.size()), 0);
+    }
 }
 
 /// Restores the process algo and weight cache mode a test sets.
@@ -447,12 +496,53 @@ TEST(NativeMatmulDispatch, DynamicDispatchNeverSelectsTheNativeBrgemm) {
     }
 }
 
+TEST(NativeMatmulDispatch, LargeNonconstantDynamicShapeUsesAoclDlp) {
+#if ZENDNNL_DEPENDS_AOCLDLP
+    constexpr matmul_algo_t expected = matmul_algo_t::aocl_dlp;
+#else
+    constexpr matmul_algo_t expected = matmul_algo_t::reference;
+#endif
+    for (const int M : {4096, 6144, 8192}) {
+        mm::matmul_params p
+                = dtype_params(data_type_t::bf16, data_type_t::bf16);
+        p.lowoha_algo = matmul_algo_t::dynamic_dispatch;
+        EXPECT_EQ(
+                mm::kernel_select(p, 1, 1, 1, M, 1024, 1024, 4, nullptr, false),
+                expected);
+    }
+}
+
+TEST(NativeMatmulDispatch, NativeBmmIdsUseTheBatchedFallback) {
+    config_restore_t restore;
+#if ZENDNNL_DEPENDS_AOCLDLP
+    constexpr matmul_algo_t fallback = matmul_algo_t::aocl_dlp;
+#else
+    constexpr matmul_algo_t fallback = matmul_algo_t::reference;
+#endif
+    for (const matmul_algo_t native : {matmul_algo_t::native_brgemm_blocked,
+                 matmul_algo_t::native_brgemm}) {
+        SCOPED_TRACE(mm::kernel_to_string(native));
+        restore.cfg.set_bmm_algo(static_cast<int32_t>(native));
+        mm::matmul_params process
+                = dtype_params(data_type_t::bf16, data_type_t::bf16);
+        EXPECT_EQ(mm::kernel_select(
+                          process, 2, 2, 2, 8, 96, 64, 4, nullptr, true),
+                fallback);
+        mm::matmul_params per_call
+                = dtype_params(data_type_t::bf16, data_type_t::bf16);
+        per_call.lowoha_algo = native;
+        EXPECT_EQ(mm::kernel_select(
+                          per_call, 2, 2, 2, 8, 96, 64, 4, nullptr, true),
+                fallback);
+    }
+}
+
 // The auto tuner never runs the native BRGEMM: its candidate list skips
-// native_brgemm, as it skips dynamic_dispatch, auto_tuner and a value that is
+// native algorithms, as it skips dynamic_dispatch, auto_tuner and a value that is
 // not a matmul algorithm.
 TEST(NativeMatmulDispatch, AutoTunerCandidatesSkipTheNativeBrgemm) {
     nt::expect_in_child(
-            {{"ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES", "10,1,0,12,2"}}, [] {
+            {{"ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES", "3,6,1,0,12,2"}}, [] {
         const std::vector<matmul_algo_t> want = {
                 matmul_algo_t::aocl_dlp_blocked, matmul_algo_t::onednn_blocked};
         const std::vector<matmul_algo_t> &got = mm::get_algo_candidates();
@@ -475,26 +565,28 @@ matmul_algo_t group_unset_kernel() {
 #endif
 }
 
-// ZENDNNL_MATMUL_ALGO and ZENDNNL_BMM_ALGO take 10 as the native BRGEMM, 11
-// as moe_custom_kernel, and 12, which names no algorithm, as any other
-// unknown value (13): the config holds algo_count, a call takes the kernel
+// ID 3 is the former ID-10 native BRGEMM implementation, now the blocked
+// cached route; ID 6 is the transient native BRGEMM route.
+// BMM takes neither native ID. ID 11 is moe_custom_kernel, and 12 names no
+// algorithm, as do 12 and any other unknown value (13): the config holds
+// algo_count, a call takes the kernel
 // and the bits of a call with an unknown per-call lowoha_algo, and the native
-// BRGEMM takes no call.  Under 11 a call takes the kernel and the bits of a
-// call with lowoha_algo moe_custom_kernel.  Group matmul resolves 10, 12 and
-// 13 as unset and 11 as moe_custom_kernel; the auto tuner skips 10, 12 and
-// 13 and keeps 11.
-TEST(NativeMatmulDispatch,
-        Algo10IsTheNativeBrgemm11TheMoeCustomKernelAnd12IsUnknown) {
+// BRGEMM takes no call. Under 11 a call takes the kernel and the bits of a
+// call with lowoha_algo moe_custom_kernel. Group matmul resolves the native
+// IDs, 10, 12 and 13 as unset and 11 as moe_custom_kernel; the auto tuner skips
+// native and unknown IDs and keeps 11.
+TEST(NativeMatmulDispatch, NativeIdsAre3And6Id10IsRetiredAnd12IsUnknown) {
     const WeightCacheGuard mode(2);
-    EXPECT_EQ(static_cast<int32_t>(matmul_algo_t::native_brgemm), 10);
+    EXPECT_EQ(static_cast<int32_t>(matmul_algo_t::native_brgemm_blocked), 3);
+    EXPECT_EQ(static_cast<int32_t>(matmul_algo_t::native_brgemm), 6);
     EXPECT_EQ(static_cast<int32_t>(matmul_algo_t::moe_custom_kernel), 11);
-    EXPECT_TRUE(zendnnl::common::is_valid_matmul_algo(10));
+    EXPECT_FALSE(zendnnl::common::is_valid_matmul_algo(10));
     EXPECT_TRUE(zendnnl::common::is_valid_matmul_algo(11));
     EXPECT_FALSE(zendnnl::common::is_valid_matmul_algo(12));
     EXPECT_FALSE(zendnnl::common::is_valid_matmul_algo(13));
     EXPECT_FALSE(zendnnl::common::is_valid_matmul_algo(-1));
     const bool native_isa = gemv_isa() && nat::native_base_isa();
-    for (const char *unknown : {"12", "13"}) {
+    for (const char *unknown : {"10", "12", "13"}) {
         const std::string what = std::string("ZENDNNL_MATMUL_ALGO=") + unknown
                 + ", ZENDNNL_BMM_ALGO=" + unknown;
         nt::expect_in_child({{"ZENDNNL_MATMUL_ALGO", unknown},
@@ -581,12 +673,14 @@ TEST(NativeMatmulDispatch,
         return 0;
     }, "ZENDNNL_MATMUL_ALGO=11, ZENDNNL_BMM_ALGO=11");
     nt::expect_in_child(
-            {{"ZENDNNL_MATMUL_ALGO", "10"}, {"ZENDNNL_BMM_ALGO", "10"}},
+            {{"ZENDNNL_MATMUL_ALGO", "3"}, {"ZENDNNL_BMM_ALGO", "4"}},
             [native_isa] {
         matmul_config_t &cfg = matmul_config_t::instance();
         const int32_t native
-                = static_cast<int32_t>(matmul_algo_t::native_brgemm);
-        if (cfg.get_algo() != native || cfg.get_bmm_algo() != native
+                = static_cast<int32_t>(matmul_algo_t::native_brgemm_blocked);
+        if (cfg.get_algo() != native
+                || cfg.get_bmm_algo()
+                        != static_cast<int32_t>(matmul_algo_t::aocl_dlp)
                 || !matmul_config_t::is_native_brgemm_algo()) {
             std::fprintf(stderr, "algo %d, bmm algo %d\n", cfg.get_algo(),
                     cfg.get_bmm_algo());
@@ -599,21 +693,21 @@ TEST(NativeMatmulDispatch,
         r.c.params.weight_cache_type = 1;
         nt::call_t asked = r.c;
         asked.dst = r.ref.get();
-        asked.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        asked.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         if (nt::run_matmul(r.c) != status_t::success
                 || nt::native_layouts(r.c.wei) < 1
                 || nt::run_matmul(asked) != status_t::success || !r.same_bits())
             return 3;
         return 0;
-    }, "ZENDNNL_MATMUL_ALGO=10, ZENDNNL_BMM_ALGO=10");
+    }, "ZENDNNL_MATMUL_ALGO=3, ZENDNNL_BMM_ALGO=4");
     nt::expect_in_child(
-            {{"ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES", "12,10,1,11,13,2"}}, [] {
+            {{"ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES", "12,3,6,1,11,13,2"}}, [] {
         const std::vector<matmul_algo_t> want
                 = {matmul_algo_t::aocl_dlp_blocked,
                         matmul_algo_t::moe_custom_kernel,
                         matmul_algo_t::onednn_blocked};
         return mm::get_algo_candidates() == want ? 0 : 1;
-    }, "ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES=12,10,1,11,13,2");
+    }, "ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES=12,3,6,1,11,13,2");
 }
 
 } // namespace

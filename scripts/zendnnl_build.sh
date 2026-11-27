@@ -66,10 +66,6 @@ function parse_args() {
                 ZENDNNL_DEPENDS_FBGEMM=1
                 shift
                 ;;
-            --enable-libxsmm )
-                ZENDNNL_DEPENDS_LIBXSMM=1
-                shift
-                ;;
             --no-aocldlp )
                 ZENDNNL_DEPENDS_AOCLDLP=0
                 shift
@@ -88,10 +84,6 @@ function parse_args() {
                 ;;
             --local-onednn )
                 ZENDNNL_LOCAL_ONEDNN=1
-                shift
-                ;;
-            --local-libxsmm )
-                ZENDNNL_LOCAL_LIBXSMM=1
                 shift
                 ;;
             --local-parlooper )
@@ -114,12 +106,6 @@ function parse_args() {
                 shift
                 shift
                 ;;
-            --local-libxsmm-dir )
-                ZENDNNL_LOCAL_LIBXSMM=1
-                ZENDNNL_LOCAL_LIBXSMM_DIR=$2
-                shift
-                shift
-                ;;
             --local-parlooper-dir )
                 ZENDNNL_LOCAL_PARLOOPER=1
                 ZENDNNL_LOCAL_PARLOOPER_DIR=$2
@@ -139,11 +125,6 @@ function parse_args() {
                 ;;
             --inject-onednn )
                 ZENDNNL_INJECT_ONEDNN=$2
-                shift
-                shift
-                ;;
-            --inject-libxsmm )
-                ZENDNNL_INJECT_LIBXSMM=$2
                 shift
                 shift
                 ;;
@@ -216,7 +197,6 @@ function parse_args() {
                 echo " --no-deps          : don't rebuild (or clean) dependencies."
                 echo " --enable-parlooper : enable parlooper."
                 echo " --enable-fbgemm    : enable fbgemm (off by default, not enabled by --all)."
-                echo " --enable-libxsmm   : enable libxsmm (off by default, not enabled by --all)."
                 echo " --no-aocldlp       : build without the aocl-dlp dependency (aocl-dlp kernels unavailable at runtime)."
                 echo
                 echo " local dependency options (builds from local source) :"
@@ -224,21 +204,18 @@ function parse_args() {
                 echo " --local-aoclutils  : use local aoclutils from dependencies/aoclutils."
                 echo " --local-json       : use local json from dependencies/json."
                 echo " --local-onednn     : use local onednn from dependencies/onednn."
-                echo " --local-libxsmm    : use local libxsmm from dependencies/libxsmm."
                 echo " --local-parlooper  : use local parlooper from dependencies/parlooper."
                 echo " --local-fbgemm     : use local fbgemm from dependencies/fbgemm."
                 echo
                 echo " local dependency with custom path (builds from specified source dir) :"
                 echo " --local-aocldlp-dir <path>    : use aocldlp source from <path>."
                 echo " --local-onednn-dir <path>     : use onednn source from <path>."
-                echo " --local-libxsmm-dir <path>    : use libxsmm source from <path>."
                 echo " --local-parlooper-dir <path>  : use parlooper source from <path>."
                 echo " --local-fbgemm-dir <path>     : use fbgemm source from <path>."
                 echo
                 echo " dependency injection (use pre-built install, no compilation) :"
                 echo " --inject-aocldlp <path>    : inject pre-built aocldlp from <path>."
                 echo " --inject-onednn <path>     : inject pre-built onednn from <path>."
-                echo " --inject-libxsmm <path>    : inject pre-built libxsmm from <path>."
                 echo " --inject-parlooper <path>  : inject pre-built parlooper from <path>."
                 echo " --inject-fbgemm <path>     : inject pre-built fbgemm from <path>."
                 echo
@@ -268,8 +245,8 @@ function parse_args() {
                 echo "   # build library + gtests"
                 echo "   source zendnnl_build.sh --zendnnl --zendnnl-gtest"
                 echo
-                echo "   # build with pre-built aocl-dlp and libxsmm"
-                echo "   source zendnnl_build.sh --zendnnl --inject-aocldlp /opt/aocl-dlp --inject-libxsmm /opt/libxsmm"
+                echo "   # build with pre-built aocl-dlp"
+                echo "   source zendnnl_build.sh --zendnnl --inject-aocldlp /opt/aocl-dlp"
                 echo
                 echo "   # build from local source at custom path"
                 echo "   source zendnnl_build.sh --zendnnl --local-onednn-dir /home/user/onednn"
@@ -306,23 +283,19 @@ ZENDNNL_DOXYGEN=0
 ZENDNNL_NODEPS=0
 ZENDNNL_DEPENDS_PARLOOPER=0
 ZENDNNL_DEPENDS_FBGEMM=0
-ZENDNNL_DEPENDS_LIBXSMM=0
 ZENDNNL_DEPENDS_AOCLDLP=1
 ZENDNNL_LOCAL_AOCLDLP=0
 ZENDNNL_LOCAL_AOCLUTILS=0
 ZENDNNL_LOCAL_JSON=0
 ZENDNNL_LOCAL_ONEDNN=0
-ZENDNNL_LOCAL_LIBXSMM=0
 ZENDNNL_LOCAL_PARLOOPER=0
 ZENDNNL_LOCAL_FBGEMM=0
 ZENDNNL_LOCAL_AOCLDLP_DIR=""
 ZENDNNL_LOCAL_ONEDNN_DIR=""
-ZENDNNL_LOCAL_LIBXSMM_DIR=""
 ZENDNNL_LOCAL_PARLOOPER_DIR=""
 ZENDNNL_LOCAL_FBGEMM_DIR=""
 ZENDNNL_INJECT_AOCLDLP=""
 ZENDNNL_INJECT_ONEDNN=""
-ZENDNNL_INJECT_LIBXSMM=""
 ZENDNNL_INJECT_PARLOOPER=""
 ZENDNNL_INJECT_FBGEMM=""
 ZENDNNL_DEBUG_BUILD=0
@@ -403,9 +376,6 @@ fi
 if [ ${ZENDNNL_LOCAL_ONEDNN} -eq 1 ] && [ -z "${ZENDNNL_LOCAL_ONEDNN_DIR}" ]; then
     if ! check_local_dep "onednn"; then return 1; fi
 fi
-if [ ${ZENDNNL_LOCAL_LIBXSMM} -eq 1 ] && [ -z "${ZENDNNL_LOCAL_LIBXSMM_DIR}" ]; then
-    if ! check_local_dep "libxsmm"; then return 1; fi
-fi
 if [ ${ZENDNNL_LOCAL_PARLOOPER} -eq 1 ] && [ -z "${ZENDNNL_LOCAL_PARLOOPER_DIR}" ]; then
     if ! check_local_dep "parlooper"; then return 1; fi
 fi
@@ -420,9 +390,6 @@ fi
 if [ -n "${ZENDNNL_LOCAL_ONEDNN_DIR}" ]; then
     if ! check_local_dir "onednn" "${ZENDNNL_LOCAL_ONEDNN_DIR}"; then return 1; fi
 fi
-if [ -n "${ZENDNNL_LOCAL_LIBXSMM_DIR}" ]; then
-    if ! check_local_dir "libxsmm" "${ZENDNNL_LOCAL_LIBXSMM_DIR}"; then return 1; fi
-fi
 if [ -n "${ZENDNNL_LOCAL_PARLOOPER_DIR}" ]; then
     if ! check_local_dir "parlooper" "${ZENDNNL_LOCAL_PARLOOPER_DIR}"; then return 1; fi
 fi
@@ -436,9 +403,6 @@ if [ -n "${ZENDNNL_INJECT_AOCLDLP}" ]; then
 fi
 if [ -n "${ZENDNNL_INJECT_ONEDNN}" ]; then
     if ! check_inject_path "onednn" "${ZENDNNL_INJECT_ONEDNN}"; then return 1; fi
-fi
-if [ -n "${ZENDNNL_INJECT_LIBXSMM}" ]; then
-    if ! check_inject_path "libxsmm" "${ZENDNNL_INJECT_LIBXSMM}"; then return 1; fi
 fi
 if [ -n "${ZENDNNL_INJECT_PARLOOPER}" ]; then
     if ! check_inject_path "parlooper" "${ZENDNNL_INJECT_PARLOOPER}"; then return 1; fi
@@ -532,12 +496,6 @@ else
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_FBGEMM=OFF"
     fi
 
-    if [ ${ZENDNNL_DEPENDS_LIBXSMM} -eq 1 ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_LIBXSMM=ON"
-    else
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_LIBXSMM=OFF"
-    fi
-
     # optional dependency toggles
     if [ ${ZENDNNL_DEPENDS_AOCLDLP} -eq 0 ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_AOCLDLP=OFF"
@@ -584,15 +542,6 @@ else
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_LOCAL_ONEDNN=OFF"
     fi
 
-    if [ ${ZENDNNL_LOCAL_LIBXSMM} -eq 1 ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_LIBXSMM=ON -DZENDNNL_LOCAL_LIBXSMM=ON"
-        if [ -n "${ZENDNNL_LOCAL_LIBXSMM_DIR}" ];then
-            CMAKE_OPTIONS="${CMAKE_OPTIONS} -DLIBXSMM_ROOT_DIR=${ZENDNNL_LOCAL_LIBXSMM_DIR}"
-        fi
-    else
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_LOCAL_LIBXSMM=OFF"
-    fi
-
     if [ ${ZENDNNL_LOCAL_PARLOOPER} -eq 1 ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_PARLOOPER=ON -DZENDNNL_LOCAL_PARLOOPER=ON"
         if [ -n "${ZENDNNL_LOCAL_PARLOOPER_DIR}" ];then
@@ -617,9 +566,6 @@ else
     fi
     if [ -n "${ZENDNNL_INJECT_ONEDNN}" ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_ONEDNN=ON -DZENDNNL_ONEDNN_INJECT_DIR=${ZENDNNL_INJECT_ONEDNN}"
-    fi
-    if [ -n "${ZENDNNL_INJECT_LIBXSMM}" ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_LIBXSMM=ON -DZENDNNL_LIBXSMM_INJECT_DIR=${ZENDNNL_INJECT_LIBXSMM}"
     fi
     if [ -n "${ZENDNNL_INJECT_PARLOOPER}" ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_PARLOOPER=ON -DZENDNNL_PARLOOPER_INJECT_DIR=${ZENDNNL_INJECT_PARLOOPER}"

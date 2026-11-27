@@ -26,10 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 
-// @param test_index Index of current test (for partitioning)
-// @param total_tests Total number of tests
-ReorderType::ReorderType(const ReorderInput &reorder_input, uint32_t test_index,
-        uint32_t total_tests) {
+ReorderType::ReorderType(const ReorderInput &reorder_input) {
 
     // LOWOHA-only mode: default to LOWOHA reorder tests. If the user passes
     // --lowoha with any value that does not parse as true ("true"/"1",
@@ -47,7 +44,7 @@ ReorderType::ReorderType(const ReorderInput &reorder_input, uint32_t test_index,
         inplace_reorder = reorder_input.inplace_reorder
                 ? *reorder_input.inplace_reorder
                 : rand() % 2;
-        mat = MatmulType(reorder_input.matmul_input, test_index, total_tests);
+        mat = MatmulType(reorder_input.matmul_input);
         mat.use_LOWOHA = is_lowoha_test;
     } else {
         M = (reorder_input.matmul_input.m && *reorder_input.matmul_input.m > 0)

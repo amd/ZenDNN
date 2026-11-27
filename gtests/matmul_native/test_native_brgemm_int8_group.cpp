@@ -15,7 +15,7 @@
  ******************************************************************************/
 
 // INT8 per-group weight scales ({G, N} along K) on the native BRGEMM
-// (ALGO 10): matmul_direct calls with a per-group {M, G}, per-token or
+// (ALGO 3): matmul_direct calls with a per-group {M, G}, per-token or
 // per-tensor source scale over a static s8 source or a bf16 / f32 source
 // quantized in the call, into an f32 / bf16 dst or a u8 / s8 / s32 dst (with
 // or without a dst scale and zero point).  Every case checks that the native
@@ -621,10 +621,10 @@ status_t run_reference_direct(const nt::call_t &c) {
             c.beta, c.dst, c.ldc_or_tight(), false, batch, p);
 }
 
-/// The call under ALGO 10 into a copy of the initial dst, calls times; the
+/// The call under ALGO 3 into a copy of the initial dst, calls times; the
 /// native BRGEMM must serve every call, each with the same result.
 buffer_t run_native(const gcase_t &c, const operands_t &o) {
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     buffer_t dst, first;
     for (int i = 0; i < c.calls; ++i) {
         dst = copy_of(o.init);
@@ -1200,7 +1200,8 @@ TEST(NativeBrgemmInt8PerGroupGated, MatchesTheModel) {
                     call.gated = act;
                     call.ldc = I;
                     {
-                        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+                        const nt::algo_pin_t pin(
+                                matmul_algo_t::native_brgemm_blocked);
                         ASSERT_EQ(nt::run_matmul(call), status_t::success);
                         if (c.wc != 0) {
                             ASSERT_GE(nt::native_layouts(o.wei.get()), 1u)
@@ -1225,7 +1226,7 @@ TEST(NativeBrgemmInt8PerGroupGated, MatchesTheModel) {
     mm::clear_matmul_weight_caches();
 }
 
-// Gated per-group calls through matmul_direct under ALGO 10 with beta (over
+// Gated per-group calls through matmul_direct under ALGO 3 with beta (over
 // the dst's N pre-activation columns), post-ops of the pre-activation, a u8
 // source and requantized u8 / s8 destinations: the model of the reference
 // order up to the pre-activation, then the activation within its band (one
@@ -1284,7 +1285,7 @@ TEST(NativeBrgemmInt8PerGroupGated, BetaPostOpsAndDestinations) {
             call.gated = act;
             call.ldc = c.N;
             {
-                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+                const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
                 ASSERT_EQ(nt::run_matmul(call), status_t::success);
                 ASSERT_GE(nt::native_layouts(o.wei.get()), 1u)
                         << "not served by the native BRGEMM";
@@ -1620,7 +1621,7 @@ TEST(NativeBrgemmInt8PerGroupCheck, ServedCalls) {
 }
 
 // Calls the native BRGEMM does not serve return unimplemented with
-// lowoha_algo native_brgemm, with dst untouched and no layout of their
+// lowoha_algo native_brgemm_blocked, with dst untouched and no layout of their
 // weight: groups of other than whole K quads, and an s8 source with a zero
 // point.
 TEST(NativeBrgemmInt8PerGroupDecline, UnservedCallsReturnUnimplemented) {
@@ -1655,10 +1656,10 @@ TEST(NativeBrgemmInt8PerGroupDecline, UnservedCallsReturnUnimplemented) {
         if (d.src_zp)
             set_quant(o.params.quant_params.src_zp, &zp, kS32, {1, 1});
         buffer_t dst = copy_of(o.init);
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         nt::call_t call
                 = make_call(d.c, o, o.wei.get(), dst.get(), o.src_scale);
-        call.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         EXPECT_TRUE(nt::refused_with(call, status_t::unimplemented));
         EXPECT_EQ(nt::native_layouts(o.wei.get()), 0u)
                 << "served by the native BRGEMM";
@@ -1674,7 +1675,7 @@ TEST(NativeBrgemmInt8PerGroupDecline, UnservedCallsReturnUnimplemented) {
         buffer_t dst = copy_of(o.init);
         const nt::call_t call
                 = make_call(c, o, o.wei.get(), dst.get(), o.src_scale);
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         EXPECT_NE(nt::run_matmul(call), status_t::success);
         EXPECT_EQ(nt::native_layouts(o.wei.get()), 0u);
         nat::GemmDescriptor desc;
@@ -1912,7 +1913,7 @@ TEST(NativeBrgemmInt8SourceGroups, GatedMatchesTheModel) {
 }
 
 // Without matmul_direct's checks (ZENDNNL_DIAGNOSTICS_ENABLE=0) such a call
-// reaches the routes, and the native BRGEMM serves it under ALGO 10 with the
+// reaches the routes, and blocked native BRGEMM serves it under ALGO 3 with the
 // bits of the call on its own.
 TEST(NativeBrgemmInt8SourceGroups, ServedWithoutTheChecks) {
     if (!vnni()) GTEST_SKIP() << "no AVX-512 VNNI";
@@ -1979,7 +1980,7 @@ TEST(NativeBrgemmInt8SourceGroups, ServedWithoutTheChecks) {
 // The dims of a null source-scale buffer scale nothing: a static s8 call
 // with per-channel weight scales and no source scale, whose dims still read
 // {M, G} (dt none or f32), keeps the per-channel decision, and matmul_direct
-// serves it under ALGO 10 with the bits of the same call without those
+// serves it under ALGO 3 with the bits of the same call without those
 // dims.  A source the call quantizes takes its groups from the dims, its
 // quantizer making the scales.
 TEST(NativeBrgemmInt8SourceGroups, DimsWithoutAScaleKeepThePerChannelCall) {
@@ -2011,7 +2012,7 @@ TEST(NativeBrgemmInt8SourceGroups, DimsWithoutAScaleKeepThePerChannelCall) {
     };
     buffer_t want = copy_of(o.init);
     {
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         ASSERT_EQ(nt::run_matmul(without_scale(kNone, {}, want.get())),
                 status_t::success);
     }
@@ -2026,7 +2027,7 @@ TEST(NativeBrgemmInt8SourceGroups, DimsWithoutAScaleKeepThePerChannelCall) {
         EXPECT_FALSE(d.scales_after_groups);
         EXPECT_EQ(
                 nat::check_int8_call(desc, call.params, d), status_t::success);
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         ASSERT_EQ(nt::run_matmul(call), status_t::success);
         EXPECT_TRUE(nt::within_steps(
                 got.get(), c.N, want.get(), c.N, c.dst, c.M, c.N, 0));

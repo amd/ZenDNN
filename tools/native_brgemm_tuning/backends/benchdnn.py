@@ -18,7 +18,7 @@
 The lines are benchdnn's matmul input lines (BF16 weights, or DA8W8: a bf16
 source quantized per token with s8 weights and per-channel scales; no other
 weight type or scheme) with the kernel left to the library
-(none), so the job's ZENDNNL_MATMUL_ALGO=10 selects the native BRGEMM as it does
+(none), so the job's ZENDNNL_MATMUL_ALGO=3 selects the blocked native BRGEMM
 for a model's calls.
 Each run sets ZENDNNL_MATMUL_NATIVE_CONFIG for its slot (jobs.Session) and runs
 benchdnn --op=matmul on its problems' lines; the per-call time is the result

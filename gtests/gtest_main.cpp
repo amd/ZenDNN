@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
             for (const auto &input : matmul_inputs) {
                 try {
                     for (uint32_t i = 0; i < test_num; ++i) {
-                        matmul_test.push_back(MatmulType(input, i, test_num));
+                        matmul_test.push_back(MatmulType(input));
                     }
                 } catch (const std::exception &e) { commonlog_error(e.what()); }
             }
@@ -229,8 +229,7 @@ int main(int argc, char **argv) {
             // Creating Random parameters for Matmul
             matmul_test.resize(test_num);
             for (uint32_t i = 0; i < test_num; ++i) {
-                matmul_test[i]
-                        = MatmulType(cli_params.matmul_input, i, test_num);
+                matmul_test[i] = MatmulType(cli_params.matmul_input);
             }
         }
         if (!input_file_mode) {
@@ -254,8 +253,7 @@ int main(int argc, char **argv) {
             for (const auto &input : matmul_inputs) {
                 try {
                     for (uint32_t i = 0; i < test_num; ++i) {
-                        batchmatmul_test.push_back(
-                                BatchMatmulType(input, i, test_num));
+                        batchmatmul_test.push_back(BatchMatmulType(input));
                     }
                 } catch (const std::exception &e) { commonlog_error(e.what()); }
             }
@@ -270,8 +268,7 @@ int main(int argc, char **argv) {
             // Creating Random parameters for BatchMatmul
             batchmatmul_test.resize(test_num);
             for (uint32_t i = 0; i < test_num; ++i) {
-                batchmatmul_test[i]
-                        = BatchMatmulType(cli_params.matmul_input, i, test_num);
+                batchmatmul_test[i] = BatchMatmulType(cli_params.matmul_input);
             }
         }
         if (input_file_mode && cmd_operator == "reorder") {
@@ -292,7 +289,7 @@ int main(int argc, char **argv) {
             for (const auto &input : reorder_inputs) {
                 try {
                     for (uint32_t i = 0; i < test_num; ++i) {
-                        reorder_test.push_back(ReorderType(input, i, test_num));
+                        reorder_test.push_back(ReorderType(input));
                     }
                 } catch (const std::exception &e) { commonlog_error(e.what()); }
             }
@@ -306,8 +303,7 @@ int main(int argc, char **argv) {
         } else if (!input_file_mode) {
             // Create reorder tests: --lowoha true = LOWOHA tests, --lowoha false = regular, omit = randomised.
             for (uint32_t i = 0; i < test_num; ++i) {
-                reorder_test.push_back(
-                        ReorderType(cli_params.reorder_input, i, test_num));
+                reorder_test.push_back(ReorderType(cli_params.reorder_input));
             }
         }
         if (input_file_mode && cmd_operator == "embeddingbag") {

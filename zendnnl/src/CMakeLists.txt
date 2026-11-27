@@ -95,16 +95,6 @@ if(ZENDNNL_LIB_BUILD_ARCHIVE)
     endif()
   endif()
 
-  if(ZENDNNL_DEPENDS_LIBXSMM)
-    if(ZENDNNL_FWK_BUILD AND ZENDNNL_LIBXSMM_INJECTED)
-      target_link_libraries(zendnnl_archive
-        PUBLIC "$<COMPILE_ONLY:libxsmm::libxsmm_archive>")
-    else()
-      target_link_libraries(zendnnl_archive
-        PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,libxsmm::libxsmm_archive>")
-    endif()
-  endif()
-
   if(ZENDNNL_DEPENDS_PARLOOPER)
     if(ZENDNNL_FWK_BUILD AND ZENDNNL_PARLOOPER_INJECTED)
       target_link_libraries(zendnnl_archive
@@ -224,18 +214,6 @@ if(ZENDNNL_LIB_BUILD_SHARED)
       PUBLIC "$<COMPILE_ONLY:DNNL::dnnl>")
   endif()
 
-  if(ZENDNNL_DEPENDS_LIBXSMM)
-    if(ZENDNNL_FWK_BUILD AND ZENDNNL_LIBXSMM_INJECTED)
-      target_link_libraries(zendnnl
-        PRIVATE libxsmm::libxsmm_archive)
-    else()
-      target_link_libraries(zendnnl
-        PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,libxsmm::libxsmm_archive>")
-    endif()
-    target_link_libraries(zendnnl
-      PUBLIC "$<COMPILE_ONLY:libxsmm::libxsmm_archive>")
-  endif()
-
   if(ZENDNNL_DEPENDS_PARLOOPER)
     if(ZENDNNL_FWK_BUILD AND ZENDNNL_PARLOOPER_INJECTED)
       target_link_libraries(zendnnl
@@ -302,12 +280,6 @@ if(ZENDNNL_DEPENDS_ONEDNN)
   deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_ONEDNN" "1")
 else()
   deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_ONEDNN" "0")
-endif()
-
-if(ZENDNNL_DEPENDS_LIBXSMM)
-  deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_LIBXSMM" "1")
-else()
-  deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_LIBXSMM" "0")
 endif()
 
 if(ZENDNNL_DEPENDS_PARLOOPER)
@@ -385,8 +357,6 @@ install(FILES "${CMAKE_MODULE_PATH}/ZenDnnlMacros.cmake"
   DESTINATION zendnnl/lib/cmake)
 
 install(FILES "${CMAKE_MODULE_PATH}/FindAOCLDLP.cmake"
-  DESTINATION zendnnl/lib/cmake)
-install(FILES "${CMAKE_MODULE_PATH}/FindLIBXSMM.cmake"
   DESTINATION zendnnl/lib/cmake)
 install(FILES "${CMAKE_MODULE_PATH}/FindPARLOOPER.cmake"
   DESTINATION zendnnl/lib/cmake)

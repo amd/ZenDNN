@@ -78,7 +78,7 @@ The Tensor Operator API complements LowOHA with an object-oriented, extensible m
 The ZenDNN Library is the core layer that implements the APIs and orchestrates execution. It is built around the following:
 
 ### Multi-Backend Approach
-ZenDNN uses a **multi-backend approach** that **dynamically selects the best backend based on problem size**. The Decision Tree, Auto Tuner, and runtime heuristics work together to choose among native kernels and third-party libraries (AOCL, OneDNN, LibXSMM, FBGEMM) for each operation.
+ZenDNN uses a **multi-backend approach** that **dynamically selects the best backend based on problem size**. The Decision Tree, Auto Tuner, and runtime heuristics work together to choose among native kernels and third-party libraries (AOCL, OneDNN, FBGEMM) for each operation.
 
 ### Core Modules
 - **Decision Tree (DT):** Drives backend and kernel selection based on problem characteristics and heuristics.
@@ -94,7 +94,6 @@ ZenDNN leverages several low-level libraries to provide foundational building bl
 - **AOCL DLP:** Optimized GEMM for AMD CPUs.
 - **FBGEMM:** A low-precision, high-performance matrix multiplication and embedding bag library.
 - **OneDNN:** Intel's deep learning primitives for x86 CPUs.
-- **LibXSMM:** Specialized in small matrix multiplications (Example: 64x64 or smaller).
 
 ---
 
@@ -288,7 +287,7 @@ For the Low Overhead API path, execution is direct to minimize per-call overhead
 
 1. **Input** is passed from the frontend to a **direct Low Overhead API** (e.g. `matmul_direct`, `group_matmul_direct`, `sdpa_direct`).
 2. **Backend selection** (e.g. via Auto Tuner or Decision Tree) chooses the best backend and native kernel for the problem size.
-3. **Native kernel** or **Third Party Libraries** (AOCL, LibXSMM, OneDNN, FBGEMM) perform the computation.
+3. **Native kernel** or **Third Party Libraries** (AOCL, OneDNN, FBGEMM) perform the computation.
 4. Computation is executed on the **CPU**.
 5. **Output** is returned to the frontend.
 

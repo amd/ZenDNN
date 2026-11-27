@@ -275,8 +275,9 @@ status_t matmul_impl_t::update_matmul_kernel() {
         forced_kernel = "onednn_blocked";
     } else if (algo == static_cast<int>(matmul_algo_t::reference)) {
         forced_kernel = "reference";
-    } else if (algo == static_cast<int>(matmul_algo_t::algo_count)
-            || algo == static_cast<int>(matmul_algo_t::batched_sgemm)) {
+    } else if (algo == static_cast<int>(matmul_algo_t::batched_sgemm)
+            || (algo != static_cast<int>(matmul_algo_t::none)
+                    && !is_valid_matmul_algo(algo))) {
         return status_t::failure;
     }
 

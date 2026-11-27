@@ -24,241 +24,26 @@ namespace lowoha {
 namespace matmul {
 
 /**
- * @brief Configuration structure for matrix multiplication partitioning
- *
- * Contains all necessary parameters for partitioning and executing
- * matrix multiplication operations across multiple threads and tiles.
+ * @brief Configuration for the optional 2D matrix-multiplication partitioner.
  */
 struct matmul_partition_config_t {
-    int M; ///< Number of rows in matrix A
-    int N; ///< Number of columns in matrix B
-    int K; ///< Inner dimension (columns of A, rows of B)
-    int num_threads; ///< Number of OpenMP threads to use
-    matmul_algo_t kernel; ///< Selected kernel algorithm
-    size_t src_type_size; ///< Size in bytes of source data type
-    size_t out_type_size; ///< Size in bytes of output data type
-    int lda; ///< Leading dimension of matrix A
-    int ldb; ///< Leading dimension of matrix B
-    int ldc; ///< Leading dimension of matrix C (output)
-    bool transA; ///< Whether matrix A is transposed
-    bool transB; ///< Whether matrix B is transposed
-    matmul_data_types
-            dtypes; ///< Data types for source, weight, bias, and output
+    int M;
+    int N;
+    int K;
+    int num_threads;
+    matmul_algo_t kernel;
+    size_t src_type_size;
+    size_t out_type_size;
+    int lda;
+    int ldb;
+    int ldc;
+    bool transA;
+    bool transB;
+    matmul_data_types dtypes;
 };
 
 /**
- * @brief Blocking parameters for stride-based BRGEMM (Batch-Reduce GEMM).
- *
- * These parameters are computed from the input matrix dimensions (M, N, K) and
- * data layout, and determine how the work is partitioned and tiled for optimal performance.
- * These parameters are reused for each tile in the matmul execution.
- */
-struct brgemm_blocking_params_t {
-    int num_k_blocks; ///< Number of full K blocks in K dimension (K / k_block_size)
-    int k_block_size; ///< Size of each K block
-    int k_block_rem; ///< Remaining elements in K dimension (K % k_block_size)
-    int num_n_blocks; ///< Number of full N blocks in N dimension (N / n_block_size)
-    int n_block_size; ///< Size of each N block
-    int n_block_rem; ///< Remaining elements in N dimension (N % n_block_size)
-    int num_m_blocks; ///< Number of full M blocks in M dimension (M / m_block_size)
-    int m_block_size; ///< Size of each M block
-    int m_block_rem; ///< Remaining elements in M dimension (M % m_block_size)
-    int k_blocks_per_reduce; ///< Number of K-blocks processed in one batch-reduce call
-    int k_blocks_reduce_rem; ///< Remainder K-blocks in the last reduction (num_k_blocks % k_blocks_per_reduce)
-    bool weight_reuse; ///< True if weights are reused across multiple K-loop iterations (enables blocked loop schemes)
-    unsigned long long
-            stride_a; ///< Byte stride between consecutive A panels for tiled access
-    unsigned long long
-            stride_b; ///< Byte stride between consecutive B panels for tiled access
-    const char *
-            loop_scheme; ///< Loop order scheme string ("aCb", "aCB", etc.), used by parallel loopers
-};
-
-/**
- * @brief Blocking parameters for blocked-weight BRGEMM
- *
- * This is a simplified version of brgemm_blocking_params_t, used when weights have been
- * physically blocked in memory. There is no tail in N/K since blocked weights
- * always fill complete blocks; only M may have a remainder tile.
- */
-struct blocked_brgemm_params_t {
-    int num_k_blocks; ///< Number of K blocks in blocked weights
-    int k_block_size; ///< Size of each K block
-    int num_n_blocks; ///< Number of N blocks in blocked weights
-    int n_block_size; ///< Size of each N block
-    int m_block_size; ///< Size of each M block (for batch dimension)
-    int m_block_rem; ///< Remaining elements in M dimension (M % m_block_size)
-    int num_m_blocks; ///< Number of full M blocks (M / m_block_size)
-    int k_blocks_per_reduce; ///< K-blocks processed per batch-reduce (same as stride-based variant)
-    int k_blocks_reduce_rem; ///< Remaining K blocks for last reduction call
-    bool weight_reuse; ///< True if weights are reused across multiple K-loop iterations (applies to blocked weights too)
-    const char *loop_scheme; ///< Loop order scheme string
-};
-
-/**
- * @brief Compute BRGEMM blocking parameters from matrix dimensions.
- *
- * Block sizes default to 64 for N, K and 32 for M.
- */
-brgemm_blocking_params_t compute_brgemm_blocking(
-        const matmul_partition_config_t &config);
-
-/**
- * @brief Cache key for BRGEMM dispatch cache.
- *
- * Two configs with identical key produce identical blocking params and
- * identical JIT kernels, so they can share the same pre-dispatched set.
- */
-struct brgemm_cache_key_t {
-    int M, N, K, lda, ldb, ldc;
-    bool transA, transB;
-    int src_dt, dst_dt;
-    bool blocked;
-
-    brgemm_cache_key_t(const matmul_partition_config_t &c, bool blocked = false)
-        : M(c.M)
-        , N(c.N)
-        , K(c.K)
-        , lda(c.lda)
-        , ldb(c.ldb)
-        , ldc(c.ldc)
-        , transA(c.transA)
-        , transB(c.transB)
-        , src_dt(static_cast<int>(c.dtypes.src))
-        , dst_dt(static_cast<int>(c.dtypes.dst))
-        , blocked(blocked) {}
-
-    bool operator==(const brgemm_cache_key_t &o) const {
-        return M == o.M && N == o.N && K == o.K && lda == o.lda && ldb == o.ldb
-                && ldc == o.ldc && transA == o.transA && transB == o.transB
-                && src_dt == o.src_dt && dst_dt == o.dst_dt
-                && blocked == o.blocked;
-    }
-
-    struct hash {
-        std::size_t operator()(const brgemm_cache_key_t &k) const {
-            std::size_t h = 0;
-            auto mix = [&](std::size_t v) {
-                h ^= v + 0x9e3779b9 + (h << 6) + (h >> 2);
-            };
-            mix(std::hash<int>()(k.M));
-            mix(std::hash<int>()(k.N));
-            mix(std::hash<int>()(k.K));
-            mix(std::hash<int>()(k.lda));
-            mix(std::hash<int>()(k.ldb));
-            mix(std::hash<int>()(k.ldc));
-            mix(std::hash<bool>()(k.transA));
-            mix(std::hash<bool>()(k.transB));
-            mix(std::hash<int>()(k.src_dt));
-            mix(std::hash<int>()(k.dst_dt));
-            mix(std::hash<bool>()(k.blocked));
-            return h;
-        }
-    };
-};
-
-/**
- * @brief Compute byte offset for post-op buffer access
- *
- * Calculates the offset in bytes for accessing post-op buffers
- * (e.g., binary add/mul operands) at a specific tile location.
- *
- * @param row_start Starting row index in the post-op buffer
- * @param col_start Starting column index in the post-op buffer
- * @param leading_dim Leading dimension of the post-op buffer
- * @param dtype Data type of the post-op buffer elements
- * @return Byte offset from buffer start to (row_start, col_start)
- */
-size_t compute_postop_offset(
-        int row_start, int col_start, int leading_dim, data_type_t dtype);
-
-/**
- * @brief Apply byte offset to a buffer pointer
- *
- * @param buffer Original buffer pointer
- * @param offset Offset in bytes to apply
- * @return New pointer offset by the specified number of bytes, or nullptr if buffer is nullptr
- */
-void *apply_offset(void *buffer, size_t offset);
-
-/**
- * @brief Compute bias buffer offset for a specific tile column
- *
- * Calculates the pointer to the bias elements corresponding to
- * a tile starting at column col_start.
- *
- * @param bias Original bias buffer pointer
- * @param col_start Starting column index of the tile
- * @param bias_dtype Data type of the bias elements
- * @return Pointer to bias elements for this tile, or nullptr if bias is nullptr
- */
-const void *compute_bias_offset(
-        const void *bias, int col_start, data_type_t bias_dtype);
-
-/**
- * @brief Execute matrix multiplication using stride-based BRGEMM.
- *
- * Loop order: K(outer, sequential) -> N(parallel) -> M(inner).
- * At k==0 the output tile is initialized with bias (or zeros).
- * All BRGEMM calls use beta=1.0 to accumulate onto the tile.
- * PostOps are applied after the last K iteration.
- *
- * @param trans_input  Transpose flag for input matrix  ('N' or 'T')
- * @param trans_weight Transpose flag for weight matrix ('N' or 'T')
- * @param src    Source matrix A (M × K)
- * @param weight Weight matrix B (K × N)
- * @param dst    Destination matrix C (M × N)
- * @param bias   Optional bias vector, can be nullptr
- * @param config Partitioning configuration
- * @param params Matmul parameters (post-ops, data types)
- * @param beta   Scaling factor for C accumulation
- */
-void execute_brgemm_std(const char trans_input, const char trans_weight,
-        const void *src, const void *weight, void *dst, const void *bias,
-        const matmul_partition_config_t &config, matmul_params &params,
-        float beta);
-
-/**
- * @brief Execute matmul using blocked-weight BRGEMM.
- *
- * Weight must be pre-blocked
- * No K/N tail handling — only full blocks. No transpose support.
- * Only M (batch) remainder is handled with a separate kernel.
- *
- * @param src            Input matrix A (M x K), row-major
- * @param blocked_weight Pre-blocked weight
- * @param dst            Output matrix C (M x N), row-major
- * @param bias           Bias vector (N elements), or nullptr
- * @param bp             Blocked BRGEMM parameters
- * @param config         Partitioning configuration
- * @param params         Matmul params (post-ops, dtypes)
- * @param beta           Scaling factor for C
- */
-void execute_brgemm_prepacked(const void *src, const void *blocked_weight,
-        void *dst, const void *bias, const blocked_brgemm_params_t &bp,
-        const matmul_partition_config_t &config, matmul_params &params,
-        float beta);
-
-/**
- * @brief Main entry point for partitioned matrix multiplication
- *
- * Orchestrates the entire partitioned matrix multiplication workflow:
- * Selects the optimal kernel algorithm based on matrix properties
- * Dispatches to the appropriate execution path
- *
- * @param layout Matrix layout ('R' for row-major, 'C' for column-major)
- * @param trans_input Transpose flag for input matrix ('N' or 'T')
- * @param trans_weight Transpose flag for weight matrix ('N' or 'T')
- * @param src Source matrix A (M × K)
- * @param weight Weight matrix B (K × N)
- * @param dst Destination matrix C (M × N)
- * @param bias Optional bias vector, can be nullptr
- * @param config Partitioning configuration (kernel may be modified)
- * @param params Matmul parameters including post-ops and data types
- * @param batch_params Batch parameters for batch matmul operations
- * @param is_weights_const Whether weights are constant (enables optimizations)
- * @param alpha Scaling factor for A*B product
- * @param beta Scaling factor for C (0.0 = overwrite, 1.0 = accumulate)
+ * @brief Execute a 2D matmul through the explicitly selected backend.
  */
 void execute_partitioned_matmul(const char layout, const char trans_input,
         const char trans_weight, const void *src, const void *weight, void *dst,

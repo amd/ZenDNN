@@ -14,11 +14,11 @@
  * limitations under the License.
  ******************************************************************************/
 
-/// ALGO 10 selects the native BRGEMM of matmul_direct only.
+/// ALGO 3 selects blocked native BRGEMM of matmul_direct only.
 /// group_matmul_direct (each scheduling algorithm with the custom kernel off
 /// and on, the per-expert slice, the sequential chain, fused MoE) writes
-/// under a pinned ZENDNNL_MATMUL_ALGO=10, and with lowoha_algo =
-/// native_brgemm on its ops, the bits it writes with the algorithm unset,
+/// under a pinned ZENDNNL_MATMUL_ALGO=3, and with lowoha_algo =
+/// native_brgemm_blocked on its ops, the bits it writes with the algorithm unset,
 /// and the native BRGEMM serves none of its calls.  INT8 experts (u8 / s8
 /// sources, per-token and per-tensor source scales in f32 and bf16, zero
 /// points, per-channel weight scales, bias, a binary post-op) are also
@@ -84,22 +84,22 @@ matmul_algo_t unset_kernel() {
 #endif
 }
 
-/// How a run selects the algorithm: unset, a pinned ZENDNNL_MATMUL_ALGO=10,
-/// or lowoha_algo = native_brgemm on every op with the algorithm unset.
-enum class algo_mode_t { unset, algo10, per_call };
+/// How a run selects the algorithm: unset, a pinned ZENDNNL_MATMUL_ALGO=3,
+/// or lowoha_algo = native_brgemm_blocked on every op with the algorithm unset.
+enum class algo_mode_t { unset, algo3, per_call };
 
 constexpr algo_mode_t kModes[]
-        = {algo_mode_t::unset, algo_mode_t::algo10, algo_mode_t::per_call};
+        = {algo_mode_t::unset, algo_mode_t::algo3, algo_mode_t::per_call};
 
 const char *mode_name(algo_mode_t m) {
-    return m == algo_mode_t::algo10      ? "ZENDNNL_MATMUL_ALGO=10"
-            : m == algo_mode_t::per_call ? "lowoha_algo=native_brgemm"
+    return m == algo_mode_t::algo3       ? "ZENDNNL_MATMUL_ALGO=3"
+            : m == algo_mode_t::per_call ? "lowoha_algo=native_brgemm_blocked"
                                          : "unset";
 }
 
 matmul_algo_t pinned_algo(algo_mode_t m) {
-    return m == algo_mode_t::algo10 ? matmul_algo_t::native_brgemm
-                                    : matmul_algo_t::none;
+    return m == algo_mode_t::algo3 ? matmul_algo_t::native_brgemm_blocked
+                                   : matmul_algo_t::none;
 }
 
 /// Absent, one per tensor, or one per source row.
@@ -538,7 +538,7 @@ status_t run_group(std::vector<expert_t> &experts, algo_mode_t mode,
         dst.push_back(e.dst.get());
         params.push_back(e.params);
         if (mode == algo_mode_t::per_call)
-            params.back().lowoha_algo = matmul_algo_t::native_brgemm;
+            params.back().lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     }
     return mm::group_matmul_direct(layout, trans_a, trans_b, M, N, K, alpha,
             src, lda, wei, ldb, bias, beta, dst, ldc, wconst, params, nullptr,
@@ -546,12 +546,12 @@ status_t run_group(std::vector<expert_t> &experts, algo_mode_t mode,
 }
 
 // The inner kernel of the experts is the one an unset algorithm resolves to
-// whenever the process starts with ZENDNNL_MATMUL_ALGO=10 or unset, and the
+// whenever the process starts with ZENDNNL_MATMUL_ALGO=3 or unset, and the
 // per-expert slice on it writes the same bits under each mode.
 TEST(NativeBrgemmGroupScope, ExpertSliceRunsTheUnsetKernel) {
     SKIP_WITHOUT_NATIVE_ISA();
     const char *env = std::getenv("ZENDNNL_MATMUL_ALGO");
-    if (env != nullptr && env[0] != '\0' && std::strcmp(env, "10") != 0)
+    if (env != nullptr && env[0] != '\0' && std::strcmp(env, "3") != 0)
         GTEST_SKIP() << "the process starts with ZENDNNL_MATMUL_ALGO=" << env;
     EXPECT_EQ(static_cast<int>(mm::resolve_matmul_backend()),
             static_cast<int>(unset_kernel()));
@@ -568,7 +568,7 @@ TEST(NativeBrgemmGroupScope, ExpertSliceRunsTheUnsetKernel) {
             const nbt::algo_pin_t pin(pinned_algo(mode));
             mm::matmul_params p = e.params;
             if (mode == algo_mode_t::per_call)
-                p.lowoha_algo = matmul_algo_t::native_brgemm;
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             for (auto &po : p.postop_)
                 po.apply_alpha_default();
             ASSERT_EQ(mm::execute_expert_slice_checked('r', false, c.transB,
@@ -695,7 +695,7 @@ TEST(NativeBrgemmGroupScope, SequentialChainMatchesAlgoUnset) {
             std::vector<mm::matmul_params> params = {e0.params, e1.params};
             if (mode == algo_mode_t::per_call)
                 for (auto &p : params)
-                    p.lowoha_algo = matmul_algo_t::native_brgemm;
+                    p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             ASSERT_EQ(mm::group_matmul_direct({'r', 'r'}, {false, false},
                               {false, false}, {c0.M, c1.M}, {c0.N, c1.N},
                               {c0.K, c1.K}, {1.0f, 1.0f}, {e0.src.get()},
@@ -826,7 +826,7 @@ status_t run_direct(expert_t &e, algo_mode_t mode,
             process != matmul_algo_t::none ? process : pinned_algo(mode));
     mm::matmul_params p = e.params;
     if (mode == algo_mode_t::per_call)
-        p.lowoha_algo = matmul_algo_t::native_brgemm;
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     mm::matmul_batch_params_t batch;
     return mm::matmul_direct('r', false, e.c.transB, e.c.M, e.c.N, e.c.K, 1.0f,
             e.src.get(), e.lda(), e.wei.get(), e.ldb(), e.bias.get(), 0.0f,
@@ -889,7 +889,7 @@ private:
 // packed out of place: within the reference band, with a native layout and
 // the weight not rewritten in place, also when the kernel selection would
 // turn the call to AOCL-DLP blocked by itself and under dynamic dispatch (a
-// lowoha_algo = native_brgemm); with the algorithm unset the call runs on
+// lowoha_algo = native_brgemm_blocked); with the algorithm unset the call runs on
 // AOCL DLP, whose run of the in-place case rewrites its weight.  The calls
 // on the layout's blocks (BF16 and FP32) run on the native BRGEMM too.
 TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
@@ -909,7 +909,7 @@ TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
             EXPECT_TRUE(matches(e));
             alive.push_back(std::move(e));
         }
-        for (algo_mode_t mode : {algo_mode_t::algo10, algo_mode_t::per_call}) {
+        for (algo_mode_t mode : {algo_mode_t::algo3, algo_mode_t::per_call}) {
             expert_t e = make_expert(c);
             compute_reference(e, e.src.get(), e.lda());
             EXPECT_EQ(run_direct(e, mode), status_t::success)
@@ -936,7 +936,7 @@ TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
         SCOPED_TRACE("served " + c.str());
         expert_t e = make_expert(c);
         compute_reference(e, e.src.get(), e.lda());
-        ASSERT_EQ(run_direct(e, algo_mode_t::algo10), status_t::success);
+        ASSERT_EQ(run_direct(e, algo_mode_t::algo3), status_t::success);
         EXPECT_GE(nbt::native_layouts(e.wei.get()), 1u);
         EXPECT_TRUE(matches(e));
         alive.push_back(std::move(e));
@@ -945,9 +945,9 @@ TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
 }
 
 // A batched call: the native BRGEMM serves only single calls.  A batched
-// call that names it (lowoha_algo native_brgemm) returns unimplemented,
+// call that names it (lowoha_algo native_brgemm_blocked) returns unimplemented,
 // with dst untouched; one with no lowoha_algo takes its kernel from
-// ZENDNNL_BMM_ALGO, so under ZENDNNL_MATMUL_ALGO=10, which selects the
+// ZENDNNL_BMM_ALGO, so under ZENDNNL_MATMUL_ALGO=3, which selects the
 // kernel of single calls, it runs on its batched route with the bits it has
 // with the algorithm unset, and the weight stays raw.
 TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
@@ -972,7 +972,7 @@ TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
             mm::matmul_params p;
             p.dtypes.src = p.dtypes.wei = p.dtypes.dst = dt;
             if (mode == algo_mode_t::per_call)
-                p.lowoha_algo = matmul_algo_t::native_brgemm;
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             mm::matmul_batch_params_t bp;
             bp.Batch_A = batch;
             bp.Batch_B = batch;
@@ -991,7 +991,7 @@ TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
                     << "the weight was rewritten";
         }
         EXPECT_EQ(std::memcmp(dst[0].get(), dst[1].get(), dst_bytes), 0)
-                << "ZENDNNL_MATMUL_ALGO=10 changed the batched call's bits";
+                << "ZENDNNL_MATMUL_ALGO=3 changed the batched call's bits";
     }
     mm::clear_matmul_weight_caches();
 }

@@ -496,8 +496,7 @@ TEST(AoclUnreorderGuard, UnsupportedAlgoSizeZero) {
             {static_cast<uint64_t>(kGuardK), static_cast<uint64_t>(kGuardN)},
             data_type_t::f32);
     for (matmul_algo_t algo :
-            {matmul_algo_t::moe_custom_kernel, matmul_algo_t::onednn_blocked,
-                    matmul_algo_t::libxsmm_blocked}) {
+            {matmul_algo_t::moe_custom_kernel, matmul_algo_t::onednn_blocked}) {
         reorder_params_t rp = make_unreorder_params(
                 data_type_t::f32, kGuardK, kGuardN, kGuardN, algo);
         EXPECT_EQ(weight_unreorder_size(rp), 0u)

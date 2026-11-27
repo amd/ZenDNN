@@ -59,7 +59,7 @@ python csv_generator.py /path/to/profiler_logs -o output.csv -scale 100
 profiler_logs/
 ├── aocl/       # Required — profiler logs for Algo 1 (AOCL)
 ├── brgemm/     # Required — profiler logs for Algo 2 (BRGEMM)
-├── libxsmm/    # Optional — profiler logs for Algo 3 (LIBXSMM)
+├── native_brgemm_blocked/ # Optional — profiler logs for Algo 3
 └── native/     # Optional — profiler logs for Native baseline
 ```
 

@@ -1492,13 +1492,14 @@ TEST(NativeBrgemmInt8Dynamic, TransposedS8SourceQuantizesAsGiven) {
                     return o;
                 };
                 const out_t ref = run(matmul_algo_t::reference, true);
-                const out_t got = run(matmul_algo_t::native_brgemm, true);
+                const out_t got
+                        = run(matmul_algo_t::native_brgemm_blocked, true);
                 EXPECT_TRUE(same_bits(got.scales, ref.scales, 1))
                         << "the scales written back";
                 EXPECT_TRUE(same_bits(got.dst, ref.dst, N));
                 if (scale_dt == data_type_t::bf16 && (M == 1 || groups > 0)) {
                     const out_t row_major
-                            = run(matmul_algo_t::native_brgemm, false);
+                            = run(matmul_algo_t::native_brgemm_blocked, false);
                     EXPECT_FALSE(same_bits(row_major.dst, got.dst, N))
                             << "the same rows given row-major";
                 }
@@ -1969,7 +1970,7 @@ std::vector<E2ECase> e2e_ref_cases() {
 }
 
 // Gated INT8 calls with per-tensor source and per-channel weight scales
-// through matmul_direct under ALGO 10, as it defines them: alpha, beta (over
+// through matmul_direct under ALGO 3, as it defines them: alpha, beta (over
 // the dst's N pre-activation columns, after the scales into an f32 / bf16
 // dst, before them into a u8 / s8 one), the bias and the post-ops act on the
 // pre-activation in the reference algorithm's order, then the activation
@@ -2009,7 +2010,7 @@ TEST(NativeBrgemmInt8Gated, PerChannelMatchesTheReference) {
 
             // The call through matmul_direct, then on its own.
             {
-                const nbt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+                const nbt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
                 nbt::call_t routed = call;
                 routed.dst = dsts[0].get();
                 ASSERT_EQ(nbt::run_matmul(routed), status_t::success);
@@ -2366,7 +2367,7 @@ TEST(NativeBrgemmInt8Beta, EveryRouteAddsBetaAfterTheScales) {
                             batch, p);
                 };
                 nbt::buffer_t native, reference;
-                ASSERT_EQ(run(matmul_algo_t::native_brgemm, native),
+                ASSERT_EQ(run(matmul_algo_t::native_brgemm_blocked, native),
                         status_t::success);
                 ASSERT_EQ(run(matmul_algo_t::reference, reference),
                         status_t::success);

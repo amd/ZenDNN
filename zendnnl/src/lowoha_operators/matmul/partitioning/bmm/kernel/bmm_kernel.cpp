@@ -16,7 +16,6 @@
 
 #include "lowoha_operators/matmul/partitioning/bmm/kernel/bmm_kernel.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
-#include "lowoha_operators/matmul/backends/libxsmm/libxsmm_kernel.hpp"
 #include "lowoha_operators/matmul/backends/onednn/onednn_kernel.hpp"
 #include "lowoha_operators/matmul/backends/reference/reference_kernel.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
@@ -68,17 +67,6 @@ void bmm_tile_execute(int batch_idx, int m_start, int m_len,
 
     matmul_algo_t tile_kernel = ctx.kernel;
 
-#if ZENDNNL_DEPENDS_LIBXSMM
-    if (tile_kernel == matmul_algo_t::libxsmm
-            || tile_kernel == matmul_algo_t::libxsmm_blocked) {
-        log_info("Using libxsmm kernel");
-        if (run_libxsmm_std(ctx.trans_input, ctx.trans_weight, m_len, ctx.N,
-                    ctx.K, ctx.beta, ctx.lda, ctx.ldb, ctx.ldc, A, weight_ptr,
-                    C, tile_params.dtypes, tile_params, ctx.bias)) {
-            return;
-        }
-    }
-#endif
 #if ZENDNNL_DEPENDS_ONEDNN
     if (tile_kernel == matmul_algo_t::onednn
             || tile_kernel == matmul_algo_t::onednn_blocked) {

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""Offline tuner of the native BRGEMM matmul (ZENDNNL_MATMUL_ALGO=10).
+"""Offline tuner of the blocked native BRGEMM matmul (ZENDNNL_MATMUL_ALGO=3).
 
 Produces ZENDNNL_MATMUL_NATIVE_CONFIG overrides to measure and the versioned
 ZENDNNL_MATMUL_NATIVE_TUNING_FILE (entries and learned rules).  See README.md.

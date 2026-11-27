@@ -223,7 +223,7 @@ bool default_route_reachable();
 size_t native_layouts(const void *weight);
 
 /// Whether matmul_direct takes a call with params p to the native BRGEMM at
-/// all: ZENDNNL_MATMUL_ALGO=10, or lowoha_algo == native_brgemm.
+/// all: ZENDNNL_MATMUL_ALGO=3, or lowoha_algo == native_brgemm_blocked.
 bool native_selected(const mm::matmul_params &p);
 
 /// Whether the kernel registry of this process holds the F16_PH kernels: on

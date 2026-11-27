@@ -28,6 +28,17 @@ namespace zendnnl {
 namespace benchdnn {
 namespace matmul {
 
+static void fallback_native_bmm_kernel(MatmulConfig &cfg, int ndims) {
+    if (ndims > 2
+            && (cfg.kernel_name == "native_brgemm_blocked"
+                    || cfg.kernel_name == "native_brgemm")) {
+        commonlog_warning(
+                "Native matmul kernels are not valid for BMM. Using "
+                "'aocl_dlp'.");
+        cfg.kernel_name = "aocl_dlp";
+    }
+}
+
 static bool is_w4a8_benchdnn_config(const MatmulConfig &cfg) {
     return cfg.src_dynamic_quant && cfg.dt.size() >= 3
             && cfg.dt[0] == data_type_t::bf16 && cfg.dt[1] == data_type_t::s4
@@ -569,11 +580,11 @@ void inputFileParser(std::ifstream &infile, std::vector<MatmulConfig> &configs,
                         commonlog_warning("Unknown kernel name '",
                                 cfg.kernel_name,
                                 "'. Supported: aocl_dlp_blocked, "
-                                "onednn_blocked, libxsmm_blocked, aocl_dlp, "
-                                "onednn, libxsmm, "
+                                "onednn_blocked, native_brgemm_blocked, "
+                                "aocl_dlp, onednn, native_brgemm, "
                                 "batched_sgemm, auto, auto_tuner, "
                                 "dynamic_dispatch, "
-                                "native_brgemm, reference, none. Using '",
+                                "reference, none. Using '",
                                 kernel_name, "' instead.");
                         cfg.kernel_name = kernel_name;
                     }
@@ -581,6 +592,7 @@ void inputFileParser(std::ifstream &infile, std::vector<MatmulConfig> &configs,
             } else {
                 cfg.kernel_name = algoToStr(algo);
             }
+            fallback_native_bmm_kernel(cfg, options.ndims);
             // A forced algo or a non-empty kernel field both count as user-provided.
             cfg.provided.kernel
                     = (algo != matmul_algo_t::none) || !fields[id].empty();
@@ -989,16 +1001,17 @@ void inputModelFileParser(std::ifstream &infile,
                                                          : "aocl_dlp_blocked";
                     commonlog_warning("Unknown kernel name '", cfg.kernel_name,
                             "'. Supported: aocl_dlp_blocked, onednn_blocked, "
-                            "libxsmm_blocked, aocl_dlp, onednn, libxsmm, "
+                            "native_brgemm_blocked, aocl_dlp, onednn, "
+                            "native_brgemm, "
                             "batched_sgemm, auto, auto_tuner, "
-                            "dynamic_dispatch, native_brgemm, "
-                            "reference, none. Using '",
+                            "dynamic_dispatch, reference, none. Using '",
                             kernel_name, "' instead.");
                     cfg.kernel_name = kernel_name;
                 }
             } else {
                 cfg.kernel_name = algoToStr(algo);
             }
+            fallback_native_bmm_kernel(cfg, options.ndims);
             if (cfg.binary_post_ops_pos.size() > 0) {
                 cfg.post_op_dt = options.post_op_dt;
             }
@@ -1067,16 +1080,17 @@ void inputCommandLineParser(std::vector<MatmulConfig> &configs,
                         = options.ndims > 2 ? "aocl_dlp" : "aocl_dlp_blocked";
                 commonlog_warning("Unknown kernel name '", cfg.kernel_name,
                         "'. Supported: aocl_dlp_blocked, onednn_blocked, "
-                        "libxsmm_blocked, aocl_dlp, onednn, libxsmm, "
+                        "native_brgemm_blocked, aocl_dlp, onednn, "
+                        "native_brgemm, "
                         "batched_sgemm, auto, auto_tuner, "
-                        "dynamic_dispatch, native_brgemm, "
-                        "reference, none. Using '",
+                        "dynamic_dispatch, reference, none. Using '",
                         kernel_name, "' instead.");
                 cfg.kernel_name = kernel_name;
             }
         } else {
             cfg.kernel_name = algoToStr(algo);
         }
+        fallback_native_bmm_kernel(cfg, options.ndims);
 
         cfg.is_weights_const = options.is_weights_const >= 0
                 ? options.is_weights_const

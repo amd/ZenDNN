@@ -67,8 +67,7 @@ struct BmmPlan {
 // Calculate the optimal M-dimension block size for parallel partitioning.
 //
 // Divides threads across batches, then subdivides M within each batch.
-// Applies kernel-specific and shape-specific heuristics (e.g. smaller
-// M_block for high batch counts with libxsmm to improve load balance).
+// Applies shape-specific heuristics to improve load balance.
 int calculate_optimal_m_block(const BmmConfig &config);
 
 // Determine whether to use zendnnl_parallel_for (chunked task-based)

@@ -31,7 +31,7 @@ ZenDNN exposes its functionality primarily through the **Low Overhead API (LowOH
 ZenDNN is a redesigned, re-architected, and refactored deep learning library, evolving from the original ZenDNN_legacy. The legacy version is retained for reference and backward compatibility (https://github.com/amd/ZenDNN/tree/zendnn_legacy).
 In addition to features offered by ZenDNN_legacy, ZenDNN is intended to support the following additional features:
 
-1. Support to plug-and-play other primitive libraries like OneDNN, LibXSMM, or other low level backends like BLAS libraries. For example, if a primitive is unimpemented in ZenDNN, or more performant in OneDNN, the OneDNN primitive can be executed using OneDNN APIs, without getting into OneDNN code.
+1. Support to plug-and-play other primitive libraries like OneDNN, or other low level backends like BLAS libraries. For example, if a primitive is unimplemented in ZenDNN, or more performant in OneDNN, the OneDNN primitive can be executed using OneDNN APIs, without getting into OneDNN code.
 2. Provide integrated profiling and performance analysis tools, which will help in both development and deployment. For example, these tools could be used for instrumented profiling of a primitive, analysing performance issues, and to optimize the primitive. These tools could also be used in deployment; for example, to analyse scaling behaviour of primitives in a multi-instance deployment.
 
 ## 1.2. Code Structure
@@ -83,7 +83,6 @@ Apart from this ZenDNN uses BLAS backends for matrix computations. It depends on
 
 ZenDNN can also use the following other optional backends
  - OneDNN (https://github.com/uxlfoundation/oneDNN)
- - LibXSMM (https://github.com/libxsmm/libxsmm)
  - FBGEMM (https://github.com/pytorch/FBGEMM)
 
 ZenDNN downloads and builds these dependencies as a part of its build process. These dependencies are also forwarded to any downstream package using ZenDNN in its build. Thus a downstream package does not need to figure out ZenDNN dependencies and build them.

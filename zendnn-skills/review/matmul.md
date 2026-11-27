@@ -26,7 +26,7 @@ reference, BMM, or `matmul_execute`).
 - AOCL-prepacked weights (`mem_format_b == 'r'` with AOCL provenance),
   custom-kernel packed weights, and foreign prepacked weights dispatch only
   to a backend that can read that layout, or fail closed.
-- Reference, AOCL-DLP, oneDNN, libxsmm, batched SGEMM, the auto-tuner, and
+- Reference, AOCL-DLP, oneDNN, batched SGEMM, the auto-tuner, and
   native selection keep their current dtype, batch, bias, and post-op limits,
   including the fallbacks those limits already have.
 
@@ -54,7 +54,7 @@ Current pairing:
   mish, binary add, binary mul, and sum, which `matmul_direct` lowers to a
   binary add of an F32 copy of dst it takes before dispatch (failing the
   call, dst untouched, when the copy does not fit in `size_t` or cannot be
-  allocated). A kernel that does not apply sum (libxsmm, the batched SGEMM,
+  allocated). A kernel that does not apply sum (the batched SGEMM,
   the auto tuner) hands a sum call to AOCL-DLP in `kernel_select`, at weight
   cache mode 1 at most. A call with elu, square, abs, sqrt, exp,
   log, or softmax that would run on AOCL-DLP runs on the reference kernel;
@@ -79,10 +79,6 @@ Current pairing:
   the call is not an s8 / u8 source into an s32 / s8 / u8 dst). Not softmax
   or pooling. F16 and bf16 map to oneDNN types.
   M=1 with an f32 source leaves oneDNN. Unequal batch counts leave oneDNN.
-- **libxsmm.** Post-ops: binary add, binary mul, gelu erf, relu, tanh,
-  sigmoid, and swish only when alpha is 1. Dtypes: f32 to f32, bf16 to f32,
-  bf16 to bf16. The Windows build rejects bf16. Anything else returns false
-  and must not stay on libxsmm.
 - **BMM.** Batch count greater than 1. `batched_sgemm` is the f16 batch path
   only with no bias and no post-op. Other batches use the selected BMM
   algorithm and must apply that algorithm's post-op and dtype limits.
@@ -101,16 +97,16 @@ Current pairing:
   post-op and gated activation of `matmul_direct` except a sum and a softmax
   with a gated activation. Its epilogue (`native_epilogue.cpp`) applies them,
   mish included. A call outside that list returns an error status, or under
-  `ZENDNNL_MATMUL_ALGO=10` without `lowoha_algo` goes back to the default
+  `ZENDNNL_MATMUL_ALGO=3` without `lowoha_algo` goes back to the default
   route (see Native matmul below). Every call reads the weight's one
   layout: M = 1 on the GEMV kernels of `brgemm/kernel/gemv/`, whose
   results must keep the tiles' bits, every other M on the native tiles.
   Check the kernel that runs, not only `native_epilogue.cpp`.
 
 Binary post-op leading dimension `-1` still becomes N. An f16 binary post-op
-requires AVX512-FP16 on every route but the native BRGEMM: a call that asks
-for the native BRGEMM takes f16 operands without it (it widens them to f32
-with AVX-512 F), while a call ZENDNNL_MATMUL_ALGO=10 hands back to the
+requires AVX512-FP16 on every route but native BRGEMM: a call that asks
+for blocked native BRGEMM takes f16 operands without it (it widens them to f32
+with AVX-512 F), while a call ZENDNNL_MATMUL_ALGO=3 hands back to the
 default route still needs it and gets `isa_unsupported` without it. Bias
 dtype, scale dtype, and zero-point dtype travel with the same path as the
 activation and weight. A chain is applied
@@ -151,7 +147,7 @@ contract.
 - Entry still requires effective algorithm `aocl_dlp_blocked`, agreeing
   weight-cache modes, constant weights, batch count 1, no `transA`, alpha 1,
   and beta 0, plus the existing dtype and post-op gates. An explicit oneDNN,
-  libxsmm, reference, or native algorithm stays off this route.
+  reference, or native algorithm stays off this route.
 - GGML weights are unpacked before the route. A still-packed GGML buffer does
   not enter `group_matmul_direct`.
 
@@ -172,13 +168,13 @@ contract.
   survive. See `custom_kernel_cross_phase_weight_candidate`.
 - A cache hit is reused only by the backend, layout, and dtype that produced
   it. Reset and test-only clear hooks drop every entry the change adds.
-- Under `ZENDNNL_MATMUL_ALGO=10`, mode 2 may rewrite a buffer in place for
-  the native BRGEMM. `lowoha_algo == native_brgemm` alone still caches out
+- Under `ZENDNNL_MATMUL_ALGO=3`, mode 2 may rewrite a buffer in place for
+  the blocked native BRGEMM. `lowoha_algo == native_brgemm_blocked` alone still caches out
   of place, and so does a weight whose N is not a multiple of 32 (its layout
   holds zero columns up to whole blocks). Do not extend in-place rewrite to
   any other algorithm.
 
-## oneDNN, libxsmm, BMM, and the other scalar paths
+## oneDNN, BMM, and the other scalar paths
 
 With no per-op algorithm and no `ZENDNNL_MATMUL_ALGO`, `kernel_select`
 resolves to `aocl_dlp_blocked`. The paths below are separate from a grouped
@@ -187,10 +183,8 @@ or native change. Highlight any edit that moves them.
 - oneDNN and oneDNN-blocked (`matmul/backends/onednn/`) keep their entry
   conditions, the constant-weight requirement for the blocked variant, the
   M=1 F32 fallback, and the unequal-batch rejection.
-- libxsmm and libxsmm-blocked (`matmul/backends/libxsmm/`), including the
-  partitioner, run only when that algorithm is selected.
 - Batch count greater than 1 selects the BMM algorithm (`get_bmm_algo`,
-  default libxsmm) and `bmm::bmm_execute` under `matmul/partitioning/bmm/`.
+  default AOCL-DLP) and `bmm::bmm_execute` under `matmul/partitioning/bmm/`.
   It does not use the single-matmul kernel or `group_matmul_direct`.
 - `batched_sgemm` stays the F16 batch path only when bias and post-ops are
   absent.
@@ -203,26 +197,26 @@ or native change. Highlight any edit that moves them.
 ## Native matmul
 
 `matmul/matmul_native/` stays off the default run until an algorithm selects
-it. `native_brgemm_selected` is `lowoha_algo == native_brgemm` or
-`ZENDNNL_MATMUL_ALGO=10`.
+it. The cached route is `lowoha_algo == native_brgemm_blocked` or
+`ZENDNNL_MATMUL_ALGO=3`; ID 6 is the transient nonblocked route.
 
 - A change in this folder does not change the algorithm or the result of a
   default call (`lowoha_algo == none`, algo unset), which stays on
   `aocl_dlp_blocked`. Flag it if it does.
-- Dynamic dispatch and the auto-tuner never return `native_brgemm`: the
+- Dynamic dispatch and the auto-tuner never return a native algorithm: the
   native BRGEMM runs only the calls that ask for it. Flag a PR that makes
   them pick it.
 - The native BRGEMM serves any N: its layout pads a weight to whole
   32-column blocks with zero columns, and the last column tile reads and
   writes only the columns below N. Flag a change that reads or writes an
   operand or dst past N.
-- A call with `lowoha_algo == native_brgemm` that uses a dtype, layout,
+- A call with `lowoha_algo == native_brgemm_blocked` that uses a dtype, layout,
   post-op, or shape the native BRGEMM does not implement returns an error
   status (unimplemented, isa_unsupported, or failure for a weight it cannot
   read), with dst untouched and one error line naming the reason; it never
   takes another route. Tests decide the expected status with
   `native_brgemm_refusal`, not with a copy of the rules.
-- Under `ZENDNNL_MATMUL_ALGO=10`, a single call without `lowoha_algo` that
+- Under `ZENDNNL_MATMUL_ALGO=3`, a single call without `lowoha_algo` that
   the native BRGEMM refuses with unimplemented or isa_unsupported is handed
   back to the default route (`native_layout_matmul` returns false), after
   the default route's own input checks, with its weight cache capped at
@@ -235,7 +229,7 @@ it. `native_brgemm_selected` is `lowoha_algo == native_brgemm` or
   what `kept_in_this_build` adds for the reference kernel). Flag a hand-back of a form without a test that
   compares its dst with an independent model, and a kept form whose error
   line does not say why it is not handed back.
-- Do not call native code from the `aocl_dlp_blocked`, oneDNN, libxsmm, BMM,
+- Do not call native code from the `aocl_dlp_blocked`, oneDNN, BMM,
   or reference paths.
 - The offline tuner (`tools/native_brgemm_tuning`) follows the native
   planner: its schema fixture holds the planner's keys, match keys, rule
@@ -282,7 +276,7 @@ What a matmul call keeps across calls (extend this list when a PR adds state):
 - Native layouts (`matmul_native/common/native_weight_cache.cpp`), keyed on
   the weight pointer, K, N, ldb, pack_nr, transB, the weight type and whether
   the buffer is an AOCL-DLP prepack. At weight cache mode 2 under
-  `ZENDNNL_MATMUL_ALGO=10`, the layout replaces a bf16, f16 or s4 weight (or
+  `ZENDNNL_MATMUL_ALGO=3`, the layout replaces a bf16, f16 or s4 weight (or
   an AOCL-DLP prepack) in the caller's buffer, and an image record remembers
   it; a clear keeps the record as a tombstone, with the bytes it keeps (up
   to 64 KiB a record, outside the layout capacity), which no clear frees.
@@ -325,7 +319,7 @@ Checks:
 - A native plan may depend on all of those, and its cache key holds every
   input it reads: flag a new field a plan reads that `native_problem_t`, its
   `operator==` and its hash do not hold.
-- Under `ZENDNNL_MATMUL_ALGO=10`, every reader of a weight buffer checks for
+- Under `ZENDNNL_MATMUL_ALGO=3`, every reader of a weight buffer checks for
   an in-place image or holds the bytes before it reads, and caps its own cache
   at mode 1 when native calls may read the buffer later. This covers a new
   route, a hand-back, group matmul, the reorder API and an explicit
@@ -342,7 +336,7 @@ Checks:
 - `clear_matmul_native_weight_caches()` reaches only the native state.
   Handed-back calls keep the default route's caches, which only
   `clear_matmul_weight_caches()` clears. A doc that names a clear for reloaded
-  weights under `ZENDNNL_MATMUL_ALGO=10` names the one that reaches both.
+  weights under `ZENDNNL_MATMUL_ALGO=3` names the one that reaches both.
 - New native state is freed by `clear_all_weight_caches()`, and
   `benchdnn/matmul/matmul_lowoha.cpp`'s clear between lines reaches it.
 
@@ -373,7 +367,7 @@ Test matrix for every matmul PR, on its head. Compare each failure with the
 merge base, and name a failure the base also shows as pre-existing:
 
 1. `--gtest_filter='Native*:*/Native*:Int8InPlaceWarm.*:*/Int8InPlaceWarm.*:AIGemvTests*:*/AIGemvTests*'`,
-   under `ZENDNNL_MATMUL_ALGO=10` and unset, each in its own process under
+   under `ZENDNNL_MATMUL_ALGO=3` and unset, each in its own process under
    `ZENDNNL_MATMUL_WEIGHT_CACHE` 0, 1 and 2. A test that asserts a cached
    layout, an image or a pack count pins the mode it needs
    (`WeightCacheGuard`), so the mode-0 run fails only on outputs. Flag a new
@@ -394,10 +388,10 @@ merge base, and name a failure the base also shows as pre-existing:
 - Prepack and each weight-cache mode are tested with the buffer that mode
   claims to preserve or reuse. Mode 2 is tested only for the single backend
   that owns the buffer.
-- oneDNN, libxsmm, and BMM tests still pass when the diff can reach their
+- oneDNN and BMM tests still pass when the diff can reach their
   sources or their selection. A native-only diff still runs one default-path
   case that shows those backends were not selected.
-- Native tests force `native_brgemm` (algo 10). They do not stand in for the
+- Cached native tests force `native_brgemm_blocked` (algo 3). They do not stand in for the
   default path.
 - A fallback test shows the declined kernel did not run, and that the
   destination matches the backend that did.

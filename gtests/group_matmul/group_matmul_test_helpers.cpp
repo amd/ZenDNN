@@ -62,22 +62,14 @@ GroupQuantMatmulType::GroupQuantMatmulType(
         num_threads = thread_dist(gen);
     }
 
-    // Compatible algo set — exclude LIBXSMM / OneDNN backends when the build
-    // didn't include them (mirrors the MatmulType selector logic).  Suite
+    // Compatible group-matmul algorithms. Native IDs are intentionally not
+    // included because this suite validates the AOCL-DLP/oneDNN group routes.
+    // Suite
     // bodies (e.g. WOQ_BF16_S4) still self-skip for paths that the specific
     // dtype/granularity combo doesn't support.
-    std::vector<int> algo_list;
-    bool onednn_disabled = !ZENDNNL_DEPENDS_ONEDNN;
-    bool libxsmm_disabled = !ZENDNNL_DEPENDS_LIBXSMM;
-    if (onednn_disabled && libxsmm_disabled) {
-        algo_list = {1, 4}; // aocl_dlp_blocked, aocl_dlp
-    } else if (onednn_disabled) {
-        algo_list = {1, 3, 4, 6};
-    } else if (libxsmm_disabled) {
-        algo_list = {1, 2, 4, 5};
-    } else {
-        algo_list = {1, 2, 3, 4, 5, 6};
-    }
+    std::vector<int> algo_list = ZENDNNL_DEPENDS_ONEDNN
+            ? std::vector<int> {1, 2, 4, 5}
+            : std::vector<int> {1, 4};
     std::uniform_int_distribution<size_t> algo_dist(0, algo_list.size() - 1);
     algo = static_cast<matmul_algo_t>(algo_list[algo_dist(gen)]);
 
@@ -258,15 +250,9 @@ status_t group_matmul_kernel_test(std::vector<tensor_t> &inputs,
                 }
             }
 
-            //TODO: For LIBXSMM matmul, bias is not supported currently due to accuracy issues
-            const bool is_libxsmm_kernel = (algo == matmul_algo_t::libxsmm
-                    || algo == matmul_algo_t::libxsmm_blocked);
-            const bool skip_bias
-                    = (is_libxsmm_kernel && dst_dt == data_type_t::bf16);
-
             srcs[i] = inputs[i].get_raw_handle_unsafe();
             wts[i] = weights[i].get_raw_handle_unsafe();
-            bias_ptrs[i] = (skip_bias || !biases[i].check())
+            bias_ptrs[i] = !biases[i].check()
                     ? nullptr
                     : static_cast<const void *>(
                               biases[i].get_raw_handle_unsafe());

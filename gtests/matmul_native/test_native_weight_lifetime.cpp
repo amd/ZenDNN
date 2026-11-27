@@ -192,7 +192,7 @@ struct dense_t {
     /// capacity: wei_buffer_capacity_bytes of the call; algo its
     /// lowoha_algo.
     status_t run(const weight_t &w, int32_t wc, size_t capacity = 0,
-            matmul_algo_t algo = matmul_algo_t::native_brgemm,
+            matmul_algo_t algo = matmul_algo_t::native_brgemm_blocked,
             bool is_const = true) {
         dst.assign(static_cast<size_t>(M) * w.N, kUnwritten);
         nt::call_t c;
@@ -269,13 +269,13 @@ protected:
         cache_.reset();
         ::reset_grp_matmul_caches();
     }
-    /// The process-wide ALGO 10, under which weight cache mode 2 rewrites a
+    /// The process-wide ALGO 3, under which weight cache mode 2 rewrites a
     /// bf16 buffer in place, until the test ends (the first pin restores
     /// the algorithm the test began with).
     void pin_native() {
         if (!algo_)
             algo_ = std::make_unique<nt::algo_pin_t>(
-                    matmul_algo_t::native_brgemm);
+                    matmul_algo_t::native_brgemm_blocked);
     }
 
 private:
@@ -451,7 +451,7 @@ TEST_F(NativeWeightLifetime, ClearedImageRewrittenIsReadAsRaw) {
 // the untouched buffer, after either clear and at weight cache mode 2 or 1,
 // fails with dst untouched and the buffer as it was, never success with the
 // image read as a raw weight; so do calls on it that select the native
-// BRGEMM by ZENDNNL_MATMUL_ALGO=10 alone or another algorithm, and a second
+// BRGEMM by ZENDNNL_MATMUL_ALGO=3 alone or another algorithm, and a second
 // clear keeps it so.  Once the raw weight is back, the call is served.
 TEST_F(NativeWeightLifetime, ClearedLoadedImageFailsUntilItsRawWeightIsBack) {
     pin_native();
@@ -688,8 +688,8 @@ TEST_F(NativeWeightLifetime, RefusalInsideAnImageNamesWhatHelps) {
 
 // A constant weight of a type the native layout does not take (u4) whose
 // buffer starts inside a live image is refused as a weight inside the
-// image, dst untouched, under ZENDNNL_MATMUL_ALGO=10 with lowoha_algo
-// native_brgemm and with none, at weight cache modes 1 and 2: no layout is
+// image, dst untouched, under ZENDNNL_MATMUL_ALGO=3 with lowoha_algo
+// native_brgemm_blocked and with none, at weight cache modes 1 and 2: no layout is
 // asked of the cache for it.
 TEST_F(NativeWeightLifetime, AWeightOfAnotherTypeInsideAnImageIsRefused) {
     pin_native();
@@ -702,7 +702,7 @@ TEST_F(NativeWeightLifetime, AWeightOfAnotherTypeInsideAnImageIsRefused) {
     std::vector<float> scales(N, 0.25f);
     std::vector<int8_t> zero_points(N, 8);
     for (const matmul_algo_t algo :
-            {matmul_algo_t::native_brgemm, matmul_algo_t::none})
+            {matmul_algo_t::native_brgemm_blocked, matmul_algo_t::none})
         for (const int32_t wc : {1, 2}) {
             SCOPED_TRACE("lowoha_algo " + std::to_string(static_cast<int>(algo))
                     + ", wc=" + std::to_string(wc));
@@ -735,8 +735,8 @@ TEST_F(NativeWeightLifetime, AWeightOfAnotherTypeInsideAnImageIsRefused) {
 
 // A call whose check holds no byte of a tombstone (a u4 weight with no
 // capacity stated, whose buffer the check takes as 0 bytes) at the start of
-// a cleared image forgets none of it: under ZENDNNL_MATMUL_ALGO=10 with
-// lowoha_algo native_brgemm and with none it is not served, dst untouched,
+// a cleared image forgets none of it: under ZENDNNL_MATMUL_ALGO=3 with
+// lowoha_algo native_brgemm_blocked and with none it is not served, dst untouched,
 // the tombstone stays, and the next bf16 call on the untouched image fails
 // with dst untouched, never success with the image read as a raw weight.
 TEST_F(NativeWeightLifetime, ACallThatHoldsNoByteOfATombstoneForgetsNothing) {
@@ -746,7 +746,7 @@ TEST_F(NativeWeightLifetime, ACallThatHoldsNoByteOfATombstoneForgetsNothing) {
     std::vector<float> scales(N, 0.25f);
     std::vector<int8_t> zero_points(N, 8);
     for (const matmul_algo_t algo :
-            {matmul_algo_t::native_brgemm, matmul_algo_t::none}) {
+            {matmul_algo_t::native_brgemm_blocked, matmul_algo_t::none}) {
         SCOPED_TRACE("lowoha_algo " + std::to_string(static_cast<int>(algo)));
         ::reset_grp_matmul_caches();
         const weight_t whole = make_weight(kBf16, 128, 64, 64, false, 1231);
@@ -1035,7 +1035,7 @@ TEST_F(NativeWeightLifetime, AFullLayoutCacheLogsOneWarning) {
 }
 
 // A weight the framework also reads, such as an embedding table tied to the
-// lm_head, keeps its bytes under ZENDNNL_MATMUL_ALGO=10 when its calls pass
+// lm_head, keeps its bytes under ZENDNNL_MATMUL_ALGO=3 when its calls pass
 // weight_cache_type 1 or a weight that is not constant, where weight cache
 // mode 2 rewrites the buffer.
 TEST_F(NativeWeightLifetime, SharedWeightKeepsItsBytesAtModeOneOrNotConstant) {
@@ -1049,7 +1049,7 @@ TEST_F(NativeWeightLifetime, SharedWeightKeepsItsBytesAtModeOneOrNotConstant) {
         const weight_t raw = clone(table);
         dense_t d(kBf16, H);
         ASSERT_EQ(d.run(table, way == 0 ? 1 : 2, 0,
-                          matmul_algo_t::native_brgemm, way != 1),
+                          matmul_algo_t::native_brgemm_blocked, way != 1),
                 status_t::success);
         EXPECT_TRUE(d.matches(raw));
         EXPECT_EQ(std::memcmp(table.ptr(), raw.ptr(), table.buf.bytes) == 0,
@@ -1339,7 +1339,7 @@ struct nk_call_t {
         c.params.dtypes.dst = data_type_t::f32;
         c.params.num_threads = threads;
         c.params.weight_cache_type = wc;
-        c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         if (wei_dt == kS4) {
             c.params.dtypes.compute = kS8;
             c.params.dynamic_quant = true;
@@ -1734,7 +1734,7 @@ TEST_F(NativeWeightLifetime, LookupOfAnUnmarkedLayoutWaitsForTheRewrite) {
 // layout by matmul_direct at modes 1 and 2, with the results of its raw
 // weight: the last rows of a bf16 weight, its last columns, the last rows
 // of a transposed one and its first rows (at the buffer's start), under
-// ALGO 10 with the call's lowoha_algo native_brgemm or none (whose refusal
+// ALGO 3 with the call's lowoha_algo native_brgemm_blocked or none (whose refusal
 // would fall back to the default route), and the last rows of a weight of
 // 128 KiB, whose record checks the view at its sample lines; then the last
 // rows of a transposed s4 weight in groups of 128 with bf16 scales and a source
@@ -1747,16 +1747,18 @@ TEST_F(NativeWeightLifetime,
     const int K = 128, N = 64;
     const struct {
         matmul_algo_t process, call;
-    } routes[] = {{matmul_algo_t::native_brgemm, matmul_algo_t::native_brgemm},
-            {matmul_algo_t::native_brgemm, matmul_algo_t::none},
-            {matmul_algo_t::none, matmul_algo_t::native_brgemm}};
+    } routes[] = {{matmul_algo_t::native_brgemm_blocked,
+                          matmul_algo_t::native_brgemm_blocked},
+            {matmul_algo_t::native_brgemm_blocked, matmul_algo_t::none},
+            {matmul_algo_t::none, matmul_algo_t::native_brgemm_blocked}};
     const char *const views[] = {
             "last rows", "last columns", "transposed, last rows", "first rows"};
     for (const auto &route : routes) {
-        const bool rewrites = route.process == matmul_algo_t::native_brgemm;
+        const bool rewrites
+                = route.process == matmul_algo_t::native_brgemm_blocked;
         const nt::algo_pin_t pin(route.process);
         for (int which = 0; which < 4; ++which) {
-            SCOPED_TRACE(std::string(rewrites ? "ALGO 10" : "algorithm unset")
+            SCOPED_TRACE(std::string(rewrites ? "ALGO 3" : "algorithm unset")
                     + (route.call == matmul_algo_t::none ? ", call algo none"
                                                          : "")
                     + ", " + views[which]);
@@ -1789,8 +1791,8 @@ TEST_F(NativeWeightLifetime,
         }
     }
     {
-        SCOPED_TRACE("ALGO 10, last rows of a weight of 128 KiB");
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        SCOPED_TRACE("ALGO 3, last rows of a weight of 128 KiB");
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         ::reset_grp_matmul_caches();
         const int KL = 1024;
         const weight_t whole = make_weight(kBf16, KL, N, N, false, 1125);
@@ -3152,7 +3154,8 @@ TEST_F(NativeWeightLifetime, WeightInsideAFreedImageIsCheckedAtItsSamples) {
             EXPECT_TRUE(d.matches(raw))
                     << "a call that names another algorithm";
         } else {
-            ASSERT_EQ(d.run(inner, 0, 0, matmul_algo_t::native_brgemm, false),
+            ASSERT_EQ(d.run(inner, 0, 0, matmul_algo_t::native_brgemm_blocked,
+                              false),
                     status_t::success);
             EXPECT_TRUE(d.matches(raw)) << "a non-constant weight";
         }
@@ -3349,7 +3352,7 @@ TEST_F(NativeWeightLifetime, AForkedWorkerIsServedFromWhatItInherits) {
             c.params.dtypes.dst = data_type_t::f32;
             c.params.num_threads = 1;
             c.params.weight_cache_type = wc;
-            c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             return nt::run_matmul(c) == status_t::success;
         };
         int bad = 0;
@@ -3781,7 +3784,7 @@ private:
         c.params.num_threads = 4;
         c.params.weight_cache_type = wc;
         c.params.wei_buffer_capacity_bytes = static_cast<size_t>(cap);
-        c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         c.is_weights_const = true;
         if (v.dt == kS4) {
             scales.resize(static_cast<size_t>(v.K / 128) * v.N);
@@ -3978,7 +3981,7 @@ const sweep_case_t kSweepCases[] = {{kBf16, 64, 64, false},
         {kS4, 256, 64, true}, {kS4, 2048, 64, true}};
 
 // A deterministic part of the randomized sweep (weight_sweep_t): each of
-// its weights, two seeds of 150 steps, at ZENDNNL_MATMUL_ALGO=10 under
+// its weights, two seeds of 150 steps, at ZENDNNL_MATMUL_ALGO=3 under
 // weight cache modes 0 to 2: no call is served an output it is not owed,
 // and the whole raw weight written back and new weights are served.
 TEST_F(NativeWeightLifetime, ARandomizedSweepServesNoWrongOutput) {
@@ -4012,7 +4015,7 @@ void clear_native_caches_at_exit() {
 // registered before its first native call runs after the static objects
 // made since are destroyed: the process still exits with code 0, the
 // clear having found an image and a cached layout, after a call the native
-// BRGEMM handed to the default route under ZENDNNL_MATMUL_ALGO=10.
+// BRGEMM handed to the default route under ZENDNNL_MATMUL_ALGO=3.
 TEST(NativeWeightLifetimeExit, ClearInAnExitHookRegisteredFirst) {
     if (!native_bf16_isa()) GTEST_SKIP() << "needs AVX512-BF16 and AVX512-VNNI";
     nt::expect_in_child({}, [] {
@@ -4020,7 +4023,7 @@ TEST(NativeWeightLifetimeExit, ClearInAnExitHookRegisteredFirst) {
         // Kept to the exit, as the hook runs then; volatile, so leak checks
         // find them through these pointers.
         static const nt::algo_pin_t *volatile const pin
-                = new nt::algo_pin_t(matmul_algo_t::native_brgemm);
+                = new nt::algo_pin_t(matmul_algo_t::native_brgemm_blocked);
         static const WeightCacheGuard *volatile const mode
                 = new WeightCacheGuard(2);
         (void)pin;
@@ -4093,7 +4096,7 @@ TEST(NativeWeightLifetimeExit, ExitWhileACallRuns) {
                     p.dtypes.src = kBf16;
                     p.dtypes.wei = kBf16;
                     p.dtypes.dst = data_type_t::f32;
-                    p.lowoha_algo = matmul_algo_t::native_brgemm;
+                    p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
                     p.num_threads = 1;
                     p.weight_cache_type = 1;
                     if (mm::matmul_direct('r', false, false, M, N, K, 1.0f,
@@ -4120,7 +4123,7 @@ TEST(NativeWeightLifetimeConfig, WeightCacheVariableSetLaterChangesNothing) {
     for (const char *first : {"2", "0"}) {
         SCOPED_TRACE(std::string("ZENDNNL_MATMUL_WEIGHT_CACHE=") + first);
         nt::expect_in_child({{"ZENDNNL_MATMUL_WEIGHT_CACHE", first}}, [first] {
-            const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+            const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
             const bool mode2 = first[0] == '2';
             const weight_t a = make_weight(kBf16, 64, 64, 64, false, 1301);
             const weight_t b = make_weight(kBf16, 64, 64, 64, false, 1302);
@@ -4156,7 +4159,7 @@ TEST(NativeWeightLifetimeHeap, ModelSwapServesEveryNewWeight) {
         // Never destroyed; volatile, so leak checks find them through these
         // pointers.
         static const nt::algo_pin_t *volatile const pin
-                = new nt::algo_pin_t(matmul_algo_t::native_brgemm);
+                = new nt::algo_pin_t(matmul_algo_t::native_brgemm_blocked);
         static const WeightCacheGuard *volatile const mode
                 = new WeightCacheGuard(2);
         (void)pin;

@@ -185,7 +185,7 @@ inline bool single_matmul_group_routable(char layout, int M, int N, int K,
 
     // Gate on the effective fallback backend, not the raw environment value:
     // unset/-1 resolves to AOCL-DLP blocked on AOCL builds, while explicit
-    // oneDNN/libxsmm/reference selections remain excluded. A per-operation
+    // oneDNN/native/reference selections remain excluded. A per-operation
     // algorithm, when present, is stronger than the process-wide setting.
     const matmul_algo_t effective_kernel
             = params.lowoha_algo != matmul_algo_t::none

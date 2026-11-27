@@ -286,7 +286,7 @@ class TestReplay(unittest.TestCase):
     def test_parsers(self):
         be = ReplayBackend()
         p = Problem("s8", 8, 6144, 4096)
-        text = ("CONFIG algo=10 threads=32\n"
+        text = ("CONFIG algo=3 threads=32\n"
                 "RESULT shape=n6144k4096 N=6144 K=4096 M=8 calls=120 median_ms=0.1234 mean_ms=0.13 min_ms=0.12 "
                 "p90_ms=0.14\nCHECK shape=n6144k4096 N=6144 K=4096 M=8 hash=00AB12\n")
         self.assertEqual(be.parse_timed(text, [p])[p.key()]["time_ms"], 0.1234)
@@ -422,12 +422,17 @@ class TestReplay(unittest.TestCase):
 
 
 class TestReplayBuild(unittest.TestCase):
-    """replay/build.sh (and plan_dump/build.sh) link the dependency archives the build installed."""
+    """Tool build scripts link the dependency archives their target build installed."""
 
-    UTILS, DLP, DNN, XSMM, PLX = ("aoclutils/lib/libaoclutils.a", "aocldlp/lib/libaocl-dlp.a",
-                                  "onednn/lib/libdnnl.a", "libxsmm/lib/libxsmm.a", "parlooper/lib/libparlooper.a")
+    UTILS, DLP, DNN, PLX, XSMM = (
+        "aoclutils/lib/libaoclutils.a",
+        "aocldlp/lib/libaocl-dlp.a",
+        "onednn/lib/libdnnl.a",
+        "parlooper/lib/libparlooper.a",
+        "libxsmm/lib/libxsmm.a",
+    )
 
-    def build(self, archives, program="replay"):
+    def build(self, archives, program="replay", current_native_enum=False):
         """<program>/build.sh on a build tree holding the zendnnl archive and archives (under install/deps),
         with a compiler that records its arguments: (exit status, stderr, arguments)."""
         root = tempfile.mkdtemp(prefix="nbt_build_")
@@ -439,6 +444,11 @@ class TestReplayBuild(unittest.TestCase):
             if rel.startswith("install/deps/"):
                 os.makedirs(os.path.join(b, "install/deps", rel.split("/")[2], "include"), exist_ok=True)
         os.makedirs(os.path.join(b, "install/zendnnl/include"))
+        if current_native_enum:
+            header = os.path.join(root, "zendnnl/src/common/op_config.hpp")
+            os.makedirs(os.path.dirname(header), exist_ok=True)
+            with open(header, "w") as f:
+                f.write("native_brgemm_blocked\n")
         cxx = os.path.join(root, "cxx")
         with open(cxx, "w") as f:
             f.write('#!/bin/bash\nprintf "%s\\n" "$@" > "$(dirname "$0")/args"\n')
@@ -458,16 +468,12 @@ class TestReplayBuild(unittest.TestCase):
         return args[args.index("-Wl,--push-state,--whole-archive") + 1:args.index("-Wl,--pop-state")]
 
     def test_the_archives_a_build_installed(self):
-        rc, _, args = self.build([self.UTILS, self.DLP, self.DNN, self.XSMM])
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.whole(args), [self.UTILS, self.DLP, self.DNN, self.XSMM])
-        self.assertIn("-Ilibxsmm/include", args)
-        # The defaults leave LibXSMM out; a build can leave out oneDNN and the DLP library too.
         rc, _, args = self.build([self.UTILS, self.DLP, self.DNN])
-        self.assertEqual((rc, self.whole(args)), (0, [self.UTILS, self.DLP, self.DNN]))
-        self.assertNotIn("-Ilibxsmm/include", args)
-        rc, _, args = self.build([self.UTILS, self.XSMM])
-        self.assertEqual((rc, self.whole(args)), (0, [self.UTILS, self.XSMM]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.whole(args), [self.UTILS, self.DLP, self.DNN]
+        )
+        # A build can leave out oneDNN and the DLP library.
         rc, _, args = self.build([self.UTILS])
         self.assertEqual((rc, self.whole(args)), (0, [self.UTILS]))
         # The utilities archive is required.
@@ -476,13 +482,24 @@ class TestReplayBuild(unittest.TestCase):
         self.assertIn("libaoclutils.a: build zendnnl first", err)
 
     def test_parlooper(self):
-        # With LibXSMM and ParLooper on, the partitioner's threaded loops need libparlooper.a; no
-        # installed zendnnl header includes ParLooper's.
-        every = [self.UTILS, self.DLP, self.DNN, self.XSMM, self.PLX]
+        every = [self.UTILS, self.DLP, self.DNN, self.PLX]
         for program in ("replay", "plan_dump"):
             rc, _, args = self.build(every, program)
             self.assertEqual((rc, self.whole(args)), (0, every), program)
         self.assertNotIn("-Iparlooper/include", args)
+
+    def test_ab_build_supports_old_and_current_dependency_layouts(self):
+        baseline = [self.UTILS, self.DLP, self.DNN, self.PLX, self.XSMM]
+        rc, _, args = self.build(baseline, "ab")
+        self.assertEqual((rc, self.whole(args)), (0, baseline))
+        self.assertIn("-Ilibxsmm/include", args)
+        self.assertNotIn("-DZENDNNL_HAS_NATIVE_BRGEMM_BLOCKED=1", args)
+
+        current = [self.UTILS, self.DLP, self.DNN]
+        rc, _, args = self.build(current, "ab", current_native_enum=True)
+        self.assertEqual((rc, self.whole(args)), (0, current))
+        self.assertNotIn("-Ilibxsmm/include", args)
+        self.assertIn("-DZENDNNL_HAS_NATIVE_BRGEMM_BLOCKED=1", args)
 
 
 @unittest.skipUnless(os.environ.get("ZENDNNL_NATIVE_REPLAY"), "ZENDNNL_NATIVE_REPLAY names no replay binary")
@@ -492,7 +509,7 @@ class TestReplayRun(unittest.TestCase):
     def check_hash(self, *args):
         """The CHECK hash of one call of the shape."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZENDNNL_")}
-        env.update({"ZENDNNL_MATMUL_ALGO": "10", "OMP_NUM_THREADS": "4"})
+        env.update({"ZENDNNL_MATMUL_ALGO": "3", "OMP_NUM_THREADS": "4"})
         out = subprocess.run([os.environ["ZENDNNL_NATIVE_REPLAY"], "--shapes", "t:64:256", "--ms", "4",
                               "--layers", "1", "--iters", "3", "--warmup", "1", "--check", "1", *args],
                              env=env, stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout

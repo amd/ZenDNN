@@ -40,7 +40,6 @@ set(ZENDNNL_FWK_BUILD OFF CACHE BOOL "framework build mode")
 # library dependencies
 set(ZENDNNL_AOCLDLP_INJECTED OFF CACHE BOOL "aocldlp injected")
 set(ZENDNNL_ONEDNN_INJECTED  OFF CACHE BOOL "onednn injected")
-set(ZENDNNL_LIBXSMM_INJECTED  OFF CACHE BOOL "libxsmm injected")
 set(ZENDNNL_PARLOOPER_INJECTED  OFF CACHE BOOL "parlooper injected")
 set(ZENDNNL_FBGEMM_INJECTED  OFF CACHE BOOL "fbgemm injected")
 

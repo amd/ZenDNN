@@ -1638,13 +1638,13 @@ status_t run_reference(
             p);
 }
 
-/// matmul_direct with lowoha_algo native_brgemm on the raw weight, packed for
+/// matmul_direct with lowoha_algo native_brgemm_blocked on the raw weight
 /// the call only.
 status_t run_routed(const e2e_t &c, const e2e_data_t &d, buf_t &dst) {
     mm::matmul_params p = bf16_params(c.dst_dt, c.bias_dt);
     p.postop_ = d.postops;
     p.num_threads = c.threads;
-    p.lowoha_algo = mm::matmul_algo_t::native_brgemm;
+    p.lowoha_algo = mm::matmul_algo_t::native_brgemm_blocked;
     p.weight_cache_type = 0;
     mm::matmul_batch_params_t bp;
     mm::matmul_gated_act_params act;
@@ -2029,7 +2029,7 @@ TEST(NativeBrgemmEpilogueE2E, GatedCallsTheNativeBrgemmServes) {
         buf_t dst = d.dst0;
         mm::matmul_params p = bf16_params(c.dst_dt, c.bias_dt);
         p.postop_ = d.postops;
-        p.lowoha_algo = mm::matmul_algo_t::native_brgemm;
+        p.lowoha_algo = mm::matmul_algo_t::native_brgemm_blocked;
         p.weight_cache_type = 0;
         status_t st = status_t::success;
         const bool served = nat::native_layout_matmul('r', c.transA, c.transB,

@@ -39,10 +39,10 @@ static std::string trim_whitespace(const std::string &s) {
 /**
  * Parses ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES env var.
  * Format: comma-separated integers matching matmul_algo_t enum values
- * (e.g. "1,2,6" for aocl_dlp_blocked, onednn_blocked, libxsmm).
+ * (e.g. "1,2,4" for aocl_dlp_blocked, onednn_blocked, aocl_dlp).
  * A value that is not a matmul algorithm (is_valid_matmul_algo) is skipped,
- * as are dynamic_dispatch (0), auto_tuner (8) and native_brgemm (10, which
- * runs only the calls that ask for it).
+ * as are dynamic_dispatch, auto_tuner and the native BRGEMM modes, which run
+ * only through matmul_direct's native route.
  * Returns empty vector if unset or if no valid algos were parsed.
  */
 static std::vector<matmul_algo_t> parse_algo_candidates_from_env() {
@@ -81,6 +81,7 @@ static std::vector<matmul_algo_t> parse_algo_candidates_from_env() {
             matmul_algo_t algo = static_cast<matmul_algo_t>(ival);
             if (algo == matmul_algo_t::auto_tuner
                     || algo == matmul_algo_t::dynamic_dispatch
+                    || algo == matmul_algo_t::native_brgemm_blocked
                     || algo == matmul_algo_t::native_brgemm) {
                 log_info("AutoTuner: algo id ", ival,
                         " invalid as candidate, skipping");
@@ -240,7 +241,7 @@ matmul_algo_t auto_compute_matmul_v1(char layout, char transA, char transB,
             matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A,
                     lda, B, ldb, beta, C, ldc, dtypes, kernel, mem_format_a,
                     mem_format_b, lowoha_param, batch_params, bias,
-                    is_weights_const, num_threads);
+                    is_weights_const);
             //Time end
             profiler.tbp_stop();
             cur_algo_time = profiler.tbp_elapsedtime();
@@ -263,7 +264,7 @@ matmul_algo_t auto_compute_matmul_v1(char layout, char transA, char transB,
             matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A,
                     lda, B, ldb, beta, C, ldc, dtypes, kernel, mem_format_a,
                     mem_format_b, lowoha_param, batch_params, bias,
-                    is_weights_const, num_threads);
+                    is_weights_const);
         }
     }
     //Read Value from map.
@@ -274,8 +275,7 @@ matmul_algo_t auto_compute_matmul_v1(char layout, char transA, char transB,
 
         matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A, lda, B,
                 ldb, beta, C, ldc, dtypes, kernel, mem_format_a, mem_format_b,
-                lowoha_param, batch_params, bias, is_weights_const,
-                num_threads);
+                lowoha_param, batch_params, bias, is_weights_const);
     }
     //Updates the map values by running different algorithms
     else {
@@ -294,8 +294,7 @@ matmul_algo_t auto_compute_matmul_v1(char layout, char transA, char transB,
 
         matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A, lda, B,
                 ldb, beta, C, ldc, dtypes, kernel, mem_format_a, mem_format_b,
-                lowoha_param, batch_params, bias, is_weights_const,
-                num_threads);
+                lowoha_param, batch_params, bias, is_weights_const);
 
         //Time end
         profiler.tbp_stop();
@@ -381,8 +380,7 @@ matmul_algo_t auto_compute_matmul_v2(char layout, char transA, char transB,
 
         matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A, lda, B,
                 ldb, beta, C, ldc, dtypes, kernel, mem_format_a, mem_format_b,
-                lowoha_param, batch_params, bias, is_weights_const,
-                num_threads);
+                lowoha_param, batch_params, bias, is_weights_const);
 
         get_lowoha_mutex().lock();
         per_layer_iter_count[key_obj_auto] = iter_count + 1;
@@ -412,8 +410,7 @@ matmul_algo_t auto_compute_matmul_v2(char layout, char transA, char transB,
 
         matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A, lda, B,
                 ldb, beta, C, ldc, dtypes, kernel, mem_format_a, mem_format_b,
-                lowoha_param, batch_params, bias, is_weights_const,
-                num_threads);
+                lowoha_param, batch_params, bias, is_weights_const);
     }
     //Eval phase: round-robin across candidates, accumulate per-slot time globally.
     else {
@@ -428,8 +425,7 @@ matmul_algo_t auto_compute_matmul_v2(char layout, char transA, char transB,
 
         matmul_kernel_wrapper(layout, transA, transB, M, N, K, alpha, A, lda, B,
                 ldb, beta, C, ldc, dtypes, kernel, mem_format_a, mem_format_b,
-                lowoha_param, batch_params, bias, is_weights_const,
-                num_threads);
+                lowoha_param, batch_params, bias, is_weights_const);
 
         profiler.tbp_stop();
         cur_algo_time = profiler.tbp_elapsedtime();

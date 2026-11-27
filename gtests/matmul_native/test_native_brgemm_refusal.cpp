@@ -15,9 +15,9 @@
  ******************************************************************************/
 
 // The calls that ask for the native BRGEMM and that it does not serve: with
-// lowoha_algo native_brgemm each returns its error status from matmul_direct,
+// lowoha_algo native_brgemm_blocked each returns its error from matmul_direct,
 // with dst untouched, the weight left raw, and one error line naming the
-// reason; under ZENDNNL_MATMUL_ALGO=10 a call without lowoha_algo takes the
+// reason; under ZENDNNL_MATMUL_ALGO=3 a call without lowoha_algo takes the
 // default route instead, unless its arguments are wrong, its buffer holds
 // an image the native BRGEMM wrote, or the default route does not compute
 // its form correctly.  Calls of N not a multiple of 32 are served.
@@ -76,7 +76,7 @@ struct refused_t {
     float src_scale = 0.5f;
     std::vector<float> wei_scales;
     int32_t zp = 3;
-    /// Under ZENDNNL_MATMUL_ALGO=10: why the call keeps its error instead of
+    /// Under ZENDNNL_MATMUL_ALGO=3: why the call keeps its error instead of
     /// taking the default route (null: it takes the default route).
     const char *kept = nullptr;
     char layout = 'r';
@@ -268,13 +268,13 @@ int lines_with(const std::string &log, const std::string &text) {
 }
 
 /// The line matmul_direct logs once per reason for the calls of
-/// ZENDNNL_MATMUL_ALGO=10 the native BRGEMM hands to the default route.
+/// ZENDNNL_MATMUL_ALGO=3 the native BRGEMM hands to the default route.
 std::string default_route_line(const std::string &reason) {
     return "the native BRGEMM does not serve (" + reason
             + ") takes the default route";
 }
 
-// Each class, per call (lowoha_algo native_brgemm): native_brgemm_refusal
+// Each class, per call (lowoha_algo native_brgemm_blocked): native_brgemm_refusal
 // gives its status and names its reason, and matmul_direct returns that
 // status, with dst holding its values, the weight its bytes, no native
 // layout of the weight, and an error line naming the reason
@@ -284,8 +284,9 @@ TEST(NativeBrgemmRefusal, EveryClassReturnsItsStatus) {
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     for (const auto &rp : refused_cases()) {
         refused_t &r = *rp;
-        SCOPED_TRACE(std::string(r.name) + ", lowoha_algo native_brgemm");
-        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        SCOPED_TRACE(
+                std::string(r.name) + ", lowoha_algo native_brgemm_blocked");
+        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         const std::vector<uint8_t> raw(static_cast<uint8_t *>(r.wei.get()),
                 static_cast<uint8_t *>(r.wei.get()) + r.wei.bytes);
         std::string reason;
@@ -296,7 +297,8 @@ TEST(NativeBrgemmRefusal, EveryClassReturnsItsStatus) {
         EXPECT_EQ(run_logged(r.c, log), r.status);
         if (apilog_error_enabled()) {
             EXPECT_EQ(lines_with(log,
-                              "lowoha_algo native_brgemm takes no other route"),
+                              "lowoha_algo native_brgemm_blocked takes no "
+                              "other route"),
                     1)
                     << log;
         }
@@ -381,7 +383,7 @@ std::string model_mismatches(const refused_t &r) {
     return out;
 }
 
-// The same classes under ZENDNNL_MATMUL_ALGO=10, without lowoha_algo: a
+// The same classes under ZENDNNL_MATMUL_ALGO=3, without lowoha_algo: a
 // class that returns success there has the dst of the f64 model of its call
 // (model_mismatches), and a class the default route has no such dst for
 // keeps its error (WhatTheDefaultRouteComputesWronglyKeepsItsError).  The
@@ -406,7 +408,7 @@ TEST(NativeBrgemmRefusal, UnderTheProcessAlgoEveryClassTakesTheDefaultRoute) {
             c.dst = unset.get();
             unset_status = nt::run_matmul(c);
         }
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         std::string reason;
         const status_t refusal = nt::refusal_of(r.c, &reason);
         const status_t st = nt::run_matmul(r.c);
@@ -428,7 +430,7 @@ TEST(NativeBrgemmRefusal, UnderTheProcessAlgoEveryClassTakesTheDefaultRoute) {
 
 // One warning line per reason and process: in a process of its own, two
 // classes run in turn from four threads, then every class twice and a
-// batched call twice under ZENDNNL_MATMUL_ALGO=10, log one line each that
+// batched call twice under ZENDNNL_MATMUL_ALGO=3, log one line each that
 // the call takes the default route and why; the classes that keep their
 // error log none.  A column-major call of K below N with the
 // tight ldb, which the layout rule refuses for a row-major ldb, logs "a
@@ -439,7 +441,7 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteIsLoggedOncePerReason) {
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     if (!apilog_warning_enabled()) GTEST_SKIP() << "API warnings are off";
     nt::expect_in_child({}, [] {
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         auto cases = refused_cases();
         cases.push_back(make_case("bf16 column-major of K below N",
                 "a column-major call", bf16, bf16, f32, 4, 128, 64, 7304));
@@ -528,7 +530,7 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteIsLoggedOncePerReason) {
 }
 
 // Calls whose arguments are wrong keep their status under
-// ZENDNNL_MATMUL_ALGO=10: an ldb below the weight row (unimplemented) and an
+// ZENDNNL_MATMUL_ALGO=3: an ldb below the weight row (unimplemented) and an
 // lda below K (failure, the native BRGEMM's check of a bad shape or leading
 // dimension), with dst untouched and no default-route line.  So do an ldc
 // below N and an lda below K of a call the layout rule refuses before
@@ -536,7 +538,7 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteIsLoggedOncePerReason) {
 TEST(NativeBrgemmRefusal, WrongArgumentsKeepTheirStatus) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int long_k = nat::kMaxSafeInt8AccumK + 4;
     for (int form = 0; form < 4; ++form) {
         const bool short_ldb = form == 0, early = form >= 2;
@@ -577,9 +579,9 @@ TEST(NativeBrgemmRefusal, WrongArgumentsKeepTheirStatus) {
 // A call matmul_direct's checks take only for the native BRGEMM (f16 weight
 // scales of W4A8) that the native BRGEMM hands back (a gated call with beta
 // over a dst of N / 2 columns)
-// fails the default route's checks under ZENDNNL_MATMUL_ALGO=10: no route
+// fails the default route's checks under ZENDNNL_MATMUL_ALGO=3: no route
 // reads its scales, and dst keeps its values.  With lowoha_algo
-// native_brgemm it is the native BRGEMM's refusal.
+// native_brgemm_blocked it is the native BRGEMM's refusal.
 TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -594,10 +596,11 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
     std::vector<uint16_t> wei_scales(static_cast<size_t>(G) * N, 0x2000);
     std::vector<uint16_t> src_scales(M, 0);
     for (const bool per_call : {false, true}) {
-        SCOPED_TRACE(per_call ? "lowoha_algo native_brgemm"
-                              : "ZENDNNL_MATMUL_ALGO=10");
-        const nt::algo_pin_t pin(
-                per_call ? matmul_algo_t::none : matmul_algo_t::native_brgemm);
+        SCOPED_TRACE(per_call ? "lowoha_algo native_brgemm_blocked"
+                              : "ZENDNNL_MATMUL_ALGO=3");
+        const nt::algo_pin_t pin(per_call
+                        ? matmul_algo_t::none
+                        : matmul_algo_t::native_brgemm_blocked);
         std::memcpy(dst.get(), prior.get(), prior.bytes);
         nt::call_t c;
         c.M = M;
@@ -615,7 +618,8 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
         c.params.weight_cache_type = 1;
         c.gated = mm::matmul_gated_act_t::silu_and_mul;
         c.beta = 0.5f;
-        if (per_call) c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        if (per_call)
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         auto &q = c.params.quant_params;
         q.wei_scale.buff = wei_scales.data();
         q.wei_scale.dt = data_type_t::f16;
@@ -638,7 +642,7 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
     }
 }
 
-// Weight cache mode 2 under ZENDNNL_MATMUL_ALGO=10: once a call the native
+// Weight cache mode 2 under ZENDNNL_MATMUL_ALGO=3: once a call the native
 // BRGEMM serves has rewritten a bf16 weight in place, a call on that buffer
 // it does not serve (a reordered source, a column-major call, a batched
 // call) fails, dst untouched, with an error line saying no other route reads
@@ -647,7 +651,7 @@ TEST(NativeBrgemmRefusal, ABufferRewrittenInPlaceHasNoOtherReader) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     auto rp = make_case("bf16 in place", "", bf16, bf16, bf16, 4, 64, 64, 7600);
     refused_t &r = *rp;
     r.c.params.weight_cache_type = 2;
@@ -691,7 +695,7 @@ TEST(NativeBrgemmRefusal, ABufferRewrittenInPlaceHasNoOtherReader) {
 
 // The f32 column-major call on a constant weight at weight cache mode 2,
 // which the default route rewrites in place with the algorithm unset and
-// leaves its dst unwritten, keeps its error under ZENDNNL_MATMUL_ALGO=10:
+// leaves its dst unwritten, keeps its error under ZENDNNL_MATMUL_ALGO=3:
 // the weight stays raw, and a later call on the buffer that the native
 // BRGEMM serves reads the raw weight, with the bits of the same call on a
 // fresh copy of the weight.
@@ -699,7 +703,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallLeavesTheWeightRaw) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 128, N = 256, K = 256;
     auto rp = make_case("f32 column-major", "a column-major call", f32, f32,
             f32, M, N, K, 7700);
@@ -735,7 +739,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallLeavesTheWeightRaw) {
     mm::clear_matmul_weight_caches();
 }
 
-// A call handed back under ZENDNNL_MATMUL_ALGO=10 at weight cache mode 2
+// A call handed back under ZENDNNL_MATMUL_ALGO=3 at weight cache mode 2
 // reads its raw weight while no in-place rewrite of it runs.  A column-major
 // bf16 call over a weight it marks as changing, long enough to read the
 // weight for a while, and a first native call on the same buffer started up
@@ -751,7 +755,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallReadsNoBufferARewriteWrites) {
         GTEST_SKIP() << "the default route of a build without AOCL-DLP "
                         "computes no column-major call";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int K = 4096, N = 4096, MA = 32, MB = 256, threads = 8, trials = 8;
     const size_t w_elems = static_cast<size_t>(K) * N;
     const nt::buffer_t w0 = nt::random_buffer(bf16, w_elems, 8100, -1.0f, 1.0f);
@@ -863,7 +867,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsItsWeightAsTheCallerLaysItOut) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int K = 32, N = 256, ldb = 32, VK = 32, VN = 32, VM = 4;
     const size_t span = static_cast<size_t>(N) * ldb * 2, offset = 4096;
     const nt::buffer_t raw
@@ -935,7 +939,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsItsWeightAsTheCallerLaysItOut) {
 // weight 64 KiB into a buffer in place; then the hold of a call on a
 // [K, N] weight of 128 KiB at the start of the buffer, u4 or f16, finds
 // the image and fails, and so does that call through matmul_direct under
-// ZENDNNL_MATMUL_ALGO=10 (W4A16 with a u4 weight, and f16 x f16 on a CPU
+// ZENDNNL_MATMUL_ALGO=3 (W4A16 with a u4 weight, and f16 x f16 on a CPU
 // with AVX512-FP16), with dst untouched.  With the native call started up
 // to 300 us after a W4A16 call on the same buffer, the W4A16 call reads its
 // raw weight, with the result of the same call on a private copy, or
@@ -945,7 +949,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallOfAnyWeightTypeHoldsAllItsBytes) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int N = 1024, VK = 64, VN = 64, VM = 4, MB = 256, trials = 8;
     const size_t span = static_cast<size_t>(128) << 10,
                  offset = static_cast<size_t>(64) << 10;
@@ -1075,7 +1079,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallOfAnyWeightTypeHoldsAllItsBytes) {
 }
 
 /// A row-major 32 x 32 bf16 weight at w, constant, on one thread at weight
-/// cache mode 2: its first call under ZENDNNL_MATMUL_ALGO=10 rewrites the
+/// cache mode 2: its first call under ZENDNNL_MATMUL_ALGO=3 rewrites the
 /// 2 KiB at w in place.
 status_t native_view_call(const void *w, const void *src, float *dst) {
     mm::matmul_batch_params_t batch;
@@ -1131,7 +1135,7 @@ void expect_view_waits_for_hold(const mm::matmul_params &params,
 // groups of 32.  While its hold is kept, a first native call at weight
 // cache mode 2 on a 32 x 32 bf16 weight there waits to rewrite it in
 // place.  Once that weight is an image, the call through matmul_direct
-// under ZENDNNL_MATMUL_ALGO=10 fails with dst untouched; on a copy of the
+// under ZENDNNL_MATMUL_ALGO=3 fails with dst untouched; on a copy of the
 // prepack it returns the result of the call's model.
 TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
     if (!native_isa())
@@ -1140,7 +1144,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
         GTEST_SKIP() << "an AOCL-DLP prepack needs AOCL-DLP";
     WeightCacheGuard global_cache(2);
     const DlpMHintGuard m_hint(4);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 4, K = 64, N = 512;
     const nt::buffer_t raw = nt::random_buffer(
             s8, static_cast<size_t>(K) * N, 8700, -8.0f, 8.0f);
@@ -1228,7 +1232,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
 // s4 weight.  While its hold is kept, a first native call at weight cache
 // mode 2 on a 32 x 32 bf16 weight at the end of that raw weight waits to
 // rewrite it in place.  Once that weight is an image, the Q8_0 call
-// through matmul_direct under ZENDNNL_MATMUL_ALGO=10 fails with dst
+// through matmul_direct under ZENDNNL_MATMUL_ALGO=3 fails with dst
 // untouched; on a copy of the pack it returns the result of the call's
 // model.
 TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsGgmlPack) {
@@ -1238,7 +1242,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsGgmlPack) {
         GTEST_SKIP() << "the default route of a build without AOCL-DLP "
                         "computes no GGML pack";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 4, K = 256, N = 256, groups = K / 32;
     const nt::buffer_t src = nt::random_buffer(
             s8, static_cast<size_t>(M) * K, 8710, -8.0f, 8.0f);
@@ -1331,7 +1335,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallKeepsItsHoldAfterTheCacheModeDrops) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     auto &config = zendnnl::common::matmul_config_t::instance();
     const int K = 32, N = 256, ldb = 32, VK = 32, VN = 32, VM = 4;
     const size_t span = static_cast<size_t>(N) * ldb * 2, offset = 4096;
@@ -1445,7 +1449,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallKeepsItsHoldAfterTheCacheModeDrops) {
 /// A bf16 call of two batches over Batch_B row-major 32 x 32 weights at w
 /// (ldb 32), stride elements apart (-1: the batched kernels' stride, one
 /// weight), M 4, into f32, on a weight that changes: under
-/// ZENDNNL_MATMUL_ALGO=10 the native BRGEMM hands it to the default route.
+/// ZENDNNL_MATMUL_ALGO=3 the native BRGEMM hands it to the default route.
 status_t batched_call(const void *w, const void *src, float *dst, int batch_b,
         size_t stride = static_cast<size_t>(-1)) {
     mm::matmul_batch_params_t batch;
@@ -1461,7 +1465,7 @@ status_t batched_call(const void *w, const void *src, float *dst, int batch_b,
             nullptr, 0.0f, dst, 32, false, batch, p, nullptr);
 }
 
-// A batched call that ZENDNNL_MATMUL_ALGO=10 hands to the default route,
+// A batched call that ZENDNNL_MATMUL_ALGO=3 hands to the default route,
 // whose second weight holds an in-place image, fails with one error line
 // that names the image's start and bytes and what helps: for a live image,
 // writing the raw weight back into the image's buffer, a clear and a reload
@@ -1474,7 +1478,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallOverAnImageNamesWhatHelps) {
                                 {"ZENDNNL_COMMON_LOG_LEVEL", nullptr}},
             [] {
         WeightCacheGuard global_cache(2);
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         const nt::buffer_t w = nt::random_buffer(bf16, 4096, 8920, -1.0f, 1.0f);
         const nt::buffer_t src
                 = nt::random_buffer(bf16, 2 * 4 * 32, 8921, -1.0f, 1.0f);
@@ -1528,7 +1532,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallOverAnImageNamesWhatHelps) {
     }, "the error line of a handed-back call over an image");
 }
 
-// A batched call that ZENDNNL_MATMUL_ALGO=10 hands to the default route
+// A batched call that ZENDNNL_MATMUL_ALGO=3 hands to the default route
 // reads every one of its Batch_B weights: once a first native call at
 // weight cache mode 2 has rewritten the second weight in place, at the
 // batched kernels' stride (2 KiB) or at a batch_stride_wei of 1536
@@ -1539,7 +1543,7 @@ TEST(NativeBrgemmRefusal, ABatchedCallOverAnImageInALaterMatrixFails) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const size_t bytes = 8192, out = 2 * 4 * 32;
     const nt::buffer_t raw
             = nt::random_buffer(bf16, bytes / 2, 8900, -1.0f, 1.0f);
@@ -1601,7 +1605,7 @@ TEST(NativeBrgemmRefusal, ABatchedCallHoldsEveryMatrixItReads) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const size_t bytes = 4096, out = 2 * 4 * 32;
     const int trials = 16;
     const nt::buffer_t raw
@@ -1679,7 +1683,7 @@ TEST(NativeBrgemmRefusal, ABatchedCallHoldsEveryMatrixItReads) {
 }
 
 // The same column-major form through matmul_direct under
-// ZENDNNL_MATMUL_ALGO=10 at weight cache mode 2: a handed-back bf16 call of
+// ZENDNNL_MATMUL_ALGO=3 at weight cache mode 2: a handed-back bf16 call of
 // K 256, N 8192 and ldb 256 over a weight it marks as changing, and a first
 // native call on a row-major 256 x 256 weight 1 MiB into the same buffer,
 // started up to 300 us after it, which rewrites those bytes in place.  The
@@ -1695,7 +1699,7 @@ TEST(NativeBrgemmRefusal,
         GTEST_SKIP() << "the default route of a build without AOCL-DLP "
                         "computes no column-major call";
     WeightCacheGuard global_cache(2);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int K = 256, N = 8192, ldb = 256, VK = 256, VN = 256, MA = 16, MB = 8,
               threads = 8, trials = 16;
     const size_t span = static_cast<size_t>(N) * ldb * 2,
@@ -1802,7 +1806,7 @@ TEST(NativeBrgemmRefusal,
 }
 
 // Calls of N not a multiple of 32, per call and under
-// ZENDNNL_MATMUL_ALGO=10: native_brgemm_refusal gives success, and
+// ZENDNNL_MATMUL_ALGO=3: native_brgemm_refusal gives success, and
 // matmul_direct serves them over a native layout of the weight, which stays
 // raw, with the reference algorithm's result within the band of the type.
 TEST(NativeBrgemmRefusal, CallsOfAnyNAreServed) {
@@ -1813,17 +1817,18 @@ TEST(NativeBrgemmRefusal, CallsOfAnyNAreServed) {
         for (const auto &rp : any_n_cases()) {
             refused_t &r = *rp;
             SCOPED_TRACE(std::string(r.name)
-                    + (per_call ? ", lowoha_algo native_brgemm"
-                                : ", ZENDNNL_MATMUL_ALGO=10"));
+                    + (per_call ? ", lowoha_algo native_brgemm_blocked"
+                                : ", ZENDNNL_MATMUL_ALGO=3"));
             nt::buffer_t ref = nt::make_buffer(r.dst.bytes);
             std::memcpy(ref.get(), r.prior.get(), r.dst.bytes);
             ASSERT_EQ(nt::run_reference(r.c, r.wei.get(), ref.get()),
                     status_t::success);
             std::unique_ptr<nt::algo_pin_t> pin;
             if (per_call)
-                r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             else
-                pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+                pin.reset(new nt::algo_pin_t(
+                        matmul_algo_t::native_brgemm_blocked));
             const std::vector<uint8_t> raw(static_cast<uint8_t *>(r.wei.get()),
                     static_cast<uint8_t *>(r.wei.get()) + r.wei.bytes);
             std::string reason;
@@ -1847,7 +1852,7 @@ TEST(NativeBrgemmRefusal, CallsOfAnyNAreServed) {
 // the caller's buffers: native_brgemm_refusal leaves the source scale and
 // zero point, dst, the source and the weight as they were (an s8
 // quantization with a scale per tensor and per row, a u8 one with a zero
-// point), per call and under ZENDNNL_MATMUL_ALGO=10.  matmul_direct then
+// point), per call and under ZENDNNL_MATMUL_ALGO=3. matmul_direct then
 // serves the call and writes the scales it computed into those buffers.
 TEST(NativeBrgemmRefusal, TheCheckWritesNoCallerBuffer) {
     if (!native_isa())
@@ -1868,8 +1873,8 @@ TEST(NativeBrgemmRefusal, TheCheckWritesNoCallerBuffer) {
             for (const auto &k : kinds) {
                 SCOPED_TRACE(std::string(dtype_info(src_dt)) + " source, "
                         + k.name
-                        + (per_call ? ", lowoha_algo native_brgemm"
-                                    : ", ZENDNNL_MATMUL_ALGO=10"));
+                        + (per_call ? ", lowoha_algo native_brgemm_blocked"
+                                    : ", ZENDNNL_MATMUL_ALGO=3"));
                 auto rp = make_case(
                         k.name, "", src_dt, s8, f32, M, N, K, seed += 4);
                 refused_t &r = *rp;
@@ -1888,9 +1893,11 @@ TEST(NativeBrgemmRefusal, TheCheckWritesNoCallerBuffer) {
                 }
                 std::unique_ptr<nt::algo_pin_t> pin;
                 if (per_call)
-                    r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+                    r.c.params.lowoha_algo
+                            = matmul_algo_t::native_brgemm_blocked;
                 else
-                    pin.reset(new nt::algo_pin_t(matmul_algo_t::native_brgemm));
+                    pin.reset(new nt::algo_pin_t(
+                            matmul_algo_t::native_brgemm_blocked));
                 const std::vector<uint8_t> src(
                         static_cast<uint8_t *>(r.src.get()),
                         static_cast<uint8_t *>(r.src.get()) + r.src.bytes);
@@ -1928,7 +1935,7 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
     for (const auto &rp : refused_cases()) {
         refused_t &r = *rp;
         SCOPED_TRACE(r.name);
-        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+        r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         const nt::call_t &c = r.c;
         mm::matmul_batch_params_t batch;
         run_matmul_direct('r', c.transA, c.transB, c.M, c.N, c.K, c.alpha,
@@ -1943,33 +1950,35 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
     }
 }
 
-// A call that names native_brgemm on a reordered weight (mem_format_b 'r'),
+// A call that names native_brgemm_blocked on a reordered weight (mem_format_b 'r'),
 // bf16 and u8 x s8: unimplemented, with dst holding its values and the
 // weight its bytes, and a reason naming what the call lacks: with the
-// algorithm unset, ZENDNNL_MATMUL_ALGO=10; under it, a weight the native
+// algorithm unset, ZENDNNL_MATMUL_ALGO=3; under it, a weight the native
 // BRGEMM takes as AOCL-DLP blocked.
 TEST(NativeBrgemmRefusal, AReorderedWeightIsRefusedForWhatTheCallLacks) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     uint32_t seed = 7400;
-    for (const bool algo10 : {false, true})
+    for (const bool algo3 : {false, true})
         for (const bool int8 : {false, true}) {
-            const nt::algo_pin_t pin(algo10 ? matmul_algo_t::native_brgemm
-                                            : matmul_algo_t::none);
+            const nt::algo_pin_t pin(algo3
+                            ? matmul_algo_t::native_brgemm_blocked
+                            : matmul_algo_t::none);
             auto rp = make_case(int8 ? "u8 x s8 on a reordered weight"
                                      : "bf16 on a reordered weight",
-                    algo10 ? "a reordered weight other than an AOCL-DLP "
-                             "blocked one under ZENDNNL_MATMUL_ALGO=10"
-                           : "a reordered weight without "
-                             "ZENDNNL_MATMUL_ALGO=10",
+                    algo3 ? "a reordered weight other than an AOCL-DLP "
+                            "blocked one under process-wide "
+                            "native_brgemm_blocked"
+                          : "a reordered weight without process-wide "
+                            "native_brgemm_blocked",
                     int8 ? u8 : bf16, int8 ? s8 : bf16, int8 ? f32 : bf16, 4,
                     64, 64, seed += 4);
             refused_t &r = *rp;
             SCOPED_TRACE(std::string(r.name)
-                    + (algo10 ? ", ZENDNNL_MATMUL_ALGO=10"
-                              : ", ZENDNNL_MATMUL_ALGO unset"));
+                    + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
+                             : ", ZENDNNL_MATMUL_ALGO unset"));
             r.c.params.mem_format_b = 'r';
-            r.c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             const std::vector<uint8_t> raw(static_cast<uint8_t *>(r.wei.get()),
                     static_cast<uint8_t *>(r.wei.get()) + r.wei.bytes);
             std::string reason;
@@ -1996,7 +2005,7 @@ TEST(NativeBrgemmRefusal, CallsThatDoNotAskForItAreNotRefused) {
 /// The calls of each form the default route does not compute correctly
 /// (it returns success with a dst that is wrong or not written, or does not
 /// implement the activation) that the native BRGEMM refuses, kept naming
-/// what their error line says under ZENDNNL_MATMUL_ALGO=10; a form the
+/// what their error line says under ZENDNNL_MATMUL_ALGO=3; a form the
 /// native BRGEMM serves is refused as a gated call with beta over a dst of
 /// N / 2 columns, or for a column-major layout.
 std::vector<std::unique_ptr<refused_t>> kept_cases() {
@@ -2279,12 +2288,12 @@ std::vector<std::unique_ptr<refused_t>> kept_cases() {
     return v;
 }
 
-// Under ZENDNNL_MATMUL_ALGO=10 a call of a form the default route does not
+// Under ZENDNNL_MATMUL_ALGO=3 a call of a form the default route does not
 // compute correctly keeps the native BRGEMM's error (native_brgemm_refusal
 // and matmul_direct give unimplemented), with dst holding its values, the
 // weight its bytes, no native layout, and one error line that names the
 // native reason and why the call is not handed back, and no default-route
-// line.  With lowoha_algo native_brgemm the error and its line are as for
+// line. With lowoha_algo native_brgemm_blocked the error and its line are as for
 // any other refusal.
 TEST(NativeBrgemmRefusal, WhatTheDefaultRouteComputesWronglyKeepsItsError) {
     if (!native_isa())
@@ -2293,12 +2302,14 @@ TEST(NativeBrgemmRefusal, WhatTheDefaultRouteComputesWronglyKeepsItsError) {
         for (const auto &rp : kept_cases()) {
             refused_t &r = *rp;
             SCOPED_TRACE(std::string(r.name)
-                    + (per_call ? ", lowoha_algo native_brgemm"
-                                : ", ZENDNNL_MATMUL_ALGO=10"));
-            const nt::algo_pin_t pin(per_call ? matmul_algo_t::none
-                                              : matmul_algo_t::native_brgemm);
+                    + (per_call ? ", lowoha_algo native_brgemm_blocked"
+                                : ", ZENDNNL_MATMUL_ALGO=3"));
+            const nt::algo_pin_t pin(per_call
+                            ? matmul_algo_t::none
+                            : matmul_algo_t::native_brgemm_blocked);
             nt::call_t c = r.c;
-            if (per_call) c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            if (per_call)
+                c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             const std::vector<uint8_t> raw(static_cast<uint8_t *>(r.wei.get()),
                     static_cast<uint8_t *>(r.wei.get()) + r.wei.bytes);
             std::string reason;
@@ -2317,7 +2328,8 @@ TEST(NativeBrgemmRefusal, WhatTheDefaultRouteComputesWronglyKeepsItsError) {
                         << log;
                 EXPECT_EQ(lines_with(log, r.kept), per_call ? 0 : 1) << log;
                 EXPECT_EQ(lines_with(log,
-                                  "lowoha_algo native_brgemm takes no other "
+                                  "lowoha_algo native_brgemm_blocked takes no "
+                                  "other "
                                   "route"),
                         per_call ? 1 : 0)
                         << log;
@@ -2362,7 +2374,7 @@ std::string float_mismatches(const nt::call_t &c) {
     return out;
 }
 
-// Under ZENDNNL_MATMUL_ALGO=10, a row-major call of each pair of f32 / bf16
+// Under ZENDNNL_MATMUL_ALGO=3, a row-major call of each pair of f32 / bf16
 // source and weight types into each f32 / bf16 dst matmul_direct's checks
 // take either returns success with the dst of the f64 model of the call,
 // whose values are not zero, or keeps the native BRGEMM's error with dst
@@ -2371,7 +2383,7 @@ std::string float_mismatches(const nt::call_t &c) {
 TEST(NativeBrgemmRefusal, FloatOperandsOfAnyTypesMeetTheModelOrKeepTheError) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     uint32_t seed = 8200;
     for (const data_type_t src_dt : {f32, bf16})
         for (const data_type_t wei_dt : {f32, bf16})
@@ -2397,7 +2409,7 @@ TEST(NativeBrgemmRefusal, FloatOperandsOfAnyTypesMeetTheModelOrKeepTheError) {
 }
 
 // Next to those forms, the calls the default route computes still take it
-// under ZENDNNL_MATMUL_ALGO=10 (native_brgemm_refusal gives success, and
+// under ZENDNNL_MATMUL_ALGO=3 (native_brgemm_refusal gives success, and
 // matmul_direct returns the status and dst of the same call with the
 // algorithm unset): a column-major bf16 call on a weight that changes (in a
 // build with AOCL-DLP: AColumnMajorCallIsHandedBackOnlyWhereItIsComputed),
@@ -2442,7 +2454,7 @@ TEST(NativeBrgemmRefusal, TheFormsNextToThemStillTakeTheDefaultRoute) {
             std::string log;
             unset_status = run_logged(c, log, r.layout);
         }
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
         std::string reason;
         EXPECT_EQ(refusal_in(r.c, r.layout, reason), status_t::success)
                 << reason;
@@ -2505,7 +2517,7 @@ std::string column_major_mismatches(const nt::call_t &c) {
     return out;
 }
 
-// A column-major call on a weight that changes, under ZENDNNL_MATMUL_ALGO=10,
+// A column-major call on a weight that changes, under ZENDNNL_MATMUL_ALGO=3,
 // of N 64 and K 64, and of the tight ldb with K below N, or N below K under
 // transB: its ldb spans a row of the weight as the caller lays it out, K
 // elements of a [K, N] weight and N of an [N, K] one.  In a build with
@@ -2517,7 +2529,7 @@ std::string column_major_mismatches(const nt::call_t &c) {
 TEST(NativeBrgemmRefusal, AColumnMajorCallIsHandedBackOnlyWhereItIsComputed) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     struct shape_t {
         int N, K;
         bool transB;
@@ -2626,7 +2638,7 @@ std::vector<std::unique_ptr<refused_t>> reference_kernel_cases() {
     return v;
 }
 
-// Under ZENDNNL_MATMUL_ALGO=10 the forms the reference kernel does not
+// Under ZENDNNL_MATMUL_ALGO=3 the forms the reference kernel does not
 // compute: in a build without AOCL-DLP, whose default route it is, each
 // keeps the native error, with dst holding its values and one error line
 // that says why; with AOCL-DLP each is handed back and has the dst of the
@@ -2635,7 +2647,7 @@ std::vector<std::unique_ptr<refused_t>> reference_kernel_cases() {
 TEST(NativeBrgemmRefusal, WhatTheReferenceKernelDoesNotComputeKeepsItsError) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     for (const auto &rp : reference_kernel_cases()) {
         refused_t &r = *rp;
         SCOPED_TRACE(r.name);

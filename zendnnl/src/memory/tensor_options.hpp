@@ -46,7 +46,7 @@ enum class tensor_layout_t : uint16_t {
     blocked = 16, /*!< Blocked layout */
     blocked_aocl = 32, /*!< Blocked layout for AOCL */
     blocked_onednn = 64, /*!< Blocked layout for OneDNN */
-    blocked_libxsmm = 128, /*!< Blocked layout for LibXSMM */
+    blocked_native_brgemm = 128, /*!< Blocked layout for native BRGEMM */
     oblique = 256 /*!< Oblique layout */
 };
 

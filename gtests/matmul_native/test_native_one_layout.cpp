@@ -194,11 +194,11 @@ struct op_call_t {
         c.params.dtypes.bias = dt;
     }
 
-    /// The route: under ZENDNNL_MATMUL_ALGO=10 (pinned by the caller) or
-    /// with lowoha_algo native_brgemm; weight cache mode wc and threads.
-    void route(bool algo10, int32_t wc, int threads) {
-        c.params.lowoha_algo
-                = algo10 ? matmul_algo_t::none : matmul_algo_t::native_brgemm;
+    /// The route: under ZENDNNL_MATMUL_ALGO=3 (pinned by the caller) or
+    /// with lowoha_algo native_brgemm_blocked; weight cache mode wc and threads.
+    void route(bool algo3, int32_t wc, int threads) {
+        c.params.lowoha_algo = algo3 ? matmul_algo_t::none
+                                     : matmul_algo_t::native_brgemm_blocked;
         c.params.weight_cache_type = wc;
         c.params.num_threads = threads;
     }
@@ -276,12 +276,12 @@ struct mode_two_process_t {
 
 /// A bf16, f16 or s4 weight of whole column blocks with tight rows, whose
 /// layout has the raw weight's size (bf16: K even; s4: K a multiple of 8),
-/// at weight cache mode 2 under ZENDNNL_MATMUL_ALGO=10 is rewritten in place
+/// at weight cache mode 2 under ZENDNNL_MATMUL_ALGO=3 is rewritten in place
 /// by its first call.
-bool rewrites_in_place(const kind_t &k, int K, int N, int32_t wc, bool algo10) {
+bool rewrites_in_place(const kind_t &k, int K, int N, int32_t wc, bool algo3) {
     const bool type = (k.wei == kBf16 && K % 2 == 0) || k.wei == kF16
             || (k.wei == kS4 && K % 8 == 0);
-    return type && wc == 2 && algo10 && N % kPackNr == 0;
+    return type && wc == 2 && algo3 && N % kPackNr == 0;
 }
 
 // The one layout of a weight holds the bytes native_pack_weight writes for
@@ -289,8 +289,8 @@ bool rewrites_in_place(const kind_t &k, int K, int N, int32_t wc, bool algo10) {
 // 512; no post-op, gelu, a binary add, silu / gelu / gelu_tanh over [gate |
 // up] halves or swiglu over pairs; 1 or 8 threads; weight cache mode 1, or 2,
 // which rewrites a bf16, f16 or s4 weight of whole column blocks in place
-// under ZENDNNL_MATMUL_ALGO=10 and caches the others out of place; with
-// lowoha_algo native_brgemm or under ZENDNNL_MATMUL_ALGO=10), and whichever
+// under ZENDNNL_MATMUL_ALGO=3 and caches the others out of place; with
+// lowoha_algo native_brgemm_blocked or under ZENDNNL_MATMUL_ALGO=3), and whichever
 // of two calls of other M, post-ops and threads comes first; for bf16, s8
 // with u8 and s8 sources, s4 with {1, N} and {4, N} weight scales, f32 and
 // f16 weights, [K, N] and [N, K].
@@ -308,33 +308,34 @@ TEST(NativeOneLayout, TheLayoutOfAWeightIsTheWeightsWhateverItsCalls) {
                              next_post = kPosts[(i + 3) % 7];
                 const int first_m = Ms[i % 4], next_m = Ms[(i + 2) % 4];
                 const int first_threads = i % 2 ? 8 : 1;
-                const bool algo10 = i % 3 != 1, transB = i == 5;
+                const bool algo3 = i % 3 != 1, transB = i == 5;
                 SCOPED_TRACE(std::string(k.name) + ", mode "
                         + std::to_string(wc)
-                        + (algo10 ? ", ZENDNNL_MATMUL_ALGO=10"
-                                  : ", lowoha_algo native_brgemm")
+                        + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
+                                 : ", lowoha_algo native_brgemm_blocked")
                         + (transB ? ", [N, K]" : ", [K, N]") + ", first M "
                         + std::to_string(first_m) + " " + post_name(first_post)
                         + " on " + std::to_string(first_threads)
                         + " threads, then M " + std::to_string(next_m) + " "
                         + post_name(next_post));
-                const nt::algo_pin_t pin(algo10 ? matmul_algo_t::native_brgemm
-                                                : matmul_algo_t::none);
+                const nt::algo_pin_t pin(algo3
+                                ? matmul_algo_t::native_brgemm_blocked
+                                : matmul_algo_t::none);
                 const nt::buffer_t wei = nt::kept_until_exit(
                         raw_weight(k, K, N, transB, seed += 8));
                 const nt::buffer_t raw = nt::make_buffer(wei.bytes);
                 std::memcpy(raw.get(), wei.get(), wei.bytes);
                 op_call_t first(k, wei.get(), first_m, N, K, transB, first_post,
                         seed + 1);
-                first.route(algo10, wc, first_threads);
+                first.route(algo3, wc, first_threads);
                 op_call_t next(k, wei.get(), next_m, N, K, transB, next_post,
                         seed + 2);
-                next.route(algo10, wc, 9 - first_threads);
+                next.route(algo3, wc, 9 - first_threads);
                 const std::vector<uint8_t> want
                         = pack_of(first.c, raw.get(), 1);
                 ASSERT_EQ(nt::run_matmul(first.c), status_t::success)
                         << "the first call";
-                const bool in_place = rewrites_in_place(k, K, N, wc, algo10);
+                const bool in_place = rewrites_in_place(k, K, N, wc, algo3);
                 EXPECT_TRUE(kept_layout_is(first.c, want, in_place))
                         << "after the first call";
                 ASSERT_EQ(nt::run_matmul(next.c), status_t::success)
@@ -469,8 +470,8 @@ std::vector<flow_t> flows_of(const kind_t &k) {
 }
 
 /// The matrix for the kinds of wei: every case of flows_of at weight cache
-/// modes 0, 1 and 2, under ZENDNNL_MATMUL_ALGO=10 (and lowoha_algo
-/// native_brgemm for every other case): on a fresh weight the m_a call and
+/// modes 0, 1 and 2, under ZENDNNL_MATMUL_ALGO=3 (and lowoha_algo
+/// native_brgemm_blocked for every other case): on a fresh weight the m_a call and
 /// the m_b call give the reference's result and the m_a call again the bits
 /// of the first, on one layout of the weight (an image in place where mode
 /// 2 rewrites it, which the later calls read); at mode 0 a weight buffer
@@ -484,11 +485,11 @@ void run_matrix(data_type_t wei) {
         int n = 0;
         for (const flow_t &f : flows_of(k))
             for (const int32_t wc : {0, 1, 2}) {
-                const bool algo10 = wc == 2 || ++n % 2 == 0;
+                const bool algo3 = wc == 2 || ++n % 2 == 0;
                 SCOPED_TRACE(std::string(k.name) + ", mode "
                         + std::to_string(wc)
-                        + (algo10 ? ", ZENDNNL_MATMUL_ALGO=10"
-                                  : ", lowoha_algo native_brgemm")
+                        + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
+                                 : ", lowoha_algo native_brgemm_blocked")
                         + ", K " + std::to_string(f.K) + " N "
                         + std::to_string(f.N) + ", M " + std::to_string(f.m_a)
                         + " then " + std::to_string(f.m_b) + ", "
@@ -497,8 +498,9 @@ void run_matrix(data_type_t wei) {
                                                        : ", a bias")
                         + ", alpha " + std::to_string(f.alpha) + " beta "
                         + std::to_string(f.beta));
-                const nt::algo_pin_t pin(algo10 ? matmul_algo_t::native_brgemm
-                                                : matmul_algo_t::none);
+                const nt::algo_pin_t pin(algo3
+                                ? matmul_algo_t::native_brgemm_blocked
+                                : matmul_algo_t::none);
                 const nt::buffer_t wei_buf = nt::kept_until_exit(
                         raw_weight(k, f.K, f.N, false, seed += 16));
                 nt::buffer_t raw = nt::make_buffer(wei_buf.bytes);
@@ -507,7 +509,7 @@ void run_matrix(data_type_t wei) {
                                               std::vector<uint8_t> *bits) {
                     op_call_t o(
                             k, wei_buf.get(), M, f.N, f.K, false, f.post, s);
-                    o.route(algo10, wc, 8);
+                    o.route(algo3, wc, 8);
                     if (f.bias != data_type_t::none) o.set_bias(f.bias, s + 3);
                     o.c.alpha = f.alpha;
                     o.c.beta = f.beta;
@@ -535,8 +537,7 @@ void run_matrix(data_type_t wei) {
                 one_call(f.m_a, seed + 1, "the first call", &first_bits);
                 one_call(f.m_b, seed + 2, "the second call", nullptr);
                 one_call(f.m_a, seed + 1, "the first call again", &first_bits);
-                const bool in_place
-                        = rewrites_in_place(k, f.K, f.N, wc, algo10);
+                const bool in_place = rewrites_in_place(k, f.K, f.N, wc, algo3);
                 EXPECT_EQ(nt::native_layouts(wei_buf.get()), wc == 0 ? 0u : 1u);
                 EXPECT_EQ(nat::native_weight_packed_in_place(
                                   wei_buf.get(), wei_buf.bytes),

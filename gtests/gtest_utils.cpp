@@ -207,8 +207,7 @@ void repack_weights_q4_0(const int8_t *weight_buffer, const float *scale_buffer,
     }
 }
 
-MatmulType::MatmulType(const MatmulInput &matmul_input, uint32_t test_index,
-        uint32_t total_tests, bool is_bmm) {
+MatmulType::MatmulType(const MatmulInput &matmul_input, bool is_bmm) {
     // Use std::mt19937 for random float generation
     std::mt19937 gen(rand());
     matmul_m = (matmul_input.m && *matmul_input.m > 0)
@@ -248,10 +247,6 @@ MatmulType::MatmulType(const MatmulInput &matmul_input, uint32_t test_index,
         num_threads = thread_dist(gen);
     }
 
-    const auto is_libxsmm_algo = [](matmul_algo_t a) {
-        return a == matmul_algo_t::libxsmm
-                || a == matmul_algo_t::libxsmm_blocked;
-    };
     // LOWOHA-only mode: default to LOWOHA API. If the user passes --lowoha
     // with any value that does not parse as true ("true"/"1", case-insensitive
     // via `parse_bool_field()`) -- e.g. false/0 or any invalid non-empty token
@@ -272,6 +267,12 @@ MatmulType::MatmulType(const MatmulInput &matmul_input, uint32_t test_index,
     if (algo == matmul_algo_t::none && matmul_input.algo) {
         algo = *matmul_input.algo;
     }
+    if (is_bmm
+            && (algo == matmul_algo_t::native_brgemm
+                    || algo == matmul_algo_t::native_brgemm_blocked)) {
+        algo = ZENDNNL_DEPENDS_AOCLDLP ? matmul_algo_t::aocl_dlp
+                                       : matmul_algo_t::reference;
+    }
     // Fail if onednn/onednn_blocked was chosen (env or --backend) but the build has no OneDNN
     if (!ZENDNNL_DEPENDS_ONEDNN
             && (algo == matmul_algo_t::onednn
@@ -281,106 +282,30 @@ MatmulType::MatmulType(const MatmulInput &matmul_input, uint32_t test_index,
                 "ZenDNN build was compiled without OneDNN. Please rebuild "
                 "ZenDNN with OneDNN support.");
     }
-    // Fail if libxsmm/libxsmm_blocked was chosen (env or --backend) but the build has no LIBXSMM
-    if (!ZENDNNL_DEPENDS_LIBXSMM && is_libxsmm_algo(algo)) {
-        EXCEPTION(
-                "LIBXSMM backends (libxsmm, libxsmm_blocked) are unavailable: "
-                "ZenDNN build was compiled without LIBXSMM. Please rebuild "
-                "ZenDNN with LIBXSMM support.");
-    }
-
-    // LIBXSMM coverage is partitioned by test index: aocl_dlp for the first two
-    // thirds, libxsmm/libxsmm_blocked allowed in the last third. (The earlier
-    // LOWOHA partitioning has been removed since LOWOHA is now always on by
-    // default.)
-    uint32_t third = (total_tests + TEST_PARTITIONS - 1) / TEST_PARTITIONS;
-    bool in_last_third = test_index >= 2 * third;
-    bool randomized_algo_mode = false;
-
     // If no algo specified through env-var or command-line, select a random algo
     if (algo == matmul_algo_t::none) {
         std::vector<int> algo_list;
-        bool onednn_disabled = !ZENDNNL_DEPENDS_ONEDNN;
-        bool libxsmm_disabled = !ZENDNNL_DEPENDS_LIBXSMM;
-        // Drop LIBXSMM backends (libxsmm, libxsmm_blocked) if LOWOHA is explicitly
-        // disabled or if LIBXSMM itself is not available in the build.
-        bool exclude_libxsmm
-                = libxsmm_disabled || (user_specified_lowoha && !use_LOWOHA);
-        if (onednn_disabled && exclude_libxsmm) {
-            algo_list = {1, 4};
-        } else if (onednn_disabled) {
-            algo_list = {1, 3, 4, 6};
-        } else if (exclude_libxsmm) {
-            algo_list = {1, 2, 4, 5};
+        if (is_bmm) {
+            algo_list = ZENDNNL_DEPENDS_ONEDNN ? std::vector<int> {4, 5}
+                                               : std::vector<int> {4};
         } else {
-            algo_list = {1, 2, 3, 4, 5, 6};
+            algo_list = ZENDNNL_DEPENDS_ONEDNN ? std::vector<int> {1, 2, 4, 5}
+                                               : std::vector<int> {1, 4};
         }
         std::uniform_int_distribution<size_t> algo_dist(
                 0, algo_list.size() - 1);
         algo = static_cast<matmul_algo_t>(algo_list[algo_dist(gen)]);
-        randomized_algo_mode = true;
-    }
-    if (randomized_algo_mode) {
-        // If randomized algo mode is active and we are in first two thirds, switch to aocl_dlp if libxsmm is selected
-        if (!in_last_third && is_libxsmm_algo(algo)) {
-            algo = matmul_algo_t::aocl_dlp;
-        }
-        // If randomized algo mode is active and we are in the last third, randomly choose libxsmm vs libxsmm_blocked
-        // when the build has LIBXSMM and the user did not explicitly disable LOWOHA.
-        else if (in_last_third) {
-            if (ZENDNNL_DEPENDS_LIBXSMM
-                    && (!user_specified_lowoha || use_LOWOHA)) {
-                algo = (rand() % 2) ? matmul_algo_t::libxsmm
-                                    : matmul_algo_t::libxsmm_blocked;
-            }
-        }
     }
 
     // LOWOHA-only mode: do not randomize use_LOWOHA. It was already set above
     // (default true, or honoring --lowoha when explicitly provided). Algorithms
-    // that require LOWOHA (LIBXSMM, native_brgemm) still force it on
+    // that require LOWOHA still force it on
     // unless the user explicitly disabled LOWOHA -- in that case the test will
     // be skipped at SetUp() time, so we leave use_LOWOHA false here.
-    const bool algo_forces_lowoha
-            = is_libxsmm_algo(algo) || algo == matmul_algo_t::native_brgemm;
+    const bool algo_forces_lowoha = algo == matmul_algo_t::native_brgemm
+            || algo == matmul_algo_t::native_brgemm_blocked;
     const bool user_disabled_lowoha = user_specified_lowoha && !use_LOWOHA;
     if (algo_forces_lowoha && !user_disabled_lowoha) { use_LOWOHA = true; }
-    if (is_libxsmm_algo(algo)) {
-        alpha = 1.0f;
-        if (matmul_input.beta && beta != 0.0f && beta != 1.0f) {
-            log_info("Unsupported beta for LIBXSMM: ", beta,
-                    " (use 0 or 1); using random beta.");
-        }
-        if (!matmul_input.beta || (beta != 0.0f && beta != 1.0f)) {
-            beta = rand() % 2;
-        }
-        // gelu_tanh, mish, swish and clip are not supported for LIBXSMM
-        // binary_mul and binary_add dropped for accuracy issues.  A call with
-        // a sum runs on AOCL-DLP instead (kernel_select).
-        for (uint32_t i = 0; i < po_types.size(); ++i) {
-            if (po_types[i] == post_op_type_t::gelu_tanh
-                    || po_types[i] == post_op_type_t::binary_mul
-                    || po_types[i] == post_op_type_t::binary_add
-                    || po_types[i] == post_op_type_t::mish
-                    || po_types[i] == post_op_type_t::swish
-                    || po_types[i] == post_op_type_t::clip) {
-                po_types[i] = post_op_type_t::none;
-            }
-        }
-        // Extra gelu_erf dropped due to accuracy issue.
-        bool kept_gelu_erf = false;
-        for (uint32_t i = 0; i < po_types.size(); ++i) {
-            if (po_types[i] != post_op_type_t::gelu_erf) { continue; }
-            if (kept_gelu_erf) {
-                log_info(
-                        "Dropping extra gelu_erf for LIBXSMM: only one "
-                        "gelu_erf post-op is supported.");
-                po_types[i] = post_op_type_t::none;
-            } else {
-                kept_gelu_erf = true;
-            }
-        }
-    }
     // A call takes one sum post-op, which the operator API does not apply
     // and the native BRGEMM refuses (run_matmul_direct checks the refusal).
     // oneDNN applies one inside the chain beside beta 0, and beside a nonzero
@@ -764,13 +689,11 @@ SoftmaxType::SoftmaxType() {
     }
 }
 
-BatchMatmulType::BatchMatmulType(const MatmulInput &matmul_input,
-        uint32_t test_index, uint32_t total_tests) {
+BatchMatmulType::BatchMatmulType(const MatmulInput &matmul_input) {
     batch_size = (matmul_input.batch_size && *matmul_input.batch_size > 0)
             ? *matmul_input.batch_size
             : BATCH_START + rand() % batch_size_end();
-    mat = MatmulType(matmul_input, test_index, total_tests,
-            true); //set is_bmm=true
+    mat = MatmulType(matmul_input, true); //set is_bmm=true
 }
 
 // SdpaType constructor: random SDPA shape and configuration
@@ -1948,8 +1871,9 @@ matmul_algo_t strToAlgo(std::string str) {
     if (str == "aocl_dlp_blocked") { return matmul_algo_t::aocl_dlp_blocked; }
     if (str == "onednn") { return matmul_algo_t::onednn; }
     if (str == "onednn_blocked") { return matmul_algo_t::onednn_blocked; }
-    if (str == "libxsmm") { return matmul_algo_t::libxsmm; }
-    if (str == "libxsmm_blocked") { return matmul_algo_t::libxsmm_blocked; }
+    if (str == "native_brgemm_blocked") {
+        return matmul_algo_t::native_brgemm_blocked;
+    }
     if (str == "native_brgemm") { return matmul_algo_t::native_brgemm; }
     EXCEPTION("Invalid algorithm: " + str);
 }
@@ -1960,8 +1884,8 @@ std::string algoToStr(matmul_algo_t algo) {
         case matmul_algo_t::aocl_dlp_blocked: return "aocl_dlp_blocked";
         case matmul_algo_t::onednn: return "onednn";
         case matmul_algo_t::onednn_blocked: return "onednn_blocked";
-        case matmul_algo_t::libxsmm: return "libxsmm";
-        case matmul_algo_t::libxsmm_blocked: return "libxsmm_blocked";
+        case matmul_algo_t::native_brgemm_blocked:
+            return "native_brgemm_blocked";
         case matmul_algo_t::native_brgemm: return "native_brgemm";
         default: return "none";
     }
@@ -2999,7 +2923,9 @@ bool refusal_explained(const std::string &reason, char layout,
         return params.packing.pack_format_b != 0;
     if (reason == "a batched call")
         return std::max(batch.Batch_A, batch.Batch_B) > 1
-                && params.lowoha_algo == matmul_algo_t::native_brgemm;
+                && (params.lowoha_algo == matmul_algo_t::native_brgemm
+                        || params.lowoha_algo
+                                == matmul_algo_t::native_brgemm_blocked);
     if (reason == "a column-major call") return layout != 'r' && layout != 'R';
     if (reason == "a reordered source") return params.mem_format_a != 'n';
     if (reason == "weight zero points")
@@ -3208,23 +3134,13 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weight_tensor,
                 void *B_data = weight_tensor.get_raw_handle_unsafe();
                 void *C_data = output_tensor.get_raw_handle_unsafe();
 
-                //TODO: For LIBXSMM matmul, bias is not supported currently due to accuracy issues
-                const bool is_libxsmm_kernel = (algo == matmul_algo_t::libxsmm
-                        || algo == matmul_algo_t::libxsmm_blocked);
-                // skip_bias triggers in two cases:
-                //   1. libxsmm/libxsmm_blocked + bf16 dst (pre-existing accuracy
-                //      workaround).
-                //   2. Caller deliberately passed a default-constructed tensor_t()
+                // skip_bias is set when the caller deliberately passed a
+                // default-constructed tensor_t()
                 //      as the "no bias" sentinel (status != success). Used by paths
                 //      that cannot exercise bias for the current (src, dst) pair —
                 //      e.g. TestPostopCache.LifecycleClear under F16_F16, which sets
                 //      drop_postops_and_bias=true via aocl_dlp_supports_postops_for_src().
-                // Both branches reduce to bias_data=nullptr + the f32 bias-dtype
-                // sentinel set below.
-                const bool skip_bias = (is_libxsmm_kernel
-                                               && output_tensor.get_data_type()
-                                                       == data_type_t::bf16)
-                        || !bias_tensor.check();
+                const bool skip_bias = !bias_tensor.check();
                 void *bias_data = skip_bias
                         ? nullptr
                         : bias_tensor.get_raw_handle_unsafe();
@@ -3597,7 +3513,9 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weight_tensor,
                         && is_weights_const
                         && (algo == matmul_algo_t::aocl_dlp_blocked
                                 || algo == matmul_algo_t::onednn_blocked
-                                || algo == matmul_algo_t::libxsmm_blocked)) {
+                                || algo
+                                        == matmul_algo_t::
+                                                native_brgemm_blocked)) {
                     matmul_batch_params_t batch_params_warmup = batch_params;
                     matmul_params params_warmup = params;
                     const size_t c_warmup_bytes
@@ -4200,7 +4118,7 @@ void compare_tensor_2D_matrix(tensor_t &output_tensor,
     const float abs_bound = matmul_comparison_abs_bound(
             k, epsilon, alpha, beta, is_low_precision, is_quant, is_dst_u8);
 
-    // F32 zero-reference handling tolerances (controlled by bool flag) for libxsmm backends
+    // Optional F32 zero-reference handling tolerances.
     constexpr float ABS_ZERO_TOL_F32 = 8e-4f;
     constexpr float ZERO_REF_THRESH = 1e-6f;
     constexpr float F32_EPS_SLACK = 9e-4f;
@@ -4296,7 +4214,7 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
     const float abs_bound = matmul_comparison_abs_bound(k, epsilon, alpha, beta,
             is_low_precision, /*is_quant=*/false, is_dst_u8);
 
-    // F32 zero-reference handling tolerances (controlled by bool flag) for libxsmm backends
+    // Optional F32 zero-reference handling tolerances.
     constexpr float ABS_ZERO_TOL_F32 = 8e-4f;
     constexpr float ZERO_REF_THRESH = 1e-6f;
     constexpr float F32_EPS_SLACK = 9e-4f;

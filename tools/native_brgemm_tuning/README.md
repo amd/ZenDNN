@@ -1,6 +1,6 @@
 # Native BRGEMM tuner
 
-Offline tuner of the native BRGEMM matmul (`ZENDNNL_MATMUL_ALGO=10`). It times
+Offline tuner of the blocked native BRGEMM matmul (`ZENDNNL_MATMUL_ALGO=3`). It times
 `ZENDNNL_MATMUL_NATIVE_CONFIG` candidates against the built-in plan and writes
 the `ZENDNNL_MATMUL_NATIVE_TUNING_FILE`: a versioned JSON file with a hardware
 block, table entries and learned rules (format `zendnnl-native-brgemm-tuning`,
@@ -470,8 +470,8 @@ after a search with skip and stop.
   (it links the optional dependencies the build installed, so a build with
   the default dependencies, without oneDNN or with ParLooper works too).
 - **benchdnn**: one matmul input line per problem with the kernel left to
-  the library (`none`), so the job's `ZENDNNL_MATMUL_ALGO=10` selects the
-  native BRGEMM. The lines take bf16 weights, or s8 weights with per-channel
+  the library (`none`), so the job's `ZENDNNL_MATMUL_ALGO=3` selects the
+  blocked native BRGEMM. The lines take bf16 weights, or s8 weights with per-channel
   scales under a bf16 source quantized per token; `init` skips the problems
   of other weight types and schemes. One benchdnn process per line by
   default (`--whole-file` for one process per run); benchdnn's warm-weight
@@ -551,7 +551,7 @@ file names, and the result is validated against the schema.
   fails (and, for version 2, the machine's value).
 - At op level, `replay/run_replay.sh` runs the built-in plan and the table in
   one pod session, e.g. items
-  `base:<replay>:10,tuned:<replay>:10:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=<file>`
+  `base:<replay>:3,tuned:<replay>:3:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=<file>`
   with `--check 1`: the times compare the two, the hashes show that the
   default bits are kept.
 - With `ZENDNNL_API_LOG_LEVEL=4` the log line's `source=table` (or `rules`)
@@ -571,9 +571,12 @@ packing, kernels or planner) is checked against the build it starts from on a fi
 Each binary holds its build's library (the static archive), so a binary built once keeps
 standing for its build. Both binaries build from the corpus of the checkout that runs `build.sh`,
 also against a tree from before `native_unpack_weight` (whose unpacks are `native_unpack_bf16`
-and `native_unpack_f16`). `run` runs both on the machine it runs on (the kernels follow its
-instruction sets), under `ZENDNNL_MATMUL_ALGO=10` and `ZENDNNL_API_LOG_LEVEL=4` with the
-same thread count, and compares, case by case:
+and `native_unpack_f16`). The build adapter maps the corpus's blocked native selection to the
+old `native_brgemm` enum (ID 10) in a baseline header and to
+`native_brgemm_blocked` (ID 3) in a current header; it also links an installed baseline
+LibXSMM archive when that dependency exists. `run` runs both on the machine it runs on (the
+kernels follow its instruction sets), under `ZENDNNL_MATMUL_ALGO=3` and
+`ZENDNNL_API_LOG_LEVEL=4` with the same thread count, and compares, case by case:
 
 - `calls`: about 2400 calls through `matmul_direct` on every route (bf16, f32, f16, s8 per
   channel and per group, s4 in groups and of one group over K) over M 1 to 13, 64 and 1024, N
@@ -583,7 +586,7 @@ same thread count, and compares, case by case:
   and quantized sources and their scales, a weight scale of one value, weight cache modes 0, 1
   and 2, a weight buffer that states a capacity larger than the weight (the in-place image of a
   layout larger than the weight) and thread counts. A few calls leave `lowoha_algo` none, so
-  that `ZENDNNL_MATMUL_ALGO=10` alone selects the native BRGEMM: one it serves, one it hands
+  that `ZENDNNL_MATMUL_ALGO=3` alone selects the blocked native BRGEMM: one it serves, one it hands
   back to the default route, one whose error it keeps. Each case runs twice (the second call
   reads the layout the first cached or wrote in place); the status of each call, the bytes of
   dst after each call (its rows, their padding up to ldc and 64 bytes after the last row), of
@@ -598,7 +601,7 @@ same thread count, and compares, case by case:
 - `rules`: the native BRGEMM's verdict (`native_layout_check`: served, or the status and reason
   of its refusal) on about 14000 calls over source, weight and dst types, static and dynamic
   quantization, weight scale groups, the K bounds of the int32 sums and ldb, each with
-  `lowoha_algo` native_brgemm and with `lowoha_algo` none (`/algo10`, where a refusal may hand
+  `lowoha_algo` native_brgemm_blocked and with `lowoha_algo` none (`/algo3`, where a refusal may hand
   the call back to the default route: `taken=0`); `--filter` selects verdicts by these names.
 
 It prints one line per mode and the first differences (`--show`), and exits with status 1 when
@@ -813,7 +816,7 @@ from the model's own calls (a campaign per phase, the gated gate_up_proj
 again in one of its own) and named by machine type as above. The library
 never loads one by itself: a run names it, with the native BRGEMM selected:
 
-    ZENDNNL_MATMUL_ALGO=10 \
+    ZENDNNL_MATMUL_ALGO=3 \
     ZENDNNL_MATMUL_NATIVE_TUNING_FILE=tools/native_brgemm_tuning/tunings/models/<model>/l3_domain_8_cores_32mib.json \
         <the model's run>
 

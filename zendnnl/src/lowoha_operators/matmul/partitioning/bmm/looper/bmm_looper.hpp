@@ -32,8 +32,7 @@ namespace bmm {
 ///       batched_sgemm and oneDNN backends.
 /// Calls: bmm_tile_execute from kernel/ for each work item.
 ///
-/// This is a drop-in replacement for the original bmm_execute() that
-/// was inlined in lowoha_matmul.cpp + bmm_partitioner.cpp.
+/// This is the batched-matmul execution entry point.
 void bmm_execute(const char layout, const bool transA, const bool transB,
         const int M, const int N, const int K, const float alpha,
         const void *src, const int lda, const void *weight, const int ldb,

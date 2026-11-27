@@ -14,7 +14,7 @@
  * limitations under the License.
  ******************************************************************************/
 
-// Tuning inputs of the native BRGEMM (ALGO 10) through matmul_direct.  The
+// Tuning inputs of blocked native BRGEMM (ALGO 3) through matmul_direct. The
 // process planner reads ZENDNNL_MATMUL_NATIVE_CONFIG and
 // ZENDNNL_MATMUL_NATIVE_TUNING_FILE once, so the calls under a setting run
 // in a child process; the outputs under the built-in plan come from the
@@ -669,7 +669,8 @@ protected:
         }
         ::reset_grp_matmul_caches();
         cache_ = std::make_unique<WeightCacheGuard>(2);
-        algo_ = std::make_unique<nt::algo_pin_t>(matmul_algo_t::native_brgemm);
+        algo_ = std::make_unique<nt::algo_pin_t>(
+                matmul_algo_t::native_brgemm_blocked);
     }
     void TearDown() override {
         algo_.reset();

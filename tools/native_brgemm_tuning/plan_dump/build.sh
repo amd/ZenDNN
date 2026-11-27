@@ -33,12 +33,12 @@ SRC=$(dirname "$(readlink -f "$0")")/plan_dump.cpp
 [ -f "$LIB" ] || { echo "no $LIB: build zendnnl first" >&2; exit 1; }
 extra=()
 for a in "$D/aoclutils/lib/libaoclutils.a" "$D/aocldlp/lib/libaocl-dlp.a" "$D/onednn/lib/libdnnl.a" \
-         "$D/libxsmm/lib/libxsmm.a" "$D/parlooper/lib/libparlooper.a"; do
+         "$D/parlooper/lib/libparlooper.a"; do
     [ -f "$a" ] && extra+=("$a")
 done
 inc=()
 for d in "$I/zendnnl/include" "$D/aoclutils/include" "$D/json/include" "$D/aocldlp/include" \
-         "$D/onednn/include" "$D/libxsmm/include"; do
+         "$D/onednn/include"; do
     [ -d "$d" ] && inc+=("-I$d")
 done
 "${CXX:-c++}" -std=c++17 -O2 -fopenmp -D_GLIBCXX_USE_CXX11_ABI=1 -I"$WT/zendnnl/src" "${inc[@]}" \

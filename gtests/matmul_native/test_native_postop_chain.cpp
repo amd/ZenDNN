@@ -157,32 +157,34 @@ bool runs_here(const route_t &r) {
     const nat::UarchParams &u = nat::detect_uarch();
     if (r.src == data_type_t::bf16 && !u.avx512bf16) return false;
     if (r.wei == data_type_t::s8 && !u.avx512vnni) return false;
-    return r.algo != matmul_algo_t::native_brgemm || nat::native_base_isa();
+    return r.algo != matmul_algo_t::native_brgemm_blocked
+            || nat::native_base_isa();
 }
 
-// Through matmul_direct: native_brgemm (the native BRGEMM's tiles and
+// Through matmul_direct: native_brgemm_blocked (the native BRGEMM's tiles and
 // epilogue: BF16 at M = 7, 8 and 40, INT8 at M = 1 on one thread and at
 // M = 40, FP32 at M = 7 and 40), each with alpha 1 and 1.5.
 TEST(NativePostopChain, EveryNativeRouteKeepsTheChainOrder) {
     const route_t routes[] = {
-            {"native_brgemm bf16 M 8", matmul_algo_t::native_brgemm,
-                    data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 8,
-                    96, 64, 4},
-            {"native_brgemm bf16 M 7", matmul_algo_t::native_brgemm,
-                    data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 7,
-                    96, 48, 1},
-            {"native_brgemm s8 M 1", matmul_algo_t::native_brgemm,
-                    data_type_t::s8, data_type_t::s8, data_type_t::f32, 1, 96,
-                    64, 1},
-            {"native_brgemm bf16", matmul_algo_t::native_brgemm,
+            {"native_brgemm_blocked bf16 M 8",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::bf16,
+                    data_type_t::bf16, data_type_t::f32, 8, 96, 64, 4},
+            {"native_brgemm_blocked bf16 M 7",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::bf16,
+                    data_type_t::bf16, data_type_t::f32, 7, 96, 48, 1},
+            {"native_brgemm_blocked s8 M 1",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::s8,
+                    data_type_t::s8, data_type_t::f32, 1, 96, 64, 1},
+            {"native_brgemm_blocked bf16", matmul_algo_t::native_brgemm_blocked,
                     data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 40,
                     96, 64, 4},
-            {"native_brgemm s8", matmul_algo_t::native_brgemm, data_type_t::s8,
-                    data_type_t::s8, data_type_t::f32, 40, 96, 64, 4},
-            {"native_brgemm f32 M 7", matmul_algo_t::native_brgemm,
-                    data_type_t::f32, data_type_t::f32, data_type_t::f32, 7, 96,
-                    48, 4},
-            {"native_brgemm f32", matmul_algo_t::native_brgemm,
+            {"native_brgemm_blocked s8", matmul_algo_t::native_brgemm_blocked,
+                    data_type_t::s8, data_type_t::s8, data_type_t::f32, 40, 96,
+                    64, 4},
+            {"native_brgemm_blocked f32 M 7",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::f32,
+                    data_type_t::f32, data_type_t::f32, 7, 96, 48, 4},
+            {"native_brgemm_blocked f32", matmul_algo_t::native_brgemm_blocked,
                     data_type_t::f32, data_type_t::f32, data_type_t::f32, 40,
                     96, 64, 4},
     };
@@ -207,21 +209,22 @@ TEST(NativePostopChain, EveryNativeRouteKeepsTheChainOrder) {
 // native BRGEMM's tiles, with M not a multiple of their tiles.
 TEST(NativePostopChain, BinaryOperandsFollowTheTileOnTheNativeEntry) {
     const route_t routes[] = {
-            {"native_brgemm bf16 M 7", matmul_algo_t::native_brgemm,
-                    data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 7,
-                    96, 48, 4},
-            {"native_brgemm s8 M 1", matmul_algo_t::native_brgemm,
-                    data_type_t::s8, data_type_t::s8, data_type_t::f32, 1, 96,
-                    48, 1},
-            {"native_brgemm bf16", matmul_algo_t::native_brgemm,
+            {"native_brgemm_blocked bf16 M 7",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::bf16,
+                    data_type_t::bf16, data_type_t::f32, 7, 96, 48, 4},
+            {"native_brgemm_blocked s8 M 1",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::s8,
+                    data_type_t::s8, data_type_t::f32, 1, 96, 48, 1},
+            {"native_brgemm_blocked bf16", matmul_algo_t::native_brgemm_blocked,
                     data_type_t::bf16, data_type_t::bf16, data_type_t::f32, 29,
                     96, 48, 4},
-            {"native_brgemm s8", matmul_algo_t::native_brgemm, data_type_t::s8,
-                    data_type_t::s8, data_type_t::f32, 29, 96, 48, 4},
-            {"native_brgemm f32 M 7", matmul_algo_t::native_brgemm,
-                    data_type_t::f32, data_type_t::f32, data_type_t::f32, 7, 96,
+            {"native_brgemm_blocked s8", matmul_algo_t::native_brgemm_blocked,
+                    data_type_t::s8, data_type_t::s8, data_type_t::f32, 29, 96,
                     48, 4},
-            {"native_brgemm f32", matmul_algo_t::native_brgemm,
+            {"native_brgemm_blocked f32 M 7",
+                    matmul_algo_t::native_brgemm_blocked, data_type_t::f32,
+                    data_type_t::f32, data_type_t::f32, 7, 96, 48, 4},
+            {"native_brgemm_blocked f32", matmul_algo_t::native_brgemm_blocked,
                     data_type_t::f32, data_type_t::f32, data_type_t::f32, 29,
                     96, 48, 4},
     };

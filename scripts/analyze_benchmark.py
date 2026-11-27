@@ -65,9 +65,10 @@ set_arch("zen5")   # default until [ARCH] detected
 
 ELEM_BYTES = {"u8":1, "s8":1, "s4":0.5, "bf16":2, "f16":2, "f32":4}
 
+# ID 10 is retained only to label result files produced before the enum migration.
 ALGO_NAMES = {
-    "1": "DLP-Blocked", "2": "oneDNN-Blocked", "3": "LIBXSMM-Blocked",
-    "10": "Native-BRGEMM",
+    "1": "DLP-Blocked", "2": "oneDNN-Blocked", "3": "Native-BRGEMM-Blocked",
+    "6": "Native-BRGEMM", "10": "Legacy-Native-BRGEMM-ID10",
 }
 
 # ── Shared helpers ──────────────────────────────────────────────────────────
@@ -993,17 +994,16 @@ modes:
   {prog} --perf [flags] <file>          HW counter analysis (perf stat)
 
 examples:
-  {prog} build/benchmark_bf16_algo10_1c.txt
-  {prog} --compare build/benchmark_algo1_1c.txt build/benchmark_algo10_1c.txt
+  {prog} build/benchmark_bf16_algo3_1c.txt
+  {prog} --compare build/benchmark_algo1_1c.txt build/benchmark_algo3_1c.txt
   {prog} --perf -v -b build/benchmark_perf_raw.txt
   {prog} --perf -t 64 -c L2 build/benchmark_64c_perf_raw.txt
 
 labels:
   A file's label is the ZENDNNL_MATMUL_ALGO number after "algo" in its name,
-  read with the current numbers (10 is the native BRGEMM). Result files
-  saved when 10 was the native GEMM and 11 the native BRGEMM keep those
-  numbers in their names, so they get the wrong labels: rename them, or read
-  the kernel that ran from the Kernel_Name column of their rows.
+  read with the current numbers (3 is native_brgemm_blocked and 6 is
+  native_brgemm). Retired ID 10 result files keep 10 in their names, so
+  rename them or read the kernel that ran from the Kernel_Name column.
 """)
 
     # mode selection

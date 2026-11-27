@@ -67,7 +67,6 @@ static inline int unsetenv(const char *name) {
 #define BATCH_START 1
 #define BATCH_END 256
 #define BATCH_END_PRESUB 32
-#define TEST_PARTITIONS 3
 #define ENABLE_F32_RELAXATION 0
 #define POST_OPS_LIMIT 3
 
@@ -214,7 +213,6 @@ struct MatmulType {
     quant_granularity_t weight_granularity;
     int32_t num_threads;
     MatmulType(const MatmulInput &matmul_input = MatmulInput(),
-            uint32_t test_index = 0, uint32_t total_tests = 1,
             bool is_bmm = false);
 };
 
@@ -226,8 +224,7 @@ struct MatmulType {
 struct BatchMatmulType {
     uint64_t batch_size;
     MatmulType mat {};
-    BatchMatmulType(const MatmulInput &matmul_input = MatmulInput(),
-            uint32_t test_index = 0, uint32_t total_tests = 1);
+    BatchMatmulType(const MatmulInput &matmul_input = MatmulInput());
 };
 
 // `ReorderType` was lifted into `reorder/reorder_test_helpers.hpp` (`ReorderInput` stays — it's a `CLIParams` member).
@@ -621,7 +618,8 @@ std::vector<MatmulInput> read_matmul_inputs(
  *  - Regular reorder (`--lowoha false`): M,K,N,postOp,kernel,transA,transB,inplace_reorder (8 fields)
  *  - LOWOHA reorder (`--lowoha true`): batch_size,M,N,src_dtype,dst_dtype,weight_granularity,num_groups,dim_choice (8 fields)
  *  - postOp: post-op names joined with ':' (e.g. relu:gelu_tanh)
- *  - kernel: matmul backend (aocl_dlp, onednn, libxsmm, …; see strToAlgo)
+ *  - kernel: matmul backend (aocl_dlp, onednn, native_brgemm, …; see
+ *    strToAlgo)
  *  - transA, transB, inplace_reorder: true/1 or false/0; other values reject the line
  *  - src_dtype, dst_dtype: f32, bf16, f16, s8, etc. (see strToDatatype)
  *  - weight_granularity: tensor (or per_tensor), channel (or per_channel), group (or per_group)
