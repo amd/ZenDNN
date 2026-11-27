@@ -28,20 +28,21 @@ namespace normalization {
 
 /**
  * @brief Execute normalization (LayerNorm / RMSNorm / BatchNorm /
- *        FusedAddRMSNorm / FusedLayerNormAdd / RMSNormAddRMSNorm) via the
- *        unified LOWOHA low-overhead API.
+ *        FusedAddRMSNorm / FusedLayerNormAdd / FusedGatedLayerNorm /
+ *        RMSNormAddRMSNorm) via the unified LOWOHA low-overhead API.
  *
  * This is the user API for all normalization
- * variants.  The caller populates @c params with the tensor shape, norm type,
- * data types, and other configuration; this function internally derives the
- * flattened dimensions (batch, norm_size, num_channels), validates inputs,
- * and dispatches to the appropriate kernel.
+ * variants. The caller supplies already-flattened dimensions in @c params,
+ * together with the norm type, data types, and other configuration; this
+ * function validates the request and dispatches to the appropriate kernel.
  *
  * Required fields in @c params before calling:
  *   - norm_type   : LAYER_NORM, RMS_NORM, BATCH_NORM, FUSED_ADD_RMS_NORM,
- *                   FUSED_LAYER_NORM_ADD, or RMS_NORM_ADD_RMS_NORM
- *   - shape       : tensor dimensions (e.g. params.shape = {batch, hidden_dim})
- *   - norm_ndims  : number of trailing dims to normalize (LayerNorm/RMSNorm/FusedAddRMSNorm)
+ *                   FUSED_LAYER_NORM_ADD, FUSED_GATED_LAYER_NORM, or
+ *                   RMS_NORM_ADD_RMS_NORM
+ *   - batch       : product of outer (non-normalized) dimensions
+ *   - norm_size   : product of normalized trailing dimensions
+ *   - num_channels: channel count for BatchNorm
  *   - src_dt      : source data type (f32, bf16, or f16)
  *   - dst_dt      : destination data type (f32, bf16, or f16; cannot mix
  *                   f16 with bf16 between src and dst)
@@ -77,10 +78,24 @@ namespace normalization {
  *                      (sandwich-norm boundary: post-norm, residual add and
  *                      pre-norm in a single call; beta is the second scale)
  *
+ * Optional normalization dynamic-quant output:
+ *   For LAYER_NORM, FUSED_GATED_LAYER_NORM, RMS_NORM or
+ *   FUSED_ADD_RMS_NORM, set
+ *   params.quantized_output.enabled=true, params.dst_dt=s8, and provide
+ *   params.quantized_output.scale. The output buffer then receives symmetric
+ *   per-token S8 values and scale[b] receives one scale for row b. For
+ *   FUSED_GATED_LAYER_NORM one scale covers every requested output slice:
+ *     scale[b] = max(abs(norm_output(row_b))) / 127
+ *     output[b,i] = nearbyint(norm_output(row_b)[i] / scale[b])
+ *   norm_output is the FP32 normalized value: it is not rounded to BF16
+ *   before quantization, and no intermediate normalized tensor is written.
+ *   The scale buffer must not overlap any other buffer used by the call.
+ *
  * @param input             Pointer to input tensor data (read-only).
  *                          Element type must match params.src_dt.
  * @param output            Pointer to output tensor data (same shape as input).
- *                          Element type must match params.dst_dt.
+ *                          Element type must match params.dst_dt. In quantized
+ *                          normalization output mode this is an S8 buffer.
  *                          RMSNormAddRMSNorm: may alias input when
  *                          params.src_dt == params.dst_dt.
  * @param gamma             Pointer to scale (gamma) parameters (read-only)
@@ -119,8 +134,9 @@ namespace normalization {
  *                            params.dst_dt. Must not alias input or output.
  *                          Required for the three fused types; nullptr
  *                          otherwise.
- * @param params            Normalization parameters (type, dims, data types, etc.)
- *                          Must have shape and norm_type populated.
+ * @param params            Normalization parameters (type, flattened dims,
+ *                          data types, and optional quantized-output scale).
+ *                          Must have batch, norm_size, and norm_type populated.
  *
  * @return status_t::success on success,
  *         status_t::isa_unsupported if an f16 buffer is used on a host

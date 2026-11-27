@@ -115,6 +115,23 @@ struct gated_norm_params {
 };
 
 /**
+ * @brief Optional symmetric per-token quantized normalization output.
+ *
+ * When enabled, supported normalization variants write S8 data plus one scale
+ * per flattened row. For FUSED_GATED_LAYER_NORM the scale covers the complete
+ * logical row, including requested gate/input copies (for example the DLRM-v3
+ * [act(gate), input, gated_norm] concat). This is an output mode of
+ * normalization itself, separate from matmul's dynamic_quant flag. The
+ * caller-owned scale buffer must be disjoint from every input, output,
+ * parameter, gate, and residual buffer accessed by the call.
+ */
+struct norm_quantized_output_params {
+    bool enabled = false; ///< Emit S8 data plus per-row scales
+    void *scale = nullptr; ///< Caller-owned [batch] scale buffer
+    data_type_t scale_dt = data_type_t::f32; ///< f32 or bf16
+};
+
+/**
  * @brief Normalization algorithm / backend selection
  */
 enum class norm_algo_t : int {
@@ -140,6 +157,11 @@ enum class norm_algo_t : int {
  *   num_channels — (BatchNorm only) channel count C from shape [N, C, ...].
  *
  * The total number of elements must equal batch * norm_size.
+ *
+ * For direct S8 output, set quantized_output.enabled, set dst_dt to s8, and
+ * provide quantized_output.scale. The scale buffer receives one value per
+ * row. FUSED_GATED_LAYER_NORM may address several strided output slices with
+ * one shared row scale.
  */
 struct norm_params {
     // --- Normalization variant ---
@@ -160,6 +182,9 @@ struct norm_params {
     data_type_t dst_dt; ///< Destination / output data type
     data_type_t gamma_dt; ///< Gamma (scale) parameter data type
     data_type_t beta_dt; ///< Beta (shift) parameter data type
+
+    // --- Optional quantized output ---
+    norm_quantized_output_params quantized_output;
 
     // --- Backend selection ---
     norm_algo_t algorithm; ///< Selected algorithm / backend

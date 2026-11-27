@@ -296,6 +296,42 @@ void inputParser(
                 cfg.isInplace = false;
             }
 
+            if (fields.size() > static_cast<size_t>(id)
+                    && !fields[id].empty()) {
+                std::string quant_flag = fields[id];
+                std::transform(quant_flag.begin(), quant_flag.end(),
+                        quant_flag.begin(), ::tolower);
+                cfg.quantized_output
+                        = (quant_flag == "true" || quant_flag == "1");
+            }
+            id++;
+
+            cfg.quant_scale_dt = (fields.size() > static_cast<size_t>(id)
+                                         && !fields[id].empty())
+                    ? strToDatatype(fields[id])
+                    : data_type_t::f32;
+
+            if (cfg.quantized_output) {
+                if (cfg.norm_type != "rms_norm"
+                        && cfg.norm_type != "fused_add_rms_norm"
+                        && cfg.norm_type != "layer_norm") {
+                    throw std::invalid_argument(
+                            "quantized_output is supported only for rms_norm, "
+                            "fused_add_rms_norm and layer_norm");
+                }
+                if (cfg.src_dt != data_type_t::bf16
+                        || cfg.dst_dt != data_type_t::s8) {
+                    throw std::invalid_argument(
+                            "quantized_output requires bf16:s8 data types");
+                }
+                if (cfg.quant_scale_dt != data_type_t::f32
+                        && cfg.quant_scale_dt != data_type_t::bf16) {
+                    throw std::invalid_argument(
+                            "quant_scale_dt must be f32 or bf16");
+                }
+                cfg.isInplace = false;
+            }
+
             configs.push_back(cfg);
         } catch (const std::exception &e) {
             commonlog_error(e.what());
@@ -314,7 +350,9 @@ void log_benchmark_failure(const NormalizationConfig &cfg) {
             cfg.iters, ", ", cfg.warmup_iters, ", ",
             datatypeToStr(cfg.gamma_dt), ", ", datatypeToStr(cfg.beta_dt), ", ",
             cfg.algorithm, ", ", "num_threads=", cfg.num_threads, ", ",
-            "isInplace=", cfg.isInplace);
+            "isInplace=", cfg.isInplace,
+            ", quantized_output=", cfg.quantized_output,
+            ", quant_scale_dt=", datatypeToStr(cfg.quant_scale_dt));
 }
 
 void print_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
@@ -323,7 +361,8 @@ void print_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
     std::vector<std::string> headers = {"Norm_Type", "Shape", "Norm_Ndims",
             "Data_Type", "Epsilon", "Use_Scale", "Use_Shift", "Iterations",
             "Warmup_Iters", "Gamma_DT", "Beta_DT", "Algorithm", "Num_Threads",
-            "Inplace", "Total_time(ms) (all iters)", "Avg_time(ms)"};
+            "Inplace", "Quantized_Output", "Quant_Scale_DT",
+            "Total_time(ms) (all iters)", "Avg_time(ms)"};
     std::vector<size_t> col_widths(headers.size());
     for (size_t i = 0; i < headers.size(); ++i) {
         col_widths[i] = headers[i].size() + 2;
@@ -379,6 +418,13 @@ void print_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
         col_widths[col] = std::max(col_widths[col],
                 std::string(config.isInplace ? "true" : "false").size() + 2);
         col++;
+        col_widths[col] = std::max(col_widths[col],
+                std::string(config.quantized_output ? "true" : "false").size()
+                        + 2);
+        col++;
+        col_widths[col] = std::max(col_widths[col],
+                datatypeToStr(config.quant_scale_dt).size() + 2);
+        col++;
         std::ostringstream total_time_ss;
         total_time_ss << std::fixed << std::setprecision(2)
                       << stat.total_time_ms;
@@ -428,6 +474,8 @@ void print_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
                         ? "auto"
                         : std::to_string(config.num_threads));
         row.push_back(config.isInplace ? "true" : "false");
+        row.push_back(config.quantized_output ? "true" : "false");
+        row.push_back(datatypeToStr(config.quant_scale_dt));
         std::ostringstream total_time_ss;
         total_time_ss << std::fixed << std::setprecision(2)
                       << stat.total_time_ms;
@@ -447,6 +495,7 @@ void log_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
     outfile << "Norm_Type, Shape, Norm_Ndims, Data_Type, Epsilon, "
                "Use_Scale, Use_Shift, Iterations, Warmup_Iters, "
                "Gamma_DT, Beta_DT, Algorithm, Num_Threads, Inplace, "
+               "Quantized_Output, Quant_Scale_DT, "
                "Total_time(ms) (all iters), Avg_time(ms)"
             << std::endl;
 
@@ -466,6 +515,8 @@ void log_results(std::vector<std::pair<NormalizationConfig, TimingStats>>
                                    ? "auto"
                                    : std::to_string(config.num_threads))
                 << ", " << (config.isInplace ? "true" : "false") << ", "
+                << (config.quantized_output ? "true" : "false") << ", "
+                << datatypeToStr(config.quant_scale_dt) << ", "
                 << stat.total_time_ms << ", "
                 << ((config.iters > 0) ? stat.total_time_ms / config.iters
                                        : 0.0)

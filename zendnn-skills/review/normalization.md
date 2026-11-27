@@ -38,6 +38,11 @@ Reference: `docs/operator/low_overhead_operator/lowoha_normalization_operator.md
   and pass 2 normalizes the rounded value it reads back, as the reference
   does. FusedLayerNormAdd reads its residual in `dst_dt` and never writes it
   (`residual_unmodified` in `TestNormalization`).
+- Quantized RMSNorm output is restricted to BF16 RMSNorm/FusedAddRMSNorm. It
+  writes S8 data plus one f32/bf16 scale per row, must match the observable
+  BF16-RMSNorm-then-dynamic-quant pipeline, and must not alias input/residual.
+  The downstream matmul consumes this as a pre-quantized S8 source with
+  `dynamic_quant=false`.
 - An F16 kernel returns `status_t::unimplemented` for a combination or norm
   type it does not run (its stub, built when `__GNUC__` is below 12 or
   undefined, returns `isa_unsupported`), and only those two statuses fall

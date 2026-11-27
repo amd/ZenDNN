@@ -17,6 +17,7 @@
 #include "lowoha_normalization_example.hpp"
 #include <cmath>
 #include <numeric>
+#include "common/bfloat16.hpp"
 
 namespace zendnnl {
 namespace examples {
@@ -219,6 +220,55 @@ int run_lowoha_rms_norm_fp32_example() {
 
         if (status != status_t::success) {
             log_error("RMSNorm FP32: Execution failed");
+            return NOT_OK;
+        }
+    } catch (const exception_t &ex) {
+        log_error("Exception: ", ex.what());
+        return NOT_OK;
+    }
+    return OK;
+}
+
+// ============================================================================
+// RMSNorm + symmetric per-token dynamic quantization
+// ============================================================================
+int run_lowoha_rms_norm_dynamic_quant_example() {
+    try {
+        log_info("** LOWOHA RMSNorm BF16 -> S8 dynamic-quant example");
+
+        constexpr uint64_t batch = 4;
+        constexpr uint64_t hidden_dim = 64;
+        constexpr uint64_t total_size = batch * hidden_dim;
+        using zendnnl::common::bfloat16_t;
+
+        std::vector<int16_t> input(total_size);
+        for (uint64_t i = 0; i < total_size; ++i) {
+            const float value = std::sin(static_cast<float>(i) * 0.1f) + 0.25f;
+            input[i] = bfloat16_t::f32_to_bf16_val(value);
+        }
+        std::vector<float> gamma(hidden_dim, 1.0f);
+        std::vector<int8_t> output(total_size);
+        std::vector<float> per_token_scale(batch);
+
+        norm_params params;
+        params.batch = batch;
+        params.norm_size = hidden_dim;
+        params.norm_type = norm_type_t::RMS_NORM;
+        params.src_dt = data_type_t::bf16;
+        params.dst_dt = data_type_t::s8;
+        params.gamma_dt = data_type_t::f32;
+        params.epsilon = 1e-6f;
+        params.use_scale = true;
+        params.quantized_output.enabled = true;
+        params.quantized_output.scale = per_token_scale.data();
+        params.quantized_output.scale_dt = data_type_t::f32;
+
+        const status_t status = normalization_direct(input.data(),
+                output.data(), gamma.data(), /*beta=*/nullptr,
+                /*running_mean=*/nullptr, /*running_var=*/nullptr,
+                /*residual=*/nullptr, params);
+        if (status != status_t::success) {
+            log_error("RMSNorm BF16 -> S8 dynamic quantization failed");
             return NOT_OK;
         }
     } catch (const exception_t &ex) {

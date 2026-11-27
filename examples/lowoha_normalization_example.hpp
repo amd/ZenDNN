@@ -89,6 +89,9 @@ int run_lowoha_batch_norm_fp32_example();
  */
 int run_lowoha_rms_norm_fp32_example();
 
+/** @brief Demonstrates BF16 RMSNorm with direct per-token S8 output. */
+int run_lowoha_rms_norm_dynamic_quant_example();
+
 /** @fn run_lowoha_fused_add_rms_norm_fp32_example
  *  @brief Demonstrates FusedAddRMSNorm on FP32 inputs.
  *

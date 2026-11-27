@@ -46,8 +46,10 @@ status_t validate_normalization_inputs(const void *input, const void *output,
         log_error("Normalization: Unsupported source data type");
         return status_t::failure;
     }
+    const bool quantized_s8_dst = params.quantized_output.enabled
+            && params.dst_dt == data_type_t::s8;
     if (params.dst_dt != data_type_t::f32 && params.dst_dt != data_type_t::bf16
-            && params.dst_dt != data_type_t::f16) {
+            && params.dst_dt != data_type_t::f16 && !quantized_s8_dst) {
         log_error("Normalization: Unsupported destination data type");
         return status_t::failure;
     }
@@ -244,6 +246,83 @@ status_t validate_gated_norm_params(const norm_params &params) {
                     " is smaller than norm_size ", params.norm_size);
             return status_t::failure;
         }
+    }
+    return status_t::success;
+}
+
+status_t validate_quantized_norm_params(const norm_params &params) {
+    const norm_quantized_output_params &qp = params.quantized_output;
+    if (!qp.enabled) {
+        if (qp.scale != nullptr) {
+            log_error(
+                    "Normalization: quantized output scale is set while the "
+                    "mode is disabled");
+            return status_t::failure;
+        }
+        if (params.dst_dt == data_type_t::s8) {
+            log_error(
+                    "Normalization: dst_dt=s8 requires quantized output to be "
+                    "enabled");
+            return status_t::failure;
+        }
+        return status_t::success;
+    }
+
+    if (params.norm_type != norm_type_t::RMS_NORM
+            && params.norm_type != norm_type_t::FUSED_ADD_RMS_NORM
+            && params.norm_type != norm_type_t::LAYER_NORM
+            && params.norm_type != norm_type_t::FUSED_GATED_LAYER_NORM) {
+        log_error(
+                "Normalization: quantized output is supported only for "
+                "RMS_NORM, FUSED_ADD_RMS_NORM, LAYER_NORM and "
+                "FUSED_GATED_LAYER_NORM");
+        return status_t::failure;
+    }
+    if (params.src_dt != data_type_t::bf16) {
+        log_error(
+                "Normalization: quantized output currently requires "
+                "BF16 source storage");
+        return status_t::failure;
+    }
+    if (params.dst_dt != data_type_t::s8) {
+        log_error("Normalization: quantized output requires dst_dt=s8");
+        return status_t::failure;
+    }
+    if (!qp.scale) {
+        log_error(
+                "Normalization: quantized output requires a non-null "
+                "per-token scale buffer");
+        return status_t::failure;
+    }
+    if (qp.scale_dt != data_type_t::f32 && qp.scale_dt != data_type_t::bf16) {
+        log_error(
+                "Normalization: quantized RMSNorm scale dtype must be f32 or "
+                "bf16");
+        return status_t::failure;
+    }
+    if (params.use_scale && params.gamma_dt != data_type_t::f32
+            && params.gamma_dt != data_type_t::bf16) {
+        log_error(
+                "Normalization: quantized RMSNorm gamma dtype must be f32 or "
+                "bf16");
+        return status_t::failure;
+    }
+    const bool uses_beta = params.use_shift
+            && (params.norm_type == norm_type_t::LAYER_NORM
+                    || params.norm_type == norm_type_t::FUSED_GATED_LAYER_NORM);
+    if (uses_beta && params.beta_dt != data_type_t::f32
+            && params.beta_dt != data_type_t::bf16) {
+        log_error(
+                "Normalization: quantized LayerNorm beta dtype must be f32 or "
+                "bf16");
+        return status_t::failure;
+    }
+    if (params.norm_type == norm_type_t::FUSED_GATED_LAYER_NORM
+            && params.gated.gate_dt != data_type_t::bf16) {
+        log_error(
+                "Normalization: quantized GatedLayerNorm gate must use BF16 "
+                "storage");
+        return status_t::failure;
     }
     return status_t::success;
 }

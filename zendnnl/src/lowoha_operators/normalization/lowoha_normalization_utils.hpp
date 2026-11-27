@@ -76,6 +76,16 @@ status_t validate_normalization_inputs(const void *input, const void *output,
 status_t validate_gated_norm_params(const norm_params &params);
 
 /**
+ * @brief Validate the optional S8 plus per-token-scale RMSNorm output mode.
+ *
+ * Quantized output is supported only for RMS_NORM and FUSED_ADD_RMS_NORM with
+ * BF16 source storage, S8 destination storage, and an f32 or bf16 scale buffer.
+ * The checks are O(1) and run on every call so invalid production calls cannot
+ * silently enter a floating-point output kernel with an S8 destination.
+ */
+status_t validate_quantized_norm_params(const norm_params &params);
+
+/**
  * @brief Convert norm_type_t to a string
  *
  * @param type  The normalization type enum value

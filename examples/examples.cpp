@@ -232,6 +232,7 @@ int main() {
         run_lowoha_layer_norm_fp32_example();
         run_lowoha_layer_norm_3d_fp32_example();
         run_lowoha_rms_norm_fp32_example();
+        run_lowoha_rms_norm_dynamic_quant_example();
         run_lowoha_batch_norm_fp32_example();
         run_lowoha_fused_add_rms_norm_fp32_example();
 

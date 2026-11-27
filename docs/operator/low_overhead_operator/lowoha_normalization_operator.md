@@ -10,8 +10,11 @@ The **LowOHA Normalization Operator** is a high-performance, low-overhead normal
 Unlike the standard operator factory pattern, LowOHA Normalization provides a **function-based interface** optimized for:
 - Minimal execution overhead — no operator / context object lifecycle on the hot path
 - FP32, BF16, and F16 data types for input, output, gamma, and beta (chosen independently)
-- Six normalization variants behind a single API
+- Seven normalization variants behind a single API
 - Native AVX-512 and AVX-512-FP16 vectorized kernels for LayerNorm, RMSNorm, FusedAddRMSNorm, and FusedLayerNormAdd; AVX-512 kernels for FusedGatedLayerNorm and RMSNormAddRMSNorm
+- Optional fused BF16 LayerNorm, GatedLayerNorm, RMSNorm, and FusedAddRMSNorm
+  to symmetric per-token S8 output, avoiding an intermediate BF16 tensor
+  before an INT8 matmul
 - Build-time switch to force FP32 accumulation for numerical reproducibility
 - Direct control over execution parameters (data types, threads, epsilon)
 
@@ -53,6 +56,32 @@ y_i = \gamma_i \cdot \frac{\text{residual}_i}{\sqrt{\frac{1}{N}\sum_j \text{resi
 $$
 
 **Use case:** Transformer decoder sub-layers (LLaMA, Mistral) where each block adds to a running residual stream and immediately normalizes.
+
+### Normalization with Dynamic S8 Output
+
+`LAYER_NORM`, `FUSED_GATED_LAYER_NORM`, `RMS_NORM`, and
+`FUSED_ADD_RMS_NORM` can directly emit an S8 tensor plus one scale per
+flattened row. The normalized value $y_{b,i}$ is quantized directly from
+FP32; it is not rounded to BF16 first:
+
+$$
+s_b = \max_i |y_{b,i}| / 127,\qquad
+q_{b,i} = \operatorname{nearbyint}(y_{b,i} / s_b)
+$$
+
+The scale is floored at `1e-10`. Non-finite values do not contribute to the
+absmax and quantize to zero. For concatenating GatedLayerNorm, one scale covers
+the complete `[act(gate), input, gated_norm]` row. This mode writes no
+intermediate normalized tensor; the caller passes `q` and `s` directly to a
+pre-quantized INT8 matmul with matmul `dynamic_quant=false`.
+
+The result equals an FP32-output normalization followed by per-token dynamic
+quantization, up to the order of the FP32 multiplications (RMSNorm reduces
+$|x_i \gamma_i|$ in its statistics pass and applies $1/\mathrm{rms}$
+afterwards, so the scale can differ in the last bits). It is not bit-identical
+to a BF16-output normalization followed by dynamic quantization: skipping the
+BF16 rounding moves the row scale by up to about 0.4% and individual S8 values
+by a step.
 
 ### FusedLayerNormAdd
 
@@ -178,6 +207,12 @@ struct norm_params {
   data_type_t  gamma_dt;        // Gamma dtype:       f32 (default) / bf16 / f16
   data_type_t  beta_dt;         // Beta dtype:        f32 (default) / bf16 / f16
 
+  // --- Optional direct S8 output ---
+  norm_quantized_output_params quantized_output;
+  // enabled=false by default
+  // scale: caller-owned [batch] output buffer
+  // scale_dt: f32 or bf16
+
   // --- Backend selection ---
   norm_algo_t  algorithm;       // Backend (default: none = auto)
   int32_t      num_threads;     // 0 = auto
@@ -234,6 +269,11 @@ The caller flattens tensor dimensions before calling `normalization_direct`. The
 
 > **Note:** F16 cannot be cross-mixed with BF16 between `src_dt` and `dst_dt` (e.g. `F16 → BF16` is rejected at validation). BF16 and non-native-F16 paths perform compute in FP32 internally, with conversions at the load/store boundary. Native AVX-512-FP16 kernels accumulate in `__m512h`.
 
+For fused dynamic-quant output, the supported storage contract is
+`src_dt=bf16`, `dst_dt=s8`, with `gamma_dt` and the output scale dtype in
+`{f32,bf16}`. This S8 destination is valid only when
+`params.quantized_output.enabled=true`.
+
 **Gamma / Beta (`gamma_dt`, `beta_dt`):** `f32` (default), `bf16`, or `f16`. Chosen independently of `src_dt` / `dst_dt`.
 
 **BatchNorm running mean / variance:** FP32 only (cast to `const float *` internally).
@@ -253,6 +293,13 @@ The caller flattens tensor dimensions before calling `normalization_direct`. The
 | `residual`     | nullptr       | nullptr      | required (`src_dt`) | required (`dst_dt`)    | nullptr                  | required (`dst_dt`)       | nullptr          |
 | `use_scale`    | true / false  | true / false | true / false        | true / false           | true / false             | true / false (both scales)| true / false     |
 | `use_shift`    | true / false  | unused       | unused              | true / false           | true / false             | unused                    | true / false     |
+
+For `LAYER_NORM`, `FUSED_GATED_LAYER_NORM`, `RMS_NORM`, and
+`FUSED_ADD_RMS_NORM`, setting
+`params.quantized_output.enabled=true` changes the normal output buffer to S8
+and requires `params.quantized_output.scale` to point to at least `batch`
+elements. The fixed scale layout is `[batch,1]`; quantization is symmetric and
+has no zero-point.
 
 ### Backend Selection
 
@@ -308,6 +355,19 @@ For all other norm types, pass `nullptr`.
 ### BatchNorm Running Statistics
 
 `running_mean` and `running_var` are required for `BATCH_NORM`, must be FP32, and have shape `[num_channels]`.
+
+### Quantized Normalization Output
+
+- `output`: S8, shape `[batch,norm_size]`.
+- `params.quantized_output.scale`: writable, shape `[batch,1]`.
+- `params.quantized_output.scale_dt`: `f32` or `bf16`.
+- The scale buffer must be disjoint from input, output, affine parameters,
+  gate/copy buffers, and residual.
+- `input`, gate, and residual remain BF16. For FusedAddRMSNorm, residual is
+  still updated in place.
+- Quantized GatedLayerNorm uses one scale for all requested slices of a logical
+  row, including the DLRM-v3 concatenated output.
+- The S8 output must not alias the BF16 input or residual.
 
 
 ## F16 FMA Mode

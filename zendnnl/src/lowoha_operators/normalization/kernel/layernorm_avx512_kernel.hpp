@@ -54,6 +54,11 @@ status_t layer_norm_avx512(const void *input, void *output,
         const void *residual, const void *gamma, const void *beta,
         norm_params &params);
 
+/// Shared FP32 statistics pass used by LayerNorm AVX-512 kernels.
+void layer_norm_row_mean_inv_std_avx512(const void *in_row, uint64_t norm_size,
+        float inv_n, float epsilon, data_type_t src_dt, float &mean,
+        float &inv_std);
+
 } // namespace normalization
 } // namespace lowoha
 } // namespace zendnnl

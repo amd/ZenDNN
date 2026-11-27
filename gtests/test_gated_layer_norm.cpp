@@ -284,6 +284,63 @@ INSTANTIATE_TEST_SUITE_P(Normalization, GatedLayerNorm,
             return os.str();
         });
 
+TEST(GatedLayerNormDynamicQuant, MatchesSequentialConcatPipeline) {
+    if (!has_avx512()) GTEST_SKIP() << "needs AVX-512 BF16";
+    constexpr uint64_t rows = 9;
+    for (uint64_t n : {15, 16, 17, 100, 512}) {
+        for (auto algo : {nz::norm_algo_t::dynamic_dispatch,
+                     nz::norm_algo_t::reference}) {
+            SCOPED_TRACE(::testing::Message()
+                    << "n=" << n << " algo=" << static_cast<int>(algo));
+            // FP32 destination: the fused call quantizes act(gate) and the
+            // gated norm from FP32, without rounding them to BF16 first.
+            gated_problem_t sequential(
+                    {rows, n, data_type_t::bf16, data_type_t::f32,
+                            data_type_t::bf16, true, true, true, true});
+            ASSERT_EQ(sequential.run(algo, 2), status_t::success);
+
+            std::vector<int8_t> quantized(rows * 3 * n);
+            std::vector<float> scales(rows);
+            nz::norm_params p = sequential.params(algo, 2);
+            p.dst_dt = data_type_t::s8;
+            p.dst_stride = 3 * n;
+            p.gated.gate_out = quantized.data();
+            p.gated.gate_out_stride = 3 * n;
+            p.gated.src_out = quantized.data() + n;
+            p.gated.src_out_stride = 3 * n;
+            p.quantized_output.enabled = true;
+            p.quantized_output.scale = scales.data();
+            p.quantized_output.scale_dt = data_type_t::f32;
+            ASSERT_EQ(nz::normalization_direct(sequential.x.ptr(),
+                              quantized.data() + 2 * n, sequential.gamma.data(),
+                              sequential.beta.data(), nullptr, nullptr, nullptr,
+                              p),
+                    status_t::success);
+
+            for (uint64_t r = 0; r < rows; ++r) {
+                float absmax = 0.0f;
+                for (uint64_t i = 0; i < 3 * n; ++i) {
+                    const float value = sequential.out.get(r, i);
+                    if (std::isfinite(value))
+                        absmax = std::max(absmax, std::abs(value));
+                }
+                const float expected_scale
+                        = std::max(std::max(absmax, 1e-10f) / 127.0f, 1e-10f);
+                EXPECT_FLOAT_EQ(scales[r], expected_scale);
+                for (uint64_t i = 0; i < 3 * n; ++i) {
+                    const float value = sequential.out.get(r, i);
+                    const int8_t expected = std::isfinite(value)
+                            ? static_cast<int8_t>(
+                                      std::nearbyint(value / expected_scale))
+                            : static_cast<int8_t>(0);
+                    EXPECT_EQ(quantized[r * 3 * n + i], expected)
+                            << "row " << r << " col " << i;
+                }
+            }
+        }
+    }
+}
+
 TEST(GatedLayerNormGuards, RejectsInvalidParameters) {
     gated_problem_t pb({4, 64, data_type_t::bf16, data_type_t::bf16,
             data_type_t::bf16, true, true, true, true});

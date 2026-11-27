@@ -19,7 +19,9 @@ set(lowoha_normalization_sources
   lowoha_normalization_utils.cpp
   kernel/reference_kernel.cpp
   kernel/rmsnorm_avx512_kernel.cpp
+  kernel/rmsnorm_dynamic_quant_avx512_kernel.cpp
   kernel/layernorm_avx512_kernel.cpp
+  kernel/layernorm_dynamic_quant_avx512_kernel.cpp
   kernel/rmsnorm_avx512_fp16_kernel.cpp
   kernel/layernorm_avx512_fp16_kernel.cpp)
 
@@ -32,7 +34,9 @@ set(lowoha_normalization_private_headers
   kernel/avx512_utils.hpp
   kernel/reference_kernel.hpp
   kernel/rmsnorm_avx512_kernel.hpp
+  kernel/rmsnorm_dynamic_quant_avx512_kernel.hpp
   kernel/layernorm_avx512_kernel.hpp
+  kernel/layernorm_dynamic_quant_avx512_kernel.hpp
   kernel/rmsnorm_avx512_fp16_kernel.hpp
   kernel/layernorm_avx512_fp16_kernel.hpp)
 

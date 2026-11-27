@@ -59,6 +59,9 @@ namespace normalization {
  * @var num_threads Number of threads for parallel execution (0 = auto/all available).
  * @var isInplace Whether to perform in-place normalization (output overwrites input buffer).
  *                Requires src_dt == dst_dt.
+ * @var quantized_output Emit symmetric per-token S8 output for supported
+ *                       normalization variants.
+ * @var quant_scale_dt Output scale data type (f32 or bf16).
  */
 struct NormalizationConfig {
     std::string norm_type;
@@ -80,6 +83,9 @@ struct NormalizationConfig {
     int warmup_iters;
     int num_threads;
     bool isInplace;
+    bool quantized_output = false;
+    zendnnl::common::data_type_t quant_scale_dt
+            = zendnnl::common::data_type_t::f32;
 };
 
 /**
@@ -115,7 +121,8 @@ norm_algo_t strToLowohaAlgo(const std::string &algo);
  *
  * Each line in the input file specifies a benchmark configuration in CSV format:
  *   norm_type, shape, norm_ndims, src_dt:dst_dt, epsilon, use_scale, use_shift, iters
- *   [, warmup_iters, gamma_dt, beta_dt, algorithm, num_threads, isInplace]
+ *   [, warmup_iters, gamma_dt, beta_dt, algorithm, num_threads, isInplace,
+ *      quantized_output, quant_scale_dt]
  *
  * `shape`       — dimensions joined by 'x' (e.g. "2x4096", "32x64x56x56").
  * `norm_ndims`  — trailing dims to normalize together:

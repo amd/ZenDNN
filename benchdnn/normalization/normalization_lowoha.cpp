@@ -32,7 +32,8 @@ int normalization_lowoha_benchdnn(std::vector<NormalizationConfig> configs,
 
             tensor_factory_t tensor_factory;
             tensor_t input_tensor, output_tensor, gamma_tensor, beta_tensor,
-                    running_mean_tensor, running_var_tensor, residual_tensor;
+                    running_mean_tensor, running_var_tensor, residual_tensor,
+                    quant_scale_tensor;
 
             int ret = create_input_tensor(tensor_factory, cfg, input_tensor);
             if (ret != OK) {
@@ -41,13 +42,21 @@ int normalization_lowoha_benchdnn(std::vector<NormalizationConfig> configs,
                 continue;
             }
 
-            if (!cfg.isInplace) {
+            if (!cfg.isInplace || cfg.quantized_output) {
                 ret = create_output_tensor(tensor_factory, cfg, output_tensor);
                 if (ret != OK) {
                     testlog_error("create_output_tensor failed");
                     log_benchmark_failure(cfg);
                     continue;
                 }
+            }
+
+            ret = create_quant_scale_tensor(
+                    tensor_factory, cfg, quant_scale_tensor);
+            if (ret != OK) {
+                testlog_error("create_quant_scale_tensor failed");
+                log_benchmark_failure(cfg);
+                continue;
             }
 
             ret = create_gamma_tensor(tensor_factory, cfg, gamma_tensor);
@@ -89,7 +98,7 @@ int normalization_lowoha_benchdnn(std::vector<NormalizationConfig> configs,
 
             // Get raw pointers for LOWOHA direct API
             void *input_data = input_tensor.get_raw_handle_unsafe();
-            void *output_data = cfg.isInplace
+            void *output_data = (cfg.isInplace && !cfg.quantized_output)
                     ? input_data
                     : output_tensor.get_raw_handle_unsafe();
             const void *gamma_data = cfg.use_scale
@@ -129,6 +138,11 @@ int normalization_lowoha_benchdnn(std::vector<NormalizationConfig> configs,
             params.use_shift = cfg.use_shift;
             params.algorithm = strToLowohaAlgo(cfg.algorithm);
             params.num_threads = cfg.num_threads;
+            params.quantized_output.enabled = cfg.quantized_output;
+            params.quantized_output.scale = cfg.quantized_output
+                    ? quant_scale_tensor.get_raw_handle_unsafe()
+                    : nullptr;
+            params.quantized_output.scale_dt = cfg.quant_scale_dt;
 
             if (params.norm_type == norm_type_t::NONE) {
                 testlog_error("LOWOHA: Unknown norm_type: ", cfg.norm_type);

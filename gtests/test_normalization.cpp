@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstring>
+#include "common/bfloat16.hpp"
 #include "gtest_utils.hpp"
 #include <gtest/gtest.h>
 
@@ -557,6 +558,153 @@ static std::vector<NormalizationType> make_norm_tail_cases() {
 INSTANTIATE_TEST_SUITE_P(NormalizationTail, TestNormalization,
         ::testing::ValuesIn(make_norm_tail_cases()));
 
+/** @brief Checks the per-row scales of a fused normalization + dynamic
+ *         quantization call against the scales of the sequential pipeline
+ *         (FP32 normalization output, then per-token dynamic quantization).
+ *
+ *  The two compute the same FP32 values up to the order of the
+ *  multiplications, so F32 scales agree to a few ULPs. A BF16 scale is the
+ *  rounding of such a value, so the two are equal or adjacent BF16 values.
+ */
+static void expect_dynamic_quant_scales_close(const tensor_t &actual,
+        const tensor_t &expected, uint64_t batch, data_type_t scale_dt) {
+    for (uint64_t b = 0; b < batch; ++b) {
+        float a = 0.0f, e = 0.0f, tolerance = 0.0f;
+        if (scale_dt == data_type_t::f32) {
+            a = static_cast<const float *>(actual.get_raw_handle_unsafe())[b];
+            e = static_cast<const float *>(expected.get_raw_handle_unsafe())[b];
+            tolerance = std::abs(e) * 1e-6f;
+        } else {
+            using zendnnl::common::bfloat16_t;
+            a = bfloat16_t::bf16_to_f32_val(static_cast<const int16_t *>(
+                    actual.get_raw_handle_unsafe())[b]);
+            e = bfloat16_t::bf16_to_f32_val(static_cast<const int16_t *>(
+                    expected.get_raw_handle_unsafe())[b]);
+            tolerance = std::abs(e) * std::ldexp(1.0f, -7);
+        }
+        EXPECT_NEAR(a, e, tolerance) << "row " << b;
+    }
+}
+
+/** @brief RMSNorm / FusedAddRMSNorm with direct S8 output against the
+ *         sequential pipeline (FP32 normalization output, then per-token
+ *         dynamic quantization), for one algorithm.
+ */
+static void check_rms_norm_dynamic_quant(norm_algo_t algo) {
+    const std::vector<uint64_t> norm_sizes = {1, 15, 16, 17, 63, 64, 65, 4096};
+    const std::vector<norm_type_t> norm_types
+            = {norm_type_t::RMS_NORM, norm_type_t::FUSED_ADD_RMS_NORM};
+    const std::vector<data_type_t> scale_dtypes
+            = {data_type_t::f32, data_type_t::bf16};
+    constexpr uint64_t batch = 4;
+    tensor_factory_t factory {};
+
+    for (norm_type_t norm_type : norm_types) {
+        for (data_type_t scale_dt : scale_dtypes) {
+            for (uint64_t norm_size : norm_sizes) {
+                SCOPED_TRACE(::testing::Message()
+                        << "algo=" << algo_to_string(algo)
+                        << ", norm_type=" << norm_type_to_str(norm_type)
+                        << ", norm_size=" << norm_size
+                        << ", scale_dt=" << dtype_info(scale_dt));
+                const std::vector<uint64_t> shape = {batch, norm_size};
+                const size_t nelems = static_cast<size_t>(batch * norm_size);
+
+                auto input = factory.uniform_dist_tensor(
+                        shape, data_type_t::bf16, 2.0f);
+                auto gamma = factory.uniform_dist_tensor(
+                        {norm_size}, data_type_t::f32, 1.0f);
+                // The sequential pipeline keeps the normalized value in FP32,
+                // as the fused call does: the fused call does not round it to
+                // BF16 before quantizing.
+                auto norm_output = factory.zero_tensor(shape, data_type_t::f32);
+                auto quant_output = factory.zero_tensor(shape, data_type_t::s8);
+                tensor_t beta, running_mean, running_var;
+
+                tensor_t residual_sequential, residual_fused;
+                if (norm_type == norm_type_t::FUSED_ADD_RMS_NORM) {
+                    residual_sequential = factory.uniform_dist_tensor(
+                            shape, data_type_t::bf16, 2.0f);
+                    residual_fused
+                            = factory.zero_tensor(shape, data_type_t::bf16);
+                    std::memcpy(residual_fused.get_raw_handle_unsafe(),
+                            residual_sequential.get_raw_handle_unsafe(),
+                            nelems * size_of(data_type_t::bf16));
+                }
+
+                norm_params sequential_params;
+                sequential_params.norm_type = norm_type;
+                sequential_params.batch = batch;
+                sequential_params.norm_size = norm_size;
+                sequential_params.epsilon = 1e-6f;
+                sequential_params.use_scale = true;
+                sequential_params.use_shift = false;
+                sequential_params.src_dt = data_type_t::bf16;
+                sequential_params.dst_dt = data_type_t::f32;
+                sequential_params.gamma_dt = data_type_t::f32;
+                sequential_params.num_threads = 2;
+
+                ASSERT_EQ(normalization_kernel_test(input, norm_output, gamma,
+                                  beta, running_mean, running_var,
+                                  residual_sequential, sequential_params, algo),
+                        status_t::success);
+
+                tensor_t expected_output, expected_scale, expected_zp;
+                ASSERT_EQ(
+                        quant_params_compute(factory, norm_output,
+                                data_type_t::f32, data_type_t::s8,
+                                {static_cast<int64_t>(batch), 1}, scale_dt,
+                                expected_scale, expected_zp, &expected_output),
+                        status_t::success);
+
+                auto actual_scale = factory.zero_tensor({batch, 1}, scale_dt);
+                norm_params fused_params = sequential_params;
+                fused_params.dst_dt = data_type_t::s8;
+                fused_params.quantized_output.enabled = true;
+                fused_params.quantized_output.scale
+                        = actual_scale.get_raw_handle_unsafe();
+                fused_params.quantized_output.scale_dt = scale_dt;
+
+                ASSERT_EQ(normalization_kernel_test(input, quant_output, gamma,
+                                  beta, running_mean, running_var,
+                                  residual_fused, fused_params, algo),
+                        status_t::success);
+
+                const auto *actual_q = static_cast<const int8_t *>(
+                        quant_output.get_raw_handle_unsafe());
+                const auto *expected_q = static_cast<const int8_t *>(
+                        expected_output.get_raw_handle_unsafe());
+                int max_q_diff = 0;
+                for (size_t i = 0; i < nelems; ++i) {
+                    max_q_diff = std::max(max_q_diff,
+                            std::abs(static_cast<int>(actual_q[i])
+                                    - static_cast<int>(expected_q[i])));
+                }
+                // The fused call multiplies in a different order than the
+                // sequential pipeline, which can move a value across one
+                // round-to-nearest tie; no element may differ by more than
+                // one S8 step.
+                EXPECT_LE(max_q_diff, 1);
+                expect_dynamic_quant_scales_close(
+                        actual_scale, expected_scale, batch, scale_dt);
+                if (norm_type == norm_type_t::FUSED_ADD_RMS_NORM) {
+                    EXPECT_EQ(
+                            std::memcmp(residual_fused.get_raw_handle_unsafe(),
+                                    residual_sequential.get_raw_handle_unsafe(),
+                                    nelems * size_of(data_type_t::bf16)),
+                            0);
+                }
+            }
+        }
+    }
+}
+
+TEST(NormalizationDynamicQuant, MatchesSequentialFp32Pipeline) {
+    for (norm_algo_t algo : {norm_algo_t::none, norm_algo_t::reference}) {
+        check_rms_norm_dynamic_quant(algo);
+    }
+}
+
 /** @brief norm_params for the standalone RMS_NORM_ADD_RMS_NORM tests below:
  *         f32 first scale, bf16 second scale, two threads.
  */
@@ -657,6 +805,326 @@ TEST(NormalizationRmsAddRms, InPlaceMatchesSeparateOutput) {
     }
 }
 
+/** @brief LayerNorm with direct S8 output against the sequential pipeline
+ *         (FP32 LayerNorm output, then per-token dynamic quantization), for
+ *         one algorithm, with or without gamma and beta.
+ */
+static void check_layer_norm_dynamic_quant(
+        norm_algo_t algo, bool use_scale, bool use_shift) {
+    const std::vector<uint64_t> norm_sizes = {1, 15, 16, 17, 63, 64, 65, 512};
+    const std::vector<data_type_t> scale_dtypes
+            = {data_type_t::f32, data_type_t::bf16};
+    constexpr uint64_t batch = 4;
+    tensor_factory_t factory {};
+
+    for (data_type_t scale_dt : scale_dtypes) {
+        for (uint64_t norm_size : norm_sizes) {
+            SCOPED_TRACE(::testing::Message()
+                    << "algo=" << algo_to_string(algo) << ", norm_size="
+                    << norm_size << ", scale_dt=" << dtype_info(scale_dt)
+                    << ", use_scale=" << use_scale
+                    << ", use_shift=" << use_shift);
+            const std::vector<uint64_t> shape = {batch, norm_size};
+            const size_t nelems = static_cast<size_t>(batch * norm_size);
+            auto input = factory.uniform_dist_tensor(
+                    shape, data_type_t::bf16, 2.0f);
+            auto gamma = factory.uniform_dist_tensor(
+                    {norm_size}, data_type_t::f32, 1.0f);
+            auto beta = factory.uniform_dist_tensor(
+                    {norm_size}, data_type_t::f32, 1.0f);
+            auto norm_output = factory.zero_tensor(shape, data_type_t::f32);
+            auto quant_output = factory.zero_tensor(shape, data_type_t::s8);
+            tensor_t running_mean, running_var, residual;
+
+            norm_params sequential_params;
+            sequential_params.norm_type = norm_type_t::LAYER_NORM;
+            sequential_params.batch = batch;
+            sequential_params.norm_size = norm_size;
+            sequential_params.epsilon = 1e-6f;
+            sequential_params.use_scale = use_scale;
+            sequential_params.use_shift = use_shift;
+            sequential_params.src_dt = data_type_t::bf16;
+            sequential_params.dst_dt = data_type_t::f32;
+            sequential_params.gamma_dt = data_type_t::f32;
+            sequential_params.beta_dt = data_type_t::f32;
+            sequential_params.num_threads = 2;
+            ASSERT_EQ(normalization_kernel_test(input, norm_output, gamma, beta,
+                              running_mean, running_var, residual,
+                              sequential_params, algo),
+                    status_t::success);
+
+            tensor_t expected_output, expected_scale, expected_zp;
+            ASSERT_EQ(quant_params_compute(factory, norm_output,
+                              data_type_t::f32, data_type_t::s8,
+                              {static_cast<int64_t>(batch), 1}, scale_dt,
+                              expected_scale, expected_zp, &expected_output),
+                    status_t::success);
+
+            auto actual_scale = factory.zero_tensor({batch, 1}, scale_dt);
+            norm_params fused_params = sequential_params;
+            fused_params.dst_dt = data_type_t::s8;
+            fused_params.quantized_output.enabled = true;
+            fused_params.quantized_output.scale
+                    = actual_scale.get_raw_handle_unsafe();
+            fused_params.quantized_output.scale_dt = scale_dt;
+            ASSERT_EQ(normalization_kernel_test(input, quant_output, gamma,
+                              beta, running_mean, running_var, residual,
+                              fused_params, algo),
+                    status_t::success);
+
+            const auto *actual_q = static_cast<const int8_t *>(
+                    quant_output.get_raw_handle_unsafe());
+            const auto *expected_q = static_cast<const int8_t *>(
+                    expected_output.get_raw_handle_unsafe());
+            int max_q_diff = 0;
+            for (size_t i = 0; i < nelems; ++i) {
+                max_q_diff = std::max(max_q_diff,
+                        std::abs(static_cast<int>(actual_q[i])
+                                - static_cast<int>(expected_q[i])));
+            }
+            EXPECT_LE(max_q_diff, 1);
+            expect_dynamic_quant_scales_close(
+                    actual_scale, expected_scale, batch, scale_dt);
+        }
+    }
+}
+
+TEST(NormalizationDynamicQuant, LayerNormMatchesSequentialFp32Pipeline) {
+    for (norm_algo_t algo : {norm_algo_t::none, norm_algo_t::reference}) {
+        for (bool use_scale : {true, false}) {
+            for (bool use_shift : {true, false}) {
+                check_layer_norm_dynamic_quant(algo, use_scale, use_shift);
+            }
+        }
+    }
+}
+
+/** @brief The normalized value is quantized from FP32, not from its BF16
+ *         rounding.
+ *
+ *  gamma = 1 + 2^-12 is exact in FP32 but rounds to 1 in BF16. With inputs of
+ *  magnitude 1 the largest normalized value is exactly gamma, so the row scale
+ *  must be gamma / 127; rounding through BF16 would give 1 / 127.
+ */
+TEST(NormalizationDynamicQuant, KeepsFp32PrecisionBeforeQuantization) {
+    using zendnnl::common::bfloat16_t;
+    const float gamma_value = 1.0f + std::ldexp(1.0f, -12);
+    alignas(64) int16_t input[2] = {bfloat16_t::f32_to_bf16_val(1.0f),
+            bfloat16_t::f32_to_bf16_val(-1.0f)};
+    alignas(64) float gamma[2] = {gamma_value, gamma_value};
+    alignas(64) float beta[2] = {0.0f, 0.0f};
+
+    for (norm_type_t norm_type :
+            {norm_type_t::RMS_NORM, norm_type_t::LAYER_NORM}) {
+        for (norm_algo_t algo : {norm_algo_t::none, norm_algo_t::reference}) {
+            SCOPED_TRACE(::testing::Message()
+                    << "norm_type=" << norm_type_to_str(norm_type)
+                    << ", algo=" << algo_to_string(algo));
+            alignas(64) int8_t output[2] {};
+            alignas(64) float scale[1] {};
+
+            norm_params params;
+            params.norm_type = norm_type;
+            params.batch = 1;
+            params.norm_size = 2;
+            params.epsilon = 1e-12f; // 1 + epsilon == 1 in FP32
+            params.src_dt = data_type_t::bf16;
+            params.dst_dt = data_type_t::s8;
+            params.gamma_dt = data_type_t::f32;
+            params.beta_dt = data_type_t::f32;
+            params.use_scale = true;
+            params.use_shift = norm_type == norm_type_t::LAYER_NORM;
+            params.algorithm = algo;
+            params.quantized_output.enabled = true;
+            params.quantized_output.scale = scale;
+            params.quantized_output.scale_dt = data_type_t::f32;
+
+            ASSERT_EQ(normalization_direct(input, output, gamma,
+                              params.use_shift ? beta : nullptr, nullptr,
+                              nullptr, nullptr, params),
+                    status_t::success);
+            EXPECT_FLOAT_EQ(scale[0], gamma_value / 127.0f);
+            EXPECT_GT(scale[0], 1.0f / 127.0f);
+            EXPECT_EQ(output[0], 127);
+            EXPECT_EQ(output[1], -127);
+        }
+    }
+}
+
+/** @brief Row scale of a LayerNorm without gamma whose width is not a
+ *         multiple of 16.
+ *
+ *  The AVX-512 kernel loads the last partial block with a zeroing mask. With
+ *  no gamma, the zero-filled lanes normalize to -mean / std. For a row whose
+ *  mean is far from zero that is larger than every real value, and it must
+ *  not reach the row scale.
+ */
+TEST(NormalizationDynamicQuant, LayerNormWithoutGammaIgnoresMaskedTailLanes) {
+    using zendnnl::common::bfloat16_t;
+    constexpr float epsilon = 1e-6f;
+
+    for (uint64_t norm_size : {1, 5, 17, 33}) {
+        // Values 7.75, 8 and 8.25 (exact in BF16): mean near 8, small spread.
+        std::vector<float> x(norm_size);
+        std::vector<int16_t> input(norm_size);
+        std::vector<float> beta(norm_size, 1.0f);
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            x[i] = 8.0f + 0.25f * (static_cast<float>(i % 3) - 1.0f);
+            input[i] = bfloat16_t::f32_to_bf16_val(x[i]);
+        }
+        float mean = 0.0f;
+        for (float v : x)
+            mean += v;
+        mean /= static_cast<float>(norm_size);
+        float var = 0.0f;
+        for (float v : x)
+            var += (v - mean) * (v - mean);
+        var /= static_cast<float>(norm_size);
+        const float inv_std = 1.0f / std::sqrt(var + epsilon);
+
+        for (bool use_shift : {true, false}) {
+            std::vector<float> expected(norm_size);
+            float absmax = 0.0f;
+            for (uint64_t i = 0; i < norm_size; ++i) {
+                expected[i]
+                        = (x[i] - mean) * inv_std + (use_shift ? 1.0f : 0.0f);
+                absmax = std::max(absmax, std::abs(expected[i]));
+            }
+            const float expected_scale
+                    = std::max(std::max(absmax, 1e-10f) / 127.0f, 1e-10f);
+
+            for (norm_algo_t algo :
+                    {norm_algo_t::none, norm_algo_t::reference}) {
+                SCOPED_TRACE(::testing::Message()
+                        << "norm_size=" << norm_size << ", use_shift="
+                        << use_shift << ", algo=" << algo_to_string(algo));
+                std::vector<int8_t> output(norm_size, 0);
+                float scale = 0.0f;
+
+                norm_params params;
+                params.norm_type = norm_type_t::LAYER_NORM;
+                params.batch = 1;
+                params.norm_size = norm_size;
+                params.epsilon = epsilon;
+                params.src_dt = data_type_t::bf16;
+                params.dst_dt = data_type_t::s8;
+                params.beta_dt = data_type_t::f32;
+                params.use_scale = false;
+                params.use_shift = use_shift;
+                params.algorithm = algo;
+                params.quantized_output.enabled = true;
+                params.quantized_output.scale = &scale;
+                params.quantized_output.scale_dt = data_type_t::f32;
+
+                ASSERT_EQ(normalization_direct(input.data(), output.data(),
+                                  nullptr, use_shift ? beta.data() : nullptr,
+                                  nullptr, nullptr, nullptr, params),
+                        status_t::success);
+                // The kernels sum the row in a different order than this
+                // oracle, and the small spread amplifies that difference.
+                EXPECT_NEAR(scale, expected_scale, expected_scale * 1e-3f);
+                for (uint64_t i = 0; i < norm_size; ++i) {
+                    const int want = static_cast<int>(
+                            std::nearbyint(expected[i] / expected_scale));
+                    EXPECT_LE(std::abs(static_cast<int>(output[i]) - want), 1)
+                            << "element " << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(NormalizationDynamicQuant, RejectsInvalidContract) {
+    alignas(64) int16_t input[16] {};
+    alignas(64) int8_t output[16] {};
+    alignas(64) float gamma[16] {};
+    alignas(64) float scales[1] {};
+
+    norm_params params;
+    params.norm_type = norm_type_t::RMS_NORM;
+    params.batch = 1;
+    params.norm_size = 16;
+    params.src_dt = data_type_t::bf16;
+    params.dst_dt = data_type_t::s8;
+    params.gamma_dt = data_type_t::f32;
+    params.use_scale = true;
+    params.quantized_output.enabled = true;
+    params.quantized_output.scale = scales;
+    params.quantized_output.scale_dt = data_type_t::f32;
+
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::success);
+    params.algorithm = norm_algo_t::reference;
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::success);
+    params.algorithm = norm_algo_t::none;
+
+    params.quantized_output.enabled = false;
+    params.quantized_output.scale = nullptr;
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::failure);
+
+    params.quantized_output.enabled = true;
+    params.quantized_output.scale = nullptr;
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::failure);
+
+    params.quantized_output.scale = scales;
+    params.dst_dt = data_type_t::bf16;
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::failure);
+
+    params.dst_dt = data_type_t::s8;
+    params.norm_type = norm_type_t::BATCH_NORM;
+    EXPECT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                      nullptr, nullptr, params),
+            status_t::failure);
+}
+
+/** @brief A large gamma with a small input must stay finite: the kernels
+ *         multiply the input by gamma before 1/rms, so gamma * (1/rms), which
+ *         overflows FP32 here, is never formed.
+ */
+TEST(NormalizationDynamicQuant, LargeGammaStaysFinite) {
+    alignas(64) int16_t input[1]
+            = {zendnnl::common::bfloat16_t::f32_to_bf16_val(
+                    std::ldexp(1.0f, -10))};
+    alignas(64) int8_t output[1] {};
+    alignas(64) float gamma[1] = {std::ldexp(1.0f, 120)};
+    alignas(64) float scale[1] {};
+
+    norm_params params;
+    params.norm_type = norm_type_t::RMS_NORM;
+    params.batch = 1;
+    params.norm_size = 1;
+    params.epsilon = 1e-5f;
+    params.src_dt = data_type_t::bf16;
+    params.dst_dt = data_type_t::s8;
+    params.gamma_dt = data_type_t::f32;
+    params.use_scale = true;
+    params.quantized_output.enabled = true;
+    params.quantized_output.scale = scale;
+    params.quantized_output.scale_dt = data_type_t::f32;
+
+    for (norm_algo_t algo : {norm_algo_t::reference, norm_algo_t::none}) {
+        SCOPED_TRACE(::testing::Message() << "algo=" << algo_to_string(algo));
+        output[0] = 0;
+        scale[0] = 0.0f;
+        params.algorithm = algo;
+        ASSERT_EQ(normalization_direct(input, output, gamma, nullptr, nullptr,
+                          nullptr, nullptr, params),
+                status_t::success);
+        EXPECT_EQ(output[0], 127);
+        EXPECT_TRUE(std::isfinite(scale[0]));
+        EXPECT_GT(scale[0], 1e30f);
+    }
+}
+
 /** @brief RMS_NORM_ADD_RMS_NORM rejects aliasing its kernels cannot honor:
  *         an in-place call whose src and dst rows differ in width (one row's
  *         output would overlap another row's input), and a residual aliasing
@@ -718,7 +1186,6 @@ TEST(NormalizationRmsAddRms, RejectsUnsupportedAliasing) {
                 << "residual aliasing output";
     }
 }
-
 #if defined(ZENDNNL_FUSED_ADD_RMS_F16)
 /** @brief Dedicated masked-tail coverage for the native FP16 FusedAddRMSNorm
  *         kernel (only compiled with -DZENDNNL_FUSED_ADD_RMS_F16=ON).

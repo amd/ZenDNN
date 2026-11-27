@@ -480,6 +480,220 @@ static void fused_add_rms_norm_impl(const void *input, void *output,
 }
 
 // ============================================================================
+// RMSNorm / FusedAddRMSNorm with direct symmetric S8 per-token output.
+//
+//   y_i = (x_i * gamma_i) * inv_rms
+//   s   = max_i |y_i| / 127        (finite y_i only, floored at 1e-10)
+//   q_i = nearbyint(y_i / s)       (0 for a non-finite y_i)
+//
+// y_i stays in FP32: it is not rounded to BF16 before the absmax reduction or
+// the quantization, and no intermediate tensor is written.
+// ============================================================================
+static void rms_norm_dynamic_quant_impl(const void *input, void *output,
+        void *residual, const void *gamma, const norm_params &params,
+        int num_threads) {
+    constexpr float scale_floor = 1e-10f;
+    const uint64_t batch = params.batch;
+    const uint64_t norm_size = params.norm_size;
+    const bool fused_add = params.norm_type == norm_type_t::FUSED_ADD_RMS_NORM;
+    auto *quantized = static_cast<int8_t *>(output);
+
+#pragma omp parallel for num_threads(num_threads)
+    for (int64_t b = 0; b < static_cast<int64_t>(batch); ++b) {
+        const uint64_t off = static_cast<uint64_t>(b) * norm_size;
+        float sum_sq = 0.0f;
+
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            float x = load_scalar(input, data_type_t::bf16, off + i);
+            if (fused_add) {
+                const float r
+                        = load_scalar(residual, data_type_t::bf16, off + i);
+                x += r;
+                // Match FusedAddRMSNorm: statistics use the FP32 sum while
+                // pass 2 rereads the BF16-rounded residual.
+                store_scalar(residual, data_type_t::bf16, off + i, x);
+            }
+            sum_sq += x * x;
+        }
+
+        const float inv_rms = 1.0f
+                / std::sqrt(sum_sq / static_cast<float>(norm_size)
+                        + params.epsilon);
+        const void *source = fused_add ? residual : input;
+        auto normalized = [&](uint64_t i) {
+            float n = load_scalar(source, data_type_t::bf16, off + i);
+            if (params.use_scale) n *= load_scalar(gamma, params.gamma_dt, i);
+            return n * inv_rms;
+        };
+
+        float absmax = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            const float n = normalized(i);
+            if (std::isfinite(n)) absmax = std::max(absmax, std::abs(n));
+        }
+        absmax = std::max(absmax, scale_floor);
+        const float scale = std::max(absmax / 127.0f, scale_floor);
+
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            const float n = normalized(i);
+            quantized[off + i] = std::isfinite(n)
+                    ? static_cast<int8_t>(std::nearbyint(n / scale))
+                    : static_cast<int8_t>(0);
+        }
+
+        if (params.quantized_output.scale_dt == data_type_t::f32) {
+            static_cast<float *>(params.quantized_output.scale)[b] = scale;
+        } else {
+            static_cast<int16_t *>(params.quantized_output.scale)[b]
+                    = bfloat16_t::f32_to_bf16_val(scale);
+        }
+    }
+}
+
+static inline int8_t quantize_s8_scalar(float value, float scale) {
+    return std::isfinite(value)
+            ? static_cast<int8_t>(std::nearbyint(value / scale))
+            : static_cast<int8_t>(0);
+}
+
+static inline void store_dynamic_quant_scale(
+        const norm_params &params, int64_t row, float scale) {
+    if (params.quantized_output.scale_dt == data_type_t::f32) {
+        static_cast<float *>(params.quantized_output.scale)[row] = scale;
+    } else {
+        static_cast<int16_t *>(params.quantized_output.scale)[row]
+                = bfloat16_t::f32_to_bf16_val(scale);
+    }
+}
+
+// LayerNorm with direct S8 output: the FP32 LayerNorm result followed by
+// symmetric per-row dynamic quantization, with no BF16 rounding in between.
+static void layer_norm_dynamic_quant_impl(const void *input, void *output,
+        const void *gamma, const void *beta, const norm_params &params,
+        int num_threads) {
+    constexpr float scale_floor = 1e-10f;
+    const uint64_t norm_size = params.norm_size;
+    auto *quantized = static_cast<int8_t *>(output);
+
+#pragma omp parallel for num_threads(num_threads)
+    for (int64_t b = 0; b < static_cast<int64_t>(params.batch); ++b) {
+        const uint64_t off = static_cast<uint64_t>(b) * norm_size;
+        float sum = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i)
+            sum += load_scalar(input, data_type_t::bf16, off + i);
+        const float mean = sum / static_cast<float>(norm_size);
+        float sum_sq_dev = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            const float d
+                    = load_scalar(input, data_type_t::bf16, off + i) - mean;
+            sum_sq_dev += d * d;
+        }
+        const float inv_std = 1.0f
+                / std::sqrt(sum_sq_dev / static_cast<float>(norm_size)
+                        + params.epsilon);
+        auto normalized = [&](uint64_t i) {
+            float value
+                    = (load_scalar(input, data_type_t::bf16, off + i) - mean)
+                    * inv_std;
+            if (params.use_scale)
+                value *= load_scalar(gamma, params.gamma_dt, i);
+            if (params.use_shift) value += load_scalar(beta, params.beta_dt, i);
+            return value;
+        };
+
+        float absmax = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            const float value = normalized(i);
+            if (std::isfinite(value))
+                absmax = std::max(absmax, std::abs(value));
+        }
+        const float scale
+                = std::max(std::max(absmax, scale_floor) / 127.0f, scale_floor);
+        for (uint64_t i = 0; i < norm_size; ++i)
+            quantized[off + i] = quantize_s8_scalar(normalized(i), scale);
+        store_dynamic_quant_scale(params, b, scale);
+    }
+}
+
+// Gated LayerNorm with one scale across the complete logical output row. When
+// gate_out/src_out are present this is the DLRM-v3 concat
+// [act(gate), input, act(gate) * LayerNorm(input)]. act(gate) and the gated
+// norm are quantized from FP32, without rounding to BF16 first.
+static void gated_layer_norm_dynamic_quant_impl(const void *input, void *output,
+        const void *gamma, const void *beta, const norm_params &params,
+        int num_threads) {
+    constexpr float scale_floor = 1e-10f;
+    const uint64_t norm_size = params.norm_size;
+    const gated_norm_params &gp = params.gated;
+    auto stride = [norm_size](uint64_t s) { return s ? s : norm_size; };
+    const uint64_t src_stride = stride(params.src_stride);
+    const uint64_t dst_stride = stride(params.dst_stride);
+    const uint64_t gate_stride = stride(gp.gate_stride);
+    const uint64_t gate_out_stride = stride(gp.gate_out_stride);
+    const uint64_t src_out_stride = stride(gp.src_out_stride);
+
+#pragma omp parallel for num_threads(num_threads)
+    for (int64_t b = 0; b < static_cast<int64_t>(params.batch); ++b) {
+        const uint64_t row = static_cast<uint64_t>(b);
+        float sum = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i)
+            sum += load_scalar(input, data_type_t::bf16, row * src_stride + i);
+        const float mean = sum / static_cast<float>(norm_size);
+        float sum_sq_dev = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            const float d = load_scalar(input, data_type_t::bf16,
+                                    row * src_stride + i)
+                    - mean;
+            sum_sq_dev += d * d;
+        }
+        const float inv_std = 1.0f
+                / std::sqrt(sum_sq_dev / static_cast<float>(norm_size)
+                        + params.epsilon);
+        auto values = [&](uint64_t i, float &gate_value, float &src_value,
+                              float &y_value) {
+            src_value = load_scalar(
+                    input, data_type_t::bf16, row * src_stride + i);
+            float normalized = (src_value - mean) * inv_std;
+            if (params.use_scale)
+                normalized *= load_scalar(gamma, params.gamma_dt, i);
+            if (params.use_shift)
+                normalized += load_scalar(beta, params.beta_dt, i);
+            gate_value = load_scalar(
+                    gp.gate, data_type_t::bf16, row * gate_stride + i);
+            if (gp.gate_silu)
+                gate_value = gate_value / (1.0f + std::exp(-gate_value));
+            y_value = gate_value * normalized;
+        };
+
+        float absmax = 0.0f;
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            float gate_value, src_value, y_value;
+            values(i, gate_value, src_value, y_value);
+            for (float value : {y_value, gp.gate_out ? gate_value : 0.0f,
+                         gp.src_out ? src_value : 0.0f}) {
+                if (std::isfinite(value))
+                    absmax = std::max(absmax, std::abs(value));
+            }
+        }
+        const float scale
+                = std::max(std::max(absmax, scale_floor) / 127.0f, scale_floor);
+        for (uint64_t i = 0; i < norm_size; ++i) {
+            float gate_value, src_value, y_value;
+            values(i, gate_value, src_value, y_value);
+            static_cast<int8_t *>(output)[row * dst_stride + i]
+                    = quantize_s8_scalar(y_value, scale);
+            if (gp.gate_out)
+                static_cast<int8_t *>(gp.gate_out)[row * gate_out_stride + i]
+                        = quantize_s8_scalar(gate_value, scale);
+            if (gp.src_out)
+                static_cast<int8_t *>(gp.src_out)[row * src_out_stride + i]
+                        = quantize_s8_scalar(src_value, scale);
+        }
+        store_dynamic_quant_scale(params, b, scale);
+    }
+}
+
+// ============================================================================
 // FusedLayerNormAdd (norm-then-add)
 //
 // For each sample (row) in the batch:
@@ -691,7 +905,13 @@ status_t normalization_reference_wrapper(const void *input, void *output,
 
     switch (params.norm_type) {
         case norm_type_t::LAYER_NORM:
-            layer_norm_impl(input, output, gamma, beta, params, num_threads);
+            if (params.quantized_output.enabled) {
+                layer_norm_dynamic_quant_impl(
+                        input, output, gamma, beta, params, num_threads);
+            } else {
+                layer_norm_impl(
+                        input, output, gamma, beta, params, num_threads);
+            }
             return status_t::success;
 
         case norm_type_t::BATCH_NORM:
@@ -702,7 +922,12 @@ status_t normalization_reference_wrapper(const void *input, void *output,
             return status_t::success;
 
         case norm_type_t::RMS_NORM:
-            rms_norm_impl(input, output, gamma, params, num_threads);
+            if (params.quantized_output.enabled) {
+                rms_norm_dynamic_quant_impl(
+                        input, output, residual, gamma, params, num_threads);
+            } else {
+                rms_norm_impl(input, output, gamma, params, num_threads);
+            }
             return status_t::success;
 
         case norm_type_t::FUSED_ADD_RMS_NORM:
@@ -715,8 +940,13 @@ status_t normalization_reference_wrapper(const void *input, void *output,
                         "a non-null residual buffer");
                 return status_t::failure;
             }
-            fused_add_rms_norm_impl(
-                    input, output, residual, gamma, params, num_threads);
+            if (params.quantized_output.enabled) {
+                rms_norm_dynamic_quant_impl(
+                        input, output, residual, gamma, params, num_threads);
+            } else {
+                fused_add_rms_norm_impl(
+                        input, output, residual, gamma, params, num_threads);
+            }
             return status_t::success;
 
         case norm_type_t::FUSED_LAYER_NORM_ADD:
@@ -737,8 +967,13 @@ status_t normalization_reference_wrapper(const void *input, void *output,
                         "requires a non-null gate");
                 return status_t::failure;
             }
-            gated_layer_norm_impl(
-                    input, output, gamma, beta, params, num_threads);
+            if (params.quantized_output.enabled) {
+                gated_layer_norm_dynamic_quant_impl(
+                        input, output, gamma, beta, params, num_threads);
+            } else {
+                gated_layer_norm_impl(
+                        input, output, gamma, beta, params, num_threads);
+            }
             return status_t::success;
 
         case norm_type_t::RMS_NORM_ADD_RMS_NORM:

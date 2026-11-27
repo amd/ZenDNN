@@ -42,7 +42,7 @@ using zendnnl::common::data_type_t;
 // iteration; see layer_norm_row_avx512 for the register map).
 // =============================================================================
 
-static inline void row_mean_inv_std(const void *__restrict in_row,
+void layer_norm_row_mean_inv_std_avx512(const void *__restrict in_row,
         uint64_t norm_size, float inv_n, float epsilon, data_type_t src_dt,
         float &mean, float &inv_std) {
     const size_t src_sz = elem_size(src_dt);
@@ -136,7 +136,8 @@ static inline void layer_norm_row_avx512(const void *__restrict in_row,
 
     // ---- Pass 1: mean and inverse standard deviation ----
     float mean = 0.f, inv_std = 0.f;
-    row_mean_inv_std(in_row, norm_size, inv_n, epsilon, src_dt, mean, inv_std);
+    layer_norm_row_mean_inv_std_avx512(
+            in_row, norm_size, inv_n, epsilon, src_dt, mean, inv_std);
     const uint64_t vec64 = norm_size & ~63ULL;
     uint64_t i = 0;
 
@@ -331,7 +332,8 @@ static inline void fused_layer_norm_add_row_avx512(
 
     // ---- Pass 1: mean and inverse standard deviation ----
     float mean = 0.f, inv_std = 0.f;
-    row_mean_inv_std(in_row, norm_size, inv_n, epsilon, src_dt, mean, inv_std);
+    layer_norm_row_mean_inv_std_avx512(
+            in_row, norm_size, inv_n, epsilon, src_dt, mean, inv_std);
     const uint64_t vec64 = norm_size & ~63ULL;
     uint64_t i = 0;
 
@@ -579,8 +581,8 @@ static inline void gated_layer_norm_row_avx512(const gated_row_t &row,
         const norm_params &params) {
     const uint64_t norm_size = params.norm_size;
     float mean = 0.f, inv_std = 0.f;
-    row_mean_inv_std(row.in, norm_size, inv_n, params.epsilon, params.src_dt,
-            mean, inv_std);
+    layer_norm_row_mean_inv_std_avx512(row.in, norm_size, inv_n, params.epsilon,
+            params.src_dt, mean, inv_std);
     const __m512 mean_v = _mm512_set1_ps(mean);
     const __m512 inv_std_v = _mm512_set1_ps(inv_std);
     uint64_t i = 0;

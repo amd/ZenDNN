@@ -19,9 +19,11 @@
 #include "lowoha_operators/common/operator_instrumentation.hpp"
 #include "lowoha_operators/normalization/kernel/layernorm_avx512_fp16_kernel.hpp"
 #include "lowoha_operators/normalization/kernel/layernorm_avx512_kernel.hpp"
+#include "lowoha_operators/normalization/kernel/layernorm_dynamic_quant_avx512_kernel.hpp"
 #include "lowoha_operators/normalization/kernel/reference_kernel.hpp"
 #include "lowoha_operators/normalization/kernel/rmsnorm_avx512_fp16_kernel.hpp"
 #include "lowoha_operators/normalization/kernel/rmsnorm_avx512_kernel.hpp"
+#include "lowoha_operators/normalization/kernel/rmsnorm_dynamic_quant_avx512_kernel.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -44,6 +46,27 @@ status_t normalization_kernel_wrapper(const void *input, void *output,
     thread_guard tg(num_threads, omp_mt);
 
     const bool has_avx512f = zendnnl_platform_info().get_avx512f_status();
+
+    if (params.quantized_output.enabled) {
+        const bool has_quant_isa = has_avx512f
+                && zendnnl_platform_info().get_avx512_bw_vl_status()
+                && zendnnl_platform_info().get_avx512_bf16_status();
+        if (has_quant_isa) {
+            log_info("Using AVX512 normalization dynamic-quant kernel for ",
+                    norm_type_to_str(params.norm_type));
+            params.accum_type = data_type_t::f32;
+            if (params.norm_type == norm_type_t::LAYER_NORM
+                    || params.norm_type
+                            == norm_type_t::FUSED_GATED_LAYER_NORM) {
+                return layer_norm_dynamic_quant_avx512(
+                        input, output, gamma, beta, params);
+            }
+            return rms_norm_dynamic_quant_avx512(
+                    input, output, residual, gamma, params);
+        }
+        return normalization_reference_wrapper(input, output, gamma, beta,
+                running_mean, running_var, residual, params);
+    }
 
     // AVX512-FP16 kernel eligibility.
     //
@@ -207,6 +230,24 @@ status_t normalization_direct(const void *input, void *output,
 
     // Resolved up front so the ISA gate below can be skipped for reference.
     const norm_algo_t algo = algo_select(params);
+
+    if (validate_quantized_norm_params(params) != status_t::success) {
+        return status_t::failure;
+    }
+    if (params.quantized_output.enabled) {
+        if (!input || !output) {
+            log_error(
+                    "Normalization: quantized output requires non-null input "
+                    "and output buffers");
+            return status_t::failure;
+        }
+        if (input == output || residual == output) {
+            log_error(
+                    "Normalization: quantized S8 output must not alias the "
+                    "BF16 input or residual buffer");
+            return status_t::failure;
+        }
+    }
 
     // Paths that always run on the scalar reference kernel (software f16
     // conversion, no SIMD): the explicit reference algo, and BatchNorm, which
@@ -387,6 +428,10 @@ status_t normalization_direct(const void *input, void *output,
            << ", dst_dt=" << dtype_info(params.dst_dt)
            << ", gamma_dt=" << dtype_info(params.gamma_dt)
            << ", beta_dt=" << dtype_info(params.beta_dt)
+           << ", quantized_output="
+           << (params.quantized_output.enabled ? "true" : "false")
+           << ", quant_scale_dt="
+           << dtype_info(params.quantized_output.scale_dt)
            << ", algo=" << algo_to_string(algo);
 
         apilog_info(ss.str());

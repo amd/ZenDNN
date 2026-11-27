@@ -43,6 +43,17 @@ int create_output_tensor(tensor_factory_t &tensor_factory,
     return OK;
 }
 
+int create_quant_scale_tensor(tensor_factory_t &tensor_factory,
+        const NormalizationConfig &cfg, tensor_t &scale) {
+    if (!cfg.quantized_output) {
+        scale = tensor_t();
+        return OK;
+    }
+    scale = tensor_factory.zero_tensor(
+            {cfg.batch, 1}, cfg.quant_scale_dt, "quant_scale_tensor");
+    return OK;
+}
+
 int create_gamma_tensor(tensor_factory_t &tensor_factory,
         const NormalizationConfig &cfg, tensor_t &gamma) {
     if (!cfg.use_scale) {

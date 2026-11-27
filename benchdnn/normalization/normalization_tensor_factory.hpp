@@ -52,6 +52,10 @@ int create_input_tensor(tensor_factory_t &tensor_factory,
 int create_output_tensor(tensor_factory_t &tensor_factory,
         const NormalizationConfig &cfg, tensor_t &output);
 
+/** @brief Creates the optional [batch,1] quantized-output scale tensor. */
+int create_quant_scale_tensor(tensor_factory_t &tensor_factory,
+        const NormalizationConfig &cfg, tensor_t &scale);
+
 /**
  * @brief Creates the gamma (scale) parameter tensor.
  *
