@@ -148,14 +148,24 @@ struct heuristic_params_t {
     /// L1, 150 for a BF16 weight that exceeds those L2s in a block of more
     /// than four such calls where an L3 domain holds at most 16 cores; 100
     /// otherwise.  The cost model weighs a pass against all of L1 at -1 or 0.
+    /// A BF16 call takes these passes up to decode_m rows only; a larger one
+    /// takes its passes from the bf16_l2_pct share of L2 (one pass of all of
+    /// K where that fits).
     int l1_pass = 1;
     int l1_pct = -1;
     int l1_pass_max_mb = 64;
     /// col_groups by the source and weight bytes an L3 domain reads from
-    /// memory, whether or not the column tiles divide over the threads.  0:
-    /// row groups by the L3 test instead, when the source and one domain's
-    /// B slabs exceed the l3_pct share of its L3 and the column tiles do not
-    /// divide over the threads.
+    /// memory, whether or not the column tiles divide over the threads; for a
+    /// BF16 plan row groups of a domain's threads for any team, the last group
+    /// the threads left.  A BF16 weight that fits twice the L2, up to K 2048,
+    /// takes no row groups by it.  It also gives the domain's row groups to a
+    /// BF16 team over several domains that is not a multiple of the domain,
+    /// whose column tiles do not split evenly over the team, for a weight
+    /// above a third of the l3_pct share and up to one L3 domain, with two and
+    /// a half row blocks (block_rows, or a pinned mb) a group.  0: row groups
+    /// by the L3 test instead, when the source and one domain's B slabs exceed
+    /// the l3_pct share of its L3 and the column tiles do not divide over the
+    /// threads.
     int traffic_groups = 1;
     /// BF16 rows per call at most bf16_alias_mr above decode_m when K is a
     /// multiple of 2048, for a block of more than bf16_alias_mr rows: source
@@ -182,6 +192,19 @@ struct heuristic_params_t {
     /// most 2048 from 4096 rows.  The rule reads traversal at m_inner, its
     /// default: such a call keeps m_inner only with bf16_traversal=0.
     int bf16_traversal = 1;
+    /// A BF16 slice above decode_m that walks the rows of each column tile
+    /// (m_inner) takes its row blocks in superblocks of sb_kib KiB of
+    /// source rows, at least one row block, where those are fewer than its
+    /// row blocks and the source and a domain's B slabs exceed the l3_pct
+    /// share of a domain's L3, or a domain's share of the weight and one
+    /// superblock fit half of its L3: the team splits each superblock's tiles
+    /// evenly (the tiles left over in turn) and walks the superblocks in turn,
+    /// so every thread reads the rows of the one superblock its L3 domain
+    /// holds, where each thread would otherwise start at a row of its own and
+    /// read all the source's rows again for each of its column tiles.  Each
+    /// superblock reads the domain's share of the weight again.
+    int bf16_superblock = 1;
+    int sb_kib = 16384;
     /// F16_PH tiles of 64 columns, two pack blocks of 32 under one source
     /// broadcast, from f16_wide_min_m rows where N is whole tiles of 64;
     /// tiles of 32 below.  Narrowing for the threads applies to both.
@@ -194,9 +217,15 @@ struct heuristic_params_t {
     /// / threads) fit the l3_pct share of its L3: in place of the
     /// schedule of a BF16 plan whose B slab over all of K exceeds the
     /// bf16_l2_pct share of L2, of a BF16 slice of 2048 to 8191 rows and N
-    /// of 384 to 3072, of a BF16 slice of 32-column tiles with at most two
-    /// column tiles per L3 domain that bf16_narrow_n leaves, or of the slice
-    /// of an INT8 plan.
+    /// of 384 to 3072 (768 to 3072 where an L3 domain holds more than 16
+    /// cores), of a BF16 slice of 32-column tiles with at most two
+    /// column tiles per L3 domain that bf16_narrow_n leaves (a BF16 weight
+    /// that fits twice the L2, up to K 2048, unless unit_tiles or nb names the
+    /// units), or of the slice of an INT8 plan.  Also, in place of the slice of
+    /// a BF16 call of 8192 rows or more over at least two column tiles of an N
+    /// not a multiple of the layout's blocks, whose output rows are not whole
+    /// cache lines apart and whose output exceeds twice the l3_pct share (but
+    /// a weight that fits twice the L2, up to K 2048).
     int blocks = 1;
     int bf16_blocks_min_m = 1024;
     int int8_blocks_min_m = -1;
@@ -358,6 +387,7 @@ struct native_config_t {
     std::optional<int> traffic_groups;
     std::optional<int> bf16_alias, bf16_alias_mr;
     std::optional<int> bf16_narrow_n, bf16_narrow_n_min_m, bf16_traversal;
+    std::optional<int> bf16_superblock, sb_kib;
     std::optional<int> f16_wide_min_m;
     std::optional<int> blocks, bf16_blocks_min_m, int8_blocks_min_m;
     std::optional<int> cost_model, cm_gain_pct, cm_short_rows, cm_fma_pipes;

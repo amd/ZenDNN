@@ -74,6 +74,9 @@ struct native_problem_t {
     /// A weight of a format of group scales only: the bytes of one of its
     /// weight scales; 0 for any other weight.
     int wei_scale_bytes = 0;
+    /// The call's N where N above is its padded width (N not a multiple of
+    /// the layout's blocks), else 0.
+    int valid_n = 0;
 
     /// A weight of format id.
     bool is(native_format_t id) const {
@@ -163,6 +166,9 @@ struct native_plan_t {
     int domain_threads = 1;
     int row_unit = 12; ///< rows per unit of the row-group ranges
     native_traversal_t traversal = native_traversal_t::m_inner;
+    /// > 0: an m_inner slice walks its row blocks in superblocks of this
+    /// many, the team splitting each superblock's tiles (bf16_superblock).
+    int sb_blocks = 0;
     size_t scratch_floats = 0; ///< accumulators per thread
     /// The tiles pair a gated call's halves at a width above the plan's
     /// (native_paired_plan): the plan's INT8 K pass is one call's.

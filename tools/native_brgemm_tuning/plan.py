@@ -17,8 +17,8 @@
 
 heuristic_plan() is the library's heuristic_plan (native_planner.cpp) line for
 line, integer arithmetic as in C++: rules_plan() (the tile grid, the rules
-behind makespan, l1_pass, traffic_groups, bf16_alias, bf16_narrow_n, bf16_traversal and blocks,
-the F16_PH tiles and blocks of K, the INT8 and INT4 tile fields), then with
+behind makespan, l1_pass, traffic_groups, bf16_alias, bf16_narrow_n, bf16_traversal, bf16_superblock
+and blocks, the F16_PH tiles and blocks of K, the INT8 and INT4 tile fields), then with
 cost_model the model's choice among the rules' variants (model_plan for BF16
 and F16, int8_model_plan for per-channel INT8, int4_model_plan and
 int4_group_passes for s4) priced by cost_model.py, then the fields of an M = 1
@@ -43,7 +43,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from . import cost_model as cm
 from .cost_model import ceil_div, int4_pass_quads, int8_call_rows, int8_col_width, int8_pass_quads
-from .problems import FORMATS, LAYOUT_PACK_NR, Problem
+from .problems import DST_BYTES, FORMATS, LAYOUT_PACK_NR, Problem
 from .schema import route_scheme
 
 # heuristic_params_t{}: every key of the planner at its built-in value; a pin at 0
@@ -60,6 +60,7 @@ BUILTIN_PARAMS: Dict[str, Any] = {
     "makespan": 1, "min_gain_pct": 5, "idle_pct": 10, "decode_m": 128,
     "l1_pass": 1, "l1_pct": -1, "l1_pass_max_mb": 64, "traffic_groups": 1,
     "bf16_alias": 1, "bf16_alias_mr": 8, "bf16_narrow_n": 1, "bf16_narrow_n_min_m": 1024, "bf16_traversal": 1,
+    "bf16_superblock": 1, "sb_kib": 16384,
     "f16_wide_min_m": 192, "blocks": 1, "bf16_blocks_min_m": 1024, "int8_blocks_min_m": -1,
     "cost_model": 1, "cm_gain_pct": 5, "cm_short_rows": 8, "cm_fma_pipes": 0, "cm_fma_lat": 6,
     "cm_call_cycles": 800, "cm_tall_pct": -1, "cm_l2_bytes": 16, "cm_l3_cycles": 10,
@@ -74,8 +75,8 @@ AUTO_PINS = ("nr", "mr", "mb", "nb", "kc", "col_groups", "unit_tiles", "threads_
 # Keys whose built-in value a rule or the hardware decides (an auto value in the schema).
 AUTO_KEYS = AUTO_PINS + ("row_unit", "int4_l1_pct", "cm_fma_pipes", "cm_tall_pct", "cm_mem_cycles",
                          "cm_stream_cycles", "l1_pct", "int8_blocks_min_m")
-RULE_SWITCHES = ("makespan", "l1_pass", "traffic_groups", "bf16_alias", "bf16_narrow_n", "bf16_traversal", "blocks",
-                 "cost_model")
+RULE_SWITCHES = ("makespan", "l1_pass", "traffic_groups", "bf16_alias", "bf16_narrow_n", "bf16_traversal",
+                 "bf16_superblock", "blocks", "cost_model")
 # Keys whose rule a build without them does not have: their value that leaves it out.
 RULE_OFF_VALUES = {"int4_l1_pct": 0, "cm_int4_min_m": 0, "f16_wide_min_m": (1 << 31) - 1, "cm_block_k": 0}
 # row_unit has no auto value in the planner: a unit other than this one is a pin.
@@ -85,8 +86,20 @@ BLOCKS_TILES = 1
 # The rows and columns of a BF16 slice the blocks schedule replaces, and the key of the build
 # that brought the rule.
 SLICE_BLOCKS_MIN_M, SLICE_BLOCKS_MAX_M = 2048, 8191
-SLICE_BLOCKS_MIN_N, SLICE_BLOCKS_MAX_N = 384, 3072
+SLICE_BLOCKS_MIN_N, SLICE_BLOCKS_WIDE_MIN_N, SLICE_BLOCKS_MAX_N = 384, 768, 3072
+# kVocabMinM of the planner: the rows from which a padded N of a large output takes the blocks
+# schedule.
+VOCAB_MIN_M = 8192
+# kSmallWeightMaxK of the planner: the longest K at which a BF16 weight that fits twice the L2 keeps
+# the slice.
+SMALL_WEIGHT_MAX_K = 2048
 SLICE_BLOCKS_KEY = "bf16_traversal"
+# The key of the build that brought BF16 row groups of any team (bf16_superblock, with the superblocks):
+# a schema without it is of an earlier build, whose BF16 row groups divide the team and the column tiles
+# as the other types' do, whose slice blocks take N from SLICE_BLOCKS_MIN_N on every domain, whose BF16
+# calls take L1 passes at any M, and which has none of the rules of small weights, of teams that are not
+# a multiple of the domain and of padded N.
+ANY_TEAM_KEY = "bf16_superblock"
 # The longest K of a BF16 slice the traversal rule walks by columns.
 TRAVERSAL_MAX_K = 8192
 CW_BITS = {16: 1, 32: 2}
@@ -217,6 +230,8 @@ class Plan:
     domain_threads: int = 1
     row_unit: int = 12
     traversal: str = "m_inner"
+    # > 0: an m_inner slice walks its row blocks in superblocks of this many (bf16_superblock).
+    sb_blocks: int = 0
     scratch_floats: int = 0
     # The tiles pair a gated call's halves at a width above the plan's (paired_plan): the plan's
     # INT8 K pass is one call's.
@@ -288,12 +303,13 @@ class Rules(NamedTuple):
     bf16_alias: bool
     bf16_narrow_n: bool
     bf16_traversal: bool
+    bf16_superblock: bool
     blocks: bool
 
 
 def rule_switches(hp: Dict[str, Any]) -> Rules:
     """The rules hp turns on: each one whose switch is not 0."""
-    return Rules(*(hp[s] != 0 for s in RULE_SWITCHES[:7]))
+    return Rules(*(hp[s] != 0 for s in RULE_SWITCHES[:8]))
 
 
 def call_rows(hp: Dict[str, Any], int8: bool, nr: int) -> int:
@@ -384,6 +400,7 @@ def makespan_grid(p: Problem, hp: Dict[str, Any], threads: int, base: Grid, sche
     busiest worker's work; the earlier candidate wins a tie."""
     m, n = p.m, p.plan_n
     int8 = p.int8
+    any_team_bf16 = schema.route(p).family == "bf16" and any_team_build(schema)
     nbytes = p.row_byte_units if m <= hp["decode_m"] else 0
     workers = max(1, threads)
     if base.n_tiles <= 0 or base.m_blocks <= 0:
@@ -423,10 +440,12 @@ def makespan_grid(p: Problem, hp: Dict[str, Any], threads: int, base: Grid, sche
             g = Grid(nr, mr, mb, ceil_div(m, mb), n_tiles)
             if not served or g.n_tiles <= 0 or g.m_blocks <= 0:
                 continue
-            # A pinned col_groups must still divide the column tiles and the team.
+            # A pinned col_groups must still be legal: at most the team and the column tiles, and outside
+            # BF16 (or in a build before BF16 row groups of any team) dividing both.
             if hp["col_groups"] > 0:
-                team = min(workers, g.m_blocks * g.n_tiles // max(1, hp["min_tiles_per_thread"]))
-                if g.n_tiles % hp["col_groups"] or max(1, team) % hp["col_groups"]:
+                team = max(1, min(workers, g.m_blocks * g.n_tiles // max(1, hp["min_tiles_per_thread"])))
+                if (hp["col_groups"] > min(team, g.n_tiles) if any_team_bf16
+                        else g.n_tiles % hp["col_groups"] or team % hp["col_groups"]):
                     continue
             work = slice_makespan(g, m, workers, nbytes, best_work)
             if work < best_work:
@@ -444,13 +463,20 @@ def grid_work(q: Plan, m: int, nbytes: int) -> int:
 
 
 def row_group_work(q: Plan, g: int, row_units: int, m: int, nbytes: int) -> int:
-    """The work of the busiest worker of g column groups: the column tiles of its row group
-    over the most rows a group takes."""
+    """The work of the busiest worker of row groups of g workers, the last of those left: its group's
+    column tiles over the most rows a group of its size takes, rows in proportion to the group's
+    workers, split evenly over them (whole column tiles where they divide, else an even share and one
+    more row block)."""
     unit = max(1, q.row_unit)
-    groups = q.threads // g
-    units = (row_units + groups - 1) // groups
-    rows = min(m, units * unit)
-    return (q.n_tiles // g) * tile_work(q.nr, rows, nbytes)
+    last = q.threads - (q.threads - 1) // g * g
+    work = 0
+    for size in (g, last):
+        units = (row_units * size + q.threads - 1) // q.threads
+        rows = min(m, units * unit)
+        col = tile_work(q.nr, rows, nbytes)
+        work = max(work, q.n_tiles // size * col if q.n_tiles % size == 0
+                   else (q.n_tiles * col + size - 1) // size + tile_work(q.nr, min(rows, q.mb), nbytes))
+    return work
 
 
 def idle_col_groups(q: Plan, m: int, dt: int, nbytes: int, bound: int) -> int:
@@ -474,23 +500,63 @@ def busiest_work(q: Plan, m: int, nbytes: int) -> int:
     """The work of the plan's busiest worker, per element of K: its slice, or the
     column tiles of its row group over the most rows a group takes."""
     g = q.col_groups
-    if g <= 0 or q.threads % g or q.n_tiles % g:
+    if g <= 0:
         return slice_makespan(grid_of(q), m, max(1, q.threads), nbytes)
     unit = max(1, q.row_unit)
     return row_group_work(q, g, (m + unit - 1) // unit, m, nbytes)
 
 
+def superblock_blocks(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: float, dt: int, l3_share: int,
+                      domain_bytes: int, hp: Dict[str, Any]) -> int:
+    """superblock_blocks: row blocks per superblock of the m_inner slice q of a BF16 call
+    (bf16_superblock), or 0 where it takes none: sb_kib KiB of source rows, at least one row block, where
+    those are fewer than its row blocks and the source and the B slabs of a domain's threads exceed the
+    domain's share of L3, or a domain's share of the weight and one superblock fit half of its L3."""
+    if q.m_blocks <= 1 or q.n_tiles <= 1 or domain_bytes <= 0:
+        return 0
+    block_bytes = max(q.mb * k * elem, 1)
+    sb = max(1, hp["sb_kib"] * 1024 // block_bytes)
+    if sb >= q.m_blocks:
+        return 0
+    de = min(max(1, dt), q.threads)
+    source = m * k * elem
+    slabs = int(float(de) * q.nr * k * wei_elem)
+    weight_share = int(float(n) * k * wei_elem / ceil_div(q.threads, max(1, dt)))
+    return sb if source + slabs > l3_share or 2 * (weight_share + sb * block_bytes) <= domain_bytes else 0
+
+
+def any_team_build(schema: Any) -> bool:
+    """Whether the schema's build has BF16 row groups of any team and the rules that came with them
+    (ANY_TEAM_KEY)."""
+    return ANY_TEAM_KEY in schema.key_map
+
+
+def domain_col_groups(q: Plan, dt: int, any_team: bool = True) -> int:
+    """domain_col_groups: for a BF16 plan of a build with any_team (any_team_build), row groups of an L3
+    domain's threads of the team, or the largest divisor of them within the column tiles, so that no group
+    spans two domains; the last group takes the threads left.  Other plans take the groups that divide the
+    team, the column tiles and the domain."""
+    if q.kind != "bf16" or not any_team:
+        return gcd(gcd(q.n_tiles, q.threads), dt)
+    de = min(max(1, dt), max(1, q.threads))
+    g = max(1, min(de, q.n_tiles))
+    while de % g:
+        g -= 1
+    return g
+
+
 def traffic_col_groups(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: float, dt: int,
-                       l3_share: int) -> int:
+                       l3_share: int, any_team: bool = True) -> int:
     """col_groups of the traffic rule, or 0 for the slice: when the source and
     the B slabs of a domain's threads exceed the domain's share of L3, the
     schedule whose L3 domains read fewer source and weight bytes from memory.
-    Floating point in the library's order of operations."""
+    Row groups of domain_col_groups.  Floating point in the library's order of
+    operations."""
     workers = q.threads
-    g = gcd(gcd(q.n_tiles, workers), dt)
+    de = min(dt, workers)
+    g = domain_col_groups(q, dt, any_team)
     if q.m_blocks <= 1 or workers <= 1 or g < 1:
         return 0
-    de = min(dt, workers)
     esz = float(elem)
     a = float(m) * k * esz
     b = float(n) * k * wei_elem
@@ -507,7 +573,7 @@ def traffic_col_groups(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: flo
         starts = len({tiles * w // workers % q.m_blocks for w in range(de)})
     slice_bytes = a * sweeps * starts + b * de / workers
     rows = a * de / workers
-    rg_a = rows if rows + slabs <= share else rows * (q.n_tiles // g)
+    rg_a = rows if rows + slabs <= share else rows * float(ceil_div(q.n_tiles, g))
     return g if rg_a + b * de / g < slice_bytes else 0
 
 
@@ -602,6 +668,7 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     esz, wei_esz = p.esz, p.wei_esz
     threads = min(p.threads, hp["threads_cap"]) if hp["threads_cap"] > 0 else p.threads
     on = rule_switches(hp)
+    any_team = any_team_build(schema)
     nbytes = p.row_byte_units if m <= hp["decode_m"] else 0
     q = Plan()
     kind = route.family
@@ -652,8 +719,10 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
             q.kc = max(max(2, hp["min_pass_k"]), kc & ~1)
         if hp["kc_split"] == "equal" and q.kc < k:
             q.kc = (ceil_div(k, ceil_div(k, q.kc)) + 1) & ~1
-        # A taller single row block's passes follow the weight's fit (fit_pass_k).
-        if on.l1_pass and l1_pass_rows(q, hp, q.mr, q.mb, single_block):
+        # A taller single row block's passes follow the weight's fit (fit_pass_k); a BF16 call takes the
+        # passes at most decode_m rows (any_team_build).
+        if (on.l1_pass and (kind != "bf16" or m <= hp["decode_m"] or not any_team)
+                and l1_pass_rows(q, hp, q.mr, q.mb, single_block)):
             fit = fit_pass_k(p, uarch, q.threads, dt, q.mb, esz, q.nr) if q.mb > hp["l1_pass_max_mb"] else 0
             pct = l1_pass_pct(p, uarch, hp, q, q.nr, False)
             l1 = fit if fit > 0 else uarch.l1d_bytes * pct // 100 // ((q.nr + q.mr) * esz)
@@ -671,6 +740,7 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
 
     def take_blocks() -> None:
         q.col_groups = 0
+        q.sb_blocks = 0
         if hp["nb"] > 0:
             tiles = max(1, hp["nb"] // max(1, q.nr))
         else:
@@ -688,7 +758,7 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     if hp["col_groups"] >= 0:
         q.col_groups = hp["col_groups"]
     elif hp["schedule"] == "row_groups":
-        q.col_groups = gcd(gcd(q.n_tiles, q.threads), dt)
+        q.col_groups = domain_col_groups(q, dt, any_team)
     elif hp["schedule"] == "blocks":
         take_blocks()
     elif hp["schedule"] == "auto":
@@ -699,10 +769,13 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
             used = float(grid_work(q, m, nbytes))
             if work > 0 and 100.0 * (team - used) > hp["idle_pct"] * team:
                 q.col_groups = idle_col_groups(q, m, max(1, dt), nbytes, gain_bound(work, hp["min_gain_pct"]))
-        # The L3 rules below need an L3 (l3_share above 0).
+        # The L3 rules below need an L3 (l3_share above 0); a BF16 weight that fits twice the L2 keeps
+        # the slice up to K SMALL_WEIGHT_MAX_K.
+        small_weight = (any_team and kind == "bf16" and k <= SMALL_WEIGHT_MAX_K
+                        and float(n) * k * wei_esz <= 2.0 * float(uarch.l2_bytes))
         if q.col_groups == 0 and on.traffic:
-            if dt > 1 and l3_share > 0:
-                q.col_groups = traffic_col_groups(q, m, n, k, esz, wei_esz, dt, l3_share)
+            if dt > 1 and l3_share > 0 and not small_weight:
+                q.col_groups = traffic_col_groups(q, m, n, k, esz, wei_esz, dt, l3_share, any_team)
         elif q.col_groups == 0:
             domain_bytes = m * k * esz + int(float(dt) * q.nr * k * wei_esz)
             if (q.m_blocks > 1 and q.n_tiles % q.threads != 0 and dt > 1 and l3_share > 0
@@ -732,19 +805,44 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
         # 3072: the workers of each domain start their column tiles at different row blocks,
         # so the domain reads the whole source once per column tile it takes.  Under the same
         # L3 bound it takes the blocks schedule; row groups an earlier rule chose stay, and a
-        # narrower N is left to the narrow-N rules below.  A build whose schema lacks
-        # SLICE_BLOCKS_KEY does not have the rule.
+        # narrower N is left to the narrow-N rules below.  Where an L3 domain holds more than
+        # SMALL_DOMAIN_CORES cores (any_team_build), N starts at SLICE_BLOCKS_WIDE_MIN_N.  A build
+        # whose schema lacks SLICE_BLOCKS_KEY does not have the rule.
+        slice_blocks_min_n = SLICE_BLOCKS_MIN_N if small_domain or not any_team else SLICE_BLOCKS_WIDE_MIN_N
         if (on.blocks and kind == "bf16" and domains > 1 and q.unit_tiles == 0 and q.col_groups == 0
                 and SLICE_BLOCKS_KEY in schema.key_map
                 and max(SLICE_BLOCKS_MIN_M, hp["bf16_blocks_min_m"]) <= m <= SLICE_BLOCKS_MAX_M
-                and SLICE_BLOCKS_MIN_N <= n <= SLICE_BLOCKS_MAX_N and share_bytes <= l3_share):
+                and slice_blocks_min_n <= n <= SLICE_BLOCKS_MAX_N and share_bytes <= l3_share):
             take_blocks()
         # A non-INT8 slice of 32-column tiles with at most two column tiles per domain
         # takes the blocks schedule under the same bounds, unless bf16_narrow_n widens
-        # the tiles of a BF16 plan (below).
-        narrow_blocks = (on.blocks and not int8 and domains > 1 and m >= hp["bf16_blocks_min_m"]
+        # the tiles of a BF16 plan (below); a small BF16 weight keeps the slice unless the config names the
+        # blocks' units (unit_tiles).
+        narrow_blocks = (on.blocks and not int8 and (not small_weight or hp["unit_tiles"] > 0 or hp["nb"] > 0)
+                         and domains > 1
+                         and m >= hp["bf16_blocks_min_m"]
                          and q.unit_tiles == 0 and q.col_groups == 0 and q.nr == MAX_TILE_COLS
                          and q.n_tiles <= 2 * domains and share_bytes <= l3_share)
+        # A team over several domains not a multiple of the domain starts each domain's slices at
+        # different row blocks: a BF16 weight above a third of the L3 share and up to one L3 domain,
+        # with bands of two and a half blocks of block_rows (or a pinned mb) a group, takes the
+        # domain's row groups.
+        weight = float(n) * k * wei_esz
+        if (any_team and on.traffic and kind == "bf16" and not narrow_blocks and q.col_groups == 0
+                and q.unit_tiles == 0
+                and dt > 1 and q.threads > dt and q.threads % dt and q.n_tiles % q.threads
+                and 3.0 * weight > float(l3_share)
+                and weight <= float(uarch.l3_bytes)
+                and 2 * m * dt >= 5 * (hp["mb"] if hp["mb"] > 0 else hp["block_rows"]) * q.threads):
+            q.col_groups = domain_col_groups(q, dt)
+        # A BF16 call of many rows whose output rows are not whole cache lines apart (a padded N)
+        # takes the blocks schedule from VOCAB_MIN_M rows for an output above twice the L3 share, over
+        # at least two column tiles; a small weight keeps the slice.
+        out_row = p.n * DST_BYTES[p.dst]
+        if (any_team and on.blocks and kind == "bf16" and domains > 1 and p.n != n and out_row % 64
+                and not small_weight and m >= VOCAB_MIN_M and q.n_tiles > 1
+                and q.col_groups == 0 and q.unit_tiles == 0 and float(m) * out_row > 2.0 * float(l3_share)):
+            take_blocks()
     q.traversal = hp["traversal"]
     # A BF16 call above decode rows, of no more columns than rows, whose source an L3 domain
     # does not keep (a quarter of one at K up to 1024, two at any K) or whose few column tiles
@@ -761,6 +859,11 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
             and ((k <= 1024 and 4 * source_bytes >= domain_l3) or source_bytes >= 2 * domain_l3
                  or (n <= 2048 and m >= 4096))):
         q.traversal = "n_inner"
+    # A BF16 slice above decode rows that walks the rows of each column tile takes its row blocks in
+    # superblocks (superblock_blocks).
+    q.sb_blocks = (superblock_blocks(q, m, n, k, esz, wei_esz, dt, domain_l3 * hp["l3_pct"] // 100, domain_l3, hp)
+                   if (on.bf16_superblock and kind == "bf16" and q.traversal == "m_inner" and m > hp["decode_m"]
+                       and q.col_groups == 0 and q.unit_tiles == 0) else 0)
     q.scratch_floats = scratch_floats(q, p)
     # An INT8 call takes the rows per call of its route's kernels.
     group_kernel = route.cls == "group"
@@ -1194,8 +1297,11 @@ def validate_plan(q: Plan, p: Problem, schema: Any) -> Optional[str]:
         return "kc=%d is below K and not a whole number of F16_PH blocks" % q.kc
     if not 1 <= q.threads <= p.threads:
         return "threads=%d is outside 1 .. %d" % (q.threads, p.threads)
-    if q.col_groups < 0 or (q.col_groups > 0 and (q.threads % q.col_groups or q.n_tiles % q.col_groups)):
-        return "col_groups=%d does not divide threads=%d and n_tiles=%d" % (q.col_groups, q.threads, q.n_tiles)
+    if (q.col_groups < 0 or q.col_groups > min(q.threads, q.n_tiles)
+            or ((q.kind != "bf16" or not any_team_build(schema)) and q.col_groups > 0
+                and (q.threads % q.col_groups or q.n_tiles % q.col_groups))):
+        return ("col_groups is outside 0 .. min(threads, n_tiles), or does not divide both outside BF16 "
+                "(or in a build before BF16 row groups of any team)")
     if q.unit_tiles < 0 or q.unit_tiles > q.n_tiles or q.domain_threads < 1 or (q.unit_tiles > 0 and q.col_groups):
         return ("unit_tiles=%d is outside 0 .. n_tiles=%d, domain_threads=%d is below 1, or the blocks "
                 "schedule has col_groups=%d" % (q.unit_tiles, q.n_tiles, q.domain_threads, q.col_groups))
@@ -1421,7 +1527,7 @@ def effective_signature(q: Plan, p: Problem) -> Tuple:
     elif row_groups:
         sig += ["row_groups", q.col_groups, q.row_unit, q.traversal]
     else:
-        sig += ["slice", q.traversal if q.m_blocks > 1 and q.n_tiles > 1 else "-"]
+        sig += ["slice", q.traversal if q.m_blocks > 1 and q.n_tiles > 1 else "-", q.sb_blocks]
     if not p.int8:
         sig += [q.mr if row_groups else min(q.mr, q.mb), min(q.kc, p.k)]
         if p.trans_a:
@@ -1481,7 +1587,7 @@ def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
         "pass_budget": float(q.int8_pass_budget) if p.int8 else 0.0,
         "copy_block": float(q.copy_block), "copy_parallel": float(p.m * p.k >= q.copy_par_min),
         "gemv": float(q.gemv), "gemv_threads": float(q.gemv_threads), "gemv_blocks": float(q.gemv_call_blocks),
-        "one_thread": float(q.one_thread),
+        "one_thread": float(q.one_thread), "sb_blocks": float(q.sb_blocks),
     }
 
 
@@ -1489,17 +1595,17 @@ def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
 # plan's, and the GEMV kernels of the call (gemv) with their threads and blocks per call.
 LOG_PLAN_FIELDS = ("nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
                    "domain_threads", "gemv", "gemv_threads", "gemv_blocks", "mr", "row_unit", "traversal",
-                   "int8_rows", "int8_cw", "int8_scheme", "gs", "int8_pass", "pass_budget", "copy_block")
+                   "sb_blocks", "int8_rows", "int8_cw", "int8_scheme", "gs", "int8_pass", "pass_budget", "copy_block")
 # Fields the line prints only for some plans, and their value when it does not.
-LOG_OPTIONAL_FIELDS = {"unit_tiles": "0"}
+LOG_OPTIONAL_FIELDS = {"unit_tiles": "0", "sb_blocks": "0"}
 # Every field the line prints: the call, the plan, the call's choices that are not
 # plan fields (gemv, direct, dequant_bias, wei, order, team, padded_n, pairing,
 # gemv_threads, gemv_blocks), its provenance (source, cfg) and transA.
 LOG_LINE_FIELDS = ("M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups",
                    "unit_tiles", "nb", "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-                   "int8_rows", "int8_cw", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget", "int8_pass",
-                   "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing", "gemv_threads",
-                   "gemv_blocks")
+                   "sb_blocks", "int8_rows", "int8_cw", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget",
+                   "int8_pass", "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing",
+                   "gemv_threads", "gemv_blocks")
 
 
 def _gemv_kinds() -> Tuple[str, ...]:
@@ -1538,6 +1644,8 @@ def plan_log_fields(q: Plan, p: Problem) -> Dict[str, str]:
         "threads": str(q.threads), "col_groups": str(q.col_groups), "gemv": gemv_kind(q, p), "mr": str(q.mr),
         "row_unit": str(q.row_unit), "traversal": q.traversal, "copy_block": str(q.copy_block),
     }
+    if q.sb_blocks > 0:
+        out["sb_blocks"] = str(q.sb_blocks)
     if not p.int8:
         out["kc"] = str(q.kc)
     if p.f16:

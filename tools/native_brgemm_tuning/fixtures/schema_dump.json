@@ -97,6 +97,8 @@
     {"name": "bf16_narrow_n", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "bf16_narrow_n_min_m", "type": "int", "default": 1024, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "bf16_traversal", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
+    {"name": "bf16_superblock", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
+    {"name": "sb_kib", "type": "int", "default": 16384, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "f16_wide_min_m", "type": "int", "default": 192, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "blocks", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "bf16_blocks_min_m", "type": "int", "default": 1024, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
@@ -213,9 +215,9 @@
   },
   "plan_line": [
     "M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
-    "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal", "int8_rows", "int8_cw", "int8_scheme",
-    "direct", "wei", "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block", "source", "cfg",
-    "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"
+    "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal", "sb_blocks", "int8_rows", "int8_cw",
+    "int8_scheme", "direct", "wei", "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
+    "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"
   ],
   "plan_line_gemv": [
     "none", "bf16", "f32", "f16", "f16_ph", "s8", "s8_group", "s4"

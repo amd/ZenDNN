@@ -344,6 +344,10 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::bf16_narrow_n_min_m>},
         {"bf16_traversal", kFloatFamilies, true, false, "1",
                 &field_value<int, &hp_t::bf16_traversal>},
+        {"bf16_superblock", kFloatFamilies, true, false, "1",
+                &field_value<int, &hp_t::bf16_superblock>},
+        {"sb_kib", kFloatFamilies, true, false, "16384",
+                &field_value<int, &hp_t::sb_kib>},
         {"f16_wide_min_m", kFloatFamilies, true, false, "192",
                 &field_value<int, &hp_t::f16_wide_min_m>},
         {"blocks", kAllFamilies, true, false, "1",
@@ -563,14 +567,15 @@ TEST(NativeConfigText, RejectsBadTokensAndRanges) {
                  "bf16_alias=2", "bf16_alias=-1", "bf16_alias_mr=0",
                  "bf16_alias_mr=13", "bf16_narrow_n=2", "bf16_narrow_n=-1",
                  "bf16_narrow_n_min_m=0", "bf16_narrow_n_min_m=1073741825",
-                 "bf16_traversal=2", "bf16_traversal=-1", "f16_wide_min_m=0",
-                 "f16_wide_min_m=1073741825", "unit_tiles=0", "unit_tiles=4097",
-                 "nb=0", "nb=8", "nb=24", "nb=-16", "nb=1048592", "blocks=2",
-                 "blocks=-1", "bf16_blocks_min_m=0",
-                 "int8_blocks_min_m=1073741825", "gemv=2", "gemv=auto",
-                 "gemv=-1", "gemv_blocks=0", "gemv_blocks=5", "gemv_blocks=x",
-                 "gemv_one_thread_pct=-1", "gemv_one_thread_pct=1001",
-                 "gemv_one_thread_pct=25%"}) {
+                 "bf16_traversal=2", "bf16_traversal=-1", "bf16_superblock=2",
+                 "bf16_superblock=-1", "sb_kib=0", "sb_kib=1073741825",
+                 "f16_wide_min_m=0", "f16_wide_min_m=1073741825",
+                 "unit_tiles=0", "unit_tiles=4097", "nb=0", "nb=8", "nb=24",
+                 "nb=-16", "nb=1048592", "blocks=2", "blocks=-1",
+                 "bf16_blocks_min_m=0", "int8_blocks_min_m=1073741825",
+                 "gemv=2", "gemv=auto", "gemv=-1", "gemv_blocks=0",
+                 "gemv_blocks=5", "gemv_blocks=x", "gemv_one_thread_pct=-1",
+                 "gemv_one_thread_pct=1001", "gemv_one_thread_pct=25%"}) {
         EXPECT_FALSE(parses(bad)) << bad;
     }
     // Every integer key rejects one past each end of its range.
@@ -670,6 +675,7 @@ TEST(NativeConfigText, RuleSwitchesSetOff) {
     EXPECT_EQ(off.bf16_alias, 0);
     EXPECT_EQ(off.bf16_narrow_n, 0);
     EXPECT_EQ(off.bf16_traversal, 0);
+    EXPECT_EQ(off.bf16_superblock, 0);
     EXPECT_EQ(off.blocks, 0);
     // The rule constants take any legal value; the switches stay as they
     // are.
@@ -849,8 +855,24 @@ TEST(NativeConfigValidate, RejectsEachRule) {
     // 5. The team.
     EXPECT_TRUE(rejects(bp, b, [](native_plan_t &q) { q.threads = 0; }));
     EXPECT_TRUE(rejects(bp, b, [](native_plan_t &q) { q.threads = 25; }));
-    // 6. Column groups divide the team and the column tiles.
-    EXPECT_TRUE(rejects(bp, b, [](native_plan_t &q) { q.col_groups = 5; }));
+    // 6. Column groups at most the team and the column tiles, for BF16
+    //    dividing neither or both (outside BF16, both: below).
+    EXPECT_FALSE(rejects(bp, b, [](native_plan_t &q) { q.col_groups = 5; }));
+    EXPECT_TRUE(rejects(
+            bp, b, [](native_plan_t &q) { q.col_groups = q.threads + 1; }));
+    {
+        // N 256: groups past the column tiles but within a team of 24.
+        const native_problem_t np = problem(256, 256, 4096, true, 24);
+        native_plan_t q = heuristic_plan(np, u, heuristic_params_t {});
+        q.threads = np.threads;
+        ASSERT_EQ(validate_native_plan(q, np), nullptr);
+        q.col_groups = q.n_tiles + 1;
+        ASSERT_LE(q.col_groups, q.threads);
+        const char *why = validate_native_plan(q, np);
+        ASSERT_NE(why, nullptr);
+        EXPECT_NE(std::string(why).find("col_groups"), std::string::npos)
+                << why;
+    }
     EXPECT_TRUE(rejects(bp, b, [](native_plan_t &q) { q.col_groups = -1; }));
     // 7. Units and copy sizes.
     EXPECT_TRUE(rejects(bp, b, [](native_plan_t &q) { q.row_unit = 0; }));
@@ -922,6 +944,9 @@ TEST(NativeConfigValidate, RejectsEachRule) {
     }
     EXPECT_TRUE(rejects(
             ip, i, [](native_plan_t &q) { q.int8_cw_mask = kNativeInt8Cw32; }));
+    // Outside BF16, column groups divide the team and the column tiles.
+    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 5; }));
+    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 3; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv1 = 13; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv1 = 0; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv2 = 13; }));
@@ -3153,9 +3178,10 @@ nlohmann::ordered_json key_json(const native_config_key_t &k) {
 const char *const kPlanLineFields[] = {"M", "N", "K", "pack_nr", "nr", "mb",
         "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
         "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-        "int8_rows", "int8_cw", "int8_scheme", "direct", "wei", "gs", "order",
-        "pass_budget", "int8_pass", "dequant_bias", "copy_block", "source",
-        "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"};
+        "sb_blocks", "int8_rows", "int8_cw", "int8_scheme", "direct", "wei",
+        "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
+        "source", "cfg", "team", "padded_n", "pairing", "gemv_threads",
+        "gemv_blocks"};
 
 /// The values of the plan line's gemv field: the GEMV kernels an M = 1 call
 /// runs on, by its type, and none for a call on the tiles.
@@ -3563,8 +3589,8 @@ TEST(NativeConfigSchema, SchemaDump) {
             = native_brgemm_test::native_rule_switches();
     EXPECT_EQ(switches,
             (std::vector<std::string> {"makespan", "l1_pass", "traffic_groups",
-                    "bf16_alias", "bf16_narrow_n", "bf16_traversal", "blocks",
-                    "cost_model"}));
+                    "bf16_alias", "bf16_narrow_n", "bf16_traversal",
+                    "bf16_superblock", "blocks", "cost_model"}));
     for (const std::string &name : switches) {
         EXPECT_EQ(key(name).value("default", json()), 1) << name;
         EXPECT_FALSE(key(name).contains("auto")) << name;
@@ -3880,7 +3906,8 @@ TEST(NativeConfigSchema, SchemaDump) {
 }
 
 // The [MATMUL.NATIVE_BRGEMM] lines of a call of each weight type, INT8
-// scheme, schedule and epilogue the line tells apart, and of an M = 1 call
+// scheme, schedule (superblocks included) and epilogue the line tells apart,
+// and of an M = 1 call
 // of each weight type and INT8 scheme, print the fields kPlanLineFields
 // lists and the gemv values plan_line_gemv lists, which the schema dump
 // hands the offline tuner: every field and gemv value of every line is
@@ -3893,11 +3920,13 @@ TEST(NativeConfigSchema, PlanLineFields) {
     native_brgemm_test::expect_in_child(
             {{"ZENDNNL_API_LOG_LEVEL", "4"},
                     {"ZENDNNL_MATMUL_NATIVE_CONFIG",
-                            "m=3:schedule=blocks;m=1,n=96:gemv_blocks=1"}},
+                            "m=3:schedule=blocks;m=1,n=96:gemv_blocks=1;"
+                            "m=200:schedule=slice,sb_kib=1"}},
             [] {
         const line_call_t calls[] = {
                 {"bf16, padded columns", data_type_t::bf16, 8, 40, 64},
                 {"bf16, blocks schedule", data_type_t::bf16, 3, 128, 64},
+                {"bf16, superblocks", data_type_t::bf16, 200, 64, 64},
                 {"bf16, gated", data_type_t::bf16, 8, 128, 64, 0, false,
                         mm::matmul_gated_act_t::silu_and_mul},
                 {"s8, per column", data_type_t::s8, 8, 64, 64},

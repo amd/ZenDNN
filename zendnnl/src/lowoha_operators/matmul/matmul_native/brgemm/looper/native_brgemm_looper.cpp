@@ -175,6 +175,16 @@ struct row_operands_t {
 /// kernels of a slab whose second 16 columns lie in the up run.
 struct bf16_operands_t : row_operands_t<uint16_t, bf16_brgemm_fn_t> {
     const bf16_brgemm_paired_fn_t *paired = nullptr;
+    /// One-pass tiles of full columns stored by the kernels
+    /// (native_epilogue_t::direct), with the bias as f32: the call's f32
+    /// bias, its bf16 bias widened into bias_f32, or null for none.
+    bool direct = false;
+    const float *direct_bias = nullptr;
+    std::unique_ptr<float[]> bias_f32;
+    /// With direct, the masked kernels of the plan's tile width (16 or 32
+    /// columns, else null): a tile of fewer columns than nr is stored by them
+    /// too.
+    const bf16_brgemm_masked_fn_t *masked = nullptr;
 };
 
 /// The operands of an FP32, F16 or F16_PH call: runs, for a call whose tiles
@@ -459,6 +469,51 @@ void route_block(const native_plan_t &p, const void *ops,
                         call(mr, a, slab_b[s], d + s * slab, op.ldc, kl, beta);
                     continue;
                 }
+                if constexpr (R == native_route_t::bf16) {
+                    if (op.direct && Tail && cols < p.nr
+                            && op.masked != nullptr) {
+                        const size_t at
+                                = static_cast<size_t>(m0 + ir) * ep.ldc + n;
+                        const float *bias = op.direct_bias != nullptr
+                                ? op.direct_bias + n
+                                : nullptr;
+                        if (ep.dst_dt == data_type_t::bf16)
+                            op.masked[mr](a, op.lda, slab_b[0], b_stride,
+                                    tile_acc, p.nr, kl, kl, beta, bias,
+                                    ep.direct_op,
+                                    static_cast<uint16_t *>(ep.dst) + at,
+                                    ep.ldc, cols);
+                        else
+                            op.masked[mr](a, op.lda, slab_b[0], b_stride,
+                                    static_cast<float *>(ep.dst) + at, ep.ldc,
+                                    kl, kl, beta, bias, ep.direct_op, nullptr,
+                                    0, cols);
+                        continue;
+                    }
+                    if (op.direct && (!Tail || cols == p.nr)) {
+                        const size_t at
+                                = static_cast<size_t>(m0 + ir) * ep.ldc + n;
+                        for (int s = 0; s < slabs; ++s) {
+                            const float *bias = op.direct_bias != nullptr
+                                    ? op.direct_bias + n + s * slab
+                                    : nullptr;
+                            if (ep.dst_dt == data_type_t::bf16)
+                                op.kern[mr](a, op.lda, slab_b[s], b_stride,
+                                        tile_acc, p.nr, kl, kl, beta, bias,
+                                        ep.direct_op,
+                                        static_cast<uint16_t *>(ep.dst) + at
+                                                + s * slab,
+                                        ep.ldc);
+                            else
+                                op.kern[mr](a, op.lda, slab_b[s], b_stride,
+                                        static_cast<float *>(ep.dst) + at
+                                                + s * slab,
+                                        ep.ldc, kl, kl, beta, bias,
+                                        ep.direct_op, nullptr, 0);
+                        }
+                        continue;
+                    }
+                }
                 float *c = one_pass ? tile_acc
                                     : tile_acc + static_cast<size_t>(ir) * p.nr;
                 for (int s = 0; s < slabs; ++s)
@@ -709,9 +764,11 @@ void take_f32_dst(const execute_call_t &c, const native_epilogue_t &ep,
 /// The BF16 source rows (prepare_source_rows), the kernels of the plan's
 /// rows per call, with paired tiles also the paired kernels, and the
 /// destination (take_f32_dst) unless its rows of one kernel call lie past
-/// the bf16 kernels' int offsets.
+/// the bf16 kernels' int offsets.  A call on the GEMV kernels (gemv), which
+/// apply the epilogue themselves, takes no direct store.
 status_t prepare_bf16_operands(const execute_call_t &c, const native_plan_t &p,
-        int threads, const native_epilogue_t &ep, bf16_operands_t &op) {
+        int threads, const native_epilogue_t &ep, bool gemv,
+        bf16_operands_t &op) {
     const status_t st = prepare_source_rows(c, p, threads, op);
     if (st != status_t::success) return st;
     const native_kernel_registry_t &kernels = native_kernel_registry();
@@ -725,9 +782,21 @@ status_t prepare_bf16_operands(const execute_call_t &c, const native_plan_t &p,
     // The bf16 kernels offset the rows of their calls, up to the plan's mr,
     // as m * ldc in an int: a dst whose rows lie further apart keeps the
     // tiles' scratch, whose rows are nr apart.
-    if (static_cast<int64_t>(p.mr - 1) * c.desc.ldc
-            <= std::numeric_limits<int32_t>::max())
-        take_f32_dst(c, ep, op);
+    const bool rows_fit = static_cast<int64_t>(p.mr - 1) * c.desc.ldc
+            <= std::numeric_limits<int32_t>::max();
+    if (rows_fit) take_f32_dst(c, ep, op);
+    if (rows_fit && ep.direct && !ep.paired && !gemv && p.kc >= c.desc.K) {
+        op.direct_bias = ep.bias;
+        if (ep.bias_raw != nullptr) {
+            op.bias_f32.reset(new (std::nothrow) float[ep.N]);
+            if (op.bias_f32)
+                avx512_widen_bf16(static_cast<const uint16_t *>(ep.bias_raw),
+                        op.bias_f32.get(), ep.N);
+            op.direct_bias = op.bias_f32.get();
+        }
+        op.direct = ep.bias_raw == nullptr || op.bias_f32 != nullptr;
+        if (op.direct) op.masked = bf16_brgemm_masked_table(p.nr);
+    }
     return status_t::success;
 }
 
@@ -1359,6 +1428,8 @@ void log_plan_line(const execute_call_t &c, const native_plan_t &p,
             " gemv=", gemv != nullptr ? native_route(p.route).gemv : "none",
             " mr=", p.mr, " row_unit=", p.row_unit, " traversal=",
             p.traversal == native_traversal_t::m_inner ? "m_inner" : "n_inner",
+            p.sb_blocks > 0 ? " sb_blocks=" + std::to_string(p.sb_blocks)
+                            : std::string(),
             int8_fields, " copy_block=", p.copy_block,
             " source=", native_plan_source_names(p),
             " cfg=", native_plan_config_text(p), " team=", team, padded_field,
@@ -1444,7 +1515,7 @@ status_t run_tiles(const GemmDescriptor &desc,
     if (CheckOnly) return status_t::success;
     bf16_operands_t bf16_op;
     if (c.bf16) {
-        st = prepare_bf16_operands(c, p, problem.threads, ep, bf16_op);
+        st = prepare_bf16_operands(c, p, problem.threads, ep, gemv, bf16_op);
         if (st != status_t::success) return st;
     }
     f32_operands_t f32_op;

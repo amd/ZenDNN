@@ -34,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -103,9 +104,9 @@ protected:
     }
 };
 
-// A row-group plan whose col_groups does not divide the team runs as a
-// slice partition and still covers every tile once.
-TEST(NativeBrgemmHardeningPartition, ColGroupsNotDividingWorkersRunsSlice) {
+// A row-group plan of more column groups than the team runs as a slice
+// partition and still covers every tile once.
+TEST(NativeBrgemmHardeningPartition, ColGroupsAboveTheTeamRunsSlice) {
     nat::native_plan_t plan;
     plan.nr = 32;
     plan.mr = 12;
@@ -1432,6 +1433,131 @@ TEST(NativeBrgemmHardeningBf16Kernel, DstRowsPastTheKernelsIntTakeTheScratch) {
 #endif
 
 // ── Instruction sets ─────────────────────────────────────────────────────
+
+// The masked BF16 kernels store, of a tile whose first cols columns lie below
+// N, the bits the full kernel stores in those columns, with and without a
+// bias, with each post-op the direct store takes (none, relu, gelu_erf,
+// gelu_tanh) into bf16 and into f32, and nothing past them, at every row count
+// the registry has (1 .. 6 at 16 columns, 1 .. 12 at 32), both widths and an
+// odd K.
+TEST(NativeBrgemmHardeningKernel, MaskedKernelsStoreOnlyTheirColumns) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr uint16_t kUntouched = 0x7fc1;
+    constexpr float kUntouchedF32 = -7.0f;
+    int bad = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        ASSERT_NE(masked, nullptr) << nr;
+        for (const int K : {2, 31, 64, 130}) {
+            const int b_stride = 2 * nr;
+            std::vector<uint16_t> a(static_cast<size_t>(12) * K),
+                    b(static_cast<size_t>((K + 1) / 2) * b_stride);
+            for (uint16_t &x : a)
+                x = bf16_of(dist(gen));
+            for (uint16_t &x : b)
+                x = bf16_of(dist(gen));
+            std::vector<float> bias(nr);
+            for (float &x : bias)
+                x = dist(gen);
+            for (int mr = 1; mr <= (nr == 16 ? 6 : 12); ++mr) {
+                const nat::bf16_brgemm_fn_t full
+                        = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+                ASSERT_NE(full, nullptr) << nr << " " << mr;
+                const float *const biases[] = {bias.data(), nullptr};
+                for (const float *bp : biases)
+                    for (const nat::fused_postop_t op :
+                            {nat::fused_postop_t::none,
+                                    nat::fused_postop_t::relu,
+                                    nat::fused_postop_t::gelu_erf,
+                                    nat::fused_postop_t::gelu_tanh}) {
+                        const size_t n = static_cast<size_t>(mr) * nr;
+                        std::vector<float> scratch(n), want_f32(n);
+                        std::vector<uint16_t> want(n);
+                        full(a.data(), K, b.data(), b_stride, scratch.data(),
+                                nr, K, K, 0.0f, bp, op, want.data(), nr);
+                        full(a.data(), K, b.data(), b_stride, want_f32.data(),
+                                nr, K, K, 0.0f, bp, op, nullptr, 0);
+                        for (int cols = 1; cols < nr; ++cols) {
+                            std::vector<uint16_t> got(n, kUntouched);
+                            std::vector<float> got_f32(n, kUntouchedF32);
+                            masked[mr](a.data(), K, b.data(), b_stride,
+                                    scratch.data(), nr, K, K, 0.0f, bp, op,
+                                    got.data(), nr, cols);
+                            masked[mr](a.data(), K, b.data(), b_stride,
+                                    got_f32.data(), nr, K, K, 0.0f, bp, op,
+                                    nullptr, 0, cols);
+                            for (int r = 0; r < mr; ++r)
+                                for (int j = 0; j < nr; ++j) {
+                                    const size_t i
+                                            = static_cast<size_t>(r) * nr + j;
+                                    if (j < cols) {
+                                        bad += got[i] != want[i];
+                                        bad += bits_of(got_f32[i])
+                                                != bits_of(want_f32[i]);
+                                    } else {
+                                        bad += got[i] != kUntouched;
+                                        bad += got_f32[i] != kUntouchedF32;
+                                    }
+                                }
+                        }
+                    }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+}
+
+// With beta 1 the masked kernels read and write C's first cols columns only:
+// the full kernel's bits there from the same C, and nothing past them.
+TEST(NativeBrgemmHardeningKernel, MaskedKernelsReadOnlyTheirColumnsOfC) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    std::mt19937 gen(11);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr float kUntouched = -7.0f;
+    constexpr int K = 31;
+    int bad = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        ASSERT_NE(masked, nullptr) << nr;
+        const int b_stride = 2 * nr;
+        std::vector<uint16_t> a(static_cast<size_t>(12) * K),
+                b(static_cast<size_t>((K + 1) / 2) * b_stride);
+        for (uint16_t &x : a)
+            x = bf16_of(dist(gen));
+        for (uint16_t &x : b)
+            x = bf16_of(dist(gen));
+        for (const int mr : {1, nr == 16 ? 6 : 12}) {
+            const nat::bf16_brgemm_fn_t full
+                    = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+            ASSERT_NE(full, nullptr) << nr << " " << mr;
+            const size_t n = static_cast<size_t>(mr) * nr;
+            std::vector<float> c0(n);
+            for (float &x : c0)
+                x = dist(gen);
+            std::vector<float> want(c0);
+            full(a.data(), K, b.data(), b_stride, want.data(), nr, K, K, 1.0f,
+                    nullptr, nat::fused_postop_t::none, nullptr, 0);
+            for (const int cols : {1, nr / 2 + 1, nr - 1}) {
+                std::vector<float> got(n);
+                for (size_t i = 0; i < n; ++i)
+                    got[i] = static_cast<int>(i % nr) < cols ? c0[i]
+                                                             : kUntouched;
+                masked[mr](a.data(), K, b.data(), b_stride, got.data(), nr, K,
+                        K, 1.0f, nullptr, nat::fused_postop_t::none, nullptr, 0,
+                        cols);
+                for (size_t i = 0; i < n; ++i)
+                    bad += static_cast<int>(i % nr) < cols
+                            ? bits_of(got[i]) != bits_of(want[i])
+                            : got[i] != kUntouched;
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+}
 
 // The native route needs AVX-512 F, BW, VL and DQ and FMA besides its dot
 // product instructions; every CPU with AVX512-BF16 or AVX512-VNNI has them.

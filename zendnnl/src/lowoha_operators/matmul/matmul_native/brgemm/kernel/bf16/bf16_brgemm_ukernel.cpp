@@ -36,14 +36,22 @@ namespace native {
 namespace {
 
 /// The kernel of bf16_brgemm_ukernel; with Paired the second 16 columns of
-/// B start b_second elements after B_vnni (else 16 * VNNI_PAIR).
-template <int MR, int NV, bool Paired>
+/// B start b_second elements after B_vnni (else 16 * VNNI_PAIR); with Masked
+/// only the first cols columns of C, C_bf16 and the bias are read or stored.
+template <int MR, int NV, bool Paired, bool Masked = false>
 ZENDNNL_INLINE_TARGET("avx512f,avx512bf16,fma")
 inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, size_t b_second,
         float *__restrict C, int ldc, int K, int BK, float beta,
         const float *__restrict bias, fused_postop_t fused_op,
-        uint16_t *__restrict C_bf16, int ldc_bf16) {
+        uint16_t *__restrict C_bf16, int ldc_bf16, int cols = 16 * NV) {
+    __mmask16 keep[NV];
+    for (int v = 0; v < NV; ++v) {
+        const int lim = cols - 16 * v;
+        keep[v] = !Masked || lim >= 16 ? static_cast<__mmask16>(0xFFFF)
+                : lim <= 0             ? static_cast<__mmask16>(0)
+                           : static_cast<__mmask16>((1u << lim) - 1);
+    }
     const std::conditional_t<Paired, size_t, int> second
             = Paired ? b_second : 16 * VNNI_PAIR;
 
@@ -53,8 +61,10 @@ inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
         __m512 bv = _mm512_set1_ps(beta);
         for (int m = 0; m < MR; ++m)
             for (int v = 0; v < NV; ++v)
-                acc[m][v] = _mm512_mul_ps(
-                        bv, _mm512_loadu_ps(C + m * ldc + v * 16));
+                acc[m][v] = _mm512_mul_ps(bv,
+                        Masked ? _mm512_maskz_loadu_ps(
+                                         keep[v], C + m * ldc + v * 16)
+                               : _mm512_loadu_ps(C + m * ldc + v * 16));
     } else {
         for (int m = 0; m < MR; ++m)
             for (int v = 0; v < NV; ++v)
@@ -119,15 +129,26 @@ inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
 
     for (int m = 0; m < MR; ++m) {
         for (int v = 0; v < NV; ++v) {
+            if (Masked && keep[v] == 0) continue;
             __m512 val = acc[m][v];
-            if (bias) val = _mm512_add_ps(val, _mm512_loadu_ps(bias + v * 16));
+            if (bias)
+                val = _mm512_add_ps(val,
+                        Masked ? _mm512_maskz_loadu_ps(keep[v], bias + v * 16)
+                               : _mm512_loadu_ps(bias + v * 16));
             if (fused_op != fused_postop_t::none)
-                val = apply_fused_postop(val, fused_op);
+                val = avx512_store_op(val, fused_op);
             if (C_bf16) {
-                __m256bh bf = _mm512_cvtneps_pbh(val);
-                _mm256_storeu_si256(reinterpret_cast<__m256i *>(
-                                            C_bf16 + m * ldc_bf16 + v * 16),
-                        (__m256i)bf);
+                const __m256i h = avx512_f32_to_bf16_rne(val);
+                if (Masked)
+                    _mm512_mask_cvtepi32_storeu_epi16(
+                            C_bf16 + m * ldc_bf16 + v * 16, keep[v],
+                            _mm512_cvtepu16_epi32(h));
+                else
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(
+                                                C_bf16 + m * ldc_bf16 + v * 16),
+                            h);
+            } else if (Masked) {
+                _mm512_mask_storeu_ps(C + m * ldc + v * 16, keep[v], val);
             } else {
                 _mm512_storeu_ps(C + m * ldc + v * 16, val);
             }
@@ -148,6 +169,28 @@ void bf16_brgemm_ukernel(const uint16_t *__restrict A, int lda,
 }
 
 namespace {
+
+template <int MR, int NV>
+ZENDNNL_TARGET_NOINLINE("avx512f,avx512bf16,fma")
+void bf16_brgemm_masked_ukernel(const uint16_t *__restrict A, int lda,
+        const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
+        int ldc, int K, int BK, float beta, const float *__restrict bias,
+        fused_postop_t fused_op, uint16_t *__restrict C_bf16, int ldc_bf16,
+        int cols) {
+    bf16_brgemm_body<MR, NV, false, true>(A, lda, B_vnni, b_stride, 0, C, ldc,
+            K, BK, beta, bias, fused_op, C_bf16, ldc_bf16, cols);
+}
+
+template <int NV, int... I>
+constexpr std::array<bf16_brgemm_masked_fn_t, sizeof...(I) + 1>
+make_masked_table(std::integer_sequence<int, I...>) {
+    return {{nullptr, &bf16_brgemm_masked_ukernel<I + 1, NV>...}};
+}
+
+constexpr auto kMasked16
+        = make_masked_table<1>(std::make_integer_sequence<int, 12> {});
+constexpr auto kMasked32
+        = make_masked_table<2>(std::make_integer_sequence<int, 12> {});
 
 template <int MR>
 ZENDNNL_TARGET_NOINLINE("avx512f,avx512bf16,fma")
@@ -173,6 +216,10 @@ constexpr auto kPaired
 
 const bf16_brgemm_paired_fn_t *bf16_brgemm_paired_table() {
     return kPaired.data();
+}
+
+const bf16_brgemm_masked_fn_t *bf16_brgemm_masked_table(int NR) {
+    return NR == 16 ? kMasked16.data() : NR == 32 ? kMasked32.data() : nullptr;
 }
 
 // ── Explicit instantiations ──────────────────────────────────────────────

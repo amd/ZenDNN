@@ -178,6 +178,17 @@ int elem_bytes(const native_problem_t &p) {
     return native_format(p.wei_dt).contract.src_bits / 8;
 }
 
+/// Bytes of an element of the call's destination.
+int dst_elem_bytes(const native_problem_t &p) {
+    switch (p.dst_dt) {
+        case data_type_t::f32:
+        case data_type_t::s32: return 4;
+        case data_type_t::u8:
+        case data_type_t::s8: return 1;
+        default: return 2;
+    }
+}
+
 /// Bytes of a weight element: elem_bytes, half a byte for an s4 weight.
 double wei_elem_bytes(const native_problem_t &p) {
     return native_format(p.wei_dt).geometry.elem_bits / 8.0;
@@ -337,6 +348,7 @@ struct rule_switches_t {
     bool bf16_alias = false;
     bool bf16_narrow_n = false;
     bool bf16_traversal = false;
+    bool bf16_superblock = false;
     bool blocks = false;
 };
 
@@ -348,6 +360,7 @@ rule_switches_t rule_switches(const heuristic_params_t &hp) {
     r.bf16_alias = hp.bf16_alias != 0;
     r.bf16_narrow_n = hp.bf16_narrow_n != 0;
     r.bf16_traversal = hp.bf16_traversal != 0;
+    r.bf16_superblock = hp.bf16_superblock != 0;
     r.blocks = hp.blocks != 0;
     return r;
 }
@@ -438,6 +451,7 @@ grid_t makespan_grid(const native_problem_t &p, const heuristic_params_t &hp,
         int threads, const grid_t &base) {
     const int M = p.M, N = p.N;
     const bool int8 = p.int8();
+    const bool bf16 = kernel_kind(p) == native_kernel_kind_t::bf16;
     const int bytes = M <= hp.decode_m ? row_byte_units(p) : 0;
     const int workers = std::max(1, threads);
     if (base.n_tiles <= 0 || base.m_blocks <= 0) return base;
@@ -467,14 +481,17 @@ grid_t makespan_grid(const native_problem_t &p, const heuristic_params_t &hp,
             g.mb = mb;
             g.m_blocks = ceil_div(M, mb);
             if (!rows_served || g.n_tiles <= 0 || g.m_blocks <= 0) return;
-            // A pinned col_groups must still divide the column tiles and the
-            // team.
+            // A pinned col_groups must still be legal: at most the team and
+            // the column tiles, and outside BF16 dividing both.
             if (hp.col_groups > 0) {
-                const int64_t team = std::min<int64_t>(workers,
-                        static_cast<int64_t>(g.m_blocks) * g.n_tiles
-                                / std::max(1, hp.min_tiles_per_thread));
-                if (g.n_tiles % hp.col_groups != 0
-                        || std::max<int64_t>(1, team) % hp.col_groups != 0)
+                const int64_t team = std::max<int64_t>(1,
+                        std::min<int64_t>(workers,
+                                static_cast<int64_t>(g.m_blocks) * g.n_tiles
+                                        / std::max(
+                                                1, hp.min_tiles_per_thread)));
+                if (bf16 ? hp.col_groups > std::min<int64_t>(team, g.n_tiles)
+                         : g.n_tiles % hp.col_groups != 0
+                                        || team % hp.col_groups != 0)
                     return;
             }
             const int64_t work
@@ -523,17 +540,28 @@ int64_t grid_work(const native_plan_t &q, int M, int bytes) {
                     + tile_work(q.nr, last, bytes));
 }
 
-/// The work, per element of K, of the busiest worker of g column groups of
-/// the plan: the column tiles of its row group over the most rows a group
-/// takes, of the row_units row units of M.  The idle rule picks row groups
-/// by it and the narrow-N rule weighs them by it.
+/// The work, per element of K, of the busiest worker of row groups of g
+/// workers, the last of those left (native_partition_t): its group's column
+/// tiles over the most rows a group of its size takes, of the row_units row
+/// units of M in proportion to the group's workers, split evenly over them
+/// (whole column tiles where they divide, else an even share and one more
+/// row block).  The idle rule picks row groups by it and the narrow-N rule
+/// weighs them by it.
 int64_t row_group_work(
         const native_plan_t &q, int g, int64_t row_units, int M, int bytes) {
     const int unit = std::max(1, q.row_unit);
-    const int64_t groups = q.threads / g;
-    const int64_t units = (row_units + groups - 1) / groups;
-    const int rows = static_cast<int>(std::min<int64_t>(M, units * unit));
-    return (q.n_tiles / g) * tile_work(q.nr, rows, bytes);
+    const int last = q.threads - (q.threads - 1) / g * g;
+    int64_t work = 0;
+    for (const int size : {g, last}) {
+        const int64_t units = (row_units * size + q.threads - 1) / q.threads;
+        const int rows = static_cast<int>(std::min<int64_t>(M, units * unit));
+        const int64_t col = tile_work(q.nr, rows, bytes);
+        work = std::max(work,
+                q.n_tiles % size == 0 ? q.n_tiles / size * col
+                                      : (q.n_tiles * col + size - 1) / size
+                                + tile_work(q.nr, std::min(rows, q.mb), bytes));
+    }
+    return work;
 }
 
 /// The row groups whose busiest worker has less work than bound, the most
@@ -562,11 +590,53 @@ int idle_col_groups(
 /// A plan of the blocks schedule is weighed as the slice of its grid.
 int64_t busiest_work(const native_plan_t &q, int M, int bytes) {
     const int g = q.col_groups;
-    if (g <= 0 || q.threads % g != 0 || q.n_tiles % g != 0)
+    if (g <= 0)
         return slice_makespan(grid_of(q), M, std::max(1, q.threads), bytes);
     const int unit = std::max(1, q.row_unit);
     const int64_t row_units = (static_cast<int64_t>(M) + unit - 1) / unit;
     return row_group_work(q, g, row_units, M, bytes);
+}
+
+/// Row blocks per superblock of the m_inner slice q of a BF16 call
+/// (bf16_superblock), or 0 where it takes none: sb_kib KiB of source rows,
+/// at least one row block, where those are fewer than its row blocks and the
+/// source and the B slabs of a domain's threads exceed the domain's share of
+/// L3, or a domain's share of the weight and one superblock fit half of its
+/// L3.  Source elements are elem bytes, weight elements wei_elem bytes.
+int superblock_blocks(const native_plan_t &q, int M, int N, int K, int elem,
+        double wei_elem, int dt, int64_t l3_share, int64_t domain_bytes,
+        const heuristic_params_t &hp) {
+    if (q.m_blocks <= 1 || q.n_tiles <= 1 || domain_bytes <= 0) return 0;
+    const int64_t block_bytes
+            = std::max<int64_t>(static_cast<int64_t>(q.mb) * K * elem, 1);
+    const int64_t sb = std::max<int64_t>(
+            1, static_cast<int64_t>(hp.sb_kib) * 1024 / block_bytes);
+    if (sb >= q.m_blocks) return 0;
+    const int de = std::min(std::max(1, dt), q.threads);
+    const int64_t source = static_cast<int64_t>(M) * K * elem;
+    const int64_t slabs = static_cast<int64_t>(
+            static_cast<double>(de) * q.nr * K * wei_elem);
+    const int64_t weight_share = static_cast<int64_t>(static_cast<double>(N) * K
+            * wei_elem / ceil_div(q.threads, std::max(1, dt)));
+    return source + slabs > l3_share
+                    || 2 * (weight_share + sb * block_bytes) <= domain_bytes
+            ? static_cast<int>(sb)
+            : 0;
+}
+
+/// The row groups of an L3 domain's threads.  A BF16 plan takes the domain's
+/// threads of the team (dt, at most the team), or the largest divisor of them
+/// within the column tiles, so that no group spans two domains; the last group
+/// takes the threads left (native_partition_t).  Other plans take the groups
+/// that divide the team, the column tiles and the domain.
+int domain_col_groups(const native_plan_t &q, int dt) {
+    if (q.kind != native_kernel_kind_t::bf16)
+        return std::gcd(std::gcd(q.n_tiles, q.threads), dt);
+    const int de = std::min(std::max(1, dt), std::max(1, q.threads));
+    int g = std::max(1, std::min(de, q.n_tiles));
+    while (de % g != 0)
+        --g;
+    return g;
 }
 
 /// col_groups of the traffic rule, or 0 for the slice: when the source and
@@ -574,16 +644,18 @@ int64_t busiest_work(const native_plan_t &q, int M, int bytes) {
 /// schedule whose L3 domains read fewer source and weight bytes from memory.
 /// In the slice the threads of a domain read the source once per sweep and
 /// per distinct row block their slices start at, and their share of the
-/// weight.  With g column groups a domain reads only its rows of the source
-/// (once, or once per column tile of a thread when they do not fit either)
-/// and the whole weight once per row group.  Source elements are elem
-/// bytes, weight elements wei_elem bytes.
+/// weight.  With row groups of g threads a domain reads only its rows of the
+/// source (once, or once per column tile of a thread when they do not fit
+/// either) and the whole weight once per row group, of domain_col_groups,
+/// which a team that is not a multiple of the domain, or column tiles that are
+/// not a multiple of the groups, keep.
+/// Source elements are elem bytes, weight elements wei_elem bytes.
 int traffic_col_groups(const native_plan_t &q, int M, int N, int K, int elem,
         double wei_elem, int dt, int64_t l3_share) {
     const int workers = q.threads;
-    const int g = std::gcd(std::gcd(q.n_tiles, workers), dt);
-    if (q.m_blocks <= 1 || workers <= 1 || g < 1) return 0;
     const int de = std::min(dt, workers);
+    const int g = domain_col_groups(q, dt);
+    if (q.m_blocks <= 1 || workers <= 1) return 0;
     const double esz = elem;
     const double a = static_cast<double>(M) * K * esz;
     const double b = static_cast<double>(N) * K * wei_elem;
@@ -607,7 +679,9 @@ int traffic_col_groups(const native_plan_t &q, int M, int N, int K, int elem,
     }
     const double slice = a * sweeps * starts + b * de / workers;
     const double rows = a * de / workers;
-    const double rg_a = rows + slabs <= share ? rows : rows * (q.n_tiles / g);
+    const double rg_a = rows + slabs <= share
+            ? rows
+            : rows * static_cast<double>(ceil_div(q.n_tiles, g));
     const double rg = rg_a + b * de / g;
     return rg < slice ? g : 0;
 }
@@ -676,7 +750,7 @@ bool native_problem_t::operator==(const native_problem_t &o) const {
             && dynamic_quant == o.dynamic_quant && has_bias == o.has_bias
             && epilogue == o.epilogue && int8_scheme == o.int8_scheme
             && wei_group_size == o.wei_group_size
-            && wei_scale_bytes == o.wei_scale_bytes;
+            && wei_scale_bytes == o.wei_scale_bytes && valid_n == o.valid_n;
 }
 
 size_t hash_native_problem(const native_problem_t &p) noexcept {
@@ -693,6 +767,8 @@ size_t hash_native_problem(const native_problem_t &p) noexcept {
             | (p.has_bias ? 4u : 0u) | (static_cast<unsigned>(p.epilogue) << 3)
             | (static_cast<unsigned>(p.int8_scheme) << 5);
     h = hash_combine(h, flags);
+    // Zero but for a padded N: the other problems hash as before.
+    if (p.valid_n != 0) h = hash_combine(h, p.valid_n);
     // Zero but for an s4 weight: the other problems hash as before.
     if (p.wei_group_size == 0 && p.wei_scale_bytes == 0) return h;
     h = hash_combine(h, p.wei_group_size);
@@ -708,6 +784,7 @@ native_problem_t make_native_problem(const GemmDescriptor &desc,
     // padded width.
     p.N = desc.N % kNativeLayoutPackNr == 0 ? desc.N
                                             : native_padded_n(desc.N, pack_nr);
+    p.valid_n = p.N == desc.N ? 0 : desc.N;
     p.K = desc.K;
     p.pack_nr = pack_nr;
     p.threads = omp_in_parallel() ? 1 : std::max(1, desc.num_threads);
@@ -835,8 +912,13 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
         // A block of a few row calls reads each pass's B slab from L1 after
         // its first call when the slab and one call's A rows fit the l1_pct
         // share of L1 (l1_pass_pct), a taller single row block by the
-        // weight's fit (fit_pass_k); the passes are equal.
-        if (on.l1_pass && l1_pass_rows(q, hp, q.mr, q.mb)) {
+        // weight's fit (fit_pass_k); the passes are equal.  A BF16 call takes
+        // them at most decode_m rows: a larger one's few-row blocks come from
+        // the makespan rule, and its single pass (and the direct store) ran up
+        // to 10 percent faster than the passes.
+        if (on.l1_pass
+                && (rd.family != native_kernel_kind_t::bf16 || M <= hp.decode_m)
+                && l1_pass_rows(q, hp, q.mr, q.mb)) {
             const int64_t fit = q.mb > hp.l1_pass_max_mb
                     ? fit_pass_k(p, uarch, q.threads, dt, q.mb, esz, q.nr)
                     : 0;
@@ -873,6 +955,7 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
     q.row_unit = hp.row_unit;
     const auto take_blocks = [&]() {
         q.col_groups = 0;
+        q.sb_blocks = 0;
         const int tiles = hp.nb > 0 ? std::max(1, hp.nb / std::max(1, q.nr))
                 : hp.unit_tiles > 0 ? hp.unit_tiles
                                     : kBlocksTiles;
@@ -897,7 +980,7 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
     if (hp.col_groups >= 0) {
         q.col_groups = hp.col_groups;
     } else if (hp.schedule == native_schedule_t::row_groups) {
-        q.col_groups = std::gcd(std::gcd(q.n_tiles, q.threads), dt);
+        q.col_groups = domain_col_groups(q, dt);
     } else if (hp.schedule == native_schedule_t::blocks) {
         take_blocks();
     } else if (hp.schedule == native_schedule_t::automatic) {
@@ -913,9 +996,21 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
                 q.col_groups = idle_col_groups(q, M, std::max(1, dt), bytes,
                         gain_bound(slice, hp.min_gain_pct));
         }
-        // The L3 rules below need an L3 (l3_share above 0).
+        // The L3 rules below need an L3 (l3_share above 0).  A BF16 weight
+        // that fits twice the L2 keeps the slice up to K kSmallWeightMaxK:
+        // each thread re-reads only the source rows of its few column tiles,
+        // which a domain's threads share in L3, where row groups ran up to
+        // 1.7 times slower.  A longer K gives each tile enough work to share
+        // its source rows within a domain: there the slice, whose domains
+        // each read the whole source, ran up to 1.9 times slower than the
+        // narrow-N blocks (M 1024, N 128, K 4096 at 32 threads).
+        constexpr int kSmallWeightMaxK = 2048;
+        const bool small_weight = rd.family == native_kernel_kind_t::bf16
+                && K <= kSmallWeightMaxK
+                && static_cast<double>(N) * K * wei_esz
+                        <= 2.0 * static_cast<double>(uarch.l2_bytes);
         if (q.col_groups == 0 && on.traffic) {
-            if (dt > 1 && l3_share > 0)
+            if (dt > 1 && l3_share > 0 && !small_weight)
                 q.col_groups = traffic_col_groups(
                         q, M, N, K, esz, wei_esz, dt, l3_share);
         } else if (q.col_groups == 0) {
@@ -964,23 +1059,70 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
         // whole source once per column tile it takes.  Under the same L3
         // bound it takes the blocks schedule; row groups an earlier rule
         // chose stay, and a narrower N is left to the narrow-N rules below.
+        // Where an L3 domain holds more than kSmallDomainCores cores, N
+        // starts at 768: a narrower N gains nothing there.
         constexpr int kSliceBlocksMinM = 2048, kSliceBlocksMaxM = 8191,
-                      kSliceBlocksMinN = 384, kSliceBlocksMaxN = 3072;
+                      kSliceBlocksMinN = 384, kSliceBlocksWideMinN = 768,
+                      kSliceBlocksMaxN = 3072;
+        const int slice_blocks_min_n
+                = small_domain ? kSliceBlocksMinN : kSliceBlocksWideMinN;
         if (on.blocks && rd.family == native_kernel_kind_t::bf16 && domains > 1
                 && q.unit_tiles == 0 && q.col_groups == 0
                 && M >= std::max(kSliceBlocksMinM, hp.bf16_blocks_min_m)
-                && M <= kSliceBlocksMaxM && N >= kSliceBlocksMinN
+                && M <= kSliceBlocksMaxM && N >= slice_blocks_min_n
                 && N <= kSliceBlocksMaxN && share_bytes <= l3_share)
             take_blocks();
         // A BF16 or FP32 slice of 32-column tiles with at most two column
         // tiles per domain: the threads of every domain share column tiles
         // over all the rows, so every domain reads the whole source.  Under
         // the same bounds it takes the blocks schedule, unless bf16_narrow_n
-        // widens the tiles of a BF16 plan (below).
-        narrow_blocks = on.blocks && !int8 && domains > 1
-                && M >= hp.bf16_blocks_min_m && q.unit_tiles == 0
+        // widens the tiles of a BF16 plan (below); a small BF16 weight keeps
+        // the slice, where the blocks schedule ran up to 1.5 times slower,
+        // unless the config names the blocks' units (unit_tiles).
+        narrow_blocks = on.blocks && !int8
+                && (!small_weight || hp.unit_tiles > 0 || hp.nb > 0)
+                && domains > 1 && M >= hp.bf16_blocks_min_m && q.unit_tiles == 0
                 && q.col_groups == 0 && q.nr == kMaxTileCols
                 && q.n_tiles <= 2 * domains && share_bytes <= l3_share;
+        // A team over several domains that is not a multiple of the domain
+        // (31 threads on 8-core domains) starts the slices of each domain at
+        // different row blocks, so a source the L3 share keeps and a BF16
+        // weight above a third of that share overflow the domain's L3: up to
+        // a weight of one L3 domain, where each group's band of rows holds
+        // two and a half blocks of block_rows (or a pinned mb), the domain's
+        // row groups ran up to 16 percent faster (M 4096, N and K 3584, at 31
+        // threads); smaller and larger weights and thinner bands were as fast
+        // or faster on the slice.
+        const double weight = static_cast<double>(N) * K * wei_esz;
+        if (on.traffic && rd.family == native_kernel_kind_t::bf16
+                && !narrow_blocks && q.col_groups == 0 && q.unit_tiles == 0
+                && dt > 1 && q.threads > dt && q.threads % dt != 0
+                && q.n_tiles % q.threads != 0
+                && 3.0 * weight > static_cast<double>(l3_share)
+                && weight <= static_cast<double>(uarch.l3_domain_bytes)
+                && int64_t {2} * M * dt >= int64_t {5}
+                                * (hp.mb > 0 ? hp.mb : hp.block_rows)
+                                * q.threads)
+            q.col_groups = domain_col_groups(q, dt);
+        // A BF16 call of many rows whose output rows are not whole cache lines
+        // apart (an N not a multiple of the blocks, valid_n) writes, in the
+        // slice, the line two column tiles share once from each, long apart:
+        // from kVocabMinM rows, an output above twice the domain's L3 share
+        // ran up to 29 percent faster on the blocks schedule (the vocabulary
+        // projections of the HF corpora, at 31 and at 32 threads), and fewer
+        // rows up to 5 percent slower.  One column tile shares no line: there
+        // the blocks ran up to 16 percent slower (M 1327104, N 16, K 16); a
+        // small weight keeps the slice, as above.
+        constexpr int kVocabMinM = 8192;
+        const int64_t out_row
+                = static_cast<int64_t>(p.valid_n) * dst_elem_bytes(p);
+        if (on.blocks && rd.family == native_kernel_kind_t::bf16 && domains > 1
+                && p.valid_n > 0 && out_row % 64 != 0 && !small_weight
+                && M >= kVocabMinM && q.n_tiles > 1 && q.col_groups == 0
+                && q.unit_tiles == 0
+                && static_cast<double>(M) * out_row
+                        > 2.0 * static_cast<double>(l3_share))
+            take_blocks();
     }
     q.traversal = hp.traversal;
     // A BF16 call above decode rows, of no more columns than rows, whose
@@ -1004,6 +1146,15 @@ native_plan_t rules_plan(const native_problem_t &p, const UarchParams &uarch,
                     || source_bytes >= 2 * domain_bytes
                     || (N <= 2048 && M >= 4096)))
         q.traversal = native_traversal_t::n_inner;
+    // A BF16 slice above decode rows that walks the rows of each column tile
+    // takes its row blocks in superblocks (superblock_blocks), which
+    // native_partition_t walks.
+    q.sb_blocks = on.bf16_superblock && rd.family == native_kernel_kind_t::bf16
+                    && q.traversal == native_traversal_t::m_inner
+                    && M > hp.decode_m && q.col_groups == 0 && q.unit_tiles == 0
+            ? superblock_blocks(q, M, N, K, esz, wei_esz, dt,
+                      domain_bytes * hp.l3_pct / 100, domain_bytes, hp)
+            : 0;
     q.scratch_floats = native_plan_scratch_floats(q, p);
     // An INT8 call takes the rows per call of its route's kernels.
     const bool group_kernel = rd.cls == native_route_class_t::group;
@@ -1480,11 +1631,12 @@ const char *validate_native_plan(
     }
     if (q.threads < 1 || q.threads > p.threads)
         return "threads is outside 1 .. the requested team";
-    if (q.col_groups < 0
-            || (q.col_groups > 0
+    if (q.col_groups < 0 || q.col_groups > std::min(q.threads, q.n_tiles)
+            || (q.kind != native_kernel_kind_t::bf16 && q.col_groups > 0
                     && (q.threads % q.col_groups != 0
                             || q.n_tiles % q.col_groups != 0)))
-        return "col_groups does not divide threads and n_tiles";
+        return "col_groups is outside 0 .. min(threads, n_tiles), or outside "
+               "BF16 does not divide threads and n_tiles";
     if (q.unit_tiles < 0 || q.unit_tiles > q.n_tiles || q.domain_threads < 1
             || (q.unit_tiles > 0 && q.col_groups != 0))
         return "unit_tiles is outside 0 .. n_tiles, domain_threads is below "

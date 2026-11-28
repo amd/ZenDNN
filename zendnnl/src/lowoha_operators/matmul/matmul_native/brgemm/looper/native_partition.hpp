@@ -71,8 +71,8 @@ class native_partition_t {
 public:
     native_partition_t(const native_plan_t &plan, int M, int c0, int c1);
     /// blocks when plan.unit_tiles > 0; else row_groups when
-    /// plan.col_groups > 0, workers == plan.threads and col_groups divides
-    /// workers and c1 - c0; slice otherwise.
+    /// plan.col_groups > 0, workers == plan.threads and col_groups is at most
+    /// workers and c1 - c0 and, outside BF16, divides both; slice otherwise.
     native_partition_kind_t kind(int workers) const noexcept;
     /// Units of the range: m_blocks times c1 - c0 tiles, or under the blocks
     /// schedule m_blocks times the groups of unit_tiles column tiles (the
@@ -91,8 +91,10 @@ public:
             native_unit_deal_t *deal = nullptr) const;
 
 private:
-    /// Rows r0 .. r1 of row group rg of row_groups (whole row units).
-    void row_range(int rg, int row_groups, int &r0, int &r1) const noexcept;
+    /// Rows r0 .. r1 of the row group of workers w0 .. w1 of workers (whole
+    /// row units, in proportion to the group's workers).
+    void row_range(
+            int w0, int w1, int workers, int &r0, int &r1) const noexcept;
 
     int M_;
     int mb_;
@@ -105,7 +107,9 @@ private:
     int row_unit_;
     int unit_tiles_;
     int domain_threads_;
+    int sb_blocks_;
     native_traversal_t traversal_;
+    bool bf16_;
 };
 
 /// The calling thread's accumulator scratch of at least floats floats,
@@ -135,6 +139,19 @@ template <typename Tile>
 status_t native_run_cpu_team(const native_partition_t &part, int workers,
         int team, size_t scratch_floats, Tile &&tile, int *team_used = nullptr,
         const native_team_step_t *after = nullptr);
+
+/// The first of worker w's tiles of a superblock of n tiles over workers
+/// workers whose n % workers left-over tiles go to the workers from first
+/// on, wrapping round: an even share each, and one more for those.
+inline int64_t native_superblock_start(
+        int64_t n, int workers, int first, int w) {
+    const int64_t extra = n % workers;
+    const int64_t before = first + extra <= workers
+            ? std::min<int64_t>(std::max<int64_t>(w - first, 0), extra)
+            : std::min<int64_t>(w, first + extra - workers)
+                    + std::max<int64_t>(w - first, 0);
+    return n / workers * w + before;
+}
 
 template <typename F>
 void native_partition_t::for_each(
@@ -167,7 +184,29 @@ void native_partition_t::for_each(
     if (kind(workers) == native_partition_kind_t::slice) {
         const int64_t tiles = units();
         const int64_t t1 = tiles * (w + 1) / workers;
-        if (traversal_ == native_traversal_t::m_inner) {
+        if (traversal_ == native_traversal_t::m_inner && sb_blocks_ > 0
+                && sb_blocks_ < m_blocks_) {
+            // Superblock by superblock, column by column: an even share of
+            // each one's tiles, and its left-over tiles to the next workers
+            // in turn from where the last superblock's stopped, so that no
+            // worker takes more than one tile above another over the call.
+            const int64_t cols = c1_ - c0_;
+            int64_t dealt = 0;
+            for (int r0 = 0; r0 < m_blocks_; r0 += sb_blocks_) {
+                const int rows = std::min(sb_blocks_, m_blocks_ - r0);
+                const int64_t n = rows * cols;
+                const int first = static_cast<int>(dealt % workers);
+                const int64_t u1
+                        = native_superblock_start(n, workers, first, w + 1);
+                for (int64_t u = native_superblock_start(n, workers, first, w);
+                        u < u1; ++u) {
+                    const int m0 = (r0 + static_cast<int>(u % rows)) * mb_;
+                    emit(m0, std::min(mb_, M_ - m0),
+                            c0_ + static_cast<int>(u / rows));
+                }
+                dealt += n;
+            }
+        } else if (traversal_ == native_traversal_t::m_inner) {
             for (int64_t t = tiles * w / workers; t < t1; ++t) {
                 const int m0 = static_cast<int>(t % m_blocks_) * mb_;
                 emit(m0, std::min(mb_, M_ - m0),
@@ -183,15 +222,21 @@ void native_partition_t::for_each(
         }
         return;
     }
-    // Row ranges in whole row units; the workers of one row range are
-    // adjacent.
+    // Row groups of col_groups adjacent workers, the last of those left: a
+    // group's rows in whole row units in proportion to its workers, and its
+    // tiles (its row blocks of each column tile, column by column) split
+    // evenly over its workers, so that a worker takes a run of whole column
+    // tiles and parts of at most two more.
+    const int g0 = w / col_groups_ * col_groups_;
+    const int size = std::min(col_groups_, workers - g0);
     int r0 = 0, r1 = 0;
-    row_range(w / col_groups_, workers / col_groups_, r0, r1);
-    const int cols = (c1_ - c0_) / col_groups_;
-    const int first = c0_ + (w % col_groups_) * cols;
-    for (int c = first; c < first + cols; ++c)
-        for (int m0 = r0; m0 < r1; m0 += mb_)
-            emit(m0, std::min(mb_, r1 - m0), c);
+    row_range(g0, g0 + size, workers, r0, r1);
+    const int64_t blocks = (static_cast<int64_t>(r1) - r0 + mb_ - 1) / mb_;
+    const int64_t n = blocks * (c1_ - c0_);
+    for (int64_t u = n * (w - g0) / size; u < n * (w - g0 + 1) / size; ++u) {
+        const int m0 = r0 + static_cast<int>(u % blocks) * mb_;
+        emit(m0, std::min(mb_, r1 - m0), c0_ + static_cast<int>(u / blocks));
+    }
 }
 
 template <typename Tile>

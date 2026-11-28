@@ -279,7 +279,8 @@ zendnnl::lowoha::matmul::native::native_plan_source_t top_source(
 /// threads), without the cost model's choice.
 inline constexpr const char *kNativeRulesOff
         = "makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,"
-          "bf16_narrow_n=0,bf16_traversal=0,blocks=0,cost_model=0";
+          "bf16_narrow_n=0,bf16_traversal=0,bf16_superblock=0,blocks=0,"
+          "cost_model=0";
 
 /// The rule switches of the native planner's config: its int32 keys of range
 /// 0 .. 1, in key order.

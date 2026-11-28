@@ -43,9 +43,6 @@ using zendnnl::memory::read_and_cast;
 
 namespace {
 
-constexpr float kSqrt2OverPi = 0.79788458347320556640625f;
-constexpr float kGeluTanhCoeff = 0.044715f;
-
 alignas(64) constexpr int32_t kGateLanes[16]
         = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
 alignas(64) constexpr int32_t kUpLanes[16]
@@ -246,19 +243,6 @@ inline __m512 exp_op(__m512 x) {
     return avx512_scalar_lanes(y, x, tail, [](float v) { return std::exp(v); });
 }
 
-/// 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))), the gelu_tanh
-/// post-op and the gate of gelu_tanh_and_mul.
-ZENDNNL_TARGET("avx512f,fma")
-inline __m512 gelu_tanh(__m512 x) {
-    const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512 inner = _mm512_mul_ps(
-            _mm512_mul_ps(_mm512_set1_ps(kSqrt2OverPi), x),
-            _mm512_fmadd_ps(
-                    _mm512_mul_ps(_mm512_set1_ps(kGeluTanhCoeff), x), x, one));
-    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x),
-            _mm512_add_ps(one, avx512_tanh(inner)));
-}
-
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
 inline __m512 eltwise(const native_postop_t &op, __m512 x, int lanes) {
     const __m512 zero = _mm512_setzero_ps();
@@ -269,7 +253,7 @@ inline __m512 eltwise(const native_postop_t &op, __m512 x, int lanes) {
                     _mm512_mul_ps(x, _mm512_set1_ps(op.alpha)),
                     _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ), x);
         case post_op_type_t::elu: return elu_op(x, op.alpha);
-        case post_op_type_t::gelu_tanh: return gelu_tanh(x);
+        case post_op_type_t::gelu_tanh: return avx512_gelu_tanh(x);
         case post_op_type_t::gelu_erf: return avx512_gelu_erf(x);
         case post_op_type_t::sigmoid: return sigmoid_op(x);
         case post_op_type_t::swish: return avx512_swish(x, op.alpha);
@@ -503,7 +487,7 @@ inline void fused_vector(const float *acc, const char *bias, const char *add,
     if constexpr (Op == fused_op_t::relu)
         v = _mm512_max_ps(v, _mm512_setzero_ps());
     if constexpr (Op == fused_op_t::gelu_erf) v = avx512_gelu_erf(v);
-    if constexpr (Op == fused_op_t::gelu_tanh) v = gelu_tanh(v);
+    if constexpr (Op == fused_op_t::gelu_tanh) v = avx512_gelu_tanh(v);
     if constexpr (Dst == data_type_t::f32)
         _mm512_mask_storeu_ps(out + static_cast<size_t>(j) * 4, k, v);
     else
@@ -685,7 +669,7 @@ inline __m512 gated_value(matmul_gated_act_t gated, __m512 g, __m512 u) {
         case matmul_gated_act_t::gelu_and_mul:
             return _mm512_mul_ps(avx512_gelu_erf(g), u);
         case matmul_gated_act_t::gelu_tanh_and_mul:
-            return _mm512_mul_ps(gelu_tanh(g), u);
+            return _mm512_mul_ps(avx512_gelu_tanh(g), u);
         default: return avx512_swiglu_oai(g, u);
     }
 }
@@ -965,6 +949,28 @@ status_t prepare_epilogue(const GemmDescriptor &desc,
             && (ep.dst_dt == data_type_t::f32 || ep.dst_dt == data_type_t::bf16
                     || ep.dst_dt == data_type_t::f16);
     ep.fused = fused_tile_of(ep);
+    ep.direct = false;
+    ep.direct_op = fused_postop_t::none;
+    if (!is_gated && ep.alpha == 1.0f && ep.beta == 0.0f && !ep.requant
+            && ep.softmax_at == ep.ops.size() && ep.ops.size() <= 1
+            && (ep.dst_dt == data_type_t::f32 || ep.dst_dt == data_type_t::bf16)
+            && (ep.bias_raw == nullptr || ep.bias_dt == data_type_t::bf16)) {
+        ep.direct = true;
+        if (!ep.ops.empty()) {
+            switch (ep.ops[0].type) {
+                case post_op_type_t::relu:
+                    ep.direct_op = fused_postop_t::relu;
+                    break;
+                case post_op_type_t::gelu_erf:
+                    ep.direct_op = fused_postop_t::gelu_erf;
+                    break;
+                case post_op_type_t::gelu_tanh:
+                    ep.direct_op = fused_postop_t::gelu_tanh;
+                    break;
+                default: ep.direct = false;
+            }
+        }
+    }
     return status_t::success;
 }
 

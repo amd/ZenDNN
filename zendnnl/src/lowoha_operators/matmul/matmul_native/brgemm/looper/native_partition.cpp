@@ -39,12 +39,17 @@ native_partition_t::native_partition_t(
     , row_unit_(plan.row_unit)
     , unit_tiles_(plan.unit_tiles)
     , domain_threads_(std::max(1, plan.domain_threads))
-    , traversal_(plan.traversal) {}
+    , sb_blocks_(plan.sb_blocks)
+    , traversal_(plan.traversal)
+    , bf16_(plan.kind == native_kernel_kind_t::bf16) {}
 
 native_partition_kind_t native_partition_t::kind(int workers) const noexcept {
     if (unit_tiles_ > 0) return native_partition_kind_t::blocks;
-    return col_groups_ > 0 && workers == threads_ && workers % col_groups_ == 0
-                    && (c1_ - c0_) % col_groups_ == 0
+    return col_groups_ > 0 && col_groups_ <= workers && workers == threads_
+                    && c1_ - c0_ >= col_groups_
+                    && (bf16_
+                            || (workers % col_groups_ == 0
+                                    && (c1_ - c0_) % col_groups_ == 0))
             ? native_partition_kind_t::row_groups
             : native_partition_kind_t::slice;
 }
@@ -78,13 +83,13 @@ void native_partition_t::deal(
 }
 
 void native_partition_t::row_range(
-        int rg, int row_groups, int &r0, int &r1) const noexcept {
+        int w0, int w1, int workers, int &r0, int &r1) const noexcept {
     const int64_t row_units
             = (static_cast<int64_t>(M_) + row_unit_ - 1) / row_unit_;
     r0 = static_cast<int>(
-            std::min<int64_t>(M_, row_units * rg / row_groups * row_unit_));
-    r1 = static_cast<int>(std::min<int64_t>(
-            M_, row_units * (rg + 1) / row_groups * row_unit_));
+            std::min<int64_t>(M_, row_units * w0 / workers * row_unit_));
+    r1 = static_cast<int>(
+            std::min<int64_t>(M_, row_units * w1 / workers * row_unit_));
 }
 
 float *native_thread_scratch(size_t floats) {

@@ -220,6 +220,19 @@ static inline __m512 avx512_gelu_erf(__m512 x) {
             _mm512_add_ps(_mm512_set1_ps(1.0f), e));
 }
 
+/// 0.5 x (1 + tanh(sqrt(2 / pi) x (1 + 0.044715 x^2))), the native
+/// epilogue's gelu_tanh post-op and the gate of gelu_tanh_and_mul.
+ZENDNNL_TARGET("avx512f,fma")
+static inline __m512 avx512_gelu_tanh(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 inner = _mm512_mul_ps(
+            _mm512_mul_ps(_mm512_set1_ps(0.79788458347320556640625f), x),
+            _mm512_fmadd_ps(
+                    _mm512_mul_ps(_mm512_set1_ps(0.044715f), x), x, one));
+    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x),
+            _mm512_add_ps(one, avx512_tanh(inner)));
+}
+
 /// swiglu_oai(g, u) = (1 + u') * g' * sigmoid(1.702 * g'), with g' and u'
 /// clamped to [-7, 7].  The gated activation reference clamps with std::min
 /// then std::max, which turns a NaN into the lower bound where the vector min
@@ -280,36 +293,38 @@ static inline __m256i avx512_f32_to_bf16_rne(__m512 v) {
             _mm512_srli_epi32(bits, 16), _mm512_set1_epi32(0x40)));
 }
 
-/// Apply a fused post-op to a single ZMM register.
+/// n bf16 values at src widened to f32 at dst, exactly (a bf16 is the high
+/// half of its f32).
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
+static inline void avx512_widen_bf16(const uint16_t *src, float *dst, int n) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+        _mm512_storeu_si512(dst + i,
+                _mm512_slli_epi32(
+                        _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(src + i))),
+                        16));
+    if (i < n) {
+        const __mmask16 k = static_cast<__mmask16>((1u << (n - i)) - 1);
+        _mm512_mask_storeu_epi32(dst + i, k,
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(
+                                          _mm256_maskz_loadu_epi16(k, src + i)),
+                        16));
+    }
+}
+
+/// The post-op of a native BRGEMM kernel's own tile store: relu, gelu_erf
+/// and gelu_tanh with the native epilogue's operations and rounding (the
+/// direct store takes no other); sigmoid, tanh_op and swish (alpha 1).
 ZENDNNL_TARGET("avx512f,fma")
-static inline __m512 apply_fused_postop(__m512 v, fused_postop_t op) {
+static inline __m512 avx512_store_op(__m512 v, fused_postop_t op) {
     switch (op) {
         case fused_postop_t::relu: return _mm512_max_ps(v, _mm512_setzero_ps());
-        case fused_postop_t::gelu_tanh: {
-            const __m512 half = _mm512_set1_ps(0.5f);
-            const __m512 one = _mm512_set1_ps(1.0f);
-            const __m512 c = _mm512_set1_ps(0.7978845608028654f);
-            const __m512 c2 = _mm512_set1_ps(0.044715f);
-            __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
-            __m512 inner = _mm512_mul_ps(c, _mm512_fmadd_ps(c2, x3, v));
-            return _mm512_mul_ps(half,
-                    _mm512_mul_ps(v, _mm512_add_ps(one, avx512_tanh(inner))));
-        }
-        case fused_postop_t::gelu_erf: {
-            const __m512 half = _mm512_set1_ps(0.5f);
-            const __m512 one = _mm512_set1_ps(1.0f);
-            const __m512 inv_sqrt2 = _mm512_set1_ps(0.7071067811865476f);
-            return _mm512_mul_ps(half,
-                    _mm512_mul_ps(v,
-                            _mm512_add_ps(one,
-                                    avx512_erf(_mm512_mul_ps(v, inv_sqrt2)))));
-        }
+        case fused_postop_t::gelu_erf: return avx512_gelu_erf(v);
+        case fused_postop_t::gelu_tanh: return avx512_gelu_tanh(v);
         case fused_postop_t::sigmoid: return avx512_sigmoid(v);
         case fused_postop_t::tanh_op: return avx512_tanh(v);
-        case fused_postop_t::swish:
-            // Note: fused swish always uses alpha=1. Non-unit alpha must use
-            // the post-op chain of the epilogue (native_epilogue.cpp).
-            return _mm512_mul_ps(v, avx512_sigmoid(v));
+        case fused_postop_t::swish: return _mm512_mul_ps(v, avx512_sigmoid(v));
         default: return v;
     }
 }

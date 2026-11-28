@@ -50,7 +50,7 @@ M1_KEYS = ["gemv", "gemv_blocks", "gemv_one_thread_pct"]
 # traversal, int4_l1_pct after int8_kc, f16_wide_min_m after the BF16 rules, then the cost model's
 # and those of an M = 1 call.
 SCHEMA_KEYS = (DESIGN_KEYS[:3] + ["nb"] + DESIGN_KEYS[3:7] + ["unit_tiles"] + DESIGN_KEYS[7:24] + ["int4_l1_pct"]
-               + DESIGN_KEYS[24:] + RULE_KEYS[:13] + ["f16_wide_min_m"] + RULE_KEYS[13:] + COST_KEYS + M1_KEYS)
+               + DESIGN_KEYS[24:] + RULE_KEYS[:15] + ["f16_wide_min_m"] + RULE_KEYS[15:] + COST_KEYS + M1_KEYS)
 DESIGN_FIXTURE = os.path.join(os.path.dirname(S.FIXTURE), "schema_design.json")
 
 

@@ -124,6 +124,13 @@ std::vector<case_t> all_cases() {
             {"bf16_k_passes", src_t::bf16, 200, 64, 9000, kBf16, 8},
             {"bf16_trans_bias_gelu", src_t::bf16, 300, 256, 320, kBf16, 8, true,
                     kF32, post_op_type_t::gelu_erf},
+            {"bf16_bf16_bias_gelu_tanh", src_t::bf16, 300, 256, 320, kBf16, 8,
+                    false, kBf16, post_op_type_t::gelu_tanh},
+            {"bf16_bf16_bias_relu_f32_dst", src_t::bf16, 300, 256, 320, kF32, 8,
+                    false, kBf16, post_op_type_t::relu},
+            {"bf16_odd_n_bias_gelu_tanh", src_t::bf16, 300, 47, 320, kBf16, 8,
+                    false, kBf16, post_op_type_t::gelu_tanh},
+            {"bf16_odd_n_f32_dst", src_t::bf16, 200, 23, 192, kF32, 8},
             {"bf16_gated_bias", src_t::bf16, 24, 1024, 320, kBf16, 8, false,
                     kF32, none, gated_t::silu_and_mul},
             {"bf16_softmax", src_t::bf16, 16, 128, 64, kBf16, 4, false, kNone,
@@ -183,7 +190,9 @@ const char *const kSameBitsSettings[] = {"nr=16", "nr=32", "mr=1", "mr=4",
         "mr=6", "nr=32,mr=12", "mb=1", "mb=7", "mb=24", "mb=8192", "kc=2",
         "kc=64", "kc=1000", "kc=1073741824", "col_groups=0", "col_groups=1",
         "col_groups=2", "schedule=slice", "schedule=row_groups",
-        "schedule=row_groups,domain_threads=2", "traversal=n_inner",
+        "schedule=row_groups,domain_threads=2",
+        "schedule=row_groups,domain_threads=3",
+        "schedule=row_groups,domain_threads=5,row_unit=5", "traversal=n_inner",
         "unit_tiles=2,bf16_blocks_min_m=1,int8_blocks_min_m=1,domain_threads=2",
         "schedule=blocks", "schedule=blocks,unit_tiles=1",
         "schedule=blocks,unit_tiles=3", "schedule=blocks,unit_tiles=4096",
@@ -220,7 +229,8 @@ const char *const kSameBitsSettings[] = {"nr=16", "nr=32", "mr=1", "mr=4",
         "makespan=0,l1_pass=0,traffic_groups=0,bf16_narrow_n=0,blocks=0,"
         "bf16_alias=1",
         "bf16_alias_mr=1", "bf16_narrow_n=0", "bf16_traversal=0",
-        "bf16_narrow_n_min_m=1,domain_threads=1",
+        "bf16_superblock=0", "sb_kib=1", "sb_kib=1073741824",
+        "schedule=slice,sb_kib=1", "bf16_narrow_n_min_m=1,domain_threads=1",
         "makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,blocks=0,"
         "bf16_narrow_n=1,bf16_narrow_n_min_m=1,domain_threads=1",
         "cost_model=0", "cm_short_rows=4", "cm_gain_pct=0",
@@ -1168,6 +1178,74 @@ TEST_F(NativeTuningExec, BlocksRuleKeepsTheBits) {
                 [&] { return child_same_bits(f); }, setting);
 }
 
+/// Whether the plan of on walks the columns of each row block, against the
+/// plan of off.
+bool takes_n_inner(
+        const nat::native_plan_t &on, const nat::native_plan_t &off) {
+    return on.traversal == nat::native_traversal_t::n_inner
+            && off.traversal == nat::native_traversal_t::m_inner;
+}
+
+// The traversal rule keeps the bits at its default on the calls it takes:
+// 4096 rows of N 256 over 8 threads, one with a transposed source, a bias
+// and gelu.  A planner over the fixed caches walks their columns in the
+// built-in plan and not with bf16_traversal=0, and a child with the rule off
+// gives the outputs of the built-in plan, where the detected caches let the
+// rule take a case.
+TEST_F(NativeTuningExec, TraversalRuleKeepsTheBits) {
+    nt::child_buffers_t shared;
+    const fixture_t f = make_fixture(
+            {{"bf16_traversal", src_t::bf16, 4096, 256, 512, kBf16, 8},
+                    {"bf16_traversal_trans_bias_gelu", src_t::bf16, 4096, 256,
+                            512, kF32, 8, true, kF32,
+                            post_op_type_t::gelu_erf}},
+            shared);
+    if (f.cases.empty()) GTEST_SKIP() << "needs AVX512-BF16";
+    const char *const off = "bf16_traversal=0";
+    if (!nt::in_child()) {
+        const std::unique_ptr<nat::native_planner_t> with = fixed_planner("");
+        const std::unique_ptr<nat::native_planner_t> without
+                = fixed_planner(off);
+        for (size_t i = 0; i < f.cases.size(); ++i) {
+            const nat::native_problem_t p
+                    = problem_of(f.cases[i], f.operands[i]);
+            EXPECT_TRUE(takes_n_inner(with->plan(p), without->plan(p)))
+                    << f.cases[i].name << ": the rule does not take the call";
+        }
+    }
+    if (taken_on_this_host(f, "", off, takes_n_inner) == 0)
+        GTEST_SKIP() << "the detected caches take no case";
+    nt::expect_in_child({{kConfig, off}, {kTuningFile, nullptr}},
+            [&] { return child_same_bits(f); }, off);
+}
+
+// The blocks rule of BF16 slices of 2048 to 8191 rows keeps the bits at its
+// default on the call it takes: 2048 rows of N 512 over 16 threads, two
+// 8-core domains.  A planner over the fixed caches takes the blocks schedule
+// in the built-in plan and a slice with blocks=0, and a child with the rule
+// off gives the outputs of the built-in plan, where the detected caches let
+// the rule take the case.
+TEST_F(NativeTuningExec, SliceBlocksRuleKeepsTheBits) {
+    nt::child_buffers_t shared;
+    const fixture_t f = make_fixture(
+            {{"bf16_slice_blocks", src_t::bf16, 2048, 512, 256, kBf16, 16}},
+            shared);
+    if (f.cases.empty()) GTEST_SKIP() << "needs AVX512-BF16";
+    const char *const off = "blocks=0";
+    if (!nt::in_child()) {
+        const std::unique_ptr<nat::native_planner_t> with = fixed_planner("");
+        const std::unique_ptr<nat::native_planner_t> without
+                = fixed_planner(off);
+        const nat::native_problem_t p = problem_of(f.cases[0], f.operands[0]);
+        EXPECT_TRUE(takes_blocks(with->plan(p), without->plan(p)))
+                << "the rule does not take the call";
+    }
+    if (taken_on_this_host(f, "", off, takes_blocks) == 0)
+        GTEST_SKIP() << "the detected caches take no case";
+    nt::expect_in_child({{kConfig, off}, {kTuningFile, nullptr}},
+            [&] { return child_same_bits(f); }, off);
+}
+
 /// Whether the plan of on takes other K passes than the plan of off.
 bool takes_other_passes(
         const nat::native_plan_t &on, const nat::native_plan_t &off) {
@@ -1426,12 +1504,12 @@ bool kept(kept_on_t k, const case_t &c) {
 TEST_F(NativeTuningExec, IllegalOverrideFallsBackWithOneWarning) {
     nt::child_buffers_t shared;
     const fixture_t f = make_fixture(fallback_cases(), shared);
-    // A BF16 row count without a kernel at nr 16; column groups that divide
-    // no team; an odd BF16 kc below K; each with the rule switches off, since
+    // A BF16 row count without a kernel at nr 16; more column groups than the
+    // team; an odd BF16 kc below K; each with the rule switches off, since
     // with them on the makespan rule would fit its grid to the column-group
     // pin and make it legal.
     const illegal_t illegal[] = {{"nr=16,mr=12", kept_on_t::int8},
-            {"col_groups=3", kept_on_t::none},
+            {"col_groups=1024", kept_on_t::none},
             {"kc=255", kept_on_t::int8_or_short_k}};
     for (const illegal_t &bad : illegal) {
         SCOPED_TRACE(bad.setting);

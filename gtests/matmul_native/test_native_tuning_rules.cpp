@@ -174,10 +174,11 @@ enum field_t : unsigned {
     kRowUnit = 16, ///< row_unit
     kBudget = 32, ///< int8_pass_budget
     kTraversal = 64, ///< traversal
+    kSuperblock = 128, ///< sb_blocks
 };
 
 /// The fields in which a and b differ, as a mask; other fields that differ
-/// set every bit above kTraversal.
+/// set every bit above kSuperblock.
 unsigned plan_fields(const nat::native_plan_t &a, const nat::native_plan_t &b) {
     unsigned m = 0;
     if (a.nr != b.nr || a.mr != b.mr || a.mb != b.mb || a.m_blocks != b.m_blocks
@@ -191,13 +192,14 @@ unsigned plan_fields(const nat::native_plan_t &a, const nat::native_plan_t &b) {
     if (a.row_unit != b.row_unit) m |= kRowUnit;
     if (a.int8_pass_budget != b.int8_pass_budget) m |= kBudget;
     if (a.traversal != b.traversal) m |= kTraversal;
+    if (a.sb_blocks != b.sb_blocks) m |= kSuperblock;
     if (a.int8_rows_nv1 != b.int8_rows_nv1 || a.int8_rows_nv2 != b.int8_rows_nv2
             || a.int8_cw_mask != b.int8_cw_mask
             || a.int8_direct_store != b.int8_direct_store
             || a.int8_bias_in_dequant != b.int8_bias_in_dequant
             || a.copy_block != b.copy_block || a.copy_par_min != b.copy_par_min
             || a.sources != b.sources)
-        m |= ~0u << 7;
+        m |= ~0u << 8;
     return m;
 }
 
@@ -353,6 +355,7 @@ TEST(NativeTuningRules, EachRuleChangesOnlyItsFields) {
             {only("bf16_alias"), kGrid | kPass | kScratch},
             {only("bf16_narrow_n"), kGrid | kPass | kGroups | kScratch},
             {only("bf16_traversal"), kTraversal},
+            {only("bf16_superblock"), kSuperblock},
             {only("blocks"), kGroups},
             {only("cost_model"), kGrid | kPass | kGroups | kScratch | kRowUnit},
     };
@@ -509,11 +512,13 @@ TEST(NativeTuningRules, BlocksRuleExamples) {
 }
 
 // The blocks rule on 8 cores per 32 MiB of L3, 32 threads, for a BF16 slice
-// of 32-column tiles with at most two column tiles per domain (N up to 256):
-// it takes the blocks schedule of one tile per unit from bf16_blocks_min_m
-// rows, keeping the slice's grid; not where bf16_narrow_n widens the tiles
-// (N 64), past two tiles per domain, under row groups, below the rule's rows,
-// on one domain, with the switch off, or for INT8.  16 threads are two
+// of 32-column tiles with at most two column tiles per domain (N up to 256)
+// of a weight above twice L2 (K 6144): it takes the blocks schedule of one
+// tile per unit from bf16_blocks_min_m rows, keeping the slice's grid; a
+// weight within twice L2 keeps the slice up to K 2048 unless the config
+// names the units (unit_tiles); not where bf16_narrow_n widens the tiles
+// (N 64), past two tiles per domain, under row groups, below the rule's
+// rows, on one domain, with the switch off, or for INT8.  16 threads are two
 // domains: four column tiles at most.
 TEST(NativeTuningRules, BlocksRuleNarrowN) {
     const nat::UarchParams domain8 = caches(32, 8), domain32 = caches(128, 32);
@@ -529,12 +534,12 @@ TEST(NativeTuningRules, BlocksRuleNarrowN) {
         return q.unit_tiles == 1 && q.col_groups == 0 && q.domain_threads == 8
                 && q.nr == 32;
     };
-    for (const int M : {1024, 4096})
-        for (const int N : {96, 256}) {
+    for (const int M : {1024, 2048})
+        for (const int N : {224, 256}) {
             SCOPED_TRACE("M " + std::to_string(M) + " N " + std::to_string(N));
             const nat::native_plan_t slice
-                    = plan(domain8, "blocks=0", M, N, 1536);
-            const nat::native_plan_t q = plan(domain8, "", M, N, 1536);
+                    = plan(domain8, "blocks=0", M, N, 6144);
+            const nat::native_plan_t q = plan(domain8, "", M, N, 6144);
             ASSERT_EQ(slice.col_groups, 0);
             EXPECT_TRUE(blocks(q));
             EXPECT_EQ(q.mb, slice.mb);
@@ -544,11 +549,18 @@ TEST(NativeTuningRules, BlocksRuleNarrowN) {
             EXPECT_EQ(q.scratch_floats, slice.scratch_floats);
             if (host.avx512bf16) {
                 EXPECT_EQ(nat::validate_native_plan(q,
-                                  problem(M, N, 1536, nat::kNativeLayoutPackNr,
+                                  problem(M, N, 6144, nat::kNativeLayoutPackNr,
                                           32, true)),
                         nullptr);
             }
         }
+    for (const int M : {1024, 4096}) {
+        EXPECT_EQ(plan(domain8, "", M, 96, 1536).unit_tiles, 0) << M;
+        EXPECT_TRUE(blocks(plan(domain8, "unit_tiles=1", M, 96, 1536))) << M;
+        EXPECT_TRUE(blocks(plan(domain8, "nb=32", M, 96, 1536))) << M;
+    }
+    EXPECT_EQ(plan(domain8, "", 1024, 128, 2048).unit_tiles, 0);
+    EXPECT_TRUE(blocks(plan(domain8, "", 1024, 128, 4096)));
     const nat::native_plan_t n64 = plan(domain8, "", 4096, 64, 2560);
     EXPECT_EQ(n64.unit_tiles, 0);
     EXPECT_EQ(n64.nr, 64);
@@ -556,10 +568,10 @@ TEST(NativeTuningRules, BlocksRuleNarrowN) {
     EXPECT_EQ(plan(domain8, "col_groups=1", 4096, 256, 1536).unit_tiles, 0);
     EXPECT_EQ(plan(domain8, "", 512, 256, 1536).unit_tiles, 0);
     EXPECT_FALSE(
-            blocks(plan(domain8, "bf16_blocks_min_m=2048", 1024, 256, 1536)));
+            blocks(plan(domain8, "bf16_blocks_min_m=2048", 1024, 256, 6144)));
     EXPECT_EQ(plan(domain32, "", 4096, 256, 1536).unit_tiles, 0);
     EXPECT_EQ(plan(domain8, "", 1024, 256, 1536, 32, false).unit_tiles, 0);
-    EXPECT_TRUE(blocks(plan(domain8, "", 4096, 96, 1536, 16)));
+    EXPECT_TRUE(blocks(plan(domain8, "unit_tiles=1", 4096, 96, 1536, 16)));
     EXPECT_EQ(plan(domain8, "", 4096, 256, 1536, 16).unit_tiles, 0);
     EXPECT_EQ(plan(domain8, "", 4096, 256, 1536, 8).unit_tiles, 0);
 }
@@ -869,14 +881,14 @@ TEST(NativeTuningRules, WorkedExamples) {
     // A busier worker at every wider width (at M=1031 they leave threads
     // idle), two 32-column tiles per domain (N=256), wider tiles no fewer
     // than the domains, fewer rows, a 32-column plan of row groups (the
-    // source of M=4096, K=4096 overflows the domain's L3), one domain for
+    // source of M=4096, K=20480 overflows the domain's L3), one domain for
     // the team, the switch off and INT8 keep 32 columns.
     EXPECT_EQ(plan(domain8, rules, 1031, 128, 4096, true).nr, 32);
     EXPECT_EQ(plan(domain8, rules, 2048, 256, 4096, true).nr, 32);
     EXPECT_EQ(plan(domain8, rules, 4096, 512, 2560, true).nr, 32);
     EXPECT_EQ(plan(domain8, rules, 768, 128, 4096, true).nr, 32);
-    EXPECT_EQ(plan(domain8, rules, 4096, 64, 4096, true).nr, 32);
-    EXPECT_EQ(plan(domain8, rules, 4096, 64, 4096, true).col_groups, 2);
+    EXPECT_EQ(plan(domain8, rules, 4096, 64, 20480, true).nr, 32);
+    EXPECT_EQ(plan(domain8, rules, 4096, 64, 20480, true).col_groups, 2);
     EXPECT_EQ(plan(domain32, rules, 4096, 64, 2560, true).nr, 32);
     EXPECT_EQ(plan(domain8, params("bf16_narrow_n=0"), 4096, 64, 2560, true).nr,
             32);

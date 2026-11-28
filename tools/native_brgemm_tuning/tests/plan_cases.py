@@ -66,7 +66,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from native_brgemm_tuning import schema as schema_mod  # noqa: E402
 from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
 from native_brgemm_tuning.plan import (  # noqa: E402
-    RULE_SWITCHES, Plan, gemv_kind, heuristic_plan, params_from_config, validate_plan)
+    RULE_SWITCHES, Plan, any_team_build, gemv_kind, heuristic_plan, params_from_config, validate_plan)
 from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
 
 FIXTURE = os.path.join(os.path.dirname(schema_mod.FIXTURE), "plan_check.json")
@@ -89,6 +89,7 @@ RULE_KEYS = (
     ("bf16_narrow_n", ["0", "1"]), ("bf16_narrow_n_min_m", ["1", "64", "1024", "4096"]),
     ("f16_wide_min_m", ["1", "64", "192", "1024", "1073741824"]),
     ("blocks", ["0", "1"]), ("bf16_blocks_min_m", ["1", "256", "1024", "4096"]),
+    ("bf16_superblock", ["0", "1"]), ("sb_kib", ["1", "256", "2048", "16384", "65536"]),
     ("int8_blocks_min_m", ["1", "1024", "3072", "8192"]),
     ("int4_l1_pct", ["0", "50", "125", "400"]),
     ("cost_model", ["0", "1"]), ("cm_gain_pct", ["0", "2", "5", "20", "100"]),
@@ -267,13 +268,15 @@ def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = No
         pack = rng.choice([32, 32, 64])
     else:
         pack = rng.choice([32, 32, 32, 64])
-        m = rng.choice([rng.randint(1, 16), rng.randint(17, 160), rng.randint(161, 2000), rng.randint(2001, 8192)])
+        m = rng.choice([rng.randint(1, 16), rng.randint(17, 160), rng.randint(161, 2000), rng.randint(2001, 8192),
+                        rng.randint(8193, 65536)])
         n = pack * rng.choice([1, 2, 3, rng.randint(1, 64), rng.randint(64, 2048)])
         k = rng.choice([1, 7, 64, rng.randint(1, 1024), rng.randint(1024, 32768)])
         threads = rng.choice([1, 8, 24, 32, 33, 64, rng.randint(1, 256)])
-    # Any N: a share of the weights are not whole 32-column blocks.
+    # Any N: a share of the weights are not whole 32-column blocks, vocabulary projections among them.
     if rng.percent(15):
-        n = rng.choice([rng.randint(1, 31), rng.randint(33, 4095), rng.randint(4097, 65536)])
+        n = rng.choice([rng.randint(1, 31), rng.randint(33, 4095), rng.randint(4097, 65536),
+                        rng.choice([30522, 32005, 50257, 50265, 151937])])
     dtype = random_dtype(rng)
     fmt = FORMATS[dtype]
     scheme = "per_group" if fmt["grouped"] or (fmt["quantized"] and rng.percent(25)) else "per_channel"
@@ -311,17 +314,19 @@ def parse_machine(text: str) -> Tuple[int, int, int, int, int]:
     return v[0], v[1], v[2], v[3], v[4]
 
 
-def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False) -> str:
+def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = True) -> str:
     """The dump's line of plan q of p; with m1 (a config that names a key of an M = 1 call) the
     GEMV kernels of the call, whether it runs on the calling thread and on the GEMV kernels its
-    threads and blocks per kernel call."""
+    threads and blocks per kernel call.  Without sb (a build before the superblocks, whose dump has no
+    sb_blocks) the line has no sb_blocks."""
     line = ("n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s threads=%d col_groups=%d unit_tiles=%d "
-            "domain_threads=%d row_unit=%d traversal=%s scratch=%d rows=%d/%d cw=%d budget=%d quads=%d "
-            "direct=%d dequant_bias=%d scheme=%s copy_block=%d copy_par_min=%d valid=%d" % (
+            "domain_threads=%d row_unit=%d traversal=%s%s scratch=%d rows=%d/%d cw=%d budget=%d "
+            "quads=%d direct=%d dequant_bias=%d scheme=%s copy_block=%d copy_par_min=%d valid=%d" % (
                 p.plan_n, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc, q.kind, q.threads, q.col_groups,
-                q.unit_tiles, q.domain_threads, q.row_unit, q.traversal, q.scratch_floats, q.int8_rows_nv1,
-                q.int8_rows_nv2, q.int8_cw_mask, q.int8_pass_budget, q.int8_pass_quads, q.int8_direct_store,
-                q.int8_bias_in_dequant, q.int8_scheme, q.copy_block, q.copy_par_min, valid))
+                q.unit_tiles, q.domain_threads, q.row_unit, q.traversal, " sb_blocks=%d" % q.sb_blocks if sb else "",
+                q.scratch_floats, q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_pass_budget,
+                q.int8_pass_quads, q.int8_direct_store, q.int8_bias_in_dequant, q.int8_scheme, q.copy_block,
+                q.copy_par_min, valid))
     if m1:
         line += " gemv=%s one_thread=%d" % (gemv_kind(q, p), q.one_thread)
         if q.gemv:
@@ -339,7 +344,8 @@ def tuner_line(c: Case, schema: Any, model: str = "") -> str:
     p = c.problem()
     u = c.uarch().with_overrides(model) if model else c.uarch()
     q = heuristic_plan(p, u, params_from_config(cfg, schema), schema)
-    return plan_line(p, q, validate_plan(q, p, schema) is None, any(k in cfg for k, _ in GEMV_KEYS))
+    return plan_line(p, q, validate_plan(q, p, schema) is None, any(k in cfg for k, _ in GEMV_KEYS),
+                     any_team_build(schema))
 
 
 def normalized(line: str) -> str:

@@ -47,10 +47,11 @@ MACHINE = ["--schema", schema_mod.FIXTURE]
 DESIGN = schema_mod.load_schema(os.path.join(os.path.dirname(schema_mod.FIXTURE), "schema_design.json"))
 
 # Every rule switch off.
-RULES_OFF = ("makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,bf16_narrow_n=0,bf16_traversal=0,blocks=0,"
-             "cost_model=0")
+RULES_OFF = ("makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,bf16_narrow_n=0,bf16_traversal=0,"
+             "bf16_superblock=0,blocks=0,cost_model=0")
 
-BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr", "bf16_narrow_n", "bf16_narrow_n_min_m", "bf16_traversal")
+BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr", "bf16_narrow_n", "bf16_narrow_n_min_m", "bf16_traversal",
+                  "bf16_superblock", "sb_kib")
 BLOCKS_RULE_KEYS = ("blocks", "bf16_blocks_min_m", "int8_blocks_min_m")
 
 
@@ -62,6 +63,13 @@ def without_bf16_rules(s: schema_mod.Schema) -> schema_mod.Schema:
             if k["name"] not in BF16_RULE_KEYS]
     kernels = [k for k in doc["kernels"] if k["kind"] != "bf16" or k["nr"] <= 32]
     return schema_mod.Schema(dict(doc, keys=keys, kernels=kernels), s.source + " without the BF16 rules")
+
+
+def without_superblocks(s: schema_mod.Schema) -> schema_mod.Schema:
+    """s as a build of the traversal rule before BF16 row groups of any team (no bf16_superblock or
+    sb_kib)."""
+    keys = [k for k in s.doc["keys"] if k["name"] not in ("bf16_superblock", "sb_kib")]
+    return schema_mod.Schema(dict(s.doc, keys=keys), s.source + " without the superblocks")
 
 
 def without_blocks(s: schema_mod.Schema) -> schema_mod.Schema:
@@ -142,6 +150,7 @@ def with_accel_int8_family(s: schema_mod.Schema) -> schema_mod.Schema:
 
 # The schemas of builds without those rules, nb or the other types' tiles of slabs, and of a newer build.
 OLDER = without_bf16_rules(SCHEMA)
+BEFORE_ANY_TEAM = without_superblocks(SCHEMA)
 NO_BLOCKS = without_blocks(SCHEMA)
 NO_NB = without_nb(SCHEMA)
 BF16_SLABS = with_bf16_slab_tiles_only(SCHEMA)

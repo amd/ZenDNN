@@ -853,7 +853,9 @@ TEST(NativeTuningPlanDomain, LegalForEveryDomainAndTeam) {
                         }
                         report.check(q.col_groups >= 0
                                         && (q.col_groups == 0
-                                                || domain % q.col_groups == 0),
+                                                || std::min(domain, q.threads)
+                                                                % q.col_groups
+                                                        == 0),
                                 [&] {
                             return where() + ": col_groups "
                                     + std::to_string(q.col_groups);

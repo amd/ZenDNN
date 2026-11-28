@@ -186,7 +186,8 @@ int main() {
         std::printf(
                 "n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s "
                 "threads=%d col_groups=%d unit_tiles=%d domain_threads=%d "
-                "row_unit=%d traversal=%s scratch=%zu rows=%d/%d cw=%d "
+                "row_unit=%d traversal=%s sb_blocks=%d scratch=%zu rows=%d/%d "
+                "cw=%d "
                 "budget=%lld quads=%d direct=%d dequant_bias=%d scheme=%s "
                 "copy_block=%d copy_par_min=%lld valid=%d%s\n",
                 p.N, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc,
@@ -194,7 +195,7 @@ int main() {
                 q.unit_tiles, q.domain_threads, q.row_unit,
                 q.traversal == nat::native_traversal_t::m_inner ? "m_inner"
                                                                 : "n_inner",
-                q.scratch_floats, q.int8_rows_nv1, q.int8_rows_nv2,
+                q.sb_blocks, q.scratch_floats, q.int8_rows_nv1, q.int8_rows_nv2,
                 q.int8_cw_mask, static_cast<long long>(q.int8_pass_budget),
                 q.int8_pass_quads, q.int8_direct_store ? 1 : 0,
                 q.int8_bias_in_dequant ? 1 : 0,

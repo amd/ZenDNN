@@ -27,6 +27,10 @@ namespace lowoha {
 namespace matmul {
 namespace native {
 
+/// The BF16 BRGEMM kernel of MR rows: the sums over K (plus beta times C)
+/// stored as f32 at C, or with bias, the post-op and bf16 rounding as the
+/// native epilogue applies them (avx512_store_op, avx512_f32_to_bf16_rne) at
+/// C_bf16 when that is set (then C is not written).
 using bf16_brgemm_fn_t = void (*)(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
         int ldc, int K, int BK, float beta, const float *__restrict bias,
@@ -44,6 +48,19 @@ using bf16_brgemm_paired_fn_t = void (*)(const uint16_t *__restrict A, int lda,
 
 /// The paired kernels by MR, 1 .. 12 (entry 0 null).
 const bf16_brgemm_paired_fn_t *bf16_brgemm_paired_table();
+
+/// The BF16 BRGEMM kernel of MR rows as bf16_brgemm_fn_t's, of a tile whose
+/// first cols columns lie below N: only those columns of C, C_bf16 and the
+/// bias are read or stored.
+using bf16_brgemm_masked_fn_t = void (*)(const uint16_t *__restrict A, int lda,
+        const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
+        int ldc, int K, int BK, float beta, const float *__restrict bias,
+        fused_postop_t fused_op, uint16_t *__restrict C_bf16, int ldc_bf16,
+        int cols);
+
+/// The masked kernels of NR 16 or 32 columns by MR, 1 .. 12 (entry 0 null);
+/// nullptr for any other NR.
+const bf16_brgemm_masked_fn_t *bf16_brgemm_masked_table(int NR);
 
 /// The BF16 BRGEMM kernel of MR rows by NR columns: MR 1 .. 6 at NR 16 or
 /// 32; nullptr for any other.

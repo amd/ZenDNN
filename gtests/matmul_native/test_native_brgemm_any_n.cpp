@@ -605,8 +605,9 @@ TEST_P(NativeBrgemmAnyN, MatchesTheReferenceAndStaysInItsBuffers) {
 }
 
 // The problem of a call over a weight of N not a multiple of 32 has the
-// padded width, which the planner's legal plans tile in whole column tiles;
-// a call of N a multiple of 32 keeps its N.
+// padded width, which the planner's legal plans tile in whole column tiles,
+// and the call's N as valid_n, which tells it from a call of the padded
+// width; a call of N a multiple of 32 keeps its N and has no valid_n.
 TEST(NativeBrgemmAnyNPlan, ProblemTakesThePaddedWidth) {
     for (int N : {1, 8, 31, 32, 33, 72, 4096, 4097, 151937})
         for (int threads : {1, 8, 32})
@@ -634,6 +635,10 @@ TEST(NativeBrgemmAnyNPlan, ProblemTakesThePaddedWidth) {
                         nat::native_int8_decision_t {});
                 EXPECT_EQ(
                         p.N, nat::native_padded_n(N, nat::kNativeLayoutPackNr));
+                EXPECT_EQ(p.valid_n, p.N == N ? 0 : N);
+                nat::native_problem_t padded = p;
+                padded.valid_n = 0;
+                EXPECT_EQ(padded == p, p.valid_n == 0);
                 const nat::native_plan_t plan = nat::native_planner().plan(p);
                 EXPECT_EQ(nat::validate_native_plan(plan, p), nullptr);
                 EXPECT_EQ(plan.n_tiles * plan.nr, p.N);

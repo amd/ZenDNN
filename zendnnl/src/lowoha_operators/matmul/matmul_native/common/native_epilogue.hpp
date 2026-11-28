@@ -33,6 +33,8 @@ namespace native {
 
 using zendnnl::error_handling::status_t;
 
+enum class fused_postop_t : int; // avx512_math.hpp
+
 /// A tensor read at coordinates (m, n) of the [M, n_out] output the way the
 /// reference algorithm reads it: element (m * n_out + n) % count.  One
 /// element is a scalar, n_out elements one value per column, M * n_out a
@@ -108,6 +110,13 @@ struct native_epilogue_t {
     void (*fused)(const native_epilogue_t &ep, const float *C, int ldc_acc,
             int m0, int mr, int n0, int nr)
             = nullptr;
+    /// A BF16 kernel may store a one-pass tile of full columns itself
+    /// (bf16_brgemm_fn_t's C_bf16 or C): set where the tile store applies
+    /// only a bias of none, f32 or bf16 and at most one relu, gelu_erf or
+    /// gelu_tanh to an f32 or bf16 dst, with alpha 1, beta 0 and no gated
+    /// activation, requantization or softmax; direct_op is that post-op.
+    bool direct = false;
+    fused_postop_t direct_op {};
     std::vector<native_postop_t> ops;
 
     /// INT8 calls with a dst scale store v * dst_scale + dst_zp.

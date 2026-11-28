@@ -15,11 +15,12 @@
  ******************************************************************************/
 
 // Partition of the native BRGEMM.  For every strategy (slice in both tile
-// orders, row groups, blocks), column range and team size, every tile of the
-// range must go to exactly one worker, in whole tiles of at most mb rows;
-// slice, and row groups over the full range, must run the units in the order
-// of a reference copy of the schedules; a team other than the plan's must
-// fall back to slice; the blocks schedule must deal each domain a
+// orders, superblocks, row groups even or not, blocks), column range and
+// team size, every tile of the range must go to exactly one worker, in whole
+// tiles of at most mb rows; slice and row groups must run the units in the
+// order of a reference copy of the schedules; a team other than the plan's,
+// or a range of fewer column tiles than a row group's workers, must fall back
+// to slice; the blocks schedule must deal each domain a
 // proportional share of the row blocks and order each share column group by
 // column group.  The CPU team must run every unit once with scratch of its
 // own per thread, inline for a team of 1.
@@ -119,9 +120,16 @@ bool same_units(const std::vector<unit_t> &a, const std::vector<unit_t> &b) {
 /// The units worker w of a team of workers runs over column tiles c0 .. c1,
 /// by a reference copy of the schedules.  Slice: the worker's share of the
 /// tile order, in which consecutive tiles walk the row blocks of one column
-/// tile (m_inner) or the column tiles of one row block (n_inner).  Row groups
-/// (full column range): col_groups column ranges times workers / col_groups
-/// row ranges of whole row_unit units, adjacent workers in one row range.
+/// tile (m_inner) or the column tiles of one row block (n_inner); with
+/// superblocks (m_inner, sb_blocks below m_blocks) its share of each
+/// superblock of sb_blocks row blocks in turn, in the m_inner order: an even
+/// share, and one more where the worker is among the superblock's n %
+/// workers left-over tiles, dealt to the workers in turn from where the
+/// previous superblock's stopped.  Row
+/// groups: groups of col_groups adjacent workers, the last of those left; a
+/// group's rows in whole row_unit units in proportion to its workers, and its
+/// tiles (its row blocks of each column tile, column by column) split evenly
+/// over its workers.
 std::vector<unit_t> reference_units(const nat::native_plan_t &p, int M, int c0,
         int c1, int w, int workers, bool row_groups) {
     std::vector<unit_t> v;
@@ -135,6 +143,30 @@ std::vector<unit_t> reference_units(const nat::native_plan_t &p, int M, int c0,
     if (!row_groups) {
         const bool m_inner = p.traversal == nat::native_traversal_t::m_inner;
         const int cols = c1 - c0;
+        if (m_inner && p.sb_blocks > 0 && p.sb_blocks < p.m_blocks) {
+            int64_t dealt = 0;
+            for (int r0 = 0; r0 < p.m_blocks; r0 += p.sb_blocks) {
+                const int rows = std::min(p.sb_blocks, p.m_blocks - r0);
+                const int64_t n = static_cast<int64_t>(rows) * cols;
+                const int first = static_cast<int>(dealt % workers);
+                const auto count = [&](int x) {
+                    return n / workers
+                            + ((x - first + workers) % workers < n % workers
+                                            ? 1
+                                            : 0);
+                };
+                int64_t u0 = 0;
+                for (int x = 0; x < w; ++x)
+                    u0 += count(x);
+                for (int64_t u = u0; u < u0 + count(w); ++u) {
+                    const int m0 = (r0 + static_cast<int>(u % rows)) * p.mb;
+                    add(m0, std::min(p.mb, M - m0),
+                            c0 + static_cast<int>(u / rows));
+                }
+                dealt += n;
+            }
+            return v;
+        }
         const int64_t tiles = static_cast<int64_t>(p.m_blocks) * cols;
         for (int64_t t = tiles * w / workers; t < tiles * (w + 1) / workers;
                 ++t) {
@@ -147,18 +179,19 @@ std::vector<unit_t> reference_units(const nat::native_plan_t &p, int M, int c0,
         }
         return v;
     }
-    const int row_ranges = workers / p.col_groups;
-    const int rg = w / p.col_groups;
+    const int g0 = w / p.col_groups * p.col_groups;
+    const int size = std::min(p.col_groups, workers - g0);
     const int64_t units = ceil_div(M, p.row_unit);
     const int r0 = static_cast<int>(
-            std::min<int64_t>(M, units * rg / row_ranges * p.row_unit));
+            std::min<int64_t>(M, units * g0 / workers * p.row_unit));
     const int r1 = static_cast<int>(
-            std::min<int64_t>(M, units * (rg + 1) / row_ranges * p.row_unit));
-    const int cols = p.n_tiles / p.col_groups;
-    const int first = (w % p.col_groups) * cols;
-    for (int c = first; c < first + cols; ++c)
-        for (int m0 = r0; m0 < r1; m0 += p.mb)
-            add(m0, std::min(p.mb, r1 - m0), c);
+            std::min<int64_t>(M, units * (g0 + size) / workers * p.row_unit));
+    const int64_t blocks = (static_cast<int64_t>(r1) - r0 + p.mb - 1) / p.mb;
+    const int64_t n = blocks * (c1 - c0);
+    for (int64_t u = n * (w - g0) / size; u < n * (w - g0 + 1) / size; ++u) {
+        const int m0 = r0 + static_cast<int>(u % blocks) * p.mb;
+        add(m0, std::min(p.mb, r1 - m0), c0 + static_cast<int>(u / blocks));
+    }
     return v;
 }
 
@@ -168,10 +201,8 @@ bool partition_legal(
         const nat::native_plan_t &p, const nat::native_problem_t &pr) {
     return p.nr >= 16 && p.n_tiles == pr.N / p.nr && p.mb >= 1 && p.mb <= pr.M
             && p.m_blocks == ceil_div(pr.M, p.mb) && p.threads >= 1
-            && p.threads <= pr.threads
-            && (p.col_groups == 0
-                    || (p.threads % p.col_groups == 0
-                            && p.n_tiles % p.col_groups == 0))
+            && p.threads <= pr.threads && p.col_groups >= 0
+            && p.col_groups <= std::min(p.threads, p.n_tiles)
             && p.row_unit >= 1;
 }
 
@@ -214,7 +245,9 @@ const char *const kPlanVariants[] = {"", "traversal=n_inner", "schedule=slice",
         "schedule=row_groups,domain_threads=8",
         "schedule=row_groups,domain_threads=16,traversal=n_inner",
         "col_groups=1", "col_groups=2,row_unit=5",
-        "col_groups=4,mb=7,row_unit=1", "mb=50,traversal=n_inner",
+        "col_groups=4,mb=7,row_unit=1", "col_groups=3",
+        "col_groups=5,row_unit=3,mb=9", "mb=50,traversal=n_inner",
+        "schedule=slice,sb_kib=1", "schedule=slice,sb_kib=1,mb=4",
         "nr=16,schedule=row_groups,domain_threads=8,row_unit=24",
         "threads_cap=6,schedule=row_groups,domain_threads=6",
         "min_tiles_per_thread=4,col_groups=2", "schedule=blocks",
@@ -259,15 +292,14 @@ std::vector<int> team_sizes(int plan_threads, int64_t units) {
 }
 
 /// The partition of column tiles c0 .. c1 of p for a team of workers: its
-/// kind, every tile once, the reference order (slice, and row groups over
-/// the full range) and the unit count of slice.  Returns the strategy it
-/// exercised, "" for an empty range.
+/// kind, every tile once, the reference order, and for a slice its unit count
+/// and at most one tile more on one worker than on another.  Returns the
+/// strategy it exercised, "" for an empty range.
 std::string check_partition(const nat::native_plan_t &p, int M, int c0, int c1,
         int team, const std::string &where, report_t &report) {
     const nat::native_partition_t part(p, M, c0, c1);
-    const bool full = c0 == 0 && c1 == p.n_tiles;
-    const bool row_groups = p.col_groups > 0 && team == p.threads
-            && (c1 - c0) % p.col_groups == 0;
+    const bool row_groups = p.col_groups > 0 && p.col_groups <= team
+            && team == p.threads && c1 - c0 >= p.col_groups;
     const nat::native_partition_kind_t want = row_groups
             ? nat::native_partition_kind_t::row_groups
             : nat::native_partition_kind_t::slice;
@@ -277,12 +309,14 @@ std::string check_partition(const nat::native_plan_t &p, int M, int c0, int c1,
     });
     std::vector<unit_t> all;
     int out_of_order = -1;
+    size_t fewest = SIZE_MAX, most = 0;
     for (int w = 0; w < team; ++w) {
         std::vector<unit_t> mine;
         part.for_each(w, team, [&](const unit_t &u) { mine.push_back(u); });
-        const bool ordered = (row_groups && !full)
-                || same_units(mine,
-                        reference_units(p, M, c0, c1, w, team, row_groups));
+        fewest = std::min(fewest, mine.size());
+        most = std::max(most, mine.size());
+        const bool ordered = same_units(
+                mine, reference_units(p, M, c0, c1, w, team, row_groups));
         if (!ordered && out_of_order < 0) out_of_order = w;
         all.insert(all.end(), mine.begin(), mine.end());
     }
@@ -301,13 +335,22 @@ std::string check_partition(const nat::native_plan_t &p, int M, int c0, int c1,
                     + ", visited " + std::to_string(visited) + ", tiles "
                     + std::to_string(tiles);
         });
+        report.check(most <= fewest + 1, [&] {
+            return where + ": " + std::to_string(fewest) + " to "
+                    + std::to_string(most) + " tiles per worker";
+        });
     }
     if (c1 == c0) return "";
     if (row_groups)
-        return full ? "row groups, full range" : "row groups, part range";
-    if (p.col_groups > 0) return "row-group plan, other team";
-    return p.traversal == nat::native_traversal_t::m_inner ? "slice m_inner"
-                                                           : "slice n_inner";
+        return team % p.col_groups != 0 || (c1 - c0) % p.col_groups != 0
+                ? "row groups, uneven"
+                : c0 == 0 && c1 == p.n_tiles ? "row groups, full range"
+                                             : "row groups, part range";
+    if (p.col_groups > 0) return "row-group plan, other team or range";
+    if (p.traversal == nat::native_traversal_t::n_inner) return "slice n_inner";
+    return p.sb_blocks > 0 && p.sb_blocks < p.m_blocks
+            ? "slice m_inner, superblocks"
+            : "slice m_inner";
 }
 
 TEST(NativeTuningPartition, EveryTileOnceForEveryStrategyRangeAndTeam) {
@@ -342,9 +385,10 @@ TEST(NativeTuningPartition, EveryTileOnceForEveryStrategyRangeAndTeam) {
                 }
             }
     report.finish();
-    for (const char *kind :
-            {"slice m_inner", "slice n_inner", "row groups, full range",
-                    "row groups, part range", "row-group plan, other team"})
+    for (const char *kind : {"slice m_inner", "slice m_inner, superblocks",
+                 "slice n_inner", "row groups, full range",
+                 "row groups, part range", "row groups, uneven",
+                 "row-group plan, other team or range"})
         EXPECT_EQ(exercised.count(kind), 1u) << kind << " never exercised";
 }
 
@@ -464,6 +508,61 @@ TEST(NativeTuningPartition, BlocksDealsEveryTileOnce) {
 // least one, so a unit of 128 columns spans 128 columns at tiles of 16, 32
 // and 64 columns, and an nb below nr gives units of one tile; only the last
 // unit of a range is narrower.
+// One row group of all M = 2147483640 rows in blocks of 8192 (a band whose
+// rows and a block's rows exceed an int) runs every tile of its band once,
+// counted without a matrix.
+TEST(NativeTuningPartition, RowGroupBandOfRowsNearIntMax) {
+    nat::native_plan_t p;
+    const int M = 2147483640;
+    p.nr = 32;
+    p.mr = 6;
+    p.mb = 8192;
+    p.m_blocks = static_cast<int>((static_cast<int64_t>(M) + p.mb - 1) / p.mb);
+    p.n_tiles = 4;
+    p.threads = 4;
+    p.col_groups = 4;
+    p.row_unit = p.mb;
+    const nat::native_partition_t part(p, M, 0, p.n_tiles);
+    ASSERT_EQ(part.kind(p.threads), nat::native_partition_kind_t::row_groups);
+    int64_t tiles = 0, rows = 0;
+    for (int w = 0; w < p.threads; ++w)
+        part.for_each(w, p.threads, [&](const unit_t &u) {
+            ++tiles;
+            rows += u.rows;
+        });
+    EXPECT_EQ(tiles, static_cast<int64_t>(p.m_blocks) * p.n_tiles);
+    EXPECT_EQ(rows, static_cast<int64_t>(M) * p.n_tiles);
+}
+
+// Row groups that divide neither the team nor the column tiles run as such
+// for a BF16 plan only; a plan of another kind (a gated INT8 or FP32 plan
+// whose pairing halves its column tiles) keeps the slice, as before them.
+TEST(NativeTuningPartition, RowGroupsOutsideBf16DivideTeamAndTiles) {
+    nat::native_plan_t p;
+    p.nr = 64;
+    p.mr = 6;
+    p.mb = 96;
+    p.m_blocks = 2;
+    p.n_tiles = 172;
+    p.threads = 32;
+    p.col_groups = 8;
+    p.row_unit = 6;
+    for (const nat::native_kernel_kind_t kind :
+            {nat::native_kernel_kind_t::bf16, nat::native_kernel_kind_t::f32,
+                    nat::native_kernel_kind_t::int8}) {
+        p.kind = kind;
+        const nat::native_partition_t part(p, 192, 0, p.n_tiles);
+        EXPECT_EQ(part.kind(32),
+                kind == nat::native_kernel_kind_t::bf16
+                        ? nat::native_partition_kind_t::row_groups
+                        : nat::native_partition_kind_t::slice)
+                << static_cast<int>(kind);
+        const nat::native_partition_t even(p, 192, 0, 168);
+        EXPECT_EQ(even.kind(32), nat::native_partition_kind_t::row_groups)
+                << static_cast<int>(kind);
+    }
+}
+
 TEST(NativeTuningPartition, BlocksUnitsAreNbColumnsWide) {
     constexpr int kK = 64;
     const nat::native_problem_t pr = bf16_problem(300, 1024, kK, 8);
