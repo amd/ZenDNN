@@ -87,7 +87,8 @@ From `tools/`:
 - BenchDNN results:
   `python3 -m op_perf_utility report --ceilings C --op matmul --benchdnn <csv or printed output> [--cold] [--instances N] [--format table|csv|json]`.
 - Pass `--cold` when the weights are cold, as in the tuner's replay runs with
-  `--cold-mb`. BenchDNN's are warm.
+  `--cold-mb`: the weights come from DRAM, the source and the output from the
+  level their own buffers fit. BenchDNN's are warm.
 - Pass `--instances N` when N copies of the work run at once over the same
   memory, such as several serving processes on one socket. For a measured
   share rather than an assumed one, probe their CPUs together.
@@ -168,6 +169,14 @@ Remove an item when it is fixed.
 - No backend times per-group s8 calls. A per-group s8 problem's scales are
   priced per group only when it gives its group. The cost model prices only
   bf16, f16, per-channel int8 and s4 calls.
+- Stores are priced at the probe's write bandwidth, whose stores read their
+  lines first. Streaming (non-temporal) stores skip that read: a library that
+  writes an output larger than the L3 with them can beat a DRAM store bound.
+- Weights streamed from DRAM by a GEMM can read a few percent faster than the
+  probe's DRAM streams, so a DRAM-bound call can read slightly over 100%.
+- Run the probe with GNU OpenMP, as the README sets it up. Under a preloaded
+  libiomp5 its idle workers spin: the run takes several times as long and one
+  core's rates read low.
 - Only matmul is modeled. Grouped matmul (MoE) and attention follow the
   interface in the README's "Adding an op".
 

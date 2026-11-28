@@ -110,10 +110,12 @@ class Campaign:
 
     @property
     def bounds(self) -> Dict[str, Any]:
-        """pkey -> the problem's bound on the measured machine; empty without ceilings."""
+        """pkey -> the problem's bound on the measured machine (with cold weights, the other
+        operands placed by the problem's replay process); empty without ceilings."""
         if self._bounds is None:
             ceil = self.ceilings
-            self._bounds = op_perf.bounds(self.problems, ceil, self.cold) if ceil is not None else {}
+            groups = self.backend().groups(self.problems) if ceil is not None and self.cold else None
+            self._bounds = op_perf.bounds(self.problems, ceil, self.cold, groups) if ceil is not None else {}
         return self._bounds
 
     @property

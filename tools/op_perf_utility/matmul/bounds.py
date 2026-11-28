@@ -23,13 +23,15 @@ weights the INT8 dot product (vpdpbusd); s4 and u4 weights the INT4 tile's inner
 product; f16 weights FP16 FMA where the CPU has AVX512-FP16, else the F16 kernels' loop
 (widening to f32, then FP32 FMA) where measured, else FP32 FMA; f32 weights FP32 FMA.
 
-Memory level: DRAM for cold weights (read once per call, as the tuner's replay backend
-times them); else L2 when the working set fits in half the team's L2, L3 when it fits in
-80 % of the L3 of the domains the team spans, DRAM otherwise.  A call's reads are priced
-at that level's read bandwidth and its stores (the output, a quantized source's copy) at
-its write bandwidth where the probe measured one: a store reads its line first.  A source
-the call quantizes is written as u8 and read back; the quantizing arithmetic is not
-counted.
+Memory level: L2 when the working set fits in half the team's L2, L3 when it fits in 80 %
+of the L3 of the domains the team spans, DRAM otherwise.  A call's reads are priced at
+that level's read bandwidth and its stores (the output, a quantized source's copy) at its
+write bandwidth where the probe measured one: a store reads its line first.  Cold weights
+(read once per call, as the tuner's replay backend times them: each weight comes back cold
+while the source and the output stay warm) come from DRAM at its read bandwidth, and the
+other operands take the level their own working set fits; the two levels bound the call
+each on its own.  A source the call quantizes is written as u8 and read back; the
+quantizing arithmetic is not counted.
 
 Threads: the team's, at most one per 16 columns of one row of one batch item.  No plan
 splits a call finer (the native tiles are at least 16 columns wide, the GEMV path's
@@ -77,14 +79,18 @@ def compute_path(s: MatmulShape, c: Ceilings) -> str:
     return "fp32"
 
 
-def memory_level(w: MatmulWork, c: Ceilings, threads: int, cold: bool = False) -> str:
-    if not cold:
-        ws = w.footprint_bytes
-        if c.has_level("l2") and ws <= L2_FILL * c.team_l2_bytes(threads):
-            return "l2"
-        l3 = c.team_l3_bytes(threads)
-        if l3 > 0 and c.has_level("l3") and ws <= L3_FILL * l3:
-            return "l3"
+def memory_level(w: MatmulWork, c: Ceilings, threads: int, cold: bool = False,
+                 resident_bytes: float = 0.0) -> str:
+    """The level the call's working set fits; with cold weights, the working set of the other
+    operands, at least resident_bytes (those a timing process keeps beside the call's own)."""
+    ws = w.footprint_bytes - (w.weight_bytes if cold else 0.0)
+    if cold:
+        ws = max(ws, resident_bytes)
+    if c.has_level("l2") and ws <= L2_FILL * c.team_l2_bytes(threads):
+        return "l2"
+    l3 = c.team_l3_bytes(threads)
+    if l3 > 0 and c.has_level("l3") and ws <= L3_FILL * l3:
+        return "l3"
     return "dram"
 
 
@@ -101,16 +107,31 @@ class MatmulBound:
     instances: int = 1
     dram_measured: bool = True
     write_gbps: float = 0.0  # 0: stores priced at bandwidth_gbps
+    # Cold weights from DRAM while the other operands live at level: "dram", and its read
+    # bandwidth; "" when the weights live at level with the rest.
+    weight_level: str = ""
+    weight_gbps: float = 0.0
 
     @property
     def compute_ms(self) -> float:
         return self.work.flops / (self.compute_gflops * 1e6)
 
     @property
-    def memory_ms(self) -> float:
+    def weight_ms(self) -> float:
+        """The weights' time at their own level; 0 when they share the call's level."""
+        return self.work.weight_bytes / (self.weight_gbps * 1e6) if self.weight_level else 0.0
+
+    @property
+    def operand_ms(self) -> float:
+        """The time of the bytes at level: every byte, or all but cold weights."""
         stored = self.work.write_bytes if self.write_gbps > 0 else 0.0
-        ms = (self.work.total_bytes - stored) / (self.bandwidth_gbps * 1e6)
+        reads = self.work.total_bytes - stored - (self.work.weight_bytes if self.weight_level else 0.0)
+        ms = reads / (self.bandwidth_gbps * 1e6)
         return ms + (stored / (self.write_gbps * 1e6) if stored else 0.0)
+
+    @property
+    def memory_ms(self) -> float:
+        return max(self.operand_ms, self.weight_ms)
 
     @property
     def attainable_ms(self) -> float:
@@ -125,7 +146,9 @@ class MatmulBound:
     @property
     def bound(self) -> str:
         """compute, or the memory level whose bandwidth bounds the call."""
-        return "compute" if self.compute_ms >= self.memory_ms else self.level
+        if self.compute_ms >= self.memory_ms:
+            return "compute"
+        return self.weight_level if self.weight_ms > self.operand_ms else self.level
 
     def efficiency(self, measured_ms: Optional[float]) -> Optional[float]:
         """attainable / measured (1.0 at the bound); None without a measured time."""
@@ -140,7 +163,7 @@ class MatmulBound:
         return {
             "shape": s.label(), "threads": self.threads, "team": self.team or self.threads,
             "instances": self.instances, "gflop": w.flops / 1e9, "mbytes": w.total_bytes / 1e6,
-            "path": self.path, "level": self.level, "bound": self.bound,
+            "path": self.path, "level": self.level, "weights": self.weight_level or self.level, "bound": self.bound,
             "compute_ms": self.compute_ms, "memory_ms": self.memory_ms, "attainable_ms": self.attainable_ms,
             "measured_ms": measured_ms,
             "gflops": w.flops / (measured_ms * 1e6) if eff is not None else None,
@@ -150,23 +173,29 @@ class MatmulBound:
 
 
 def matmul_bound(s: MatmulShape, c: Ceilings, cold: bool = False, threads: Optional[int] = None,
-                 instances: int = 1) -> MatmulBound:
+                 instances: int = 1, resident_bytes: float = 0.0) -> MatmulBound:
     """The bound of s on the machine of c for a team of threads (default: the shape's), with
-    instances copies of the call sharing the machine's DRAM."""
+    instances copies of the call sharing the machine's DRAM.  With cold weights, resident_bytes
+    are the operand bytes the timing process keeps in the caches with the call's (a replay
+    process holds every shape's source and output) when more than the call's own."""
     if instances < 1:
         raise ValueError("instances must be positive, not %r" % (instances,))
     team = threads or s.threads
     t = usable_threads(s, team)
     w = work(s)
     path = compute_path(s, c)
-    level = memory_level(w, c, t, cold)
+    level = memory_level(w, c, t, cold, resident_bytes)
     stores = c.has_level(level, write=True)
+    weight_level = "dram" if cold and level != "dram" else ""
+    # A warm call at a cache level reads no DRAM: its ceilings need no DRAM point.
+    dram = c.bandwidth_gbps("dram", instances * t) / instances if level == "dram" or weight_level else 0.0
+    measured = (level != "dram" and not cold) or instances * t <= c.measured_threads("dram")
     if level == "dram":
-        bw = c.bandwidth_gbps("dram", instances * t) / instances
+        bw = dram
         wbw = c.bandwidth_gbps("dram", instances * t, write=True) / instances if stores else 0.0
-        measured = instances * t <= c.measured_threads("dram")
     else:
-        bw, measured = c.bandwidth_gbps(level, t), True
+        bw = c.bandwidth_gbps(level, t)
         wbw = c.bandwidth_gbps(level, t, write=True) if stores else 0.0
     return MatmulBound(s, w, path, level, t, c.compute_gflops(path, t), bw, team=team, instances=instances,
-                       dram_measured=measured, write_gbps=wbw)
+                       dram_measured=measured, write_gbps=wbw, weight_level=weight_level,
+                       weight_gbps=dram if weight_level else 0.0)

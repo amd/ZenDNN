@@ -22,7 +22,9 @@ silu_and_mul over a [gate | up] weight, of all but f16 weights) and visits
 --layers weight sets per shape in layer order, so every weight is cold when it
 comes back, as in a model.  A process whose shapes are small takes more
 layers, so that it cycles through at least cold_mb of distinct weights
-whichever problems share it.  The job preamble reproduces the model server's
+whichever problems share it, up to PASS_FLOPS of work a pass: a call of very
+many rows reads little weight beside its activations, and its pass would take
+seconds.  The job preamble reproduces the model server's
 CPU worker: the preload libraries (tcmalloc and the worker's libiomp5), a
 KMP_AFFINITY proclist of the first `threads` CPUs of the pod's cpuset,
 KMP_BLOCKTIME=5, KMP_TPAUSE=0 and 32 threads.  One process times its
@@ -47,6 +49,9 @@ RESULT_RE = re.compile(
     r"median_ms=(?P<median>[\d.eE+-]+) mean_ms=(?P<mean>[\d.eE+-]+) min_ms=(?P<min>[\d.eE+-]+) "
     r"p90_ms=(?P<p90>[\d.eE+-]+)")
 CHECK_RE = re.compile(r"^CHECK shape=\S+ N=(?P<N>\d+) K=(?P<K>\d+) M=(?P<M>\d+) hash=(?P<hash>[0-9a-fA-F]+)")
+# Most FLOPs of one pass over a timed process's layers that raising its layers for cold_mb
+# may reach: under a second on a 32-thread team.
+PASS_FLOPS = 8e12
 CPU_LIST = ("LIST=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status | tr ',' '\\n' | "
             "awk -F- '{ if (NF == 2) for (i = $1; i <= $2; i++) printf \"%d,\", i; "
             "else printf \"%d,\", $1 }' | sed 's/,$//')")
@@ -118,11 +123,27 @@ class ReplayBackend(Backend):
         shapes = {(p.n, p.k): p.wei_esz for p in problems}
         return sum(n * k * esz for (n, k), esz in shapes.items()) / 1e6
 
-    def timed_layers(self, problems: Sequence[Problem]) -> int:
-        """--layers of a timed process over problems: at least cold_mb MB of distinct weights."""
+    @staticmethod
+    def _pass_flops(problems: Sequence[Problem]) -> float:
+        """FLOPs of the largest pass of a process over problems, one layer: the driver times each
+        M on its own over every shape of the process."""
+        shapes = {(p.n, p.k) for p in problems}
+        return 2.0 * max(p.m for p in problems) * sum(n * k for n, k in shapes)
+
+    def _cold_layers(self, problems: Sequence[Problem]) -> int:
+        """Layers that cycle through at least cold_mb MB of distinct weights, never fewer than
+        --layers."""
         if self.cold_mb <= 0:
             return self.layers
         return max(self.layers, int(math.ceil(self.cold_mb / self._set_mb(problems))))
+
+    def timed_layers(self, problems: Sequence[Problem]) -> int:
+        """--layers of a timed process over problems: _cold_layers(), but no more than its
+        largest pass of PASS_FLOPS takes, and never fewer than --layers."""
+        cold = self._cold_layers(problems)
+        if self.cold_mb <= 0:
+            return cold
+        return max(self.layers, min(cold, int(PASS_FLOPS / self._pass_flops(problems))))
 
     def process_gb(self, problems: Sequence[Problem]) -> float:
         """GB of the weights a timed process over problems allocates: every layer it times."""
@@ -132,8 +153,9 @@ class ReplayBackend(Backend):
         """Per dtype, the Ms in order, each in filter_parts() by N and K; parts of consecutive Ms
         with the same shapes share a process (<= 64 clauses).
         A group above group_cost seconds (cost()) or group_gb weight GB (process_gb()), each
-        at the layers the process times, is cut into single-M parts below the caps; a
-        problem whose process alone is above group_gb is one supports() refuses."""
+        at the layers the process times, or of several Ms whose largest pass would cut the
+        layers below the cold floor of the others, is cut into single-M parts below the caps;
+        a problem whose process alone is above group_gb is one supports() refuses."""
         out: List[List[Problem]] = []
         for g in self._clause_groups(problems):
             out += self._split(g)
@@ -141,6 +163,8 @@ class ReplayBackend(Backend):
 
     def _over(self, g: Sequence[Problem]) -> bool:
         layers = self.timed_layers(g)
+        if len({q.m for q in g}) > 1 and layers < self._cold_layers(g):
+            return True
         if self.group_cost > 0 and sum(self.cost(q, layers) for q in g) > self.group_cost:
             return True
         return self.group_gb > 0 and self.process_gb(g) > self.group_gb

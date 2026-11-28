@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from helpers import EXAMPLE, example, example_doc  # noqa: E402
 
 from op_perf_utility import cli  # noqa: E402
-from op_perf_utility.common.ceilings import Ceilings  # noqa: E402
+from op_perf_utility.common.ceilings import Ceilings, CeilingsError  # noqa: E402
 from op_perf_utility.matmul.bounds import compute_path, matmul_bound, usable_threads  # noqa: E402
 from op_perf_utility.matmul.work import MatmulShape  # noqa: E402
 
@@ -46,8 +46,29 @@ class BoundTest(unittest.TestCase):
         self.assertEqual(b.bound, "l3")
         self.assertEqual(b.attainable_ms, b.memory_ms)
         cold = matmul_bound(s, self.c, cold=True)
-        self.assertEqual(cold.level, "dram")
-        self.assertAlmostEqual(cold.memory_ms, nbytes / 120e6)
+        # The weights from DRAM; the 64 KiB of source and output stay in L2.
+        self.assertEqual((cold.weight_level, cold.level, cold.bound), ("dram", "l2", "dram"))
+        self.assertAlmostEqual(cold.memory_ms, 4096 * 4096 * 2 / 120e6)
+
+    def test_cold_weights_with_warm_operands(self):
+        # 32 MiB of cold weights from DRAM; the 32 MiB of source and output fit 80 % of the
+        # team's 64 MiB of L3: each level bounds the call on its own.
+        s = MatmulShape(m=2048, n=4096, k=4096, threads=16)
+        b = matmul_bound(s, self.c, cold=True)
+        w = b.work
+        self.assertEqual((b.weight_level, b.level), ("dram", "l3"))
+        self.assertAlmostEqual(b.weight_ms, w.weight_bytes / 120e6)
+        self.assertAlmostEqual(b.operand_ms, (w.total_bytes - w.weight_bytes) / 640e6)
+        self.assertAlmostEqual(b.memory_ms, max(b.weight_ms, b.operand_ms))
+        self.assertEqual((b.bound, b.row()["weights"]), ("compute", "dram"))
+        # Warm, the call's 64 MiB do not fit the L3: every byte from DRAM.
+        warm = matmul_bound(s, self.c)
+        self.assertEqual((warm.level, warm.weight_level, warm.row()["weights"]), ("dram", "", "dram"))
+        self.assertAlmostEqual(warm.memory_ms, w.total_bytes / 120e6)
+        # Cold, a call whose other operands do not fit the L3 either reads every byte from DRAM.
+        big = matmul_bound(MatmulShape(m=16384, n=4096, k=1024, threads=16), self.c, cold=True)
+        self.assertEqual((big.level, big.weight_level), ("dram", ""))
+        self.assertAlmostEqual(big.memory_ms, big.work.total_bytes / 120e6)
 
     def test_prefill_is_compute_bound(self):
         b = matmul_bound(MatmulShape(m=4096, n=4096, k=4096, threads=16), self.c)
@@ -57,6 +78,29 @@ class BoundTest(unittest.TestCase):
 
     def test_small_call_lives_in_l2(self):
         self.assertEqual(matmul_bound(MatmulShape(m=4, n=1024, k=1024, threads=16), self.c).level, "l2")
+
+    def test_resident_operands_set_the_cold_level(self):
+        # A replay process keeps every shape's source and output: a cold call's other operands
+        # live where those fit, L3 past half the team's L2 and DRAM past 80 % of its L3.
+        s = MatmulShape(m=4, n=1024, k=1024, threads=16)
+        self.assertEqual(matmul_bound(s, self.c, cold=True).level, "l2")
+        l3 = matmul_bound(s, self.c, cold=True, resident_bytes=20e6)
+        self.assertEqual((l3.level, l3.weight_level), ("l3", "dram"))
+        self.assertAlmostEqual(l3.operand_ms, (l3.work.total_bytes - l3.work.weight_bytes) / 640e6)
+        dram = matmul_bound(s, self.c, cold=True, resident_bytes=100e6)
+        self.assertEqual((dram.level, dram.weight_level), ("dram", ""))
+        # A warm call keeps its own working set.
+        self.assertEqual(matmul_bound(s, self.c, resident_bytes=100e6).level, "l2")
+
+    def test_warm_cache_bound_needs_no_dram_point(self):
+        # Ceilings of the cache levels only: a warm call at L2 reads no DRAM; its cold weights do.
+        caches = example(bandwidth=[pt for pt in example_doc()["bandwidth"] if pt["level"] != "dram"])
+        s = MatmulShape(m=4, n=1024, k=1024, threads=16)
+        warm = matmul_bound(s, caches)
+        self.assertEqual((warm.level, warm.bound), ("l2", matmul_bound(s, self.c).bound))
+        self.assertAlmostEqual(warm.attainable_ms, matmul_bound(s, self.c).attainable_ms)
+        with self.assertRaises(CeilingsError):
+            matmul_bound(s, caches, cold=True)
 
     def test_paths(self):
         c = self.c
@@ -112,19 +156,20 @@ class BoundTest(unittest.TestCase):
         self.assertEqual(compute_path(f16, Ceilings(doc)), "fp16")
 
     def test_stores_at_the_write_bandwidth(self):
-        s = MatmulShape(m=4, n=4096, k=4096, threads=16)
+        # 168 MiB of buffers, beyond 80 % of the team's 64 MiB of L3: the call lives in DRAM.
+        s = MatmulShape(m=16384, n=4096, k=1024, threads=16)
         c = example(write_bandwidth=[{"level": "dram", "threads": 1, "gbps": 12.0},
                                      {"level": "dram", "threads": 16, "gbps": 60.0}])
-        b = matmul_bound(s, c, cold=True)
+        b = matmul_bound(s, c)
         w = b.work
-        self.assertEqual(b.write_gbps, 60.0)
+        self.assertEqual((b.level, b.write_gbps), ("dram", 60.0))
         self.assertAlmostEqual(b.memory_ms, (w.total_bytes - w.dst_bytes) / 120e6 + w.dst_bytes / 60e6)
-        self.assertGreater(b.memory_ms, matmul_bound(s, self.c, cold=True).memory_ms)
+        self.assertGreater(b.memory_ms, matmul_bound(s, self.c).memory_ms)
         # Two copies of 8 threads share the 16-thread write rate as well.
-        two = matmul_bound(MatmulShape(m=4, n=4096, k=4096, threads=8), c, cold=True, instances=2)
+        two = matmul_bound(MatmulShape(m=16384, n=4096, k=1024, threads=8), c, instances=2)
         self.assertEqual((two.bandwidth_gbps, two.write_gbps), (60.0, 30.0))
         # A level without write points prices its stores as reads.
-        warm = matmul_bound(s, c)
+        warm = matmul_bound(MatmulShape(m=4, n=4096, k=4096, threads=16), c)
         self.assertEqual((warm.level, warm.write_gbps), ("l3", 0.0))
         self.assertAlmostEqual(warm.memory_ms, warm.work.total_bytes / 640e6)
 
@@ -140,23 +185,23 @@ class BoundTest(unittest.TestCase):
         self.assertAlmostEqual(b.bandwidth_gbps, 96.0 + (1280.0 - 96.0) * 3 / 15)
         self.assertAlmostEqual(b.compute_gflops, 4 * 320.0)
         self.assertAlmostEqual(b.memory_ms, (64 * 4096 * 2 + 4096 * 2 + 64 * 2) / 332.8e6)
-        # Cold: DRAM at 4 threads, between the 1- and 8-thread points.
+        # Cold: the weights from DRAM at 4 threads, between the 1- and 8-thread points.
         self.assertAlmostEqual(matmul_bound(MatmulShape(m=1, n=64, k=4096, threads=16), self.c,
-                                            cold=True).bandwidth_gbps, 24.0 + 56.0 * 3 / 7)
+                                            cold=True).weight_gbps, 24.0 + 56.0 * 3 / 7)
         self.assertEqual((b.row()["threads"], b.row()["team"]), (4, 16))
 
     def test_instances_share_dram(self):
         s = MatmulShape(m=4, n=4096, k=4096, threads=8)
         one = matmul_bound(s, self.c, cold=True)
-        self.assertAlmostEqual(one.bandwidth_gbps, 80.0)
+        self.assertAlmostEqual(one.weight_gbps, 80.0)
         # Two copies of 8 threads: the 16-thread DRAM point, halved.
         two = matmul_bound(s, self.c, cold=True, instances=2)
-        self.assertAlmostEqual(two.bandwidth_gbps, 60.0)
+        self.assertAlmostEqual(two.weight_gbps, 60.0)
         self.assertTrue(two.dram_measured)
         self.assertEqual(two.row()["instances"], 2)
         # Four copies: 32 threads, above the probe's 16, keep the 16-thread bandwidth.
         four = matmul_bound(s, self.c, cold=True, instances=4)
-        self.assertAlmostEqual(four.bandwidth_gbps, 30.0)
+        self.assertAlmostEqual(four.weight_gbps, 30.0)
         self.assertFalse(four.dram_measured)
         # A call in L2 shares nothing.
         small = MatmulShape(m=4, n=1024, k=1024, threads=16)

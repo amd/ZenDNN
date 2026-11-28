@@ -24,12 +24,13 @@ machine beyond the hardware block it already has."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from op_perf_utility.common.ceilings import Ceilings, CeilingsError
 from op_perf_utility.matmul.bounds import MatmulBound, matmul_bound
-from op_perf_utility.matmul.work import from_problem
+from op_perf_utility.matmul.work import from_problem, work
 
 from .cost_model import UNPRICED_IPC
 from .problems import Problem
@@ -105,12 +106,35 @@ def cold_weights(backend: Dict[str, Any]) -> bool:
     return backend.get("backend") == "replay" and float(backend.get("cold_mb") or 0) > 0
 
 
-def bounds(problems: Sequence[Problem], ceil: Ceilings, cold: bool) -> Dict[str, MatmulBound]:
-    """pkey -> the problem's bound on the measured machine."""
+def resident_bytes(groups: Sequence[Sequence[Problem]]) -> Dict[str, float]:
+    """pkey -> the source and output bytes the problem's replay process holds while it times the
+    problem's M: one buffer of each per shape of the process, as the driver runs every shape at
+    each M."""
+    out: Dict[str, float] = {}
+    for g in groups:
+        shapes = {(q.n, q.k): q for q in g}
+        for m in {q.m for q in g}:
+            total = 0.0
+            for q in shapes.values():
+                w = work(from_problem(dataclasses.replace(q, m=m)))
+                total += w.footprint_bytes - w.weight_bytes
+            for q in g:
+                if q.m == m:
+                    out[q.key()] = total
+    return out
+
+
+def bounds(problems: Sequence[Problem], ceil: Ceilings, cold: bool,
+           groups: Optional[Sequence[Sequence[Problem]]] = None) -> Dict[str, MatmulBound]:
+    """pkey -> the problem's bound on the measured machine; with cold weights and the backend's
+    process groups, the other operands at the level every shape's source and output of the
+    problem's process fit (resident_bytes())."""
+    resident = resident_bytes(groups) if cold and groups else {}
     out: Dict[str, MatmulBound] = {}
     for p in problems:
         try:
-            out[p.key()] = matmul_bound(from_problem(p), ceil, cold=cold)
+            out[p.key()] = matmul_bound(from_problem(p), ceil, cold=cold,
+                                        resident_bytes=resident.get(p.key(), 0.0))
         except (CeilingsError, ValueError):
             continue
     return out
@@ -160,7 +184,8 @@ def efficiency_rows(summ: Dict[str, ProblemSummary], problems: Sequence[Problem]
         if b is None:
             continue
         ps = summ.get(p.key())
-        row: Dict[str, Any] = {"problem": p.key(), "bound": b.bound, "level": b.level, "path": b.path,
+        row: Dict[str, Any] = {"problem": p.key(), "bound": b.bound, "level": b.level,
+                               "weights": b.weight_level or b.level, "path": b.path,
                                "attainable_ms": b.attainable_ms, "builtin_ms": None, "builtin_pct": None,
                                "best_ms": None, "best_pct": None, "best": "", "best_status": ""}
         if ps is not None and ps.default_ms > 0:

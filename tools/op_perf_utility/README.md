@@ -123,11 +123,13 @@ iterations, since both printed times have two decimals.
   them; `per_batch_operands` gives each batch item its own. A source the call quantizes
   is also written as u8 and read back by the tiles; the quantizing arithmetic is not
   counted.
-- **Memory level:** DRAM for cold weights (as the tuner's replay runs time them).
-  Otherwise L2 when the call's buffers, each counted once (a quantized source's copy
-  among them), fit half the team's L2, L3 when they fit 80% of the L3 of the domains
+- **Memory level:** L2 when the call's buffers, each counted once (a quantized source's
+  copy among them), fit half the team's L2, L3 when they fit 80% of the L3 of the domains
   the team's cores span, else DRAM. Reads are priced at the level's read bandwidth,
-  stores (the output, a quantized source's copy) at its write bandwidth.
+  stores (the output, a quantized source's copy) at its write bandwidth. Cold weights
+  (`--cold`, as the tuner's replay runs time them: each weight comes back cold while the
+  source and the output stay warm) are read from DRAM, and the other operands take the
+  level their own buffers fit; a report row's `weights` names the weights' level.
 - **Threads:** the team's, at most one per 16 columns of one row of one batch item
   (batch x M x N / 16, rounded up). The native tiles are at least 16 columns wide, M = 1
   calls take units of 32, and no plan splits K over threads, so a smaller call leaves
@@ -146,9 +148,10 @@ iterations, since both printed times have two decimals.
 - **SMT:** a team with two threads on the siblings of a core takes the cores, compute,
   L1 and L2 of half as many cores.
 - **Bound:** attainable time = max(FLOPs / compute ceiling, read bytes / read bandwidth
-  + stored bytes / write bandwidth of the level); the resource of the larger term
-  bounds the call; efficiency = attainable / measured. The no-overlap sum of the two is
-  reported as well.
+  + stored bytes / write bandwidth of the level, and with cold weights in another level
+  than the rest, weight bytes / DRAM read bandwidth); the resource of the largest term
+  bounds the call; efficiency = attainable / measured. The no-overlap sum of compute and
+  memory is reported as well.
 
 Near the balance of the two terms (BF16 and INT8 calls of about 128 rows on a
 32-thread team) the bound assumes an overlap the kernels do not reach, so

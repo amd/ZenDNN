@@ -18,6 +18,7 @@
 import gc
 import inspect
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -35,6 +36,7 @@ from native_brgemm_tuning import results as R  # noqa: E402
 from native_brgemm_tuning.backends import BenchdnnBackend, ReplayBackend  # noqa: E402
 from native_brgemm_tuning.backends import common, jobs  # noqa: E402
 from native_brgemm_tuning.backends.benchdnn import bd_line, parse_result_line  # noqa: E402
+from native_brgemm_tuning.backends.replay import PASS_FLOPS  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 
 LINE = ("[API    ][verbose][12.5]:[MATMUL.NATIVE_BRGEMM] M=8 N=6144 K=4096 pack_nr=32 nr=32 mb=8 "
@@ -355,6 +357,37 @@ class TestReplay(unittest.TestCase):
         self.assertIn("--layers 1 ", be.command(0, small, True))
         self.assertIn("--layers 1 ", ReplayBackend(layers=1).command(0, small, False))
         self.assertEqual(be.describe()["cold_mb"], 256.0)
+
+    def test_a_pass_stops_at_its_work(self):
+        # 256 KB of weight at 100352 rows: 26.3 GFLOP a call, so 304 layers make a pass of
+        # PASS_FLOPS, where 2048 MB of distinct weights would take 7813.
+        be = ReplayBackend(layers=4, cold_mb=2048.0)
+        tall = [Problem("bf16", 100352, 128, 1024)]
+        self.assertEqual(be.timed_layers(tall), int(PASS_FLOPS / (2.0 * 100352 * 128 * 1024)))
+        self.assertIn("--layers 304 ", be.command(0, tall, False))
+        # Never fewer than --layers, and a pass under the cap keeps the cold floor.
+        self.assertEqual(be.timed_layers([Problem("bf16", 1 << 22, 4096, 4096)]), 4)
+        self.assertEqual(be.timed_layers([Problem("bf16", 8, 4096, 4096)]),
+                         int(math.ceil(2048.0 / (4096 * 4096 * 2 / 1e6))))
+        # The driver times every M over every shape of the process: a sparse set's largest pass
+        # is its largest M over both shapes, and its layers keep that pass under the cap.
+        sparse = [Problem("bf16", 1, 1024, 1024), Problem("bf16", 262144, 128, 1024)]
+        largest = 2.0 * 262144 * (1024 * 1024 + 128 * 1024)
+        self.assertEqual(be.timed_layers(sparse), int(PASS_FLOPS / largest))
+        self.assertLessEqual(be.timed_layers(sparse) * largest, PASS_FLOPS)
+
+    def test_ms_whose_largest_pass_cuts_the_cold_floor_get_a_process_each(self):
+        # N = K = 1024 at M 1 to 8192: 2 MB a set, 489 layers for 1024 MB. M 8192's pass of 17.2
+        # GFLOP a layer stops at 465, so it takes a process of its own and every other M keeps
+        # the cold floor; without M 8192 the group stays whole.
+        be = ReplayBackend(layers=4, cold_mb=1024.0)
+        ms = (1, 4, 16, 64, 256, 1024, 4096, 8192)
+        probs = [Problem("bf16", m, 1024, 1024) for m in ms]
+        groups = be.groups(probs)
+        self.assertEqual([[q.m for q in g] for g in groups], [[m] for m in ms])
+        self.assertEqual([be.timed_layers(g) for g in groups], [489] * 7 + [465])
+        self.assertEqual(be.groups(probs[:-1]), [probs[:-1]])
+        self.assertEqual(be.timed_layers(probs[:-1]), 489)
 
     def test_preamble_binds_the_first_cpus(self):
         lines = ReplayBackend(threads=4).preamble()

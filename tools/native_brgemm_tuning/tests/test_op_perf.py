@@ -128,6 +128,23 @@ class TestMachine(unittest.TestCase):
         self.assertFalse(op_perf.cold_weights({"backend": "replay", "cold_mb": 0}))
         self.assertFalse(op_perf.cold_weights({"backend": "benchdnn"}))
 
+    def test_cold_bounds_place_operands_by_their_replay_process(self):
+        # 24 shapes at M 64 share one replay process: each call's own source and output fit half
+        # the team's 33.5 MB of L2, all of them (51.9 MB) only its L3, where the process keeps them.
+        ceil = Ceilings(ceilings_doc())
+        probs = [Problem.parse("dtype=bf16,m=64,n=%d,k=4096,threads=32" % (1024 * i)) for i in range(1, 25)]
+        groups = ReplayBackend(layers=4, cold_mb=1024.0).groups(probs)
+        self.assertEqual([len(g) for g in groups], [24])
+        resident = op_perf.resident_bytes(groups)
+        self.assertEqual(set(resident.values()), {64 * 2 * (24 * 4096 + 1024 * 300)})
+        alone = op_perf.bounds(probs, ceil, cold=True)
+        grouped = op_perf.bounds(probs, ceil, cold=True, groups=groups)
+        self.assertEqual({b.level for b in alone.values()}, {"l2"})
+        self.assertEqual({(b.level, b.weight_level) for b in grouped.values()}, {("l3", "dram")})
+        # Warm, the groups change nothing.
+        self.assertEqual(op_perf.bounds(probs, ceil, cold=False, groups=groups),
+                         op_perf.bounds(probs, ceil, cold=False))
+
     def test_efficiency_rows(self):
         ceil = Ceilings(ceilings_doc())
         p = Problem.parse("dtype=bf16,m=1,n=4096,k=4096,threads=32")
@@ -895,7 +912,7 @@ class TestProbeCli(unittest.TestCase):
         self.assertIn("installed the ceilings of %s" % os.path.join(wd, "probe", "pod-a", "ceilings.json"), out)
         camp = tune.Campaign(wd)
         self.assertTrue(camp.cold)
-        self.assertEqual({b.level for b in camp.bounds.values()}, {"dram"})
+        self.assertEqual({b.weight_level or b.level for b in camp.bounds.values()}, {"dram"})
         self.assertEqual(run("collect", "--workdir", wd)[1].strip(), "no pending session")
 
     def test_launched_through_the_launcher(self):

@@ -332,10 +332,14 @@ is optional: a campaign without ceilings tunes as before.
   before, as failed).
 - With ceilings, `status` gives each problem its bounding resource and the
   built-in plan's and the best plan's efficiency (attainable / measured
-  time, the weights cold for the replay backend with `--cold-mb`, warm for
+  time, the weights cold for the replay backend with `--cold-mb`, from DRAM
+  while the source and the output stay at the level that the sources and
+  outputs of every shape of the problem's replay process fit, warm for
   benchdnn), and their geometric means; `export_report.json` lists them per
   problem with the times, and the tuning file's `meta.op_perf` the
-  percentages and bound kinds only. The best plan is the best candidate a
+  percentages and bound kinds only (the efficiencies of files exported
+  before cold bounds kept the source and output at their level are not
+  comparable with later ones). The best plan is the best candidate a
   confirmation held (`confirmed`), else the search's best (`unconfirmed`),
   or the built-in plan when a confirmation timed the search's best and it
   did not hold (`rejected`).
@@ -458,7 +462,13 @@ after a search with skip and stop.
   model. A process whose shapes are small takes more layers, so that it
   cycles through at least `--cold-mb` of distinct weights (by default eight
   times the L3 of the domains the team spans) whichever problems share it: a
-  confirmation run of a few small shapes measures them cold too. Below that,
+  confirmation run of a few small shapes measures them cold too. The layers
+  stop where the process's largest pass (its largest M over every shape)
+  reaches 8 TFLOP (`PASS_FLOPS`): a call of very many rows reads little weight
+  beside its activations, and its pass would take seconds (at 100352 rows a
+  256 KB weight takes 304 layers, not 8192). Ms that would share a process
+  where that stops the layers short of the cold floor get a process each, so
+  a decode M keeps its cold floor beside a prefill M. Below that,
   a weight may come back from the L3 or with its pages still mapped warm: a
   decode call's time grows with the distinct weights between its visits up
   to about a gigabyte on a 32-thread team. 32
