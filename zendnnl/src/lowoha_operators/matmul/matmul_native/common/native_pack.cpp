@@ -26,6 +26,7 @@
 
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_encode.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
 namespace zendnnl {
@@ -43,39 +44,6 @@ constexpr int kBlockCols = 32;
 constexpr size_t kGroupRowBytes = kBlockCols * 4;
 static_assert(kNativeLayoutPackNr == kBlockCols,
         "the pack writes blocks of 32 columns");
-
-/// The geometries pack_block writes: words of one or two 2-byte elements,
-/// of four 1-byte elements with column sums or of one 4-byte element, and
-/// words of nibbles in two planes of a K quad each, two's complement plus 8.
-/// 1-byte elements always take column sums: the paths of a weight stored
-/// [K, N] write the sums after the quads, and the tile path, which takes
-/// the words without sums, reads 2-byte elements.
-constexpr bool packs(const native_geometry_t &g) {
-    if (g.planes == 2)
-        return g.elem_bits == 4 && g.word_bytes == 4
-                && g.k_per_word == 2 * INT8_VNNI_GRP
-                && g.encode == native_encode_t::nibble_offset && !g.col_sums;
-    if (g.planes != 1 || g.encode != native_encode_t::copy
-            || g.k_per_word * g.elem_bits != g.word_bytes * 8
-            || g.col_sums != (g.elem_bits == 8))
-        return false;
-    return (g.elem_bits == 16 && g.k_per_word <= 2)
-            || (g.elem_bits == 8 && g.k_per_word == INT8_VNNI_GRP)
-            || (g.elem_bits == 32 && g.k_per_word == 1);
-}
-static_assert(!packs({8, 4, INT8_VNNI_GRP, 1, native_encode_t::copy, false}),
-        "1-byte elements without column sums are not a geometry the pack "
-        "writes");
-
-/// Every format packs, and those that unpack hold 2-byte elements.
-constexpr bool packs_every_format() {
-    for (const native_format_desc_t &f : kNativeFormats)
-        if (!packs(f.geometry)
-                || (f.cache.unpack && f.geometry.elem_bits != 16))
-            return false;
-    return true;
-}
-static_assert(packs_every_format(), "a format the pack does not write");
 
 /// Lane i of out[j] is lane j of in[i]: a transpose of 16 x 16 groups of 4
 /// bytes.
@@ -156,7 +124,9 @@ inline __m512i nibble_planes(__m512i v) {
             = _mm512_and_si512(_mm512_xor_si512(_mm512_srli_epi32(v, 4), v),
                     _mm512_set1_epi32(0x00F000F0));
     v = _mm512_xor_si512(v, _mm512_xor_si512(t, _mm512_slli_epi32(t, 4)));
-    return _mm512_xor_si512(v, _mm512_set1_epi8(static_cast<char>(0x88)));
+    return _mm512_xor_si512(v,
+            _mm512_set1_epi8(static_cast<char>(native_encode<
+                    native_encode_t::nibble_offset>::kByteOffset)));
 }
 
 /// The word permutes of 32 pack columns of groups of two 2-byte words (lo
@@ -351,9 +321,9 @@ inline __m256i load_bytes(const uint8_t *row, int p0, int cols) {
 }
 
 /// The block of pack columns p0 .. p0 + 31 of a weight of one-byte elements
-/// stored [K, N], ld bytes apart, in words of K quads, their column sums
-/// after them; Tail as load_bytes (the zero columns sum to zero).
-template <bool Tail>
+/// stored [K, N], ld bytes apart, in words of K quads, with Sums their column
+/// sums after them; Tail as load_bytes (the zero columns sum to zero).
+template <bool Tail, bool Sums>
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
 void pack_block_quads_of_k(
         const uint8_t *w, int K, size_t ld, int p0, uint8_t *blk, int cols) {
@@ -388,12 +358,16 @@ void pack_block_quads_of_k(
         for (int i = 0; i < 4; ++i) {
             _mm256_storeu_si256(
                     reinterpret_cast<__m256i *>(dst + 32 * i), quads[i]);
-            sums[i] = _mm256_add_epi32(sums[i], quad_sums(quads[i]));
+            if constexpr (Sums)
+                sums[i] = _mm256_add_epi32(sums[i], quad_sums(quads[i]));
         }
     }
-    uint8_t *dst = blk + static_cast<size_t>(k_quads) * kGroupRowBytes;
-    for (int i = 0; i < 4; ++i)
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 32 * i), sums[i]);
+    if constexpr (Sums) {
+        uint8_t *dst = blk + static_cast<size_t>(k_quads) * kGroupRowBytes;
+        for (int i = 0; i < 4; ++i)
+            _mm256_storeu_si256(
+                    reinterpret_cast<__m256i *>(dst + 32 * i), sums[i]);
+    }
 }
 
 /// K values of a word of nibbles: two planes of a K quad.
@@ -428,52 +402,166 @@ void pack_block_of_nibbles(const uint8_t *w, int K, int N, size_t ldb,
                     if (k0 < K) lo = nibble_at(w, ldb, transB, k0, p);
                     if (k1 < K) hi = nibble_at(w, ldb, transB, k1, p);
                 }
-                row[j * 4 + q] = static_cast<uint8_t>(
-                        (lo ^ 0x08u) | ((hi ^ 0x08u) << 4));
+                row[j * 4 + q]
+                        = native_encode<native_encode_t::nibble_offset>::byte(
+                                lo, hi);
             }
         }
     }
 }
 
-/// The block nb of a weight of geometry g, stored [K, N] ldb elements apart
-/// or [N, K] when TransB; Tail: the last block, of fewer than 32 columns of
-/// the weight (pack columns from N on are zero).
-template <bool TransB, bool Tail>
-void pack_block(const native_geometry_t &g, const uint8_t *w, int K, int N,
-        size_t ldb, int nb, uint8_t *blk) {
-    const int p0 = nb * kBlockCols;
-    const int cols = N - p0;
-    if (g.planes == 2) {
+/// The writer of the words of a block of encode E (native_encode<E>), one
+/// per encode: writes(g, sums) says whether it writes the words of geometry
+/// g, with sums the column sums of their signed bytes after them (the
+/// block-tail side of column sums of the format's blocks), and
+/// words<TransB, Tail, Sums, G> writes those of geometry G of pack columns
+/// p0 .. p0 + 31 of a weight stored [K, N] ldb elements apart, or [N, K]
+/// when TransB; Tail: the last block, of cols (fewer than 32) columns of the
+/// weight, the pack columns from N on zero.  A new encode adds its writer
+/// here.
+template <native_encode_t E>
+struct block_words;
+
+/// The elements as stored, in one plane of words: 2-byte elements one or
+/// two a word, 1-byte elements four (a K quad), 4-byte elements one; column
+/// sums of 1-byte elements only.
+template <>
+struct block_words<native_encode_t::copy> {
+    static constexpr bool writes(const native_geometry_t &g, bool sums) {
+        if (g.planes != 1 || g.k_per_word * g.elem_bits != g.word_bytes * 8
+                || (sums && g.elem_bits != 8))
+            return false;
+        return (g.elem_bits == 16 && g.k_per_word <= 2)
+                || (g.elem_bits == 8 && g.k_per_word == INT8_VNNI_GRP)
+                || (g.elem_bits == 32 && g.k_per_word == 1);
+    }
+
+    template <bool TransB, bool Tail, bool Sums, int ElemBits, int WordBytes,
+            int KPerWord>
+    static void words(const uint8_t *w, int K, int, size_t ldb, int p0,
+            uint8_t *blk, int cols) {
+        constexpr size_t esz = static_cast<size_t>(ElemBits / 8);
+        if constexpr (TransB) {
+            const size_t k_bytes = static_cast<size_t>(K) * esz;
+            const int groups = static_cast<int>((k_bytes + 3) / 4);
+            if constexpr (WordBytes == 2)
+                pack_block_rows_of_n<Tail, false, false, 2>(
+                        w, ldb * esz, k_bytes, groups, p0, blk, cols);
+            else
+                pack_block_rows_of_n<Tail, Sums, false, 4>(
+                        w, ldb * esz, k_bytes, groups, p0, blk, cols);
+        } else if constexpr (KPerWord == INT8_VNNI_GRP) {
+            pack_block_quads_of_k<Tail, Sums>(w, K, ldb, p0, blk, cols);
+        } else if constexpr (KPerWord == 2) {
+            pack_block_rows_of_k<2, 2, Tail>(w, K, ldb * 2, p0, blk, cols);
+        } else if constexpr (esz == 4) {
+            pack_block_rows_of_k<1, 4, Tail>(w, K, ldb * 4, p0, blk, cols);
+        } else {
+            pack_block_rows_of_k<1, 2, Tail>(w, K, ldb * 2, p0, blk, cols);
+        }
+    }
+};
+
+/// Nibbles in two planes of a K quad each, two's complement plus 8
+/// (native_encode<nibble_offset>), in words of 4 bytes; no column sums.
+template <>
+struct block_words<native_encode_t::nibble_offset> {
+    static constexpr bool writes(const native_geometry_t &g, bool sums) {
+        return g.planes == 2 && g.elem_bits == 4 && g.word_bytes == 4
+                && g.k_per_word == 2 * INT8_VNNI_GRP && !sums;
+    }
+
+    template <bool TransB, bool Tail, bool Sums, int ElemBits, int WordBytes,
+            int KPerWord>
+    static void words(const uint8_t *w, int K, int N, size_t ldb, int p0,
+            uint8_t *blk, int cols) {
         // Rows of whole bytes as groups of 4 bytes, else element by element.
         if (TransB && ldb % 2 == 0 && K % 2 == 0)
             pack_block_rows_of_n<Tail, false, true, 4>(w, ldb / 2,
-                    static_cast<size_t>(K) / 2, native_k_groups(g, K), p0, blk,
-                    cols);
+                    static_cast<size_t>(K) / 2,
+                    K / KPerWord + (K % KPerWord != 0), p0, blk, cols);
         else
             pack_block_of_nibbles(w, K, N, ldb, TransB, p0, blk);
-        return;
     }
-    const size_t esz = static_cast<size_t>(g.elem_bits / 8);
-    if constexpr (TransB) {
-        const size_t k_bytes = static_cast<size_t>(K) * esz;
-        const int groups = static_cast<int>((k_bytes + 3) / 4);
-        if (g.word_bytes == 2)
-            pack_block_rows_of_n<Tail, false, false, 2>(
-                    w, ldb * esz, k_bytes, groups, p0, blk, cols);
-        else if (g.col_sums)
-            pack_block_rows_of_n<Tail, true, false, 4>(
-                    w, ldb * esz, k_bytes, groups, p0, blk, cols);
-        else
-            pack_block_rows_of_n<Tail, false, false, 4>(
-                    w, ldb * esz, k_bytes, groups, p0, blk, cols);
-    } else if (g.k_per_word == INT8_VNNI_GRP) {
-        pack_block_quads_of_k<Tail>(w, K, ldb, p0, blk, cols);
-    } else if (g.k_per_word == 2) {
-        pack_block_rows_of_k<2, 2, Tail>(w, K, ldb * 2, p0, blk, cols);
-    } else if (esz == 4) {
-        pack_block_rows_of_k<1, 4, Tail>(w, K, ldb * 4, p0, blk, cols);
-    } else {
-        pack_block_rows_of_k<1, 2, Tail>(w, K, ldb * 2, p0, blk, cols);
+};
+
+/// The words of a block of format id by the writer of its encode, with the
+/// column sums its description holds at the block tail: one compare per
+/// format, so that only the writers the formats take are made.
+template <bool TransB, bool Tail, size_t I = 0>
+void write_words(native_format_t id, const uint8_t *w, int K, int N, size_t ldb,
+        int p0, uint8_t *blk, int cols) {
+    if constexpr (I + 1 < std::size(kNativeFormats)) {
+        if (id != kNativeFormats[I].id) {
+            write_words<TransB, Tail, I + 1>(id, w, K, N, ldb, p0, blk, cols);
+            return;
+        }
+    }
+    constexpr native_geometry_t g = kNativeFormats[I].geometry;
+    constexpr bool sums
+            = kNativeFormatBlocks[I].side(native_side_kind_t::col_sums)
+            != nullptr;
+    block_words<g.encode>::template words<TransB, Tail, sums, g.elem_bits,
+            g.word_bytes, g.k_per_word>(w, K, N, ldb, p0, blk, cols);
+}
+
+/// Whether the writer of g's encode writes its words, with sums their
+/// column sums.
+constexpr bool writes_words(const native_geometry_t &g, bool sums) {
+    switch (g.encode) {
+        case native_encode_t::copy:
+            return block_words<native_encode_t::copy>::writes(g, sums);
+        case native_encode_t::nibble_offset:
+            return block_words<native_encode_t::nibble_offset>::writes(g, sums);
+    }
+    return false;
+}
+
+/// Every format's blocks are written: the writer of its encode writes its
+/// words with the column sums its description holds at the block tail, and
+/// native_write_tail_side its other block-tail sides; the formats that
+/// unpack hold 2-byte elements.
+constexpr bool packs_every_format() {
+    for (size_t i = 0; i < std::size(kNativeFormats); ++i) {
+        const native_format_desc_t &f = kNativeFormats[i];
+        const native_block_desc_t &b = kNativeFormatBlocks[i];
+        const native_side_t *sums = b.side(native_side_kind_t::col_sums);
+        if (!writes_words(f.geometry, sums != nullptr)
+                || (f.cache.unpack && f.geometry.elem_bits != 16))
+            return false;
+    }
+    return true;
+}
+static_assert(packs_every_format(), "a format the pack does not write");
+static_assert(
+        writes_words(
+                {8, 4, INT8_VNNI_GRP, 1, native_encode_t::copy, false}, false),
+        "1-byte elements in K quads without column sums are words the pack "
+        "writes");
+
+/// The block nb of a weight of format b and geometry g, stored [K, N] ldb
+/// elements apart or [N, K] when TransB: its words by the writer of its
+/// encode, with the column sums of its description; then its other
+/// block-tail sides from the call's tables (native_write_tail_side).  Tail:
+/// the last block, of fewer than 32 columns of the weight (pack columns from
+/// N on are zero).
+template <bool TransB, bool Tail>
+void pack_block(const native_block_desc_t &b, const native_geometry_t &g,
+        const uint8_t *w, int K, int N, size_t ldb, int nb,
+        const native_pack_sides_t &sides, uint8_t *blk) {
+    const int p0 = nb * kBlockCols;
+    write_words<TransB, Tail>(b.id, w, K, N, ldb, p0, blk, N - p0);
+    // Compiled in with the first format that holds such a side.
+    if constexpr (native_blocks_have_other_tail_sides()) {
+        for (int i = 0; i < b.side_count; ++i) {
+            const native_side_t &s = b.sides[i];
+            if (s.at != native_place_t::block_tail
+                    || s.kind == native_side_kind_t::col_sums)
+                continue;
+            native_write_tail_side(s, K, N, kBlockCols, nb,
+                    sides.src[static_cast<int>(s.kind)],
+                    blk + native_block_side_offset(b, g, s.kind, K));
+        }
     }
 }
 
@@ -577,16 +665,20 @@ void for_each_part(int parts, int num_threads, Fn fn) {
 }
 
 template <bool TransB>
-void pack_layout(const native_geometry_t &g, const void *weight, int K, int N,
-        size_t ldb, int pack_nr, void *dst, int num_threads) {
-    const size_t block_bytes = native_block_bytes(g, K, pack_nr);
+void pack_layout(const native_block_desc_t &b, const native_geometry_t &g,
+        const void *weight, int K, int N, size_t ldb, int pack_nr,
+        const native_pack_sides_t &sides, void *dst, int num_threads) {
+    const size_t block_bytes = native_block_bytes(b, g, K, pack_nr);
     const uint8_t *w = static_cast<const uint8_t *>(weight);
     uint8_t *out = static_cast<uint8_t *>(dst);
     // The whole blocks; then, on the calling thread, the block of the last
     // N % pack_nr columns, padded with zero columns.
     const int n_blocks = N / pack_nr;
     const bool tail = n_blocks * pack_nr < N;
-    const int tiles = !TransB && g.planes == 1 && !g.col_sums && K >= kTileMinK
+    // pack_tile writes the words of 2- and 4-byte elements of one plane,
+    // and no side.
+    const int tiles = !TransB && g.planes == 1 && g.elem_bits >= 16
+                    && native_block_tail_col_bytes(b, K) == 0 && K >= kTileMinK
             ? native_pack_tiles(n_blocks, native_k_groups(g, K))
             : 0;
     if (tiles > 0) {
@@ -594,20 +686,21 @@ void pack_layout(const native_geometry_t &g, const void *weight, int K, int N,
             pack_tile(g, w, K, ldb, t, n_blocks, block_bytes, out);
         });
     } else {
-        for_each_part(n_blocks, num_threads, [=](int nb) {
+        for_each_part(n_blocks, num_threads, [=, &b, &sides](int nb) {
             pack_block<TransB, false>(
-                    g, w, K, N, ldb, nb, out + nb * block_bytes);
+                    b, g, w, K, N, ldb, nb, sides, out + nb * block_bytes);
         });
     }
     if (tail)
-        pack_block<TransB, true>(g, w, K, N, ldb, n_blocks,
+        pack_block<TransB, true>(b, g, w, K, N, ldb, n_blocks, sides,
                 out + static_cast<size_t>(n_blocks) * block_bytes);
 }
 
 template <bool TransB, int KPerWord>
-void unpack_layout(const native_geometry_t &g, const void *packed, int K, int N,
-        size_t ldb, int pack_nr, void *weight, int num_threads) {
-    const size_t block_bytes = native_block_bytes(g, K, pack_nr);
+void unpack_layout(const native_block_desc_t &b, const native_geometry_t &g,
+        const void *packed, int K, int N, size_t ldb, int pack_nr, void *weight,
+        int num_threads) {
+    const size_t block_bytes = native_block_bytes(b, g, K, pack_nr);
     const uint8_t *in = static_cast<const uint8_t *>(packed);
     uint16_t *w = static_cast<uint16_t *>(weight);
     for_each_part(N / pack_nr, num_threads, [=](int nb) {
@@ -637,32 +730,54 @@ size_t native_packed_bytes(data_type_t wei_dt, int K, int N, int pack_nr) {
 
 status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
         int N, int ldb, int pack_nr, bool transB, void *dst, int num_threads) {
+    return native_pack_weight(wei_dt, weight, K, N, ldb, pack_nr, transB,
+            native_pack_sides_t {}, dst, num_threads);
+}
+
+status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
+        int N, int ldb, int pack_nr, bool transB,
+        const native_pack_sides_t &sides, void *dst, int num_threads) {
     assert(native_layout_fits(wei_dt, K, N, pack_nr));
-    if (weight == nullptr || dst == nullptr || ldb < (transB ? K : N)) {
+    const native_format_desc_t &f = native_format(wei_dt);
+    const native_block_desc_t &b = native_block(f.id);
+    bool sides_given = true;
+    if constexpr (native_blocks_have_other_tail_sides()) {
+        for (int i = 0; i < b.side_count; ++i)
+            if (b.sides[i].at == native_place_t::block_tail
+                    && b.sides[i].kind != native_side_kind_t::col_sums
+                    && sides.src[static_cast<int>(b.sides[i].kind)] == nullptr)
+                sides_given = false;
+    }
+    if (weight == nullptr || dst == nullptr || ldb < (transB ? K : N)
+            || !sides_given) {
         log_error("native pack: no native layout for wei=",
                 zendnnl::common::dtype_info(wei_dt), " K=", K, " N=", N,
                 " ldb=", ldb, " pack_nr=", pack_nr, " transB=", transB,
-                " weight=", weight, " dst=", dst);
+                " weight=", weight, " dst=", dst,
+                " block-tail sides given=", sides_given);
         return status_t::failure;
     }
-    const native_geometry_t g = native_geometry(wei_dt);
+    const native_geometry_t g = f.geometry;
     const size_t ld = static_cast<size_t>(ldb);
     if (transB)
-        pack_layout<true>(g, weight, K, N, ld, pack_nr, dst, num_threads);
+        pack_layout<true>(
+                b, g, weight, K, N, ld, pack_nr, sides, dst, num_threads);
     else
-        pack_layout<false>(g, weight, K, N, ld, pack_nr, dst, num_threads);
+        pack_layout<false>(
+                b, g, weight, K, N, ld, pack_nr, sides, dst, num_threads);
     return status_t::success;
 }
 
 void native_unpack_weight(data_type_t wei_dt, const void *packed, int K, int N,
         int ldb, int pack_nr, bool transB, void *weight, int num_threads) {
     assert(native_format(wei_dt).cache.unpack);
-    const native_geometry_t g = native_geometry(wei_dt);
+    const native_format_desc_t &f = native_format(wei_dt);
+    const native_geometry_t g = f.geometry;
     const auto unpack = g.k_per_word == 2
             ? (transB ? unpack_layout<true, 2> : unpack_layout<false, 2>)
             : (transB ? unpack_layout<true, 1> : unpack_layout<false, 1>);
-    unpack(g, packed, K, N, static_cast<size_t>(ldb), pack_nr, weight,
-            num_threads);
+    unpack(native_block(f.id), g, packed, K, N, static_cast<size_t>(ldb),
+            pack_nr, weight, num_threads);
 }
 
 } // namespace native

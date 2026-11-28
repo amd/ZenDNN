@@ -85,13 +85,24 @@ FIXTURE_PATHS = {f["name"]: f.get("path") for f in fixture_tables()["families"]}
 # "<path>_<field>" per compute path, and the memory terms, which a file gives both of.
 MODEL_PATH_FIELDS = ("ipc", "lat", "chains")
 MODEL_MEMORY_KEYS = ("mem_cycles", "stream_cycles")
-MODEL_KEYS = tuple("%s_%s" % (p, f) for p in DOT_PATHS for f in MODEL_PATH_FIELDS) + MODEL_MEMORY_KEYS
 # Their bounds (apply_native_uarch): an ipc above 0 and at most MODEL_MAX_IPC, a latency 1 to
 # MODEL_MAX_LAT, chains 1 to MODEL_MAX_CHAINS, a memory term 1 to MODEL_MAX_CYCLES.
 MODEL_MAX_IPC = 64
 MODEL_MAX_LAT = 64
 MODEL_MAX_CHAINS = 64
 MODEL_MAX_CYCLES = 1 << 20
+# The accel engine's terms of a machine model (native_accel_terms_t; kNativeUarchAccelKeys): a rate per op
+# (kNativeAccelOpNames) above 0 and at most MODEL_MAX_IPC, and the other terms, whole numbers from 1 to their
+# largest value (kNativeUarchAccelMax).  No plan of today reads them.
+ACCEL_OPS = ("int8", "bf16", "f16", "f32", "int4", "fp8", "fp4", "scaled")
+MODEL_ACCEL_TERMS = {"accel_lat": MODEL_MAX_LAT, "accel_drain": MODEL_MAX_CYCLES, "accel_panel": MODEL_MAX_CYCLES,
+                     "accel_session": MODEL_MAX_CYCLES, "accel_smt_pct": 100}
+MODEL_ACCEL_KEYS = tuple("accel_%s_rate" % o for o in ACCEL_OPS) + tuple(MODEL_ACCEL_TERMS)
+# The schema dump's names of the other terms in uarch.accel (beside its rate per op), by item.
+DUMP_ACCEL_TERMS = {"accel_lat": "latency", "accel_drain": "drain", "accel_panel": "panel",
+                    "accel_session": "session", "accel_smt_pct": "smt_pct"}
+MODEL_KEYS = (tuple("%s_%s" % (p, f) for p in DOT_PATHS for f in MODEL_PATH_FIELDS) + MODEL_MEMORY_KEYS
+              + MODEL_ACCEL_KEYS)
 # Version 2 hardware keys, in the order the loader checks them.
 HW_KEYS = ("vendor", "family", "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores", "smt",
            "l3_threads", "cores", "logical_cpus")
@@ -322,6 +333,10 @@ class KernelCaps:
         self.mr_mask = int(mask)
         self.max_mr = int(d.get("max_mr", _max_covered(self.mr_mask)))
         self.k_unit = int(d.get("k_unit", self.K_UNITS.get(self.kind, 1)))
+        # The engine of its kernels and, for an accel family, their grid of accumulators.
+        self.engine = str(d.get("engine") or "vec")
+        self.tile_mt = int(d.get("tile_mt") or 0)
+        self.tile_nt = int(d.get("tile_nt") or 0)
 
     def covers(self, mr: int) -> bool:
         """A kernel exists for every row count 1 .. mr."""
@@ -354,6 +369,12 @@ class Family:
         self.vector_cols = int(d["vector_cols"])
         # The compute path of its inner loop (UarchParams::dot).
         self.path = str(d.get("path") or FIXTURE_PATHS.get(self.name) or "fp32")
+        # The engine of its kernels (native_family_engine_t): where they hold their sums, how
+        # they read A, the ops an accel engine must give them.
+        self.engine = str(d.get("engine") or "vec")
+        self.acc = str(d.get("acc") or "regs")
+        self.a_layout = str(d.get("a_layout") or "rows")
+        self.accel_ops = tuple(str(o) for o in d.get("accel_ops") or ())
 
 
 class Route:
@@ -361,12 +382,19 @@ class Route:
     they serve, how the planner plans it (rows, channel, group), whether the cost model
     prices its plans and the name of its GEMV kernels in the plan line."""
 
-    def __init__(self, d: Dict[str, Any]):
+    def __init__(self, d: Dict[str, Any], index: int = 0):
         self.family = str(d["family"])
         self.schemes = tuple(str(s) for s in d.get("int8_schemes") or ())
         self.cls = str(d["class"])
         self.priced = bool(d["priced"])
         self.gemv = str(d.get("gemv") or "")
+        # The rows its calls leave for the finish (native_route_leaves): int32 sums of the
+        # per-channel class, f32 sums of every other.
+        self.rows = str(d.get("rows") or ("i32" if self.cls == "channel" else "f32"))
+        # The position among its format's routes of the vec route it computes (native_route_base):
+        # its own (index) for a route of the vector engine, and in a dump that predates the field.
+        self.index = index
+        self.base = int(d.get("base", index))
 
 
 class Format:
@@ -382,7 +410,15 @@ class Format:
         self.quantized = bool(d["quantized"])
         self.grouped = bool(d["grouped"])
         self.scale_bytes = tuple(int(b) for b in d.get("scale_bytes") or ())
-        self.routes = [Route(r) for r in d["routes"]]
+        self.routes = [Route(r, i) for i, r in enumerate(d["routes"])]
+
+    def vec_routes(self) -> List[Route]:
+        """Its routes of the vector engine, each its own base route: a problem's route is one of them."""
+        return [r for r in self.routes if r.base == r.index]
+
+    def base_of(self, route: Route) -> Route:
+        """The vec route route computes (native_route_base)."""
+        return self.routes[route.base]
 
 
 def route_scheme(route: Route) -> str:
@@ -407,6 +443,33 @@ def _count(v: Any) -> int:
     return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
 
 
+class AccelCaps(NamedTuple):
+    """native_accel_caps_t of the machine the schema was dumped on: what it gives of the accel
+    engine, all zero where it has none (and in a dump that predates it)."""
+    version: int = 0
+    ops: Tuple[str, ...] = ()
+    tiles: int = 0
+    tile_rows: int = 0
+    row_bytes: int = 0
+    scale_groups: int = 0
+    os_ready: bool = False
+    # K values of a row one step of an op sums into an accumulator element, (op, K) pairs of the ops the engine
+    # gives (native_accel_caps_t::op_k).
+    op_k: Tuple[Tuple[str, int], ...] = ()
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "AccelCaps":
+        return cls(_count(d.get("version")), tuple(str(o) for o in d.get("ops") or ()), _count(d.get("tiles")),
+                   _count(d.get("tile_rows")), _count(d.get("row_bytes")), _count(d.get("scale_groups")),
+                   bool(d.get("os_ready")),
+                   tuple((str(o), _count(k)) for o, k in (d.get("op_k") or {}).items() if _count(k)))
+
+    @property
+    def present(self) -> bool:
+        """The engine exists and the process may run its kernels (native_accel_caps_t::present)."""
+        return self.version != 0 and self.os_ready
+
+
 class Hardware:
     """native_hw() of the machine the schema was dumped on."""
 
@@ -423,6 +486,7 @@ class Hardware:
         self.smt = _count(d.get("smt"))
         self.physical_cores = _count(d.get("physical_cores"))
         self.l3_domain_threads = _count(d.get("l3_domain_threads"))
+        self.accel = AccelCaps.from_dict(d.get("accel") or {})
 
     @property
     def isa(self) -> List[str]:
@@ -493,7 +557,7 @@ class Uarch:
                  l3_bytes: int = 33554432, family_l3_cores: Optional[int] = 1,
                  num_cores: int = 1, l3_domain_cores: int = 0, physical_cores: int = 0, fma_ports: int = 2,
                  dot: Optional[Dict[str, Dot]] = None, dot_source: str = "default",
-                 mem_cycles: int = 0, stream_cycles: int = 0):
+                 mem_cycles: int = 0, stream_cycles: int = 0, accel: Optional[Dict[str, float]] = None):
         self.l1d_bytes = l1d_bytes
         self.l2_bytes = l2_bytes
         self.l3_bytes = l3_bytes
@@ -517,6 +581,8 @@ class Uarch:
         # stream_cycles); 0 where not set.
         self.mem_cycles = mem_cycles
         self.stream_cycles = stream_cycles
+        # The accel engine's terms the items set (MODEL_ACCEL_KEYS), by key; no plan of today reads them.
+        self.accel: Dict[str, float] = dict(accel or {})
 
     @property
     def priced(self) -> bool:
@@ -524,6 +590,11 @@ class Uarch:
         model ZENDNNL_MATMUL_NATIVE_UARCH sets; otherwise at 2 a cycle on every path.  A build
         without the model priced with its fma_ports."""
         return self.dot_source in ("env", "fma_ports")
+
+    @property
+    def accel_priced(self) -> bool:
+        """native_accel_terms_t::priced: every term of the accel engine but its rates is set."""
+        return all(self.accel.get(k, 0) > 0 for k in MODEL_ACCEL_TERMS)
 
     def dot_of(self, path: str) -> Dot:
         return self.dot.get(path, DEFAULT_DOT.get(path, Dot(2.0, 6)))
@@ -553,6 +624,15 @@ class Uarch:
         elif d.get("fma_ports") is not None:
             u.dot = {p: v._replace(ipc=float(u.fma_ports)) for p, v in DEFAULT_DOT.items()}
             u.dot_source = "fma_ports"
+        # The accel terms the model's items set (uarch.accel); a zero term is one no item set.
+        accel = d.get("accel")
+        if isinstance(accel, dict):
+            for op, v in (accel.get("rate") or {}).items():
+                if v:
+                    u.accel["accel_%s_rate" % op] = float(v)
+            for k, name in DUMP_ACCEL_TERMS.items():
+                if accel.get(name):
+                    u.accel[k] = int(accel[name])
         return u
 
     @classmethod
@@ -565,12 +645,12 @@ class Uarch:
 
     def with_overrides(self, text: str) -> "Uarch":
         """A copy with "field=value,..." applied (e.g. "family_l3_cores=8"), the machine model's
-        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n" and "stream_cycles=n" as
+        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n", "stream_cycles=n" and the accel terms (MODEL_ACCEL_KEYS) as
         ZENDNNL_MATMUL_NATIVE_UARCH takes them, and fma_ports, which sets every path's ipc.  As
         the library, it refuses an empty item, a space inside an item and a number that is not
         finite or out of its range."""
         u = Uarch(**{k: getattr(self, k) for k in self.FIELDS}, dot=self.dot, dot_source=self.dot_source,
-                  mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles)
+                  mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles, accel=self.accel)
         dot_set = False
         for item in [t.strip(" \t") for t in text.split(",")] if text.strip() else []:
             k, eq, v = item.partition("=")
@@ -592,6 +672,15 @@ class Uarch:
                     u.dot_source = "env"
                     dot_set = True
                     continue
+                if eq and k in MODEL_ACCEL_KEYS:
+                    value = _uarch_number(v)
+                    top = MODEL_ACCEL_TERMS.get(k)
+                    if top is None and not 0 < value <= MODEL_MAX_IPC:
+                        raise ValueError(item)
+                    if top is not None and not (1 <= value <= top and value == int(value)):
+                        raise ValueError(item)
+                    u.accel[k] = value if top is None else int(value)
+                    continue
                 if eq and k in MODEL_MEMORY_KEYS:
                     value = _uarch_number(v)
                     if not (1 <= value <= MODEL_MAX_CYCLES and value == int(value)):
@@ -607,8 +696,9 @@ class Uarch:
                     u.dot_source = "fma_ports"
             except (ValueError, OverflowError):
                 raise SchemaError("bad uarch override %r (fields: %s, <path>_ipc, <path>_lat, mem_cycles, "
-                                  "stream_cycles; paths: %s)"
-                                  % (item, ", ".join(self.FIELDS), ", ".join(DOT_PATHS))) from None
+                                  "stream_cycles, accel_<op>_rate, %s; paths: %s; ops: %s)"
+                                  % (item, ", ".join(self.FIELDS), ", ".join(MODEL_ACCEL_TERMS), ", ".join(DOT_PATHS),
+                                     ", ".join(ACCEL_OPS))) from None
         if dot_set:
             u.fma_ports = max(1, int(math.floor(u.dot_of("bf16").ipc + 0.5)))
         return u
@@ -626,6 +716,9 @@ class Uarch:
         d["mem_cycles"] = self.mem_cycles
         d["stream_cycles"] = self.stream_cycles
         d["priced"] = self.priced
+        d["accel"] = dict({"rate": {o: float(self.accel.get("accel_%s_rate" % o, 0.0)) for o in ACCEL_OPS}},
+                          **{name: int(self.accel.get(k, 0)) for k, name in DUMP_ACCEL_TERMS.items()},
+                          priced=self.accel_priced)
         return d
 
 
@@ -698,20 +791,21 @@ class Schema:
         return sorted({c.nr for c in self.kernels if c.kind == kind})
 
     def route_of(self, dtype: str, scheme: str = INT8_SCHEME, one_group: bool = False) -> Route:
-        """native_problem_t::route of a weight of type dtype: of a quantized format its route
-        of the INT8 scheme, the kernels of one group over K for one group over K of a format
-        of group scales only (where the registry has them: a build without them runs the
-        group kernels for every weight of the format); of another format the last of its
-        routes the registry has kernels for."""
+        """native_problem_t::route of a weight of type dtype, a route of the vector engine: of a
+        quantized format its route of the INT8 scheme, the kernels of one group over K for one
+        group over K of a format of group scales only (where the registry has them: a build
+        without them runs the group kernels for every weight of the format); of another format
+        the last of its routes the registry has kernels for."""
         f = self.formats[dtype]
+        vec = f.vec_routes()
         if f.quantized:
             if one_group and f.grouped and any(
                     c.kind == r.family and c.serves("per_channel")
-                    for r in f.routes if "per_channel" in r.schemes for c in self.kernels):
+                    for r in vec if "per_channel" in r.schemes for c in self.kernels):
                 scheme = "per_channel"
-            return next(r for r in f.routes if scheme in r.schemes)
-        route = f.routes[0]
-        for r in f.routes[1:]:
+            return next(r for r in vec if scheme in r.schemes)
+        route = vec[0]
+        for r in vec[1:]:
             if any(c.kind == r.family for c in self.kernels):
                 route = r
         return route

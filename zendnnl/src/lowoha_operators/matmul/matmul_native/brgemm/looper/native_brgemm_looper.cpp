@@ -1421,6 +1421,11 @@ status_t run_tiles(const GemmDescriptor &desc,
         if (!float_gemv || (desc.N / 2) % kNativeLayoutPackNr == 0)
             paired_width
                     = native_paired_width(desc.N, p.nr, p.m_blocks, p.threads);
+        // An accel plan keeps the columns of its grid: it pairs at its own
+        // width, else stages its rows.
+        if constexpr (kNativeHasAccelFamilies)
+            if (p.engine.id == native_engine_t::accel && paired_width != p.nr)
+                paired_width = 0;
     }
     const bool paired = paired_width > 0;
     if (paired) p = native_paired_plan(p, problem, paired_width);

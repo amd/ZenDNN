@@ -21,6 +21,7 @@
 #include <string_view>
 
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_engine.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -48,7 +49,19 @@ struct native_hw_t {
     int smt = 0; ///< logical CPUs per core
     int physical_cores = 0; ///< logical_cpus / smt
     int l3_domain_threads = 0; ///< logical CPUs sharing the L3 of CPU 0
+    // Appended at the end: the fields above keep their offsets, which code
+    // of every call reads (native_base_isa).
+    /// The accel engine; all zero, as nothing detects one yet.  Its cost
+    /// terms are the planner's model's (native_plan_accel).
+    native_accel_caps_t accel;
 };
+
+/// Whether hw runs kernels of engine: vec, the vector engine, on the base
+/// instruction sets; accel when its engine is present.
+inline bool native_engine_offered(
+        native_engine_t engine, const native_hw_t &hw) {
+    return engine == native_engine_t::vec ? hw.base_isa : hw.accel.present();
+}
 
 /// Detected once per process, on first use: by the layout rule, a native
 /// BRGEMM plan or a tuning file.
@@ -67,6 +80,11 @@ UarchParams native_plan_uarch(const native_hw_t &hw);
 /// CPUID and the environment alone.  The planner warns once of an ignored
 /// value.
 const UarchParams &native_plan_uarch();
+
+/// The accel terms of the model native_plan_uarch() gives: zero terms with
+/// the accel items of the ZENDNNL_MATMUL_NATIVE_UARCH value it applied, made
+/// with it.
+const native_accel_terms_t &native_plan_accel();
 
 /// Why native_plan_uarch() ignored ZENDNNL_MATMUL_NATIVE_UARCH; empty when it
 /// did not.
@@ -89,14 +107,35 @@ inline constexpr int kNativeUarchMaxCycles = 1 << 20;
 inline constexpr const char *kNativeUarchMemoryKeys[]
         = {"mem_cycles", "stream_cycles"};
 
-/// Applies a ZENDNNL_MATMUL_NATIVE_UARCH value to u, item by item:
+/// The accel terms of a machine model (native_accel_terms_t), items of
+/// their own name: "accel_<op>_rate" for an op of kNativeAccelOpNames, then
+/// the latency, drain, panel, session and SMT share, each "accel_" and the
+/// name here.  A rate is above 0 and at most kNativeUarchMaxIpc, the latency
+/// 1 to kNativeUarchMaxLatency, the share 1 to 100 percent, the other terms
+/// 1 to kNativeUarchMaxCycles.
+inline constexpr const char *kNativeUarchAccelKeys[]
+        = {"lat", "drain", "panel", "session", "smt_pct"};
+/// The largest value of each, by kNativeUarchAccelKeys.
+inline constexpr int kNativeUarchAccelMax[]
+        = {kNativeUarchMaxLatency, kNativeUarchMaxCycles, kNativeUarchMaxCycles,
+                kNativeUarchMaxCycles, 100};
+static_assert(
+        std::size(kNativeUarchAccelMax) == std::size(kNativeUarchAccelKeys),
+        "a bound per accel key");
+
+/// Applies a ZENDNNL_MATMUL_NATIVE_UARCH value to u and accel, item by item:
 /// "<path>_ipc=v" (dot products a cycle, above 0, at most 64),
 /// "<path>_lat=n" (cycles, 1 to 64) and "<path>_chains=n" (independent
 /// accumulators, 1 to 64) for a path of kNativeDotPathNames, and
-/// "mem_cycles=n" and "stream_cycles=n" (the memory terms, 1 to 2^20), comma
-/// separated; dot_source becomes set, so the cost model prices with the
-/// result (native_dot_prices).  On a bad item returns false with why and
-/// leaves u unchanged.
+/// "mem_cycles=n" and "stream_cycles=n" (the memory terms, 1 to 2^20), to u;
+/// the accel items (kNativeUarchAccelKeys) to accel; comma separated.  With
+/// an item of u, dot_source becomes set, so the cost model prices with the
+/// result (native_dot_prices); accel items alone leave u as it is.  On a bad
+/// item returns false with why and leaves u and accel unchanged.
+bool apply_native_uarch(UarchParams &u, native_accel_terms_t &accel,
+        std::string_view text, std::string &why);
+
+/// apply_native_uarch on u, the accel items checked and dropped.
 bool apply_native_uarch(
         UarchParams &u, std::string_view text, std::string &why);
 

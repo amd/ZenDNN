@@ -36,6 +36,9 @@ set(matmul_native_common_headers
   native_epilogue.hpp
   native_operator_bridge.hpp
   native_hw.hpp
+  native_engine.hpp
+  native_block.hpp
+  native_encode.hpp
   native_weight_ends.hpp
   native_int8_scheme.hpp
   native_types.hpp

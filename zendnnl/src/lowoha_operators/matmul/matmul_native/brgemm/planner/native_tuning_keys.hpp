@@ -46,6 +46,11 @@ inline constexpr uint8_t kNativeKeyPerChannel
 inline constexpr uint8_t kNativeKeyPerGroup
         = native_int8_scheme_bit(native_int8_scheme_t::per_group);
 
+enum class native_kernel_kind_t : uint8_t;
+
+/// A key the calls of every family apply.
+inline constexpr uint32_t kNativeKeyEveryFamily = ~0u;
+
 /// One key of native_config_t, named as in the text and JSON forms.
 struct native_config_key_t {
     const char *name;
@@ -57,9 +62,19 @@ struct native_config_key_t {
     /// The INT8 schemes the key applies to, a mask of native_int8_scheme_bit;
     /// an INT8 call of another scheme does not apply the key.
     uint8_t int8_schemes = kNativeInt8AllSchemes;
+    /// The families whose plans the key concerns, a mask of bits 1 << family
+    /// (native_kernel_kind_t), which the schema dump gives: every family for
+    /// each key of today.  No call filters its keys by it yet: with the
+    /// first key of fewer families (one of an accel engine), the planner
+    /// drops it for the calls of the other families where
+    /// native_config_for_scheme drops the keys of the other INT8 schemes.
+    uint32_t families = kNativeKeyEveryFamily;
 
     bool applies_to(native_int8_scheme_t s) const {
         return (int8_schemes & native_int8_scheme_bit(s)) != 0;
+    }
+    bool applies_to(native_kernel_kind_t family) const {
+        return ((families >> static_cast<int>(family)) & 1u) != 0;
     }
 };
 

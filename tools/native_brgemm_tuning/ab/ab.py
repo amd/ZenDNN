@@ -32,25 +32,42 @@ holds.  This script runs the binaries of two builds and compares them:
         binaries in turn: per case the median over the rounds and the B / A ratio, and the geomean
         of the packs and of the unpacks; exit status 2 when a round of A or B times other cases
         than the first round of A, or none.
+  objects
+        the archive's objects under matmul_native and group_matmul, by their bytes; of an object
+        that differs, its functions by symbol (demangled where printed) and their loops (the
+        ranges of backward branches), each the same, the same up to register names or not, with
+        what each relocation reaches (a symbol and offset; data by its bytes and what the
+        relocations in them reach, a string by its text) and the section each function is in; the
+        instruction counts, whether the functions keep their order, and the non-code sections that
+        differ (bytes, or what their relocations reach) with their data symbols that differ.
+        Register names: a name without a digit (the stack and instruction pointers among them) is
+        never renamed, the views of a numbered register are renamed together, and code that
+        transfers control to other code or returns is compared as it is.
+        Exit status 1 when an object differs, or is in one build only, that --list does not
+        name, 2 when a build tree lacks an object of its archive, or --parts names no directory
+        or one of no archive object in either build.
 
 Usage:
   ab.py run <binary-a> <binary-b> [--out DIR] [--modes calls,layout,rules] [--threads N]
             [--filter TEXT] [--show N]
   ab.py size <build-a> <build-b> [--budget PCT] [--same-kernels]
   ab.py pack <binary-a> <binary-b> [--rounds N] [--reps N] [--threads N] [--filter TEXT]
+  ab.py objects <build-a> <build-b> [--list PATH[,PATH...]] [--parts matmul_native,group_matmul]
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
 from collections import Counter
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 MODES = ("calls", "layout", "rules")
 # A log line's [module][level], then its [time].
@@ -60,6 +77,7 @@ PLAN_TAG = "[MATMUL.NATIVE_BRGEMM] "
 RECORD_KINDS = {"layout": ("LAYOUT", "UNPACK"), "rules": ("RULE",)}
 NATIVE_DIR = os.sep + "matmul_native" + os.sep
 KERNEL_DIR = os.sep + os.path.join("matmul_native", "brgemm", "kernel") + os.sep
+OBJECT_PARTS = ("matmul_native", "group_matmul")
 
 
 def corpus_env(binary: str, threads: int) -> Dict[str, str]:
@@ -425,6 +443,486 @@ def cmd_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+Insn = Tuple[int, str, Optional[int]]
+# objdump -d -r of a relocatable object: a section's header, a function's first line, an instruction, a
+# relocation (its offset, type and target), a branch target and an operand that names a register.
+SECTION_RE = re.compile(r"^Disassembly of section (\S+):$")
+FUNC_RE = re.compile(r"^([0-9a-f]+) <(.*)>:$")
+INSN_RE = re.compile(r"^\s+([0-9a-f]+):\s+(.*)$")
+RELOC_RE = re.compile(r"^\s+([0-9a-f]+): (R_\S+)\s+(.*)$")
+TARGET_RE = re.compile(r"\b([0-9a-f]+) <([^>]*)>$")
+REGISTER_RE = re.compile(r"%(\w+)")
+ADDEND_RE = re.compile(r"^(.*?)([+-]0x[0-9a-f]+)?$")
+# An operand that transfers control through a register or memory (an indirect branch or call).
+INDIRECT_RE = re.compile(r"(^|[\s,])\*")
+# The characters of an operand: an instruction with none has implicit operands only (a return among them).
+OPERAND_CHARS = set("%$(<*0123456789")
+ELF_SECTION_FLAG_EXEC = 0x4
+ELF_SECTION_FLAG_STRINGS = 0x20
+ELF_SKIPPED_TYPES = {0, 2, 3, 4, 9, 17}  # null, symbols, strings, relocations of both kinds, groups
+
+
+class ElfObject:
+    """The sections, symbols and relocations of a relocatable ELF object (64-bit, little endian), to resolve what
+    a relocation reaches and to compare the non-code sections."""
+
+    def __init__(self, path: str):
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+            raise RuntimeError(f"{path} is no 64-bit little-endian ELF object")
+        shoff, = struct.unpack_from("<Q", data, 0x28)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+        heads = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+        names = data[heads[shstrndx][4]:heads[shstrndx][4] + heads[shstrndx][5]]
+        self.sections = []
+        for name, kind, flags, _, offset, size, link, info, _, entsize in heads:
+            self.sections.append({"name": names[name:names.index(b"\0", name)].decode(), "type": kind,
+                                  "flags": flags, "size": size, "link": link, "info": info, "entsize": entsize,
+                                  "data": b"" if kind == 8 else data[offset:offset + size]})
+        self.symbols = []
+        for sec in self.sections:
+            if sec["type"] != 2:
+                continue
+            strings = self.sections[sec["link"]]["data"]
+            for i in range(0, len(sec["data"]), 24):
+                name, info, _, shndx, value, size = struct.unpack_from("<IBBHQQ", sec["data"], i)
+                self.symbols.append({"name": strings[name:strings.index(b"\0", name)].decode(),
+                                     "type": info & 0xF, "shndx": shndx, "value": value, "size": size})
+        self.relocs: Dict[int, List[Tuple[int, int, int]]] = {}
+        for sec in self.sections:
+            if sec["type"] == 4:
+                self.relocs[sec["info"]] = sorted(struct.unpack_from("<QQq", sec["data"], i)
+                                                  for i in range(0, len(sec["data"]), 24))
+        self.named: Dict[str, List[dict]] = {}
+        self.defined: Dict[int, List[dict]] = {}
+        for sym in self.symbols:
+            if sym["name"] and sym["type"] != 3 and 0 < sym["shndx"] < len(self.sections):
+                self.named.setdefault(sym["name"], []).append(sym)
+                self.defined.setdefault(sym["shndx"], []).append(sym)
+        self.section_ids: Dict[str, List[int]] = {}
+        for i, sec in enumerate(self.sections):
+            self.section_ids.setdefault(sec["name"], []).append(i)
+        self.digests: Dict[int, str] = {}
+
+    def symbol_name(self, index: int) -> str:
+        sym = self.symbols[index] if index < len(self.symbols) else None
+        if sym is None:
+            return "?"
+        if sym["type"] == 3 and sym["shndx"] < len(self.sections):
+            return self.sections[sym["shndx"]]["name"]
+        return sym["name"]
+
+    def entry(self, sym: dict) -> bytes:
+        """The bytes a symbol marks: its size, or for a label of none up to the next symbol of its section (to
+        the end of the string for a string section)."""
+        sec = self.sections[sym["shndx"]]
+        start = sym["value"]
+        if sym["size"]:
+            end = start + sym["size"]
+        elif sec["flags"] & ELF_SECTION_FLAG_STRINGS:
+            end = sec["data"].find(b"\0", start) + 1 or sec["size"]
+        else:
+            later = [s["value"] for s in self.symbols if s["shndx"] == sym["shndx"] and s["value"] > start]
+            end = min(later, default=sec["size"])
+        return sec["data"][start:end] if sec["type"] != 8 else b"\0" * (end - start)
+
+    def resolve(self, target: str, span: int) -> str:
+        """What a relocation's target (symbol and addend, as objdump writes it) reaches, the same text for the same
+        reach in another build: a defined symbol with its offset and the digest of what it holds (bytes_of: data
+        only, the functions compare code); a local label by the digest of what it marks (its number dropped); a
+        section symbol of strings by the texts at the addend plus each length up to span (the bytes from the
+        relocation to the end of its instruction, which a reach relative to the instruction adds), another section
+        symbol by the defined symbol whose bytes hold the addend plus span, or failing that the addend plus less of
+        it, else by the digest of what the whole section holds; an undefined symbol by its name and offset."""
+        name, addend = ADDEND_RE.match(target.strip()).groups()
+        addend = addend or ""
+        value = int(addend, 16) if addend else 0
+        syms = self.named.get(name)
+        if syms and len(syms) == 1:
+            sym = syms[0]
+            label = re.sub(r"\.L(C)?\d+$", r".L\1", name) if name.startswith(".L") else name
+            return f"{label}{addend}{self.bytes_of(sym)}"
+        if name in self.section_ids and len(self.section_ids[name]) == 1:
+            shndx = self.section_ids[name][0]
+            texts = [self.string_at(shndx, value + d) for d in range(span, -1, -1)]
+            if all(texts):
+                return ",".join(texts)
+            for d in range(span, -1, -1):
+                sym = self.covering(shndx, value + d)
+                if sym is not None:
+                    label = re.sub(r"\.L(C)?\d+$", r".L\1", sym["name"])
+                    off = value - sym["value"]
+                    return f"{name}:{label}{off:+#x}{self.bytes_of(sym)}"
+            sec = self.sections[shndx]
+            whole = "" if sec["flags"] & ELF_SECTION_FLAG_EXEC else "=" + self.held(shndx, 0, sec["data"])[:16]
+            return f"{name}{addend}{whole}"
+        return f"{name}{addend}"
+
+    def bytes_of(self, sym: dict) -> str:
+        """The digest of what a symbol of data holds (held), as resolve appends it; none for code, which the
+        functions compare."""
+        if self.sections[sym["shndx"]]["flags"] & ELF_SECTION_FLAG_EXEC:
+            return ""
+        if id(sym) not in self.digests:
+            self.digests[id(sym)] = self.held(sym["shndx"], sym["value"], self.entry(sym))
+        return "=" + self.digests[id(sym)][:16]
+
+    def held(self, shndx: int, start: int, data: bytes) -> str:
+        """The digest of the bytes data at offset start of section shndx and of the relocations in them, each by
+        its offset from start, its type and what it reaches (reach): a table of pointers holds no other bytes."""
+        relocs = self.relocs.get(shndx, [])
+        first, end = bisect.bisect_left(relocs, (start,)), bisect.bisect_left(relocs, (start + len(data),))
+        held = [digest(data)] + [f"{off - start:x} {info & 0xFFFFFFFF} {self.reach(info >> 32, a)}"
+                                 for off, info, a in relocs[first:end]]
+        return digest("\n".join(held).encode())
+
+    def reach(self, index: int, addend: int) -> str:
+        """What a relocation in data reaches, without what further data holds: a string by its text, a function
+        or other symbol by its name and offset (a section symbol by the defined symbol whose bytes hold the
+        addend, else by the section's name and the addend)."""
+        if index >= len(self.symbols):
+            return "?"
+        sym = self.symbols[index]
+        shndx = sym["shndx"]
+        if 0 < shndx < len(self.sections):
+            text = self.string_at(shndx, sym["value"] + addend)
+            if text:
+                return text
+            if sym["type"] == 3:
+                hold = self.covering(shndx, addend)
+                if hold is None:
+                    return f"{self.sections[shndx]['name']}{addend:+#x}"
+                sym, addend = hold, addend - hold["value"]
+        label = re.sub(r"\.L(C)?\d+$", r".L\1", sym["name"])
+        return f"{label}{addend:+#x}"
+
+    def covering(self, shndx: int, at: int) -> Optional[dict]:
+        """The first defined symbol of section shndx whose bytes hold offset at, or None."""
+        for sym in self.defined.get(shndx, ()):
+            if sym["value"] <= at < sym["value"] + (sym["size"] or len(self.entry(sym))):
+                return sym
+        return None
+
+    def string_at(self, shndx: int, at: int) -> str:
+        """The text at offset at of a section of strings, up to its terminator, by the section's name and the
+        digest of the text; "" in another section or outside it."""
+        sec = self.sections[shndx]
+        data = sec["data"]
+        if not sec["flags"] & ELF_SECTION_FLAG_STRINGS or not 0 <= at < len(data):
+            return ""
+        unit = b"\0" * max(sec["entsize"], 1)
+        end = data.find(unit, at)
+        while end >= 0 and (end - at) % len(unit):
+            end = data.find(unit, end + 1)
+        return f'{sec["name"]}:"{digest(data[at:] if end < 0 else data[at:end + len(unit)])[:16]}"'
+
+    def data_sections(self) -> Dict[Tuple[str, int], Tuple[str, Tuple[str, ...], Dict[str, str]]]:
+        """The sections that hold no code, by name and occurrence: the digest of their bytes (their size for
+        those without), their relocations, each its offset, type and the target it reaches, and their data
+        symbols other than local labels, each by name with the digest of what it holds (bytes_of)."""
+        out: Dict[Tuple[str, int], Tuple[str, Tuple[str, ...], Dict[str, str]]] = {}
+        seen: Counter = Counter()
+        for i, sec in enumerate(self.sections):
+            if sec["type"] in ELF_SKIPPED_TYPES or sec["flags"] & ELF_SECTION_FLAG_EXEC:
+                continue
+            key = (sec["name"], seen[sec["name"]])
+            seen[sec["name"]] += 1
+            relocs = tuple(f"{off:x} {info & 0xFFFFFFFF} "
+                           f"{self.resolve(self.symbol_name(info >> 32) + (f'{a:+#x}' if a else ''), 0)}"
+                           for off, info, a in self.relocs.get(i, ()))
+            body = digest(sec["data"]) if sec["type"] != 8 else f"{sec['size']} bytes"
+            symbols: Dict[str, str] = {}
+            names: Counter = Counter()
+            for sym in self.defined.get(i, ()):
+                if not sym["name"].startswith(".L"):
+                    names[sym["name"]] += 1
+                    n = names[sym["name"]]
+                    symbols[sym["name"] + (f" #{n}" if n > 1 else "")] = self.bytes_of(sym)
+            out[key] = (body, relocs, symbols)
+        return out
+
+
+def object_map(build: str, part: str) -> Dict[str, str]:
+    """The archive's objects under the directory part (objects_under), by their path under the
+    archive target."""
+    root = os.path.join(build, "zendnnl", "src", "CMakeFiles", "zendnnl_archive.dir")
+    return {os.path.relpath(p, root): p for p in objects_under(build, os.sep + part + os.sep)}
+
+
+Function = Tuple[str, str, List[Insn]]
+
+
+def parse_disassembly(text: str, resolve: Optional[Callable[[str, int], str]] = None) -> List[Function]:
+    """The functions of objdump -d -r output, in its order: each its name (as the symbol table holds it), its
+    section and its instructions, an instruction as (offset from the function start, its text without address,
+    the offset its branch goes to inside the function or None).  A relocation folds its type and what it
+    reaches (resolve(target, bytes from it to the end of its instruction); by default the target with the
+    numbers of local labels dropped) into the instruction it is in; a branch through a relocation, or to
+    another function, names it as <@target> (a branch to another function by the symbol and offset objdump
+    gives, its address dropped); the numbers of local labels are dropped: the text of the same code at other
+    addresses is the same."""
+    funcs: List[Function] = []
+    name, start, section = None, 0, ""
+    lines = text.splitlines()
+    for at, line in enumerate(lines):
+        m = SECTION_RE.match(line)
+        if m:
+            section = m.group(1)
+            name = None
+            continue
+        m = FUNC_RE.match(line)
+        if m:
+            name, start = m.group(2), int(m.group(1), 16)
+            funcs.append((name, section, []))
+            continue
+        if name is None:
+            continue
+        insns = funcs[-1][2]
+        r = RELOC_RE.match(line)
+        if r:
+            if insns:
+                off, ins, tgt = insns[-1]
+                nxt = next((INSN_RE.match(x) for x in lines[at + 1:] if INSN_RE.match(x) or FUNC_RE.match(x)
+                            or SECTION_RE.match(x)), None)
+                end = int(nxt.group(1), 16) - start if nxt else int(r.group(1), 16) - start + 4
+                span = max(0, end - (int(r.group(1), 16) - start))
+                reach = resolve(r.group(3), span) if resolve else re.sub(r"\.L(C)?\d+", r".L\1", r.group(3).strip())
+                if ins.endswith(">"):
+                    ins, tgt = re.sub(r"<[^<>]*>$", "<@%s>" % reach, ins), None
+                insns[-1] = (off, ins + " ->" + r.group(2) + ":" + reach, tgt)
+            continue
+        i = INSN_RE.match(line)
+        if not i:
+            continue
+        off = int(i.group(1), 16) - start
+        ins = re.sub(r"\s+#.*$", "", i.group(2).strip())
+        tgt = None
+        t = TARGET_RE.search(ins)
+        if t:
+            label = t.group(2)
+            if label == name or label.startswith(name + "+0x"):
+                tgt = int(t.group(1), 16) - start
+                ins = ins[:t.start()] + "<+0x%x>" % tgt
+            else:
+                ins = ins[:t.start()] + "<@%s>" % label
+        insns.append((off, re.sub(r"\s+", " ", re.sub(r"\.L(C)?\d+", r".L\1", ins)), tgt))
+    return funcs
+
+
+def function_sizes(obj: str) -> Dict[str, int]:
+    """The size of each function of obj (nm -S), by its symbol name."""
+    out = subprocess.run(["nm", "-S", "--defined-only", obj], stdout=subprocess.PIPE, check=True,
+                         universal_newlines=True).stdout
+    sizes = {}
+    for line in out.splitlines():
+        parts = line.split(maxsplit=3)
+        if len(parts) == 4 and parts[2] in ("T", "t", "W", "w"):
+            sizes[parts[3]] = int(parts[1], 16)
+    return sizes
+
+
+def disassemble(obj: str) -> List[Function]:
+    """The functions of obj (parse_disassembly, relocations resolved against obj), each without the padding
+    after its end."""
+    out = subprocess.run(["objdump", "-d", "-r", "--no-show-raw-insn", obj], stdout=subprocess.PIPE,
+                         check=True, universal_newlines=True).stdout
+    sizes = function_sizes(obj)
+    elf = ElfObject(obj)
+    return [(name, sec, [x for x in insns if name not in sizes or x[0] < sizes[name]])
+            for name, sec, insns in parse_disassembly(out, elf.resolve)]
+
+
+def demangled(names: Sequence[str]) -> List[str]:
+    """names as c++filt writes them (as they are where it is missing)."""
+    try:
+        out = subprocess.run(["c++filt"], input="\n".join(names), stdout=subprocess.PIPE, check=True,
+                             universal_newlines=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return list(names)
+    return out if len(out) == len(names) else list(names)
+
+
+def renamed(lines: Sequence[str]) -> Optional[List[str]]:
+    """lines with their register operands renamed, the same text for code that is the same up to the registers
+    it takes; None when no renaming keeps the meaning.  A register named without a digit (a stack or instruction
+    pointer among them) keeps its name; the views of one numbered register share its number, so the numbers
+    are renamed by their first use and the rest of a name kept; none is renamed in code that transfers control
+    to other code (a branch or call through a relocation, to another function or through an operand) or holds
+    an instruction of implicit operands only (a return among them), which take or leave values in registers
+    fixed by the calling convention."""
+    for x in lines:
+        if "<@" in x or INDIRECT_RE.search(x) or not OPERAND_CHARS & set(x.split(" ->")[0].partition(" ")[2] or ""):
+            return None
+    numbers: Dict[str, str] = {}
+
+    def sub(m: re.Match) -> str:
+        reg = re.match(r"([A-Za-z_]*)(\d+)(\w*)$", m.group(1))
+        if not reg:
+            return m.group(0)
+        return "%%%s#%s%s" % (reg.group(1), numbers.setdefault(reg.group(2), str(len(numbers))), reg.group(3))
+    return [REGISTER_RE.sub(sub, x) for x in lines]
+
+
+def loops(insns: Sequence[Insn]) -> List[List[str]]:
+    """The loops of a function: for each backward branch, the instructions from its target to it,
+    branch targets taken from the loop's start."""
+    at = {off: k for k, (off, _, _) in enumerate(insns)}
+    out = []
+    for k, (off, _, tgt) in enumerate(insns):
+        if tgt is not None and tgt <= off and tgt in at:
+            base = insns[at[tgt]][0]
+            out.append([re.sub(r"<\+0x([0-9a-f]+)>", lambda m: "<L+0x%x>" % (int(m.group(1), 16) - base), ins)
+                        for _, ins, _ in insns[at[tgt]:k + 1]])
+    return out
+
+
+def same(a: Sequence[str], b: Sequence[str]) -> str:
+    """'same', 'renamed' (the same up to register names, renamed) or 'differs'."""
+    if list(a) == list(b):
+        return "same"
+    ra, rb = renamed(a), renamed(b)
+    return "renamed" if ra is not None and ra == rb else "differs"
+
+
+def keyed(funcs: List[Function]) -> Dict[Tuple[str, int], Tuple[str, List[Insn]]]:
+    """funcs by name and occurrence of the name."""
+    seen: Counter = Counter()
+    out = {}
+    for name, sec, insns in funcs:
+        out[(name, seen[name])] = (sec, insns)
+        seen[name] += 1
+    return out
+
+
+def compare_functions(fa: List[Function], fb: List[Function]) -> Dict[str, object]:
+    """The functions of two objects by name: how many are the same, the same up to register names,
+    differ (their code, or the section they are in), or are in one object only; their loops the same way;
+    the instruction counts; whether the shared functions come in the same order."""
+    a, b = keyed(fa), keyed(fb)
+    count: Counter = Counter()
+    loop_count: Counter = Counter()
+    differ = []
+    for key, (sec, insns) in a.items():
+        if key not in b:
+            count["only in A"] += 1
+            continue
+        sec_b, insns_b = b[key]
+        verdict = same([x for _, x, _ in insns], [x for _, x, _ in insns_b])
+        if sec != sec_b:
+            verdict = "differs"
+        count[verdict] += 1
+        if verdict == "differs":
+            differ.append(key[0] + ("" if sec == sec_b else f" (section {sec} -> {sec_b})"))
+        la, lb = loops(insns), loops(insns_b)
+        if len(la) != len(lb):
+            loop_count["differs"] += max(len(la), len(lb))
+        else:
+            for x, y in zip(la, lb):
+                loop_count[same(x, y)] += 1
+    count["only in B"] = sum(1 for key in b if key not in a)
+    shared = [k for k in a if k in b]
+    return {"functions": len(a), "count": count, "loops": loop_count, "differ": differ,
+            "instructions": (sum(len(v[1]) for v in a.values()), sum(len(v[1]) for v in b.values())),
+            "order": shared == [k for k in b if k in a]}
+
+
+def compare_data(da: Dict, db: Dict) -> List[str]:
+    """The non-code sections of two objects (ElfObject.data_sections) that differ: in one object only, in their
+    bytes or in what their relocations reach, each with its data symbols that differ (in what they hold, or in
+    one object only)."""
+    out = []
+    for key in list(da) + [k for k in db if k not in da]:
+        name = key[0] + (f" #{key[1] + 1}" if key[1] else "")
+        if key not in db or key not in da:
+            out.append(f"{name} (only in {'A' if key in da else 'B'})")
+            continue
+        what = [w for w, i in (("bytes", 0), ("relocations", 1)) if da[key][i] != db[key][i]]
+        if what:
+            sa, sb = da[key][2], db[key][2]
+            differ = [s for s in list(sa) + [s for s in sb if s not in sa] if sa.get(s) != sb.get(s)]
+            out.append(f"{name} ({' and '.join(what)}{': ' + ', '.join(demangled(differ)) if differ else ''})")
+    return out
+
+
+def describe(rel: str, cmp: Dict[str, object]) -> str:
+    c, lc = cmp["count"], cmp["loops"]
+    ia, ib = cmp["instructions"]
+    text = (f"{rel}: {c['same']} of {cmp['functions']} functions the same, {c['renamed']} up to register "
+            f"names, {c['differs']} differ")
+    if c["only in A"] or c["only in B"]:
+        text += f", {c['only in A']} only in A, {c['only in B']} only in B"
+    text += (f"; loops {lc['same']} the same, {lc['renamed']} up to register names, {lc['differs']} differ; "
+             f"instructions {ia} -> {ib}; function order {'kept' if cmp['order'] else 'changed'}")
+    data = cmp.get("data")
+    if data is not None:
+        text += f"; data sections {'the same' if not data else 'differ: ' + ', '.join(data)}"
+    return text
+
+
+def listed(rel: str, entries: Sequence[str]) -> bool:
+    """Whether --list names the object at rel: an entry equal to it or to a tail of its path."""
+    path = rel.replace(os.sep, "/")
+    return any(path == e or path.endswith("/" + e) for e in entries)
+
+
+def compare_objects(path_a: str, path_b: str) -> Dict[str, object]:
+    """compare_functions of two objects with their non-code sections (compare_data)."""
+    cmp = compare_functions(disassemble(path_a), disassemble(path_b))
+    cmp["data"] = compare_data(ElfObject(path_a).data_sections(), ElfObject(path_b).data_sections())
+    return cmp
+
+
+def cmd_objects(args: argparse.Namespace) -> int:
+    entries = [e.strip().replace(os.sep, "/") for e in (args.list or "").split(",") if e.strip()]
+    parts = [p.strip() for p in args.parts.split(",") if p.strip()]
+    if not parts:
+        print("--parts names no directory", file=sys.stderr)
+        return 2
+    maps = {p: (object_map(args.build_a, p), object_map(args.build_b, p)) for p in parts}
+    empty = [p for p, (a, b) in maps.items() if not a and not b]
+    if empty:
+        print(f"--parts names a directory of no archive object in either build: {', '.join(empty)}", file=sys.stderr)
+        return 2
+    status = 0
+    seen: Set[str] = set()
+    same: Set[str] = set()
+    for part in parts:
+        a, b = maps[part]
+        names = sorted(set(a) | set(b))
+        seen.update(names)
+        identical = 0
+        lines = []
+        for rel in names:
+            is_listed = listed(rel, entries)
+            tag = "listed" if is_listed else "NOT LISTED"
+            if rel not in a or rel not in b:
+                lines.append(f"  ({tag}) {rel}: only in {'B' if rel not in a else 'A'}")
+                status = status if is_listed else 1
+                continue
+            with open(a[rel], "rb") as fa, open(b[rel], "rb") as fb:
+                if fa.read() == fb.read():
+                    identical += 1
+                    same.add(rel)
+                    continue
+            status = status if is_listed else 1
+            cmp = compare_objects(a[rel], b[rel])
+            lines.append(f"  ({tag}) {describe(rel, cmp)}")
+            shown = [n.split(" (section")[0] for n in cmp["differ"][:args.show]]
+            for name, full, pretty in zip(shown, cmp["differ"], demangled(shown)):
+                lines.append(f"      differs: {pretty}{full[len(name):]}")
+        print(f"{part}: {len(names)} objects, {identical} identical")
+        for line in lines:
+            print(line)
+    for e in entries:
+        named = [rel for rel in seen if listed(rel, [e])]
+        if not named:
+            print(f"--list names no object: {e}")
+        elif all(rel in same for rel in named):
+            print(f"--list names an identical object: {e}")
+    return status
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -450,9 +948,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pack.add_argument("--threads", type=int, default=len(os.sched_getaffinity(0)),
                       help="threads of the packs (default: the CPUs this process may run on)")
     pack.add_argument("--filter", help="cases whose name holds this text only")
+    objects = sub.add_parser("objects", help="compare the objects of two builds")
+    objects.add_argument("build_a")
+    objects.add_argument("build_b")
+    objects.add_argument("--list", help="objects expected to differ: paths under the archive target, or "
+                         "tails of them, comma separated")
+    objects.add_argument("--parts", default=",".join(OBJECT_PARTS),
+                         help="directories whose objects are compared, comma separated")
+    objects.add_argument("--show", type=int, default=20, help="functions that differ listed per object")
     args = ap.parse_args(argv)
     try:
-        return {"run": cmd_run, "size": cmd_size, "pack": cmd_pack}[args.cmd](args)
+        return {"run": cmd_run, "size": cmd_size, "pack": cmd_pack, "objects": cmd_objects}[args.cmd](args)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
         print(e, file=sys.stderr)
         return 2

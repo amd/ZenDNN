@@ -92,12 +92,62 @@ def with_newer_key(s: schema_mod.Schema) -> schema_mod.Schema:
     return schema_mod.Schema(dict(s.doc, keys=s.doc["keys"] + [newer]), s.source + " with a newer key")
 
 
+# The accumulators of with_accel_family's engine, synthetic.
+ACCEL_ROWS, ACCEL_ROW_BYTES = 5, 32
+
+
+def with_accel_family(s: schema_mod.Schema) -> schema_mod.Schema:
+    """s as a build whose tables hold a family of the accel engine, accel_bf16, on a machine that offers the
+    engine: its route of the bf16 format computes the format's vec route (base 0), after it as the library's
+    routes of another engine come after the vec ones, and its kernels run on grids of 3 x 2 and 1 x 4
+    accumulators of ACCEL_ROWS rows of ACCEL_ROW_BYTES bytes."""
+    doc = json.loads(json.dumps(s.doc))
+    bf16 = next(f for f in doc["families"] if f["name"] == "bf16")
+    doc["families"].append(dict(bf16, name="accel_bf16", engine="accel", acc="tiles", a_layout="panel",
+                                accel_ops=["bf16"]))
+    fmt = next(f for f in doc["formats"] if f["name"] == "bf16")
+    fmt["routes"].append(dict(fmt["routes"][0], family="accel_bf16", base=0))
+    for mt, nt in ((3, 2), (1, 4)):
+        rows = ACCEL_ROWS * mt
+        doc["kernels"].append({"kind": "accel_bf16", "nr": ACCEL_ROW_BYTES // 4 * nt, "mr_mask": (1 << rows) - 1,
+                               "max_mr": rows, "k_unit": bf16["k_step"], "int8_schemes": [], "engine": "accel",
+                               "tile_mt": mt, "tile_nt": nt})
+    doc["hw"]["accel"] = dict(doc["hw"]["accel"], version=1, ops=["bf16"], tiles=6, tile_rows=ACCEL_ROWS,
+                              row_bytes=ACCEL_ROW_BYTES, os_ready=True,
+                              op_k=dict(doc["hw"]["accel"]["op_k"], bf16=bf16["k_step"]))
+    return schema_mod.Schema(doc, s.source + " with an accel family")
+
+
+def with_accel_int8_family(s: schema_mod.Schema) -> schema_mod.Schema:
+    """s as a build whose tables hold an INT8 family of the accel engine, accel_int8, on a machine that offers the
+    engine: a route of the s8 format for each of its vec routes (per channel, per group), with that route as its
+    base, after the vec routes; the routes register their grids apart, the per-channel kernels on 3 x 2
+    accumulators of ACCEL_ROWS rows of ACCEL_ROW_BYTES bytes and the per-group kernels on 1 x 4 only."""
+    doc = json.loads(json.dumps(s.doc))
+    int8 = next(f for f in doc["families"] if f["name"] == "int8")
+    doc["families"].append(dict(int8, name="accel_int8", engine="accel", acc="tiles", a_layout="panel",
+                                accel_ops=["int8"]))
+    fmt = next(f for f in doc["formats"] if f["name"] == "s8")
+    fmt["routes"] += [dict(r, family="accel_int8", base=i) for i, r in enumerate(fmt["routes"])]
+    for scheme, mt, nt in (("per_channel", 3, 2), ("per_group", 1, 4)):
+        rows = ACCEL_ROWS * mt
+        doc["kernels"].append({"kind": "accel_int8", "nr": ACCEL_ROW_BYTES // 4 * nt, "mr_mask": (1 << rows) - 1,
+                               "max_mr": rows, "k_unit": int8["k_step"], "int8_schemes": [scheme],
+                               "engine": "accel", "tile_mt": mt, "tile_nt": nt})
+    doc["hw"]["accel"] = dict(doc["hw"]["accel"], version=1, ops=["int8"], tiles=6, tile_rows=ACCEL_ROWS,
+                              row_bytes=ACCEL_ROW_BYTES, os_ready=True,
+                              op_k=dict(doc["hw"]["accel"]["op_k"], int8=int8["k_step"]))
+    return schema_mod.Schema(doc, s.source + " with an accel INT8 family")
+
+
 # The schemas of builds without those rules, nb or the other types' tiles of slabs, and of a newer build.
 OLDER = without_bf16_rules(SCHEMA)
 NO_BLOCKS = without_blocks(SCHEMA)
 NO_NB = without_nb(SCHEMA)
 BF16_SLABS = with_bf16_slab_tiles_only(SCHEMA)
 NEWER = with_newer_key(SCHEMA)
+ACCEL = with_accel_family(SCHEMA)
+ACCEL_INT8 = with_accel_int8_family(SCHEMA)
 
 
 def strict_json(text: str) -> Any:

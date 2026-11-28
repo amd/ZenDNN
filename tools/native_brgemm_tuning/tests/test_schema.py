@@ -22,7 +22,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import BF16_RULE_KEYS, BLOCKS_RULE_KEYS, DESIGN, NO_BLOCKS, OLDER, RULES_OFF, SCHEMA  # noqa: E402
+from helpers import ACCEL, BF16_RULE_KEYS, BLOCKS_RULE_KEYS, DESIGN, NO_BLOCKS, OLDER, RULES_OFF, SCHEMA  # noqa: E402
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import schema as S  # noqa: E402
@@ -240,6 +240,91 @@ class TestFixture(unittest.TestCase):
         self.assertEqual((SCHEMA.hw.vendor, SCHEMA.hw.family, SCHEMA.hw.model, SCHEMA.hw.stepping),
                          ("ExampleVendor", 1, 1, 0))
         self.assertTrue(SCHEMA.doc["uarch"]["avx512fp16"])
+
+    def test_accel_engine(self):
+        # The example machine has no accel engine, nor does a dump that predates the field; an engine
+        # is present only with a version and the permission of the OS.
+        self.assertEqual(SCHEMA.hw.accel, S.AccelCaps())
+        self.assertFalse(SCHEMA.hw.accel.present)
+        self.assertFalse(SCHEMA.doc["uarch"]["accel"]["priced"])
+        hw = {k: v for k, v in SCHEMA.doc["hw"].items() if k != "accel"}
+        self.assertEqual(S.Hardware(hw).accel, S.AccelCaps())
+        caps = S.Hardware(dict(hw, accel={"version": 1, "ops": ["int8", "bf16"], "os_ready": True,
+                                          "op_k": {"int8": 4, "bf16": 2, "f16": 0}})).accel
+        self.assertEqual((caps.present, caps.ops), (True, ("int8", "bf16")))
+        self.assertEqual(caps.op_k, (("int8", 4), ("bf16", 2)))
+        # The accel terms are items of the machine model, as the library takes them (apply_native_uarch), named
+        # after the dump's ops; they leave the vector model as it is.
+        self.assertEqual(tuple(SCHEMA.doc["uarch"]["accel"]["rate"]), S.ACCEL_OPS)
+        base = S.Uarch()
+        u = base.with_overrides("accel_int8_rate=3,accel_fp8_rate=1.5,accel_lat=5,accel_drain=7,accel_panel=11,"
+                                "accel_session=13,accel_smt_pct=40")
+        self.assertEqual(u.accel, {"accel_int8_rate": 3.0, "accel_fp8_rate": 1.5, "accel_lat": 5, "accel_drain": 7,
+                                   "accel_panel": 11, "accel_session": 13, "accel_smt_pct": 40})
+        self.assertEqual((u.dot, u.dot_source, u.fma_ports), (base.dot, base.dot_source, base.fma_ports))
+        for bad in ("accel_lat=0", "accel_lat=65", "accel_lat=2.5", "accel_smt_pct=101", "accel_drain=1048577",
+                    "accel_int8_rate=0", "accel_int8_rate=65", "accel_vec_rate=1", "accel_cfg=1"):
+            with self.assertRaises(S.SchemaError, msg=bad):
+                base.with_overrides(bad)
+        self.assertFalse(S.Hardware(dict(hw, accel={"version": 1})).accel.present)
+
+    def test_the_accel_terms_of_a_dump_round_trip(self):
+        # The dump's uarch.accel (a rate per op, then the other terms, zero where no item set one) loads as the
+        # terms the items set and writes back in the dump's form.
+        dump = json.loads(json.dumps(SCHEMA.doc["uarch"]))
+        self.assertEqual(S.Uarch.from_dict(dump).accel, {})
+        self.assertEqual(S.Uarch.from_dict(dump).to_dict()["accel"], dump["accel"])
+        dump["accel"] = dict(dump["accel"], rate=dict(dump["accel"]["rate"], int8=4.0, int4=0.5), latency=3, drain=9)
+        u = S.Uarch.from_dict(dump)
+        self.assertEqual(u.accel, {"accel_int8_rate": 4.0, "accel_int4_rate": 0.5, "accel_lat": 3, "accel_drain": 9})
+        self.assertFalse(u.accel_priced)
+        self.assertEqual(u.to_dict()["accel"], dump["accel"])
+        items = S.Uarch().with_overrides("accel_bf16_rate=2.5,accel_lat=5,accel_drain=7,accel_panel=11,"
+                                         "accel_session=13,accel_smt_pct=40")
+        self.assertTrue(items.accel_priced)
+        back = S.Uarch.from_dict(items.to_dict())
+        self.assertEqual(back.accel, items.accel)
+        self.assertEqual(back.to_dict(), items.to_dict())
+        self.assertEqual(items.to_dict()["accel"],
+                         {"rate": dict({o: 0.0 for o in S.ACCEL_OPS}, bf16=2.5), "latency": 5, "drain": 7,
+                          "panel": 11, "session": 13, "smt_pct": 40, "priced": True})
+
+    def test_engines_of_families_routes_and_kernels(self):
+        # Today's families, and so their kernels, are the vector engine's; the per-channel route
+        # leaves int32 rows. A dump that predates the fields reads the same.
+        for f in SCHEMA.families.values():
+            self.assertEqual((f.engine, f.acc, f.a_layout, f.accel_ops), ("vec", "regs", "rows", ()))
+        rows = {(fmt.name, r.cls): r.rows for fmt in SCHEMA.formats.values() for r in fmt.routes}
+        self.assertEqual(rows[("s8", "channel")], "i32")
+        self.assertEqual({v for k, v in rows.items() if k[1] != "channel"}, {"f32"})
+        for k in SCHEMA.kernels:
+            self.assertEqual((k.engine, k.tile_mt, k.tile_nt), ("vec", 0, 0))
+        family = dict(SCHEMA.doc["families"][0])
+        for name in ("engine", "acc", "a_layout", "accel_ops"):
+            family.pop(name)
+        self.assertEqual(S.Family(family).engine, "vec")
+        route = dict(SCHEMA.doc["formats"][1]["routes"][0])
+        route.pop("rows")
+        self.assertEqual(S.Route(route).rows, "i32")
+
+    def test_base_routes(self):
+        # Every route of today computes itself (native_route_base), as does every route of a dump that predates
+        # the field; a route of another engine computes its format's vec route, and a problem's route is a vec
+        # route, though the registry has kernels of the other engine's family (helpers.ACCEL, synthetic).
+        for fmt in SCHEMA.formats.values():
+            self.assertEqual([r.base for r in fmt.routes], list(range(len(fmt.routes))), fmt.name)
+            self.assertEqual(fmt.vec_routes(), fmt.routes, fmt.name)
+        old = dict(SCHEMA.doc["formats"][4])
+        old["routes"] = [{k: v for k, v in r.items() if k != "base"} for r in old["routes"]]
+        self.assertEqual([r.base for r in S.Format(old).routes], [0, 1])
+        bf16 = ACCEL.formats["bf16"]
+        self.assertEqual([r.family for r in bf16.routes], ["bf16", "accel_bf16"])
+        self.assertIs(bf16.base_of(bf16.routes[1]), bf16.routes[0])
+        self.assertEqual([r.family for r in bf16.vec_routes()], ["bf16"])
+        self.assertTrue(any(c.kind == "accel_bf16" for c in ACCEL.kernels))
+        self.assertEqual(ACCEL.route_of("bf16").family, "bf16")
+        self.assertEqual(ACCEL.families["accel_bf16"].engine, "accel")
+        self.assertTrue(ACCEL.hw.accel.present)
 
     def test_machine_model(self):
         from op_perf_utility.tests.helpers import example_doc

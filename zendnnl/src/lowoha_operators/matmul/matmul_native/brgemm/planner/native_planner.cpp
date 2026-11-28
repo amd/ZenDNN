@@ -660,7 +660,9 @@ native_route_t native_problem_t::route() const {
     native_route_t route = native_route_t::bf16;
     bool first = true;
     for (const native_route_desc_t &r : kNativeRoutes) {
-        if (r.format != f.id) continue;
+        if (r.format != f.id
+                || (kNativeHasAccelFamilies && native_route_base(r.id) != r.id))
+            continue;
         if (first || kernels.has(r.family)) route = r.id;
         first = false;
     }
@@ -1434,7 +1436,31 @@ const char *validate_native_plan(
             || q.n_tiles < 1 || p.N % q.nr != 0 || q.n_tiles != p.N / q.nr)
         return "the tile grid does not match M, N, mb and nr";
     const native_kernel_registry_t &kernels = native_kernel_registry();
-    if (q.mr < 1 || q.mr > kMaxCallRows) return "mr is outside 1 .. 12";
+    // The rows per call of a vec plan are its kernels', of an accel plan its
+    // grid's (native_accel_plan_misfit).
+    const bool accel
+            = kNativeHasAccelFamilies && q.engine.id == native_engine_t::accel;
+    if (q.mr < 1 || (!accel && q.mr > kMaxCallRows))
+        return "mr is outside 1 .. 12";
+    // A plan runs on its family's engine: the vector engine without a grid
+    // of accumulators, the accel engine on a machine that offers it, with
+    // a grid of at least one accumulator each way.
+    const native_plan_engine_t &engine = q.engine;
+    if (engine.id != native_family_engine(q.kind).engine)
+        return "the engine is not that of the family of the kernels";
+    if (engine.id == native_engine_t::vec
+                    ? engine.tile_mt != 0 || engine.tile_nt != 0
+                    : !native_engine_offered(engine.id, native_hw())
+                            || engine.tile_mt < 1 || engine.tile_nt < 1)
+        return "a vec plan has a grid of accumulators, or the machine does "
+               "not offer the accel engine or the plan has no grid";
+    if constexpr (kNativeHasAccelFamilies) {
+        if (accel) {
+            const char *why = native_accel_plan_misfit(
+                    q, p, native_hw().accel, kernels.all());
+            if (why != nullptr) return why;
+        }
+    }
     // A float plan runs a family of its format's routes, with a kernel for
     // every row count up to mr at nr, over K passes of whole K steps of its
     // kernels and of whole blocks of a family that accumulates blocks.
@@ -1445,7 +1471,7 @@ const char *validate_native_plan(
                 : native_route(p.route()).family;
         const native_family_desc_t &fam = native_family(kind);
         const rows_reasons_t &why = kRowsReasons[static_cast<int>(kind)];
-        if (kind != q.kind || !kernels.covers(kind, q.mr, q.nr))
+        if (kind != q.kind || (!accel && !kernels.covers(kind, q.mr, q.nr)))
             return why.no_kernel;
         if (q.kc < p.K && (q.kc < fam.k_step || q.kc % fam.k_step != 0))
             return why.kc;
@@ -1542,11 +1568,13 @@ struct native_planner_t::cache_entry_t {
 native_planner_t::native_planner_t(const UarchParams &uarch,
         std::unique_ptr<const native_config_source_t> override_source,
         std::unique_ptr<const native_config_source_t> table_source,
-        std::unique_ptr<const native_config_source_t> rules_source)
+        std::unique_ptr<const native_config_source_t> rules_source,
+        const native_accel_terms_t &accel)
     : uarch_(uarch)
     , override_(std::move(override_source))
     , table_(std::move(table_source))
-    , rules_(std::move(rules_source)) {
+    , rules_(std::move(rules_source))
+    , accel_(accel) {
     cache_ = std::make_unique<std::atomic<const cache_entry_t *>[]>(
             kNativePlanCacheSlots);
     for (size_t i = 0; i < kNativePlanCacheSlots; ++i)
@@ -1752,8 +1780,11 @@ std::unique_ptr<native_planner_t> make_native_planner(
             ? native_plan_uarch()
             : native_model_uarch(native_plan_uarch(native_hw()), file.uarch,
                       native_uarch_text());
+    const native_accel_terms_t accel = file.uarch.empty()
+            ? native_plan_accel()
+            : native_model_accel(file.uarch, native_uarch_text());
     return std::make_unique<native_planner_t>(uarch, std::move(override_source),
-            std::move(file.table), std::move(file.rules));
+            std::move(file.table), std::move(file.rules), accel);
 }
 
 UarchParams native_model_uarch(UarchParams base, std::string_view file_items,
@@ -1763,6 +1794,17 @@ UarchParams native_model_uarch(UarchParams base, std::string_view file_items,
         base.dot_source = native_dot_source_t::file;
     if (!variable_items.empty()) apply_native_uarch(base, variable_items, why);
     return base;
+}
+
+native_accel_terms_t native_model_accel(
+        std::string_view file_items, std::string_view variable_items) {
+    native_accel_terms_t accel;
+    UarchParams scratch;
+    std::string why;
+    apply_native_uarch(scratch, accel, file_items, why);
+    if (!variable_items.empty())
+        apply_native_uarch(scratch, accel, variable_items, why);
+    return accel;
 }
 
 std::string native_plan_source_names(const native_plan_t &plan) {

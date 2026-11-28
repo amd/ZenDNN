@@ -24,6 +24,7 @@
 
 #include "common/error_status.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_block.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
@@ -82,6 +83,16 @@ struct native_weight_view_t {
     const int32_t *col_sums(int nb) const {
         return reinterpret_cast<const int32_t *>(
                 block(nb) + static_cast<size_t>(k_groups) * pack_nr * 4);
+    }
+
+    /// The side of kind k of block nb, as col_sums for s8; nullptr unless
+    /// the blocks of the weight's format hold it at their tail
+    /// (native_block_desc_t).
+    const uint8_t *side(native_side_kind_t k, int nb) const {
+        const native_format_desc_t &f = native_format(wei_dt);
+        const size_t at = native_block_side_offset(
+                native_block(f.id), f.geometry, k, K);
+        return at == kNativeNoTailSide ? nullptr : block(nb) + at;
     }
 
     /// Elements of wei_dt (bytes of an s4 weight) between consecutive K

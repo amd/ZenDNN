@@ -670,6 +670,19 @@ class TestMachineModel(unittest.TestCase):
         for items in ("int8_ipc=x", "int8_ipc=2", ""):
             with self.assertRaises(ValueError):
                 E.model_block(items)
+        # The accel engine's terms are items of a model too (the library's loader takes them): a good one joins
+        # the items, a bad one refuses the model naming its key and range.
+        accel = dict(block, accel_int8_rate=1.5, accel_lat=5, accel_smt_pct=50)
+        self.assertEqual(E.model_items(accel).split(",")[-3:], ["accel_int8_rate=1.5", "accel_lat=5",
+                                                                "accel_smt_pct=50"])
+        self.assertEqual(E.model_block(E.model_items(accel))["accel_int8_rate"], 1.5)
+        for b, why in [(dict(block, accel_int8_rate=0), "uarch.accel_int8_rate is not a number above 0 and at most 64"),
+                       (dict(block, accel_lat=65), "uarch.accel_lat is not a whole number in 1..64"),
+                       (dict(block, accel_smt_pct=101), "uarch.accel_smt_pct is not a whole number in 1..100"),
+                       (dict(block, accel_cfg=1), "uarch has an unknown key 'accel_cfg'")]:
+            with self.assertRaises(ValueError) as e:
+                E.model_items(b)
+            self.assertEqual(str(e.exception), why)
 
 
 class TestInt4Entries(unittest.TestCase):

@@ -15,7 +15,9 @@
 # *******************************************************************************/
 
 # Native BRGEMM over native-layout weights: layout rule and route, layout
-# and weight view, the format, family and route tables, INT8 (per-channel
+# and weight view, the format, family and route tables, the engines and
+# what the machine gives of them, block descriptions and encode policies,
+# INT8 (per-channel
 # and per-group), s4 weights, FP32, F16, epilogue, route parity, refused
 # calls, what matmul_direct's checks take for it, weights of any N, gated
 # calls over the plain layout, planner config and tuning file, plan, cost
@@ -27,6 +29,8 @@ target_sources(gtests
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_layout_rule.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_layout.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_format.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_engine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_fp32.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_f16.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int8.cpp

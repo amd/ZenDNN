@@ -207,16 +207,16 @@ ZENDNNL_NOINLINE status_t quantize_source(const GemmDescriptor &desc,
                 "shape than its scale",
                 why);
 
-    // A transposed source is quantized as given, as matmul's other routes
-    // quantize it, with its quantized rows still transposed, where the
-    // quantization of the same rows made row-major gives other values:
-    // with a weight whose format's other route quantizes it so (s4,
-    // native_contract_t::transposed_as_given), and quantized to s8 with a
-    // scale per row (per tensor at M 1) or per group stored narrower than
-    // f32, which the row kernels quantize with before they narrow it.  Any
-    // other transposed source is made row-major first (a quantization to u8
-    // has to be: the shared quantizer takes no per-row zero points of a
-    // transposed source).
+    // A transposed source is quantized as given, its quantized rows still
+    // transposed, or made row-major first, by the rule of
+    // native_quantizes_as_given, which names this order for native_a_prep
+    // (a test compares the two): as given with a weight whose format's
+    // other route quantizes it so (s4, transposed_as_given), and quantized
+    // to s8 with a scale per row (per tensor at M 1) or per group stored
+    // narrower than f32, which the row kernels quantize with before they
+    // narrow it.  Any other transposed source is made row-major first (a
+    // quantization to u8 has to be: the shared quantizer takes no per-row
+    // zero points of a transposed source).
     const bool narrowed_rows = qp.src_scale.dt != data_type_t::f32
             && (n_scale == M || per_group_src);
     trans = desc.transA

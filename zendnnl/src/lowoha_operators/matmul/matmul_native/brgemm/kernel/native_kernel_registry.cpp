@@ -26,6 +26,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -70,6 +71,15 @@ bool runs(const UarchParams &u, native_isa_t isa) {
         case native_isa_t::avx512_fp16: return u.avx512fp16;
     }
     return false;
+}
+
+/// The engine of family e runs its kernels: a vec family's on the
+/// instruction sets runs() checks; an accel family's on an accel engine
+/// present with every op its kernels need.
+bool accel_ops_given(const native_family_engine_t &e) {
+    if (e.engine == native_engine_t::vec) return true;
+    const native_accel_caps_t &a = native_hw().accel;
+    return a.present() && (a.ops & e.accel_ops) == e.accel_ops;
 }
 
 /// The kernels of a family of the INT8 tile as the registry probes them:
@@ -155,6 +165,7 @@ native_kernel_registry_t::native_kernel_registry_t(uint32_t families) {
             native_kernel_caps_t c;
             c.route = route.id;
             c.kind = route.family;
+            c.engine = native_family_engine(route.family).engine;
             c.nr = 16 << w;
             c.max_mr = rows;
             c.int8_schemes = route.schemes;
@@ -234,7 +245,8 @@ const native_kernel_registry_t &native_kernel_registry() {
         uint32_t families = 0;
         for (const native_family_desc_t &f : kNativeFamilies)
             if (runs(u, f.isa)
-                    && (f.id != native_kernel_kind_t::f16_ph || f16_accum))
+                    && (f.id != native_kernel_kind_t::f16_ph || f16_accum)
+                    && accel_ops_given(native_family_engine(f.id)))
                 families |= 1u << static_cast<int>(f.id);
         return new native_kernel_registry_t(families);
     }();

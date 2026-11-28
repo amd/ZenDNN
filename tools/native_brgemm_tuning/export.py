@@ -70,8 +70,8 @@ from .plan import gemv_schedule
 from .problems import MClass, Problem, class_of, rule_features
 from .results import measured_texts, summarize, utc_now
 from .rules import OPS, eval_rules
-from .schema import (HW_KEYS, ISA_ORDER, MODEL_KEYS, MODEL_MAX_CHAINS, MODEL_MAX_CYCLES, MODEL_MAX_IPC,
-                     MODEL_MAX_LAT, MODEL_MEMORY_KEYS, Schema, SchemaError, Uarch)
+from .schema import (HW_KEYS, ISA_ORDER, MODEL_ACCEL_TERMS, MODEL_KEYS, MODEL_MAX_CHAINS, MODEL_MAX_CYCLES,
+                     MODEL_MAX_IPC, MODEL_MAX_LAT, MODEL_MEMORY_KEYS, Schema, SchemaError, Uarch)
 
 FORMAT = "zendnnl-native-brgemm-tuning"
 # A file without a machine model, and one with the model of one CPU.
@@ -161,9 +161,10 @@ def model_items(block: Any) -> str:
                 raise SchemaError(k)
             Uarch(family_l3_cores=None).with_overrides(item)
         except SchemaError:
-            if k in MODEL_MEMORY_KEYS:
-                raise ValueError("%s.%s is not a whole number in 1..%d" % (MODEL_KEY, k, MODEL_MAX_CYCLES)) from None
-            if k.endswith("_ipc"):
+            if k in MODEL_MEMORY_KEYS or k in MODEL_ACCEL_TERMS:
+                raise ValueError("%s.%s is not a whole number in 1..%d" % (
+                    MODEL_KEY, k, MODEL_ACCEL_TERMS.get(k, MODEL_MAX_CYCLES))) from None
+            if k.endswith(("_ipc", "_rate")):
                 raise ValueError("%s.%s is not a number above 0 and at most %d" % (MODEL_KEY, k, MODEL_MAX_IPC)) \
                     from None
             raise ValueError("%s.%s is not a whole number in 1..%d" % (
@@ -177,7 +178,7 @@ def model_items(block: Any) -> str:
 
 def model_block(items: str) -> Dict[str, Any]:
     """The uarch block of a machine model given as ZENDNNL_MATMUL_NATIVE_UARCH items: each item's key
-    and value as a JSON number, a whole number as an integer but a path's ipc; ValueError when the
+    and value as a JSON number, a whole number as an integer but a path's ipc and an accel rate; ValueError when the
     items are no complete model."""
     block: Dict[str, Any] = {}
     for item in items.split(",") if items else []:
@@ -186,7 +187,7 @@ def model_block(items: str) -> Dict[str, Any]:
             x = float(v)
         except ValueError:
             raise ValueError("%s=... is not a number" % k) from None
-        block[k] = int(x) if x == int(x) and not k.endswith("_ipc") else x
+        block[k] = int(x) if x == int(x) and not k.endswith(("_ipc", "_rate")) else x
     model_items(block)
     return block
 

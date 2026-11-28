@@ -17,7 +17,10 @@
 identical, and a changed byte, plan line, log line (its module and level too), layout, verdict or a
 missing case is named; a run that compares nothing fails; size counts the archive's objects only (by
 their bytes), names the kernel functions of one build only and fails on a tree that lacks the
-archive's objects; pack times the same cases in every round or fails.  With ZENDNNL_AB_CORPUS naming
+archive's objects; pack times the same cases in every round or fails; objects compares the archive's
+objects by their bytes, an object that differs by its functions (what their relocations reach, their
+sections), loops and non-code sections, renames registers only where the code keeps its meaning, and fails
+on an object that differs or is in one build only that --list does not name.  With ZENDNNL_AB_CORPUS naming
 an ab_corpus binary, also what its records hold."""
 
 import contextlib
@@ -351,6 +354,276 @@ class TestPack(unittest.TestCase):
                 self.assertIn("pack: round 1 of B times other cases than round 1 of A", out)
                 self.assertIn(f"{odd} in one of them only", out)
                 self.assertNotIn("geomean", out)
+
+
+class TestObjects(unittest.TestCase):
+    """ab.py objects on scratch build trees: objects by their bytes, an object that differs by its
+    functions (with what their relocations reach and the section each is in), its loops and its non-code
+    sections, and the objects --list names.  Each case that an earlier version read as the same is one."""
+
+    NATIVE = "lowoha_operators/matmul/matmul_native/common/n.cpp.o"
+    GROUP = "lowoha_operators/matmul/group_matmul/g.cpp.o"
+    compile = TestSize.compile
+
+    def tree(self, root, native, group=("group_one",), cxx=False, opt="-O1"):
+        """A build tree whose archive holds a matmul_native object of the C source native (a list of
+        lines; C++ with cxx), compiled with the options opt, and a group_matmul object of the functions
+        group."""
+        src = os.path.join(root, "zendnnl", "src")
+        target = os.path.join(src, "CMakeFiles", "zendnnl_archive.dir")
+        paths = [os.path.join(target, rel) for rel in (self.NATIVE, self.GROUP)]
+        folder, name = os.path.split(paths[0])
+        os.makedirs(folder, exist_ok=True)
+        source = paths[0] + (".cc" if cxx else ".c")
+        with open(source, "w") as f:
+            f.write("".join(native))
+        subprocess.run(["c++" if cxx else "cc", "-c", *opt.split(), "-o", name, os.path.basename(source)],
+                       cwd=folder, check=True)
+        os.remove(source)
+        self.compile(paths[1], list(group))
+        subprocess.run(["ar", "qc", os.path.join(src, "libzendnnl_archive.a"), *paths], check=True)
+
+    def objects(self, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            status = A.main(["objects", *args])
+        return status, buf.getvalue()
+
+    def pair(self, d, native_a, native_b, cxx=False, opt="-O1"):
+        """The listed object's report of two trees whose matmul_native objects are of native_a and native_b."""
+        a, b = os.path.join(d, "a"), os.path.join(d, "b")
+        self.tree(a, native_a, cxx=cxx, opt=opt)
+        self.tree(b, native_b, cxx=cxx, opt=opt)
+        status, out = self.objects(a, b, "--list", "n.cpp.o")
+        self.assertEqual(status, 0, out)
+        return out
+
+    ONE = "int one(int x) { return x * 3 + 1; }\n"
+    TWO = "int two(int x) { int s = 0; for (int i = 0; i < x; ++i) s += i * x; return s; }\n"
+
+    def test_identical_and_differing_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b, c = (os.path.join(d, n) for n in "abc")
+            self.tree(a, [self.ONE, self.TWO])
+            self.tree(b, [self.ONE, self.TWO])
+            self.tree(c, [self.ONE, self.TWO.replace("i * x", "i * x + 7")])
+            status, out = self.objects(a, b)
+            self.assertEqual(status, 0, out)
+            self.assertIn("matmul_native: 1 objects, 1 identical", out)
+            self.assertIn("group_matmul: 1 objects, 1 identical", out)
+            status, out = self.objects(a, c)
+            self.assertEqual(status, 1, out)
+            self.assertIn("matmul_native: 1 objects, 0 identical", out)
+            self.assertIn("(NOT LISTED) lowoha_operators/matmul/matmul_native/common/n.cpp.o: 1 of 2 functions "
+                          "the same, 0 up to register names, 1 differ", out)
+            self.assertIn("      differs: two", out)
+            self.assertIn("function order kept", out)
+            for entry in ("matmul_native/common/n.cpp.o", "n.cpp.o", self.NATIVE):
+                status, out = self.objects(a, c, "--list", entry)
+                self.assertEqual(status, 0, out)
+                self.assertIn("(listed) ", out)
+            status, out = self.objects(a, c, "--list", "n.cpp.o,m.cpp.o,g.cpp.o")
+            self.assertEqual(status, 0, out)
+            self.assertIn("--list names no object: m.cpp.o", out)
+            self.assertIn("--list names an identical object: g.cpp.o", out)
+            self.assertNotIn("identical object: n.cpp.o", out)
+
+    def test_the_same_functions_in_another_order(self):
+        # Without loops: the padding a loop's start takes inside a function follows its address.
+        three = "int three(int x, int y) { return x * y - 5; }\n"
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, [self.ONE, three], [three, self.ONE])
+            self.assertIn("2 of 2 functions the same", out)
+            self.assertIn("function order changed", out)
+
+    def test_an_object_of_one_build_only_and_a_tree_without_its_objects(self):
+        # A listed object of one build only is reported and passes (a change that adds a source lists it); an
+        # unlisted one fails.
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            self.tree(a, [self.ONE])
+            self.tree(b, [self.ONE])
+            extra = os.path.join(b, "zendnnl", "src", "CMakeFiles", "zendnnl_archive.dir",
+                                 "lowoha_operators/matmul/matmul_native/common/x.cpp.o")
+            self.compile(extra, ["extra"])
+            subprocess.run(["ar", "q", os.path.join(b, "zendnnl", "src", "libzendnnl_archive.a"), extra], check=True)
+            status, out = self.objects(a, b, "--list", "x.cpp.o")
+            self.assertEqual(status, 0, out)
+            self.assertIn("(listed) lowoha_operators/matmul/matmul_native/common/x.cpp.o: only in B", out)
+            self.assertNotIn("--list names no object", out)
+            status, out = self.objects(a, b)
+            self.assertEqual(status, 1, out)
+            self.assertIn("(NOT LISTED) lowoha_operators/matmul/matmul_native/common/x.cpp.o: only in B", out)
+            shutil.rmtree(os.path.join(b, "zendnnl", "src", "CMakeFiles"))
+            status, out = self.objects(a, b)
+            self.assertEqual(status, 2, out)
+            self.assertIn("which no object under", out)
+
+    def test_a_changed_loop_of_a_template_function(self):
+        # The loops of template functions are found (their names hold brackets when demangled), so a changed one
+        # is counted next to an unchanged loop of a plain function.
+        tloop = ("template <int N> int tloop(int x) { int s = 0; for (int i = 0; i < x; ++i) s ^= i * N; "
+                 "return s; }\ntemplate int tloop<3>(int);\n")
+        plain = "int plain(int x) { int s = 0; for (int i = 0; i < x; ++i) s += i * x; return s; }\n"
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, [tloop, plain], [tloop.replace("s ^=", "s +="), plain], cxx=True)
+            self.assertIn("1 of 2 functions the same, 0 up to register names, 1 differ", out)
+            self.assertRegex(out, r"loops [1-9]\d* the same, 0 up to register names, 1 differ")
+            self.assertIn("      differs: int tloop<3>(int)", out)
+            self.assertIn("data sections the same", out)
+
+    def test_the_destructors_of_one_class_are_two_functions(self):
+        # A virtual destructor's deleting and complete versions share a demangled name: each is compared with its
+        # own counterpart, and both count.
+        cls = "struct X { virtual ~X(); int v; };\nX::~X() {}\n"
+        other = "int other(int x) { return x * 3 + 1; }\n"
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, [cls, other], [cls, other.replace("* 3", "* 5")], cxx=True)
+            differs = [x.strip() for x in out.splitlines() if x.strip().startswith("differs:")]
+            self.assertEqual(differs, ["differs: other(int)"], out)
+            self.assertNotIn("only in", out)
+            a = os.path.join(d, "a", "zendnnl", "src", "CMakeFiles", "zendnnl_archive.dir", self.NATIVE)
+            total = sum(len(insns) for _, _, insns in A.disassemble(a))
+            self.assertRegex(out, r"instructions %d -> \d+;" % total)
+            self.assertGreaterEqual(sum(1 for name, _, _ in A.disassemble(a) if "D" in name and "X" in name), 2)
+
+    def test_a_changed_value_of_a_table_the_code_reads(self):
+        # The code is the same, the table it reads is not: the function and the data section differ.
+        tab = "static const int tab[8] = {1, 2, 3, 4, 5, 6, 7, 8};\nint pick(int i) { return tab[i & 7]; }\n"
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, [tab], [tab.replace("7, 8", "7, 9")])
+            self.assertIn("0 of 1 functions the same, 0 up to register names, 1 differ", out)
+            self.assertIn("      differs: pick", out)
+            self.assertRegex(out, r"data sections differ: \.rodata\S* \(bytes: tab\)")
+
+    def test_a_table_of_code_pointers_with_its_entries_exchanged(self):
+        # The table holds relocations, not bytes: its reader's code is the same and what the table holds is not,
+        # so the reader differs and the table is named (at -O2, and at -O2 -fPIC as the library builds).
+        fns = ("static int f1(int x) { return x + 1; }\nstatic int f2(int x) { return x * 2; }\n"
+               "int (*const fns[2])(int) = {f1, f2};\nint dispatch(int i, int x) { return fns[i & 1](x); }\n")
+        for opt in ("-O2", "-O2 -fPIC"):
+            with tempfile.TemporaryDirectory() as d:
+                out = self.pair(d, [fns], [fns.replace("{f1, f2}", "{f2, f1}")], opt=opt)
+                self.assertIn("2 of 3 functions the same, 0 up to register names, 1 differ;", out)
+                self.assertIn("      differs: dispatch\n", out)
+                self.assertRegex(out, r"data sections differ: (\.rodata|\.data\.rel\.ro\S*) \(relocations: fns\)\n")
+
+    def test_the_strings_of_a_table_moved_with_the_same_texts(self):
+        # A text placed before them moves the strings of the table: the table reaches the same texts, so its
+        # reader and its section are the same and only the strings' section differs; a changed text is not.
+        table = ('const char *const reasons[2] = {"the first reason", "the second reason"};\n'
+                 "const char *reason(int i) { return reasons[i & 1]; }\n")
+        first = 'const char *note(void) { return "a note placed first"; }\n'
+        for opt in ("-O2", "-O2 -fPIC"):
+            with tempfile.TemporaryDirectory() as d:
+                out = self.pair(d, [table], [first, table], opt=opt)
+                self.assertIn("1 of 1 functions the same, 0 up to register names, 0 differ, 0 only in A, "
+                              "1 only in B;", out)
+                self.assertRegex(out, r"data sections differ: \.rodata\.str1\.\d+ \(bytes\)")
+                self.assertNotRegex(out, r"(\.rodata|\.data\.rel\.ro\S*) \(")
+            with tempfile.TemporaryDirectory() as d:
+                out = self.pair(d, [table], [table.replace("second", "other")], opt=opt)
+                self.assertIn("0 of 1 functions the same, 0 up to register names, 1 differ;", out)
+                self.assertIn("      differs: reason\n", out)
+                self.assertRegex(out, r"data sections differ: \.rodata\.str1\.\d+ \(bytes\), "
+                                 r"(\.rodata|\.data\.rel\.ro\S*) \(relocations: reasons\)\n")
+
+    def test_a_load_of_another_constant_of_the_pool(self):
+        # Both constants stay in the pool; only the label (and so the constant) f loads changes.
+        pool = ["float f(float x) { return x * 3.0f; }\n", "float g(float x) { return x * 5.0f; }\n",
+                "float h(float x) { return x * 3.0f + 1.0f; }\n"]
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, pool, [pool[0].replace("3.0f", "5.0f")] + pool[1:])
+            self.assertIn("2 of 3 functions the same, 0 up to register names, 1 differ", out)
+            self.assertIn("      differs: f", out)
+
+    def test_parts_that_name_no_object_fail(self):
+        # An empty --parts, or a directory under which neither build has an archive object, would compare
+        # nothing: the gate refuses it.
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            self.tree(a, [self.ONE])
+            self.tree(b, [self.ONE.replace("* 3", "* 5")])
+            for parts, why in (("", "--parts names no directory"), (" , ", "--parts names no directory"),
+                               ("matmul_nativ", "no archive object in either build: matmul_nativ"),
+                               ("matmul_native,group_matmull", "no archive object in either build: group_matmull")):
+                status, out = self.objects(a, b, "--parts", parts)
+                self.assertEqual(status, 2, (parts, out))
+                self.assertIn(why, out)
+                self.assertNotIn(" objects, ", out)
+            status, out = self.objects(a, b, "--parts", " group_matmul ")
+            self.assertEqual(status, 0, out)
+            self.assertIn("group_matmul: 1 objects, 1 identical", out)
+            status, out = self.objects(a, b, "--parts", "matmul_native, group_matmul")
+            self.assertEqual(status, 1, out)
+            self.assertIn("matmul_native: 1 objects, 0 identical", out)
+
+    def test_a_function_moved_to_another_section(self):
+        # The same code and order, f2 now in the section of cold code.
+        two = "int f2(int x) { return x + 1; }\n"
+        with tempfile.TemporaryDirectory() as d:
+            out = self.pair(d, [self.ONE, two], [self.ONE, "__attribute__((cold)) " + two], opt="-O2")
+            self.assertIn("1 of 2 functions the same, 0 up to register names, 1 differ", out)
+            self.assertRegex(out, r"      differs: f2 \(section \.text -> \.text\.unlikely\S*\)")
+
+    # A disassembly in the layout objdump writes, of neutral words: op .. op6 for opcode words, R_TEST_A and
+    # R_TEST_B for relocation types, operands prefixed with % for registers; %v1 .. %v5 and %w1 numbered (the
+    # views of a numbered register share its number), %p and %q named without a digit.
+    TEXT = ("0000000000000000 <f>:\n"
+            "   0:\top %v1,%v2\n"
+            "   3:\top2 $0x1,%v2\n"
+            "   7:\top3 3 <f+0x3>\n"
+            "   9:\top4 e <f+0xe>\n"
+            "\t\t\ta: R_TEST_A\tg-0x4\n"
+            "   e:\top5 0x0(%p),%v3        # 15 <.LC7+0x2>\n"
+            "\t\t\t11: R_TEST_B\t.LC7-0x4\n"
+            "0000000000000020 <h>:\n"
+            "  20:\top6\n")
+
+    def test_register_names_branches_and_loops(self):
+        funcs = A.parse_disassembly(self.TEXT)
+        self.assertEqual([n for n, _, _ in funcs], ["f", "h"])
+        f = funcs[0][2]
+        self.assertEqual([x for _, x, _ in f], ["op %v1,%v2", "op2 $0x1,%v2", "op3 <+0x3>",
+                                                "op4 <@g-0x4> ->R_TEST_A:g-0x4",
+                                                "op5 0x0(%p),%v3 ->R_TEST_B:.LC-0x4"])
+        self.assertEqual(A.loops(f), [["op2 $0x1,%v2", "op3 <L+0x0>"]])
+        moved = A.parse_disassembly(self.TEXT.replace("%v2", "%v5"))
+        self.assertEqual(A.same(A.loops(f)[0], A.loops(moved[0][2])[0]), "renamed")
+        self.assertEqual(A.same(["op %v1,%v2"], ["op %v1,%v1"]), "differs")
+        cmp = A.compare_functions(funcs, moved)
+        # f transfers control to g: compared as it is.
+        self.assertEqual((cmp["count"]["same"], cmp["count"]["renamed"], cmp["count"]["differs"]), (1, 0, 1))
+        self.assertEqual(cmp["loops"]["renamed"], 1)
+
+    def test_a_branch_into_another_function_keeps_its_offset(self):
+        # Without a relocation objdump names a branch's target by the symbol before it and the offset from it: a
+        # branch to h + 0x5 lands elsewhere than one to h.
+        text = "0000000000000000 <f>:\n   0:\top %v1,%v2\n   3:\top4 TARGET\n0000000000000020 <h>:\n  20:\top6\n"
+        to_h = A.parse_disassembly(text.replace("TARGET", "20 <h>"))
+        into_h = A.parse_disassembly(text.replace("TARGET", "25 <h+0x5>"))
+        self.assertEqual([x for _, x, _ in to_h[0][2]], ["op %v1,%v2", "op4 <@h>"])
+        self.assertEqual([x for _, x, _ in into_h[0][2]], ["op %v1,%v2", "op4 <@h+0x5>"])
+        cmp = A.compare_functions(to_h, into_h)
+        self.assertEqual((cmp["count"]["same"], cmp["count"]["renamed"], cmp["count"]["differs"]), (1, 0, 1))
+        self.assertEqual(A.compare_functions(into_h, into_h)["count"]["same"], 2)
+
+    def test_a_register_named_without_a_digit_keeps_its_name(self):
+        # A load through a register named without a digit (as a stack pointer is) is not a load through another.
+        self.assertEqual(A.same(["op 0x8(%p),%v1"], ["op 0x8(%q),%v1"]), "differs")
+        self.assertEqual(A.same(["op 0x8(%p),%v1"], ["op 0x8(%p),%v2"]), "renamed")
+
+    def test_the_views_of_one_register_are_renamed_together(self):
+        # A register and its other view (one number) are one register, not two.
+        self.assertEqual(A.same(["op %w1,%v1"], ["op %w1,%v2"]), "differs")
+        self.assertEqual(A.same(["op %w1,%v1"], ["op %w4,%v4"]), "renamed")
+
+    def test_registers_around_a_transfer_or_a_return_keep_their_names(self):
+        # What a transfer to other code takes in its registers is not renamed, nor what a return gives.
+        self.assertEqual(A.same(["op %v3,%v1", "op4 <@g>"], ["op %v3,%v2", "op4 <@g>"]), "differs")
+        self.assertEqual(A.same(["op %v3,%v1", "op4 *%v6"], ["op %v3,%v2", "op4 *%v6"]), "differs")
+        self.assertEqual(A.same(["op %v3,%v1", "op6"], ["op %v3,%v2", "op6"]), "differs")
+        self.assertEqual(A.same(["op %v3,%v1", "op2 $0x1,%v1"], ["op %v3,%v2", "op2 $0x1,%v2"]), "renamed")
 
 
 @unittest.skipUnless(os.environ.get("ZENDNNL_AB_CORPUS"), "ZENDNNL_AB_CORPUS names no ab_corpus binary")

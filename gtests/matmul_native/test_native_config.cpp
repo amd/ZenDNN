@@ -469,6 +469,27 @@ TEST(NativeConfigText, RoundTripsEveryKey) {
     EXPECT_TRUE(parses("") && parses("  "));
 }
 
+// Every key of today applies to the calls of every family, those its doc
+// names among them, so that no call drops a key it set before.
+TEST(NativeConfigText, EveryKeyAppliesToTheFamiliesOfItsDoc) {
+    size_t count = 0;
+    const native_config_key_t *keys = native_config_keys(count);
+    ASSERT_EQ(count, std::size(kKeyDocs));
+    for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(keys[i].families, kNativeKeyEveryFamily) << keys[i].name;
+        for (const native_family_desc_t &f : kNativeFamilies) {
+            if (((kKeyDocs[i].families >> static_cast<int>(f.id)) & 1u) == 0)
+                continue;
+            EXPECT_TRUE(keys[i].applies_to(f.id))
+                    << keys[i].name << " " << f.name;
+        }
+    }
+    native_config_key_t k = keys[0];
+    k.families = 1u << static_cast<int>(native_kernel_kind_t::int8);
+    EXPECT_TRUE(k.applies_to(native_kernel_kind_t::int8));
+    EXPECT_FALSE(k.applies_to(native_kernel_kind_t::bf16));
+}
+
 // The key docs of the schema dump list every key, in order; each built-in
 // value is heuristic_params_t's, and each key moves the field its doc reads.
 TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
@@ -2146,6 +2167,40 @@ TEST(NativeConfigTuningFile, MachineModelOfVersion3) {
     }
 }
 
+// A version 3 file's machine model may carry the accel engine's terms as
+// items of its uarch block (values derived from the example machine): the
+// planner's model takes them with the file's other items, the variable's
+// over them, and the vector model is the file's without them.
+TEST(NativeConfigTuningFile, MachineModelCarriesTheAccelTerms) {
+    const json model = example_model();
+    if (model.is_null()) GTEST_SKIP() << "no example ceilings";
+    const native_hw_t hw = identified_hw();
+    const json bind = binding_of(hw);
+    json with_accel = model;
+    with_accel["accel_int8_rate"] = 2 * model.at("int8_ipc").get<double>();
+    with_accel["accel_lat"] = model.at("int8_lat");
+    with_accel["accel_drain"] = model.at("stream_cycles");
+    with_accel["accel_panel"] = model.at("stream_cycles");
+    with_accel["accel_session"] = model.at("mem_cycles");
+    with_accel["accel_smt_pct"] = 50;
+    const native_tuning_sources_t s = load(model_file(bind, with_accel), hw);
+    ASSERT_FALSE(s.uarch.empty());
+    const native_accel_terms_t a = native_model_accel(s.uarch, "");
+    EXPECT_EQ(a.rate[static_cast<int>(native_accel_op_t::int8)],
+            2 * model.at("int8_ipc").get<double>());
+    EXPECT_EQ(a.latency, model.at("int8_lat").get<int>());
+    EXPECT_EQ(a.drain, model.at("stream_cycles").get<int>());
+    EXPECT_EQ(a.session, model.at("mem_cycles").get<int>());
+    EXPECT_EQ(a.smt_pct, 50);
+    EXPECT_TRUE(a.priced());
+    EXPECT_TRUE(holds_model(
+            native_model_uarch(UarchParams {}, s.uarch, ""), model));
+    EXPECT_EQ(native_model_accel(s.uarch, "accel_lat=1").latency, 1);
+    EXPECT_EQ(native_model_accel(load(model_file(bind, model), hw).uarch, "")
+                      .latency,
+            0);
+}
+
 // Each malformed machine model, a partial one, a missing or several-valued
 // binding key and an isa other than every feature of the CPU ignore the
 // whole file with one warning, which names keys and ranges, never a value of
@@ -2201,6 +2256,11 @@ TEST(NativeConfigTuningFile, MachineModelRefusals) {
             {bind, with("int8_chains", 0), chains, {}},
             {bind, with("int8_chains", 65), chains, {"65"}},
             {bind, with("int8_chains", 12.5), chains, {"12.5"}},
+            {bind, with("accel_int8_rate", 0), "accel_int8_rate", {}},
+            {bind, with("accel_lat", 65), "accel_lat", {"65"}},
+            {bind, with("accel_smt_pct", 101), "accel_smt_pct", {"101"}},
+            {bind, with("accel_session", 0), "accel_session", {}},
+            {bind, with("accel_cfg", 1), "unknown key 'accel_cfg'", {}},
             {bind, with("mem_cycles", 0),
                     "uarch.mem_cycles is not a whole number in 1..1048576", {}},
             {bind, with("stream_cycles", (1 << 20) + 1),
@@ -3142,6 +3202,19 @@ nlohmann::ordered_json schema_json() {
             {"logical_cpus", hw.logical_cpus}, {"smt", hw.smt},
             {"physical_cores", hw.physical_cores},
             {"l3_domain_threads", hw.l3_domain_threads}};
+    json accel_ops = json::array();
+    for (int i = 0; i < kNativeAccelOps; ++i)
+        if ((hw.accel.ops & (1u << i)) != 0)
+            accel_ops.push_back(kNativeAccelOpNames[i]);
+    doc["hw"]["accel"] = {{"version", hw.accel.version}, {"ops", accel_ops},
+            {"tiles", hw.accel.tiles}, {"tile_rows", hw.accel.tile_rows},
+            {"row_bytes", hw.accel.row_bytes},
+            {"scale_groups", hw.accel.scale_groups},
+            {"os_ready", hw.accel.os_ready}};
+    nlohmann::ordered_json op_k = nlohmann::ordered_json::object();
+    for (int i = 0; i < kNativeAccelOps; ++i)
+        op_k[kNativeAccelOpNames[i]] = hw.accel.op_k[i];
+    doc["hw"]["accel"]["op_k"] = op_k;
     nlohmann::ordered_json dot = nlohmann::ordered_json::object();
     for (int i = 0; i < kNativeDotPaths; ++i)
         dot[kNativeDotPathNames[i]]
@@ -3159,6 +3232,13 @@ nlohmann::ordered_json schema_json() {
                     kNativeDotSourceNames[static_cast<int>(u.dot_source)]},
             {"mem_cycles", u.mem_cycles}, {"stream_cycles", u.stream_cycles},
             {"priced", native_dot_prices(u)}};
+    const native_accel_terms_t &a = native_plan_accel();
+    nlohmann::ordered_json accel_rate = nlohmann::ordered_json::object();
+    for (int i = 0; i < kNativeAccelOps; ++i)
+        accel_rate[kNativeAccelOpNames[i]] = a.rate[i];
+    doc["uarch"]["accel"] = {{"rate", accel_rate}, {"latency", a.latency},
+            {"drain", a.drain}, {"panel", a.panel}, {"session", a.session},
+            {"smt_pct", a.smt_pct}, {"priced", a.priced()}};
     doc["hw_match"] = nlohmann::ordered_json::parse(
             native_brgemm_test::hw_match_text(hw));
 
@@ -3194,13 +3274,27 @@ nlohmann::ordered_json schema_json() {
     const char *const route_classes[] = {"rows", "channel", "group"};
     nlohmann::ordered_json formats = nlohmann::ordered_json::array();
     for (const native_format_desc_t &f : kNativeFormats) {
+        // The position of a route among its format's routes, which names
+        // the vec route each route computes (native_route_base).
+        const auto position = [&f](native_route_t id) {
+            int n = 0;
+            for (const native_route_desc_t &r : kNativeRoutes) {
+                if (r.id == id) return n;
+                n += r.format == f.id ? 1 : 0;
+            }
+            return -1;
+        };
         nlohmann::ordered_json routes = nlohmann::ordered_json::array();
         for (const native_route_desc_t &route : kNativeRoutes)
             if (route.format == f.id)
                 routes.push_back({{"family", native_family(route.family).name},
                         {"int8_schemes", scheme_names(route.schemes)},
                         {"class", route_classes[static_cast<int>(route.cls)]},
-                        {"priced", route.priced}, {"gemv", route.gemv}});
+                        {"priced", route.priced}, {"gemv", route.gemv},
+                        {"rows",
+                                kNativeRowsNames[static_cast<int>(
+                                        native_route_leaves(route.id))]},
+                        {"base", position(native_route_base(route.id))}});
         // The bytes of one weight scale of each type the format takes.
         std::vector<int> scale_bytes;
         for (unsigned i = 0; i < 8 * sizeof(f.contract.scale_types); ++i) {
@@ -3223,28 +3317,51 @@ nlohmann::ordered_json schema_json() {
     }
     doc["formats"] = formats;
     nlohmann::ordered_json families = nlohmann::ordered_json::array();
-    for (const native_family_desc_t &f : kNativeFamilies)
+    for (const native_family_desc_t &f : kNativeFamilies) {
+        const native_family_engine_t &e = native_family_engine(f.id);
+        json ops = json::array();
+        for (int i = 0; i < kNativeAccelOps; ++i)
+            if ((e.accel_ops & (1u << i)) != 0)
+                ops.push_back(kNativeAccelOpNames[i]);
         families.push_back({{"name", f.name}, {"isa", isa_name(f.isa)},
                 {"k_step", f.k_step}, {"slab_cols", native_slab_cols(f.id)},
                 {"operand_bits", f.operand_bits},
                 {"vector_cols", f.vector_cols},
-                {"path", kNativeDotPathNames[static_cast<int>(f.path)]}});
+                {"path", kNativeDotPathNames[static_cast<int>(f.path)]},
+                {"engine", kNativeEngineNames[static_cast<int>(e.engine)]},
+                {"acc", kNativeAccHomeNames[static_cast<int>(e.acc)]},
+                {"a_layout", kNativeALayoutNames[static_cast<int>(e.a_layout)]},
+                {"accel_ops", ops}});
+    }
     doc["families"] = families;
     nlohmann::ordered_json kernels = nlohmann::ordered_json::array();
     for (const native_kernel_caps_t &c : native_kernel_registry().all())
         kernels.push_back({{"kind", native_family(c.kind).name}, {"nr", c.nr},
                 {"mr_mask", route_kernel_rows(c.route, c.nr)},
                 {"max_mr", c.max_mr}, {"k_unit", native_family(c.kind).k_step},
-                {"int8_schemes", scheme_names(c.int8_schemes)}});
+                {"int8_schemes", scheme_names(c.int8_schemes)},
+                {"engine", kNativeEngineNames[static_cast<int>(c.engine)]},
+                {"tile_mt", c.tile_mt}, {"tile_nt", c.tile_nt}});
     doc["kernels"] = kernels;
     // The items of a version 3 file's uarch block: per path its fields, then
-    // the memory terms, which a file gives both of, and the hardware keys
+    // the memory terms, which a file gives both of, the accel terms (a rate
+    // per op, "accel_<op>_rate", and the other terms) and the hardware keys
     // the model binds to.
     const nlohmann::ordered_json cycles
             = {{"min", 1}, {"max", kNativeUarchMaxCycles}, {"whole", true}};
     nlohmann::ordered_json memory = nlohmann::ordered_json::object();
     for (const char *k : kNativeUarchMemoryKeys)
         memory[k] = cycles;
+    nlohmann::ordered_json accel_terms = nlohmann::ordered_json::object();
+    for (size_t i = 0; i < std::size(kNativeUarchAccelKeys); ++i)
+        accel_terms[std::string("accel_") + kNativeUarchAccelKeys[i]] = {
+                {"min", 1}, {"max", kNativeUarchAccelMax[i]}, {"whole", true}};
+    const nlohmann::ordered_json accel_items
+            = {{"ops",
+                       std::vector<std::string>(std::begin(kNativeAccelOpNames),
+                               std::end(kNativeAccelOpNames))},
+                    {"rate", {{"above", 0}, {"max", kNativeUarchMaxIpc}}},
+                    {"terms", accel_terms}};
     const nlohmann::ordered_json uarch_keys = {
             {"paths",
                     std::vector<std::string>(std::begin(kNativeDotPathNames),
@@ -3258,7 +3375,7 @@ nlohmann::ordered_json schema_json() {
                             {"chains",
                                     {{"min", 1}, {"max", kNativeUarchMaxChains},
                                             {"whole", true}}}}},
-            {"memory", memory},
+            {"memory", memory}, {"accel", accel_items},
             {"hardware",
                     std::vector<std::string>(
                             std::begin(kNativeModelHardwareKeys),
@@ -3657,12 +3774,20 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(doc.at("formats")[0].at("scale_bytes"), json::array());
     EXPECT_EQ(doc.at("formats")[2].at("routes"),
             json::parse(R"([{"family": "int4", "int8_schemes": ["per_group"],
-                             "class": "group", "priced": true, "gemv": "s4"},
+                             "class": "group", "priced": true, "gemv": "s4",
+                             "rows": "f32", "base": 0},
                     {"family": "int4", "int8_schemes": ["per_channel"],
                              "class": "group", "priced": true,
-                             "gemv": "s4"}])"));
+                             "gemv": "s4", "rows": "f32", "base": 1}])"));
+    // Every route of today is of the vector engine: it computes itself.
+    for (const json &f : doc.at("formats"))
+        for (size_t i = 0; i < f.at("routes").size(); ++i)
+            EXPECT_EQ(f.at("routes")[i].at("base"), i) << f.at("name");
     EXPECT_EQ(doc.at("formats")[1].at("routes")[1].at("priced"), false);
     EXPECT_EQ(doc.at("formats")[1].at("routes")[1].at("gemv"), "s8_group");
+    // The per-channel s8 route leaves int32 rows for its finish.
+    EXPECT_EQ(doc.at("formats")[1].at("routes")[0].at("rows"), "i32");
+    EXPECT_EQ(doc.at("formats")[1].at("routes")[1].at("rows"), "f32");
     EXPECT_EQ(doc.at("plan_line_gemv"),
             json::parse(R"(["none", "bf16", "f32", "f16", "f16_ph", "s8",
                     "s8_group", "s4"])"));
@@ -3671,7 +3796,13 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(doc.at("families")[5],
             json::parse(R"({"name": "f16_ph", "isa": "avx512fp16",
                     "k_step": 1, "slab_cols": 64, "operand_bits": 16,
-                    "vector_cols": 32, "path": "fp16"})"));
+                    "vector_cols": 32, "path": "fp16", "engine": "vec",
+                    "acc": "regs", "a_layout": "rows", "accel_ops": []})"));
+    for (const json &c : doc.at("kernels"))
+        EXPECT_EQ(std::make_tuple(
+                          c.at("engine"), c.at("tile_mt"), c.at("tile_nt")),
+                std::make_tuple(json("vec"), json(0), json(0)))
+                << c.dump();
     EXPECT_EQ(
             doc.at("tuning_file").at("format"), "zendnnl-native-brgemm-tuning");
     EXPECT_EQ(doc.at("tuning_file").at("version"), 2);
@@ -3714,6 +3845,30 @@ TEST(NativeConfigSchema, SchemaDump) {
     }
     EXPECT_EQ(uk.at("memory").size(), 2u);
     for (auto it = uk.at("memory").begin(); it != uk.at("memory").end(); ++it) {
+        EXPECT_TRUE(it->at("whole"));
+        const double lo = it->at("min"), hi = it->at("max");
+        EXPECT_TRUE(takes(it.key(), lo));
+        EXPECT_TRUE(takes(it.key(), hi));
+        EXPECT_FALSE(takes(it.key(), lo - 1));
+        EXPECT_FALSE(takes(it.key(), hi + 1));
+        EXPECT_FALSE(takes(it.key(), lo + 0.5));
+    }
+    // The accel items: a rate per op above 0 and at most its max, then the
+    // other terms, whole numbers in their ranges.
+    const json &accel = uk.at("accel");
+    EXPECT_EQ(accel.at("ops").size(), static_cast<size_t>(kNativeAccelOps));
+    EXPECT_EQ(accel.at("terms").size(), std::size(kNativeUarchAccelKeys));
+    const double above = accel.at("rate").at("above"),
+                 top = accel.at("rate").at("max");
+    for (const json &op : accel.at("ops")) {
+        const std::string key = "accel_" + op.get<std::string>() + "_rate";
+        EXPECT_FALSE(takes(key, above));
+        EXPECT_TRUE(takes(key, above + 0.01));
+        EXPECT_TRUE(takes(key, top));
+        EXPECT_FALSE(takes(key, top + 0.5));
+    }
+    for (auto it = accel.at("terms").begin(); it != accel.at("terms").end();
+            ++it) {
         EXPECT_TRUE(it->at("whole"));
         const double lo = it->at("min"), hi = it->at("max");
         EXPECT_TRUE(takes(it.key(), lo));

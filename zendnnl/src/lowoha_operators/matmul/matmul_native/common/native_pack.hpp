@@ -23,6 +23,7 @@
 #include "common/error_status.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_block.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 
@@ -38,31 +39,24 @@ using zendnnl::error_handling::status_t;
 inline constexpr int kNativeS4Octet
         = native_format(native_format_t::s4).geometry.k_per_word;
 
-/// K groups of a weight of geometry g in the layout.  No intermediate
-/// overflows, at any K.
-inline int native_k_groups(const native_geometry_t &g, int K) {
-    return K / g.k_per_word + (K % g.k_per_word != 0);
-}
-
 /// K groups of a weight in the layout: K pairs for bf16, K quads for s8, K
 /// octets for s4, K rows for f32 and f16.
 inline int native_k_groups(data_type_t wei_dt, int K) {
     return native_k_groups(native_geometry(wei_dt), K);
 }
 
-/// Bytes of one block of pack_nr columns of a weight of geometry g: the K
-/// groups, then with col_sums the pack_nr int32 column sums.
-inline size_t native_block_bytes(
+/// Bytes of one block of pack_nr columns of a weight of format b and
+/// geometry g over K (native_block_col_bytes).
+inline size_t native_block_bytes(const native_block_desc_t &b,
         const native_geometry_t &g, int K, int pack_nr) {
-    const size_t groups = static_cast<size_t>(native_k_groups(g, K));
-    return (groups * g.word_bytes + (g.col_sums ? sizeof(int32_t) : 0))
-            * pack_nr;
+    return native_block_col_bytes(b, g, K) * pack_nr;
 }
 
-/// Bytes of one block of pack_nr columns: the K groups, then for s8 the
-/// pack_nr int32 column sums.
+/// Bytes of one block of pack_nr columns of a weight of wei_dt, from its
+/// format's description: the K groups, then the block-tail sides (for s8
+/// the pack_nr int32 column sums).
 inline size_t native_block_bytes(data_type_t wei_dt, int K, int pack_nr) {
-    return native_block_bytes(native_geometry(wei_dt), K, pack_nr);
+    return native_block_bytes(native_geometry(wei_dt), wei_dt, K, pack_nr);
 }
 
 /// The columns the layout holds for a weight of N columns: N rounded up to
@@ -91,9 +85,10 @@ size_t native_packed_bytes(data_type_t wei_dt, int K, int N, int pack_nr);
 
 /// Writes weight -- [K, N] row-major ldb apart, or [N, K] when transB --
 /// into dst (native_packed_bytes) in the layout, splitting the blocks over up
-/// to num_threads threads (one inside a parallel region), with one block
-/// packer for the words, nibble planes and column sums of the weight's
-/// geometry (native_geometry_t).  Odd K pads a pair, K % 4 != 0 a quad,
+/// to num_threads threads (one inside a parallel region), each block as its
+/// format's description gives it (native_block_desc_t): the words by the
+/// writer of its encode, then its block-tail sides, the column sums of an
+/// s8 weight among them.  Odd K pads a pair, K % 4 != 0 a quad,
 /// K % 8 != 0 an s4 octet, with zeros (f32 and f16 weights have no padding);
 /// s8 column sums cover the real K.  An s4 weight holds two's-complement
 /// nibbles at its linear element index (n * ldb + k with transB, else
@@ -107,6 +102,21 @@ size_t native_packed_bytes(data_type_t wei_dt, int K, int N, int pack_nr);
 /// (native_weight_view_t).
 status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
         int N, int ldb, int pack_nr, bool transB, void *dst, int num_threads);
+
+/// The call's tables of the block-tail sides of a weight that the pack
+/// writes (native_write_tail_side), by native_side_kind_t; nullptr for a
+/// kind its blocks do not hold at their tail.  The pack computes column
+/// sums itself.
+struct native_pack_sides_t {
+    const void *src[std::size(kNativeSideKindNames)] = {};
+};
+
+/// native_pack_weight with the tables of the weight's block-tail sides;
+/// failure also when its format's blocks hold a side at their tail, other
+/// than column sums, that sides does not give.
+status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
+        int N, int ldb, int pack_nr, bool transB,
+        const native_pack_sides_t &sides, void *dst, int num_threads);
 
 /// The tiles native_pack_weight splits a bf16, f32 or f16 weight stored
 /// [K, N] into, for n_blocks whole blocks over k_groups K groups (K pairs for

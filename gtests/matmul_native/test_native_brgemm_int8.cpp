@@ -1403,6 +1403,13 @@ TEST(NativeBrgemmInt8Dynamic, TransposedSourceQuantizesLikeRowMajor) {
                               p_col, src_t.data(), call_col),
                     status_t::success);
             EXPECT_EQ(call_values(call_row, M, K), call_values(call_col, M, K));
+            // The order the source description names for this call.
+            EXPECT_EQ(
+                    nat::native_a_prep(
+                            nat::native_family(nat::native_kernel_kind_t::int8),
+                            nat::native_format(nat::native_format_t::s8), 16,
+                            true, {true, !asym, false}),
+                    nat::native_a_prep_t::transpose_quantize);
             EXPECT_EQ(row.scale, col.scale);
             if (asym) { EXPECT_EQ(row.zp, col.zp); }
             const auto a = run_tiles(call_row, w.view, M, 12, 32, 4);
@@ -1497,6 +1504,18 @@ TEST(NativeBrgemmInt8Dynamic, TransposedS8SourceQuantizesAsGiven) {
                 EXPECT_TRUE(same_bits(got.scales, ref.scales, 1))
                         << "the scales written back";
                 EXPECT_TRUE(same_bits(got.dst, ref.dst, N));
+                // The source description names the order whose bits the
+                // call gives: as given where the row-major order gives other
+                // bits (checked below), else row-major first.
+                const bool narrowed = scale_dt != data_type_t::f32
+                        && (M == 1 || groups > 0);
+                EXPECT_EQ(nat::native_a_prep(
+                                  nat::native_family(
+                                          nat::native_kernel_kind_t::int8),
+                                  nat::native_format(nat::native_format_t::s8),
+                                  16, true, {true, true, narrowed}),
+                        narrowed ? nat::native_a_prep_t::quantize
+                                 : nat::native_a_prep_t::transpose_quantize);
                 if (scale_dt == data_type_t::bf16 && (M == 1 || groups > 0)) {
                     const out_t row_major
                             = run(matmul_algo_t::native_brgemm_blocked, false);

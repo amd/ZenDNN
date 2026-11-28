@@ -24,7 +24,8 @@ import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan_cases  # noqa: E402
-from helpers import BF16_SLABS, DESIGN, NEWER, NO_BLOCKS, OLDER, RULES_OFF, SCHEMA, UARCH  # noqa: E402
+from helpers import (ACCEL, ACCEL_INT8, ACCEL_ROW_BYTES, ACCEL_ROWS, BF16_SLABS, DESIGN, NEWER, NO_BLOCKS,  # noqa: E402
+                     OLDER, RULES_OFF, SCHEMA, UARCH)
 
 from native_brgemm_tuning import cost_model as cm  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
@@ -139,6 +140,82 @@ class TestHeuristic(unittest.TestCase):
         self.assertEqual(q16.nr, 16)
         self.assertIsNone(PL.validate_plan(dataclasses.replace(q16, int8_rows_nv2=13), p,
                                            SCHEMA))  # widths above nr are not checked
+
+    def test_plans_are_of_their_family_engine(self):
+        # validate_native_plan's engine rules: a plan runs its family's engine, a vec plan without
+        # a grid of accumulators; the example machine offers no accel engine.
+        for p in (Problem("bf16", 64, 4096, 4096), Problem("s8", 7, 512, 4096),
+                  Problem("s4", 1, 512, 4096, group=128)):
+            q = builtin(p)
+            self.assertEqual((q.engine, q.tile_mt, q.tile_nt), ("vec", 0, 0))
+            self.assertIsNone(PL.validate_plan(q, p, SCHEMA), p)
+            grid = dataclasses.replace(q, tile_mt=1, tile_nt=1)
+            self.assertIn("a vec plan has a grid", PL.validate_plan(grid, p, SCHEMA))
+            accel = dataclasses.replace(grid, engine="accel")
+            self.assertIn("not that of the family", PL.validate_plan(accel, p, SCHEMA))
+
+    def accel_plan(self, p, mt, nt, schema=ACCEL, family="accel_bf16", **change):
+        """The built-in plan of p on the accel family of schema's grid mt x nt."""
+        q = dataclasses.replace(PL.builtin_plan(p, UARCH, schema), kind=family, engine="accel", tile_mt=mt,
+                                tile_nt=nt, mr=ACCEL_ROWS * mt, nr=ACCEL_ROW_BYTES // 4 * nt, col_groups=0,
+                                unit_tiles=0, gemv=False)
+        q = dataclasses.replace(q, n_tiles=p.plan_n // q.nr, **change)
+        return dataclasses.replace(q, scratch_floats=PL.scratch_floats(q, p))
+
+    def test_accel_plans_take_the_rows_of_their_grid(self):
+        # validate_native_plan's accel rule (native_accel_plan_misfit) on a schema whose tables hold an accel
+        # family (helpers.ACCEL, synthetic): an accel plan is legal on a grid of its family's kernels with that
+        # grid's rows and columns, past the vec kernels' 12 rows and what they cover (6 rows at nr 16), on a
+        # route of its family that computes the problem's route, on the tiles only, over K passes of whole K
+        # steps of its family.  Vec plans keep every rule and message, and every plan of a schema without an
+        # accel family the 12-row bound.
+        p = Problem("bf16", 64, 256, 4096)
+        q = PL.builtin_plan(p, UARCH, ACCEL)
+        self.assertEqual((q.kind, q.engine, ACCEL.route(p).family), ("bf16", "vec", "bf16"))
+        self.assertIsNone(PL.validate_plan(q, p, ACCEL))
+        self.assertEqual(PL.validate_plan(dataclasses.replace(q, mr=13), p, ACCEL), "mr=13 is outside 1 .. 12")
+        tall = self.accel_plan(p, 3, 2)
+        self.assertEqual((tall.mr, tall.nr), (15, 16))
+        self.assertFalse(SCHEMA.covers("bf16", tall.mr, tall.nr))
+        self.assertIsNone(PL.validate_plan(tall, p, ACCEL))
+        self.assertIsNone(PL.validate_plan(self.accel_plan(p, 1, 4), p, ACCEL))
+        self.assertEqual(PL.validate_plan(tall, p, SCHEMA), "mr=15 is outside 1 .. 12")
+        for bad, why in [(self.accel_plan(p, 2, 2), "no accel kernel of accel_bf16 on the grid 2x2"),
+                         (self.accel_plan(p, 3, 2, mr=10), "mr=10 or nr=16 is not that of the grid 3x2"),
+                         (self.accel_plan(p, 3, 2, gemv=True), "an accel plan is a plan of the tiles"),
+                         (self.accel_plan(p, 3, 2, kc=1001), "kc=1001 is below K and not a whole number"),
+                         (self.accel_plan(p, 3, 2, kind="bf16"), "engine=accel is not that of the family")]:
+            self.assertIn(why, PL.validate_plan(bad, p, ACCEL) or "")
+        f32 = Problem("f32", 64, 256, 4096)
+        self.assertIn("no route of accel_bf16 computes the problem's route",
+                      PL.validate_plan(self.accel_plan(f32, 3, 2), f32, ACCEL) or "")
+
+    def test_an_accel_plan_takes_the_kernels_of_its_route(self):
+        # The routes of an accel family register their grids apart (helpers.ACCEL_INT8, synthetic: per-channel
+        # kernels on 3 x 2 only, per-group kernels on 1 x 4 only): a plan is legal only on a grid of the kernels
+        # of its route, the route of its family that computes the problem's, whatever the family's other route
+        # has there.
+        for scheme, mine, other in (("per_channel", (3, 2), (1, 4)), ("per_group", (1, 4), (3, 2))):
+            p = Problem("s8", 64, 256, 4096, int8_scheme=scheme)
+            q = self.accel_plan(p, *mine, schema=ACCEL_INT8, family="accel_int8")
+            self.assertIsNone(PL.validate_plan(q, p, ACCEL_INT8), scheme)
+            q = self.accel_plan(p, *other, schema=ACCEL_INT8, family="accel_int8")
+            self.assertEqual(PL.validate_plan(q, p, ACCEL_INT8),
+                             "no accel kernel of accel_int8 on the grid %dx%d for %s" % (other + (scheme,)))
+
+    def test_an_accel_plan_pairs_at_the_width_of_its_grid(self):
+        # A gated call pairs its halves at native_paired_width's width, which widens tiles of 16 or 32
+        # columns; an accel plan keeps its grid's columns: it pairs where that width is its own, else stages.
+        p = Problem("bf16", 64, 4096, 4096, epilogue="gated")
+        vec16 = dataclasses.replace(PL.builtin_plan(p, UARCH, ACCEL), nr=16)
+        wide = PL.paired_width(vec16, p)
+        self.assertIn(wide, (32, 64))
+        self.assertEqual(PL.paired_width(self.accel_plan(p, 3, 2), p), 0)
+        for nt in (4, 8, 16):
+            q = self.accel_plan(p, 1, nt)
+            vec = dataclasses.replace(q, engine="vec", kind="bf16", tile_mt=0, tile_nt=0)
+            self.assertEqual(PL.paired_width(q, p), q.nr if PL.paired_width(vec, p) == q.nr else 0, nt)
+        self.assertEqual(PL.log_pairing(self.accel_plan(p, 3, 2), p), "staged")
 
     def test_resolve_drops_an_illegal_override(self):
         p = Problem("bf16", 8, 4096, 4096)

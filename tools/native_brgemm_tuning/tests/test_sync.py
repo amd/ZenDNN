@@ -116,7 +116,8 @@ class TestNamesAndFeatures(unittest.TestCase):
 
     def test_the_items_of_a_machine_model(self):
         # One grammar: the tuner's parser (with_overrides), the export's validator (model_items) and
-        # the op perf utility's ranges take the items and ranges the library's loader reads.
+        # the op perf utility's ranges take the items and ranges the library's loader reads, the accel
+        # engine's terms among them.
         from op_perf_utility.matmul.calibrate import UARCH_RANGES
 
         def takes(key, v):
@@ -167,6 +168,28 @@ class TestNamesAndFeatures(unittest.TestCase):
                     self.assertFalse(takes(k, v), (k, v))
                     with self.assertRaises(ValueError):
                         E.model_items(dict(memory, **{k: v}))
+            # The accel items: a rate per op (accel_<op>_rate) and the other terms of the accel engine.
+            accel = uk.get("accel", {})
+            self.assertEqual(accel.get("ops"), list(S.ACCEL_OPS), s.source)
+            rate = accel["rate"]
+            self.assertEqual((rate["above"], rate["max"]), (0, S.MODEL_MAX_IPC), s.source)
+            self.assertEqual(list(accel.get("terms", {})), list(S.MODEL_ACCEL_TERMS), s.source)
+            for k, r in accel["terms"].items():
+                self.assertEqual((r["min"], r["max"], r["whole"]), (1, S.MODEL_ACCEL_TERMS[k], True), (s.source, k))
+            self.assertEqual(S.MODEL_ACCEL_KEYS,
+                             tuple("accel_%s_rate" % o for o in accel["ops"]) + tuple(accel["terms"]), s.source)
+            ranges = [("accel_%s_rate" % o, (rate["above"] + 0.01, rate["max"]), (rate["above"], rate["max"] + 0.5))
+                      for o in accel["ops"]]
+            ranges += [(k, (r["min"], r["max"]), (r["min"] - 1, r["max"] + 1, r["min"] + 0.5))
+                       for k, r in accel["terms"].items()]
+            for key, good, bad in ranges:
+                for v in good:
+                    self.assertTrue(takes(key, v), (key, v))
+                    E.model_items(dict(memory, **{key: v}))
+                for v in bad:
+                    self.assertFalse(takes(key, v), (key, v))
+                    with self.assertRaises(ValueError):
+                        E.model_items(dict(memory, **{key: v}))
 
     def test_plan_line_fields(self):
         for s in schemas():

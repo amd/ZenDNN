@@ -287,10 +287,42 @@ std::string_view trim(std::string_view s) {
     return s;
 }
 
-/// One item of a ZENDNNL_MATMUL_NATIVE_UARCH value applied to out; false
-/// for a bad item.  A value is a finite decimal number without spaces, as
-/// the tuner's --uarch reads it (schema.Uarch.with_overrides).
-bool apply_uarch_item(UarchParams &out, std::string_view item) {
+/// One accel item of a machine model, key "accel_<name>" with value v,
+/// applied to out; false for a bad one.
+bool apply_accel_item(native_accel_terms_t &out, std::string_view name,
+        double v, bool whole) {
+    constexpr std::string_view rate = "_rate";
+    if (name.size() > rate.size()
+            && name.substr(name.size() - rate.size()) == rate) {
+        const std::string_view op = name.substr(0, name.size() - rate.size());
+        for (int i = 0; i < kNativeAccelOps; ++i)
+            if (op == kNativeAccelOpNames[i] && v > 0
+                    && v <= kNativeUarchMaxIpc) {
+                out.rate[i] = v;
+                return true;
+            }
+        return false;
+    }
+    if (!whole || v < 1 || v > kNativeUarchMaxCycles) return false;
+    const int n = static_cast<int>(v);
+    int *const terms[] = {
+            &out.latency, &out.drain, &out.panel, &out.session, &out.smt_pct};
+    static_assert(std::size(terms) == std::size(kNativeUarchAccelKeys),
+            "a term per accel key");
+    for (size_t i = 0; i < std::size(kNativeUarchAccelKeys); ++i)
+        if (name == kNativeUarchAccelKeys[i] && n <= kNativeUarchAccelMax[i]) {
+            *terms[i] = n;
+            return true;
+        }
+    return false;
+}
+
+/// One item of a ZENDNNL_MATMUL_NATIVE_UARCH value applied to out, or for
+/// an accel item to accel; false for a bad item.  A value is a finite
+/// decimal number without spaces, as the tuner's --uarch reads it
+/// (schema.Uarch.with_overrides).
+bool apply_uarch_item(UarchParams &out, native_accel_terms_t &accel,
+        std::string_view item, bool &model) {
     const size_t eq = item.find('=');
     const size_t us = item.rfind('_', eq);
     if (eq == std::string_view::npos || us == std::string_view::npos)
@@ -312,6 +344,10 @@ bool apply_uarch_item(UarchParams &out, std::string_view item) {
     const double v = std::strtod(text, &end);
     if (end != text + value.size() || !std::isfinite(v)) return false;
     const bool whole = v == std::floor(v);
+    constexpr std::string_view accel_prefix = "accel_";
+    if (key.substr(0, accel_prefix.size()) == accel_prefix)
+        return apply_accel_item(
+                accel, key.substr(accel_prefix.size()), v, whole);
     if ((key == kNativeUarchMemoryKeys[0] || key == kNativeUarchMemoryKeys[1])
             && whole && v >= 1 && v <= kNativeUarchMaxCycles)
         (key == kNativeUarchMemoryKeys[0] ? out.mem_cycles : out.stream_cycles)
@@ -327,6 +363,7 @@ bool apply_uarch_item(UarchParams &out, std::string_view item) {
     else
         return false;
     out.dot_source = native_dot_source_t::set;
+    model = true;
     return true;
 }
 
@@ -344,43 +381,74 @@ std::string &uarch_text() {
 
 } // namespace
 
-bool apply_native_uarch(
-        UarchParams &u, std::string_view text, std::string &why) {
+bool apply_native_uarch(UarchParams &u, native_accel_terms_t &accel,
+        std::string_view text, std::string &why) {
     UarchParams out = u;
+    native_accel_terms_t accel_out = accel;
+    bool model = false;
     for (size_t at = 0; at <= text.size();) {
         size_t end = text.find(',', at);
         if (end == std::string_view::npos) end = text.size();
         const std::string_view item = trim(text.substr(at, end - at));
         at = end + 1;
-        if (!apply_uarch_item(out, item)) {
-            char text[192];
+        if (!apply_uarch_item(out, accel_out, item, model)) {
+            char text[320];
             std::snprintf(text, sizeof(text),
                     "bad item '%.*s' (<path>_ipc=(0..64], <path>_lat=1..64, "
-                    "<path>_chains=1..64, mem_cycles=1..2^20 or "
-                    "stream_cycles=1..2^20)",
+                    "<path>_chains=1..64, mem_cycles=1..2^20, "
+                    "stream_cycles=1..2^20, accel_<op>_rate=(0..64], "
+                    "accel_lat=1..64, accel_drain, accel_panel or "
+                    "accel_session=1..2^20, or accel_smt_pct=1..100)",
                     static_cast<int>(std::min<size_t>(item.size(), 64)),
                     item.data());
             why = text;
             return false;
         }
     }
-    out.fma_ports = std::max(1,
-            static_cast<int>(std::lround(
-                    out.dot[static_cast<int>(native_dot_path_t::bf16)].ipc)));
+    if (model)
+        out.fma_ports = std::max(1,
+                static_cast<int>(std::lround(
+                        out.dot[static_cast<int>(native_dot_path_t::bf16)]
+                                .ipc)));
     u = out;
+    accel = accel_out;
     return true;
 }
 
-const UarchParams &native_plan_uarch() {
-    static const UarchParams u = [] {
-        UarchParams p = native_plan_uarch(native_hw());
+bool apply_native_uarch(
+        UarchParams &u, std::string_view text, std::string &why) {
+    native_accel_terms_t dropped;
+    return apply_native_uarch(u, dropped, text, why);
+}
+
+namespace {
+
+/// The model native_plan_uarch() and native_plan_accel() give.
+struct plan_model_t {
+    UarchParams uarch;
+    native_accel_terms_t accel;
+};
+
+const plan_model_t &plan_model() {
+    static const plan_model_t m = [] {
+        plan_model_t p {native_plan_uarch(native_hw()), {}};
         const char *text = std::getenv("ZENDNNL_MATMUL_NATIVE_UARCH");
         if (text != nullptr && *text != '\0'
-                && apply_native_uarch(p, text, uarch_refusal()))
+                && apply_native_uarch(p.uarch, p.accel, text, uarch_refusal()))
             uarch_text() = text;
         return p;
     }();
-    return u;
+    return m;
+}
+
+} // namespace
+
+const UarchParams &native_plan_uarch() {
+    return plan_model().uarch;
+}
+
+const native_accel_terms_t &native_plan_accel() {
+    return plan_model().accel;
 }
 
 const std::string &native_uarch_refusal() {

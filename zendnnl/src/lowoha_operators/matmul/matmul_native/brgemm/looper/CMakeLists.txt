@@ -9,6 +9,7 @@ set(sources
 
 set(headers
   native_brgemm_looper.hpp
+  native_engine_session.hpp
   native_int8_call.hpp
   native_int8_tile.hpp
   native_int8_tile_internal.hpp

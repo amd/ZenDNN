@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <type_traits>
 
 #include "common/data_types.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/f16/native_f16_ph_ukernel.hpp"
@@ -29,6 +30,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_engine.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_types.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
@@ -84,9 +86,11 @@ enum class native_encode_t : uint8_t {
 /// byte, the weights plus 8 as the pack stored them.
 enum class native_decode_t : uint8_t { none, byte_offset, nibble_offset };
 
-/// Where a format's weight scales lie: caller, the call's {G, N} buffer,
-/// element (g, n) at g * N + n, which the tiles read in place.
-enum class native_place_t : uint8_t { caller };
+/// Where a side table of a weight lies (native_block.hpp): caller, a buffer
+/// of the call, which the tiles read in place (weight scales: {G, N},
+/// element (g, n) at g * N + n); block_tail, in the layout, after the K
+/// groups of each block.
+enum class native_place_t : uint8_t { caller, block_tail };
 
 /// The layout's blocks of kNativeLayoutPackNr columns: K groups of one word
 /// per column, zero past K, then with col_sums one int32 per column, the
@@ -397,6 +401,158 @@ constexpr const native_family_desc_t &native_family(native_kernel_kind_t id) {
     return kNativeFamilies[static_cast<int>(id)];
 }
 
+/// How the A operand reaches the kernels of a family: rows, A + m * lda,
+/// one word of a row a K step; panel, rows interleaved by K group, a K
+/// group of the panel's rows a vector.
+enum class native_a_layout_t : uint8_t { rows, panel };
+
+inline constexpr const char *kNativeALayoutNames[] = {"rows", "panel"};
+
+/// The engine of a family's kernels.  A table of its own beside
+/// kNativeFamilies, so that the stride the looper and the tiles read
+/// kNativeFamilies with at run time stays the same.
+struct native_family_engine_t {
+    native_kernel_kind_t id;
+    native_engine_t engine;
+    native_acc_home_t acc;
+    native_a_layout_t a_layout;
+    /// The ops its kernels need of an accel engine, a mask of
+    /// native_accel_op_bit; 0 for a vec family.
+    uint32_t accel_ops;
+};
+
+/// Indexed by native_kernel_kind_t.
+inline constexpr native_family_engine_t kNativeFamilyEngines[] = {
+        {native_kernel_kind_t::bf16, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+        {native_kernel_kind_t::int8, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+        {native_kernel_kind_t::f32, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+        {native_kernel_kind_t::int4, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+        {native_kernel_kind_t::f16, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+        {native_kernel_kind_t::f16_ph, native_engine_t::vec,
+                native_acc_home_t::regs, native_a_layout_t::rows, 0},
+};
+
+constexpr const native_family_engine_t &native_family_engine(
+        native_kernel_kind_t id) {
+    return kNativeFamilyEngines[static_cast<int>(id)];
+}
+
+/// Whether a family of the tables runs on the accel engine.  Code that only
+/// a plan of that engine reaches compiles under it (if constexpr), so the
+/// code every plan of the vector engine runs is the same with that code as
+/// without it.
+constexpr bool native_has_accel_families() {
+    for (const native_family_engine_t &e : kNativeFamilyEngines)
+        if (e.engine != native_engine_t::vec) return true;
+    return false;
+}
+inline constexpr bool kNativeHasAccelFamilies = native_has_accel_families();
+
+/// What the call does to its source before the kernels read it, once per
+/// call: none, the rows as given; transpose, a transposed source into rows;
+/// widen, rows of elements wider than the source's; quantize, a bf16 or f32
+/// source quantized to 8 bits as given (a transposed source keeps its rows
+/// transposed); transpose_quantize, a transposed source made row-major, then
+/// quantized.  The two orders of a quantized source give other values
+/// (native_quantizes_as_given chooses).  A family of panels writes its
+/// panels with the same steps.
+enum class native_a_prep_t : uint8_t {
+    none,
+    transpose,
+    widen,
+    quantize,
+    transpose_quantize
+};
+
+inline constexpr const char *kNativeAPrepNames[]
+        = {"none", "transpose", "widen", "quantize", "transpose_quantize"};
+
+/// Whether a transposed source quantized for a weight of format w is
+/// quantized as given, its quantized rows still transposed, as matmul's
+/// other routes quantize it where the same rows made row-major give other
+/// values: with a format whose other route quantizes it so
+/// (native_contract_t::transposed_as_given), and quantized to s8 (to_s8)
+/// with narrowed_rows, a scale per row (per tensor at M 1) or per group
+/// stored narrower than f32, which the row kernels quantize with before
+/// they narrow it.  Any other transposed source is made row-major first.
+/// The call's quantization (quantize_source) takes this order; a test
+/// compares the two.
+constexpr bool native_quantizes_as_given(
+        const native_format_desc_t &w, bool to_s8, bool narrowed_rows) {
+    return w.contract.transposed_as_given || (to_s8 && narrowed_rows);
+}
+
+/// A call's dynamic quantization of its source: whether it quantizes, to s8
+/// (else u8), with narrowed_rows as native_quantizes_as_given reads it.
+struct native_a_quant_t {
+    bool quantizes = false;
+    bool to_s8 = false;
+    bool narrowed_rows = false;
+};
+
+/// The preparation of a source of src_bits bits per element for the
+/// kernels of family f on a weight of format w: for a source the call
+/// quantizes (q), quantize, or transpose_quantize for a transposed source
+/// native_quantizes_as_given makes row-major first; widen for one narrower
+/// than the kernels' operands; else transpose for a transposed source and
+/// none for rows as given.  An INT8 call also copies rows of K short of
+/// whole words into padded rows.
+constexpr native_a_prep_t native_a_prep(const native_family_desc_t &f,
+        const native_format_desc_t &w, int src_bits, bool transA,
+        const native_a_quant_t &q) {
+    if (q.quantizes)
+        return transA && !native_quantizes_as_given(w, q.to_s8, q.narrowed_rows)
+                ? native_a_prep_t::transpose_quantize
+                : native_a_prep_t::quantize;
+    if (src_bits < f.operand_bits) return native_a_prep_t::widen;
+    return transA ? native_a_prep_t::transpose : native_a_prep_t::none;
+}
+
+/// A panel of A as the kernels of a family of panels read it: [K groups]
+/// [rows][group_bytes], rows past M and K past the end zero.  A K group is
+/// what one step of the engine's op reads of a row: the K values it sums
+/// into each accumulator element.
+struct native_panel_desc_t {
+    int rows; ///< the accel engine's accumulator rows
+    int group_k; ///< K values of a row in one K group
+    int group_bytes; ///< bytes of one K group of one row
+};
+
+/// The panel of family f's kernels for op on an accel engine of caps: the
+/// engine's accumulator rows, and per row and K group the K values one step
+/// of op sums (native_accel_caps_t::op_k, from detection) of the family's
+/// operands, whatever K values a word of the weight's format holds.
+constexpr native_panel_desc_t native_panel(const native_accel_caps_t &caps,
+        const native_family_desc_t &f, native_accel_op_t op) {
+    const int k = caps.op_k[static_cast<int>(op)];
+    return {caps.tile_rows, k, k * f.operand_bits / 8};
+}
+
+/// Bytes of a panel p over K: whole K groups, zero past K; none for a
+/// panel of an op the engine lacks (group_k 0).
+constexpr size_t native_panel_bytes(const native_panel_desc_t &p, int K) {
+    if (p.group_k <= 0) return 0;
+    const size_t groups = static_cast<size_t>(K / p.group_k)
+            + static_cast<size_t>(K % p.group_k != 0);
+    return groups * static_cast<size_t>(p.rows) * p.group_bytes;
+}
+
+/// Whether a family of engine e whose kernels step K by k_step fits a
+/// format of k_per_word K values a word: a vec family steps a word; an
+/// accel family steps what its op sums, which divides the word or is whole
+/// words.
+constexpr bool native_family_steps_fit(
+        native_engine_t e, int k_step, int k_per_word) {
+    if (k_step == k_per_word) return true;
+    return e == native_engine_t::accel && k_step > 0 && k_per_word > 0
+            && (k_per_word % k_step == 0 || k_step % k_per_word == 0);
+}
+
 /// The routes: s4_one_group is an s4 weight of one group over K, whose
 /// weight scales are {1, N}; f16 the widened source.
 enum class native_route_t : uint8_t {
@@ -472,6 +628,48 @@ constexpr const native_route_desc_t &native_route(native_route_t id) {
     return kNativeRoutes[static_cast<int>(id)];
 }
 
+/// The rows a route's kernel calls leave for its finish, indexed by
+/// native_route_t beside kNativeRoutes (whose stride stays the same):
+/// exact int32 sums for the per-channel INT8 route, f32 sums for every
+/// other.  The kernels of any engine on the route leave these rows, and
+/// the route's finish gives the result bits.
+inline constexpr native_rows_t kNativeRouteRows[]
+        = {native_rows_t::f32, native_rows_t::i32, native_rows_t::f32,
+                native_rows_t::f32, native_rows_t::f32, native_rows_t::f32,
+                native_rows_t::f32, native_rows_t::f32};
+
+constexpr native_rows_t native_route_leaves(native_route_t id) {
+    return kNativeRouteRows[static_cast<int>(id)];
+}
+
+/// The route of the vector engine each route computes, indexed by
+/// native_route_t beside kNativeRoutes: itself for a route of a vec family;
+/// for a route of another engine the vec route of its format, schemes and
+/// class whose rows its kernels leave.  Its calls take that route's finish
+/// and the tiles' choices by family and class (native_on_family,
+/// native_of_class); a problem's route is a vec route
+/// (native_problem_t::route), which a plan of another engine runs on that
+/// engine's route of it (native_engine_route).
+inline constexpr native_route_t kNativeRouteBase[] = {native_route_t::bf16,
+        native_route_t::s8_channel, native_route_t::s8_group,
+        native_route_t::s4_group, native_route_t::s4_one_group,
+        native_route_t::f32, native_route_t::f16, native_route_t::f16_ph};
+
+constexpr native_route_t native_route_base(native_route_t id) {
+    return kNativeRouteBase[static_cast<int>(id)];
+}
+
+/// The route of engine e that computes vec route base: base on the vector
+/// engine, and where no route of e computes it.
+constexpr native_route_t native_engine_route(
+        native_route_t base, native_engine_t e) {
+    for (const native_route_desc_t &r : kNativeRoutes)
+        if (native_route_base(r.id) == base
+                && native_family_engine(r.family).engine == e)
+            return r.id;
+    return base;
+}
+
 /// Rows of route r's kernel calls of nv vectors (1, 2 or 4); 0 for any
 /// other nv.
 constexpr int native_route_rows(const native_route_desc_t &r, int nv) {
@@ -512,14 +710,24 @@ native_family_formats() {
     return out;
 }
 
-/// Whether route runs on family Kind's kernels: a bit test against a mask
-/// the table gives at compile time.
+/// A set of Routes routes, bit 1 << native_route_t: 32 bits while they fit,
+/// 64 from the 33rd route.
+template <size_t Routes>
+using native_route_mask_of
+        = std::conditional_t<(Routes > 32), uint64_t, uint32_t>;
+using native_route_mask_t = native_route_mask_of<std::size(kNativeRoutes)>;
+static_assert(std::size(kNativeRoutes) <= 64, "a route mask holds every route");
+
+/// Whether route runs on family Kind's kernels, or on another engine
+/// computes a route that does (native_route_base): a bit test against a
+/// mask the table gives at compile time.
 template <native_kernel_kind_t Kind>
 constexpr bool native_on_family(native_route_t route) {
-    constexpr uint32_t routes = [] {
-        uint32_t mask = 0;
+    constexpr native_route_mask_t routes = [] {
+        native_route_mask_t mask = 0;
         for (const native_route_desc_t &r : kNativeRoutes)
-            if (r.family == Kind) mask |= 1u << static_cast<unsigned>(r.id);
+            if (native_route(native_route_base(r.id)).family == Kind)
+                mask |= native_route_mask_t {1} << static_cast<unsigned>(r.id);
         return mask;
     }();
     return ((routes >> static_cast<unsigned>(route)) & 1u) != 0;
@@ -535,14 +743,16 @@ constexpr bool native_rows_family() {
     return false;
 }
 
-/// Whether route is of class Cls: a bit test against a mask the table gives
-/// at compile time.
+/// Whether route is of class Cls, as the vec route it computes
+/// (native_route_base): a bit test against a mask the table gives at compile
+/// time.
 template <native_route_class_t Cls>
 constexpr bool native_of_class(native_route_t route) {
-    constexpr uint32_t routes = [] {
-        uint32_t mask = 0;
+    constexpr native_route_mask_t routes = [] {
+        native_route_mask_t mask = 0;
         for (const native_route_desc_t &r : kNativeRoutes)
-            if (r.cls == Cls) mask |= 1u << static_cast<unsigned>(r.id);
+            if (native_route(native_route_base(r.id)).cls == Cls)
+                mask |= native_route_mask_t {1} << static_cast<unsigned>(r.id);
         return mask;
     }();
     return ((routes >> static_cast<unsigned>(route)) & 1u) != 0;
@@ -556,11 +766,13 @@ constexpr native_int8_scheme_t native_route_scheme(
             : native_int8_scheme_t::per_channel;
 }
 
-/// The route of quantized format f whose kernels serve scheme.
+/// The vec route of quantized format f whose kernels serve scheme.
 constexpr native_route_t native_int8_route(
         native_format_t f, native_int8_scheme_t scheme) {
     for (const native_route_desc_t &r : kNativeRoutes)
-        if (r.format == f && (r.schemes & native_int8_scheme_bit(scheme)) != 0)
+        if (r.format == f && (r.schemes & native_int8_scheme_bit(scheme)) != 0
+                && (!kNativeHasAccelFamilies
+                        || native_route_base(r.id) == r.id))
             return r.id;
     assert(!"a quantized format has a route of each INT8 scheme");
     return kNativeRoutes[0].id;
@@ -644,7 +856,8 @@ constexpr bool native_tables_agree() {
         const native_format_desc_t &f = native_format(r.format);
         const native_family_desc_t &fam = native_family(r.family);
         if (static_cast<size_t>(r.id) != i
-                || fam.k_step != f.geometry.k_per_word
+                || !native_family_steps_fit(native_family_engine(fam.id).engine,
+                        fam.k_step, f.geometry.k_per_word)
                 || (fam.isa != f.contract.isa
                         && f.contract.isa != native_isa_t::base)
                 || (r.schemes != 0) != f.quantized()
@@ -656,6 +869,49 @@ constexpr bool native_tables_agree() {
     return true;
 }
 static_assert(native_tables_agree(), "the native format tables disagree");
+
+/// The engine tables agree with the family and route tables: an entry per
+/// family and per route at its index; a vec family holds its sums in
+/// registers and reads A rows, with no accel op; an accel family holds them
+/// in tiles, reads A panels and needs at least one op; the per-channel
+/// route leaves int32 rows and every other route f32 rows; every route
+/// computes a vec route (native_route_base) of its format, schemes and class
+/// that leaves the same rows, itself exactly for a route of a vec family,
+/// and is that route's only route of its engine (native_engine_route).
+constexpr bool native_engine_tables_agree() {
+    if (std::size(kNativeFamilyEngines) != std::size(kNativeFamilies)
+            || std::size(kNativeRouteRows) != std::size(kNativeRoutes)
+            || std::size(kNativeRouteBase) != std::size(kNativeRoutes))
+        return false;
+    for (size_t i = 0; i < std::size(kNativeFamilyEngines); ++i) {
+        const native_family_engine_t &e = kNativeFamilyEngines[i];
+        const bool vec = e.engine == native_engine_t::vec;
+        if (static_cast<size_t>(e.id) != i
+                || (e.acc == native_acc_home_t::regs) != vec
+                || (e.a_layout == native_a_layout_t::rows) != vec
+                || (e.accel_ops == 0) != vec)
+            return false;
+    }
+    for (const native_route_desc_t &r : kNativeRoutes)
+        if ((native_route_leaves(r.id) == native_rows_t::i32)
+                != (r.cls == native_route_class_t::channel))
+            return false;
+    for (const native_route_desc_t &r : kNativeRoutes) {
+        const native_route_desc_t &b = native_route(native_route_base(r.id));
+        const native_engine_t e = native_family_engine(r.family).engine;
+        if (native_family_engine(b.family).engine != native_engine_t::vec
+                || (b.id == r.id) != (e == native_engine_t::vec)
+                || b.format != r.format || b.schemes != r.schemes
+                || b.cls != r.cls
+                || native_route_leaves(b.id) != native_route_leaves(r.id)
+                || native_engine_route(b.id, e) != r.id)
+            return false;
+    }
+    return std::size(kNativeALayoutNames) == 2
+            && std::size(kNativeAPrepNames) == 5;
+}
+static_assert(native_engine_tables_agree(),
+        "the native engine tables disagree with the family and route tables");
 static_assert(native_max_layout_k(native_format(native_format_t::s4))
                 == kMaxNativeInt4K,
         "the s4 layout bound is the octets an int holds");

@@ -70,9 +70,10 @@ void compute_int8_tail_tile(const native_plan_t &plan,
 /// The finish of compute_int8_tile over a call with per-tensor or
 /// per-channel weight scales, for a tile whose int32 sums of all of K C
 /// already holds at its float positions, as the per-channel INT8 kernel sums
-/// them (native_s8_gemv_fn_t): C then holds what compute_int8_tile gives,
-/// with its bits.  cols < nr: the last column tile of a weight of padded
-/// columns, finished as compute_int8_tail_tile's.
+/// them (native_s8_gemv_fn_t), on the per-channel route or a route of
+/// another engine that computes it (native_route_base): C then holds what
+/// compute_int8_tile gives, with its bits.  cols < nr: the last column tile
+/// of a weight of padded columns, finished as compute_int8_tail_tile's.
 void finish_int8_channel_tile(const native_plan_t &plan,
         const native_int8_call_t &call, const native_weight_view_t &w, int m0,
         int mr, int n0, int nr, int cols, float *C, int ldc);

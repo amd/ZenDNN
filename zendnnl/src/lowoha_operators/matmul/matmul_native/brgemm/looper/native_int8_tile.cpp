@@ -89,7 +89,7 @@ float native_scale_value(const void *v, native_scale_t s, size_t i) {
 void finish_int8_channel_tile(const native_plan_t &plan,
         const native_int8_call_t &call, const native_weight_view_t &w, int m0,
         int mr, int n0, int nr, int cols, float *C, int ldc) {
-    assert(call.route == native_route_t::s8_channel
+    assert(native_route_base(call.route) == native_route_t::s8_channel
             && w.wei_dt == data_type_t::s8);
     if (cols < nr) {
         assert(n0 + cols == w.N);

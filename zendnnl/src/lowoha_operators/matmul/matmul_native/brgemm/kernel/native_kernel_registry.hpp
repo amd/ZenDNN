@@ -98,6 +98,10 @@ struct native_kernel_caps_t {
     native_route_t route = native_route_t::bf16;
     /// The route's family.
     native_kernel_kind_t kind = native_kernel_kind_t::bf16;
+    // engine, tile_mt and tile_nt take bytes the alignment leaves free: the
+    // entries keep the stride the lookups of every call read them with.
+    /// The family's engine.
+    native_engine_t engine = native_engine_t::vec;
     /// 16 * nv, or a tile of several slabs (native_slab_cols) up to
     /// kNativeMaxTileCols, which has the rows and schemes of its slab
     int nr = 0;
@@ -109,11 +113,18 @@ struct native_kernel_caps_t {
     /// checks the call's scheme against the mask, so a kernel is never
     /// planned for the other.
     uint8_t int8_schemes = 0;
+    /// An accel family's grid of accumulators per call, rows by columns; 0
+    /// for vec.
+    uint8_t tile_mt = 0;
+    uint8_t tile_nt = 0;
 
     bool serves(native_int8_scheme_t scheme) const noexcept {
         return (int8_schemes & native_int8_scheme_bit(scheme)) != 0;
     }
 };
+static_assert(sizeof(native_kernel_caps_t) == 2 * sizeof(int) + 8,
+        "the kernel caps keep the stride the lookups of every call read them "
+        "with");
 
 class native_kernel_registry_t {
 public:
@@ -183,6 +194,20 @@ private:
     table_t<native_kernel_kind_t::f16> f16_ = {};
     table_t<native_kernel_kind_t::f16_ph> f16_ph_ = {};
 };
+
+/// The entry of route's kernels on the grid of mt x nt accumulators among
+/// the entries of a registry (native_kernel_registry_t::all()); nullptr when
+/// none.  The routes of a family register their grids apart (a route of
+/// group scales may lack a grid its family's per-channel route has), and
+/// several grids of one route may share a width, so an accel plan's kernels
+/// are found by its route and grid, not by its family or nr (caps).
+inline const native_kernel_caps_t *native_accel_grid(
+        const std::vector<native_kernel_caps_t> &entries, native_route_t route,
+        int mt, int nt) {
+    for (const native_kernel_caps_t &c : entries)
+        if (c.route == route && c.tile_mt == mt && c.tile_nt == nt) return &c;
+    return nullptr;
+}
 
 /// Built once by probing each route (kNativeRoutes) at the widths up to its
 /// family's slab (native_slab_cols), every row count up to the route's rows

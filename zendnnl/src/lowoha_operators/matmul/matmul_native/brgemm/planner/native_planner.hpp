@@ -87,8 +87,10 @@ struct native_problem_t {
     /// f16_kind() says); of a quantized weight, the format's route of the INT8
     /// scheme, the kernels of one group over K for one group over K of a
     /// format of group scales only ({1, N} weight scales; a group of 0 is
-    /// one, as the layout query takes it).  Derived from the fields above,
-    /// which equal problems share.
+    /// one, as the layout query takes it).  A route of the vector engine
+    /// (native_route_base): a plan of another engine runs that engine's route
+    /// of it (native_engine_route).  Derived from the fields above, which
+    /// equal problems share.
     native_route_t route() const;
     bool bf16() const { return is(native_format_t::bf16); }
     bool f32() const { return is(native_format_t::f32); }
@@ -191,12 +193,23 @@ struct native_plan_t {
     int gemv_one_thread_pct = 0;
     // Provenance.
     uint8_t sources = 0; ///< bit 1 << native_plan_source_t per layer applied
+    // engine takes the bytes the alignment leaves free after sources, so the
+    // plan keeps the size and offsets the looper's copies of it read, and is
+    // zero-initialized as a whole: initializers of its own members would
+    // change the planner's code for every plan of today.
+    /// The engine of kind's kernels; zero: the vector engine, no grid.
+    native_plan_engine_t engine = {};
     const native_config_entry_t *rules_entry = nullptr;
     const native_config_entry_t *table_entry = nullptr;
     const native_config_entry_t *override_entry = nullptr;
 
     int tiles() const { return m_blocks * n_tiles; }
 };
+static_assert(offsetof(native_plan_t, rules_entry)
+                == (offsetof(native_plan_t, sources) / alignof(void *) + 1)
+                        * alignof(void *),
+        "the engine fields of native_plan_t outgrow the padding after "
+        "sources");
 
 /// The built-in planner.  With heuristic_params_t{} it returns the built-in
 /// tile plan plus the INT8 tile's choices: the plan of the rules and, with
@@ -211,6 +224,32 @@ native_plan_t heuristic_plan(const native_problem_t &p,
 /// nullptr when plan is legal for p, else the first rule it breaks.
 const char *validate_native_plan(
         const native_plan_t &plan, const native_problem_t &p);
+
+/// nullptr when accel plan q fits problem p on an accel engine of caps a
+/// with the kernel entries of a registry (native_kernel_registry_t::all()),
+/// else the rule it breaks: kernels of its route on its grid
+/// (native_accel_grid); the rows and columns of that grid, mr of tile_mt
+/// accumulators of a.tile_rows rows and nr of tile_nt accumulators of
+/// a.row_bytes / 4 columns (32-bit sums); a route of its family that
+/// computes the problem's (native_route_base); the tiles, not the GEMV
+/// kernels.  Its rows per call are its grid's, which no bound of the vector
+/// kernels (kMaxCallRows, covers) applies to.  validate_native_plan applies
+/// it while the tables hold an accel family (kNativeHasAccelFamilies).
+inline const char *native_accel_plan_misfit(const native_plan_t &q,
+        const native_problem_t &p, const native_accel_caps_t &a,
+        const std::vector<native_kernel_caps_t> &entries) {
+    const native_plan_engine_t &e = q.engine;
+    if (native_accel_grid(entries, q.route, e.tile_mt, e.tile_nt) == nullptr)
+        return "no accel kernel of the plan's route on its grid";
+    if (q.mr != a.tile_rows * e.tile_mt || q.nr != a.row_bytes / 4 * e.tile_nt)
+        return "mr or nr is not that of the plan's grid of accumulators";
+    if (native_route(q.route).family != q.kind
+            || native_route_base(q.route) != p.route())
+        return "the route is not of the plan's family or does not compute "
+               "the problem's route";
+    if (q.gemv) return "an accel plan is a plan of the tiles, not of GEMV";
+    return nullptr;
+}
 
 /// The accumulators per thread a plan for p needs: one row call's for a BF16
 /// or FP32 plan of one K pass; else a row block's for each tile a unit
@@ -324,11 +363,13 @@ inline constexpr int kNativePlanCacheMaxM = 1024;
 /// Plans calls from the built-in heuristic and up to three sources.
 class native_planner_t {
 public:
-    /// Any source may be null.  uarch is what heuristic_plan reads.
+    /// Any source may be null.  uarch is what heuristic_plan reads; accel
+    /// the accel terms of the same model.
     native_planner_t(const UarchParams &uarch,
             std::unique_ptr<const native_config_source_t> override_source,
             std::unique_ptr<const native_config_source_t> table_source,
-            std::unique_ptr<const native_config_source_t> rules_source);
+            std::unique_ptr<const native_config_source_t> rules_source,
+            const native_accel_terms_t &accel = native_accel_terms_t {});
     ~native_planner_t();
     native_planner_t(const native_planner_t &) = delete;
     native_planner_t &operator=(const native_planner_t &) = delete;
@@ -343,6 +384,9 @@ public:
 
     /// The machine model heuristic_plan reads.
     const UarchParams &uarch() const noexcept { return uarch_; }
+
+    /// The accel terms of its machine model.
+    const native_accel_terms_t &accel() const noexcept { return accel_; }
 
 private:
     struct cache_entry_t;
@@ -364,6 +408,8 @@ private:
     std::unique_ptr<std::atomic<const cache_entry_t *>[]> cache_;
     /// Entries dropped with a warning.
     mutable std::atomic<uint32_t> drop_warnings_ {0};
+    // Last: the members above keep their offsets.
+    native_accel_terms_t accel_;
 };
 
 /// The planner native_brgemm_execute uses.  Built on the first call from
@@ -373,9 +419,10 @@ const native_planner_t &native_planner();
 
 /// The planner native_planner() builds from the two settings' values
 /// (nullptr or "" = unset); warnings as at process start.  Its model is
-/// native_plan_uarch(), or over a tuning file's machine model
-/// native_model_uarch(native_plan_uarch(native_hw()), the file's items,
-/// native_uarch_text()).
+/// native_plan_uarch() and native_plan_accel(), or over a tuning file's
+/// machine model native_model_uarch(native_plan_uarch(native_hw()), the
+/// file's items, native_uarch_text()) and native_model_accel(the file's
+/// items, native_uarch_text()).
 std::unique_ptr<native_planner_t> make_native_planner(
         const char *config, const char *tuning_file);
 
@@ -387,9 +434,25 @@ std::unique_ptr<native_planner_t> make_native_planner(
 UarchParams native_model_uarch(UarchParams base, std::string_view file_items,
         std::string_view variable_items);
 
+/// The accel terms of the same model: zero terms with the accel items of
+/// file_items, then those of variable_items over them, each value applied
+/// as native_model_uarch applies it.
+native_accel_terms_t native_model_accel(
+        std::string_view file_items, std::string_view variable_items);
+
 /// The layers kept in plan, highest first, joined with '+'; "heuristic"
 /// when none.
 std::string native_plan_source_names(const native_plan_t &plan);
+
+/// The fields a plan line gives an accel plan, " engine=accel mt=<tile_mt>
+/// nt=<tile_nt>"; empty for a vec plan, whose line has none of them.
+inline std::string native_plan_engine_fields(const native_plan_t &plan) {
+    const native_plan_engine_t &e = plan.engine;
+    if (e.id == native_engine_t::vec) return std::string();
+    return std::string(" engine=") + kNativeEngineNames[static_cast<int>(e.id)]
+            + " mt=" + std::to_string(e.tile_mt)
+            + " nt=" + std::to_string(e.tile_nt);
+}
 
 /// The merged config of the layers kept in plan, without the keys its INT8
 /// scheme does not apply.

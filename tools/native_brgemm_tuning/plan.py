@@ -237,6 +237,11 @@ class Plan:
     gemv: bool = False
     gemv_blocks: int = 0
     gemv_one_thread_pct: int = 0
+    # The engine of the kernels of kind (its family's engine) and an accel plan's grid of
+    # accumulators per kernel call, rows by columns; 0 for a vec plan.
+    engine: str = "vec"
+    tile_mt: int = 0
+    tile_nt: int = 0
     # Not native_plan_t's: whether the call runs on the calling thread (native_one_thread) and on
     # the GEMV kernels its threads and blocks per kernel call (native_gemv_threads,
     # native_gemv_call_blocks over the units of its columns), 0 on the tiles.
@@ -1108,6 +1113,36 @@ def tile_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     return model_plan(p, uarch, hp, q, schema)
 
 
+def has_accel_families(schema: Any) -> bool:
+    """kNativeHasAccelFamilies: a family of the dump's tables runs on the accel engine."""
+    return any(f.engine != "vec" for f in schema.families.values())
+
+
+def accel_plan_misfit(q: Plan, p: Problem, schema: Any) -> Optional[str]:
+    """native_accel_plan_misfit: None when accel plan q fits problem p on the accel engine of the dump's
+    machine (hw.accel) with its registry's kernels, else the rule it breaks: kernels of its route on its
+    grid (the route of its family that computes the problem's route, whose kernels serve that route's
+    scheme: the routes of a family register their grids apart); the rows and columns of that grid (mr of
+    tile_mt accumulators of tile_rows rows, nr of tile_nt accumulators of row_bytes / 4 columns); a route of
+    its family that computes the problem's route; the tiles, not the GEMV kernels."""
+    a = schema.hw.accel
+    fmt = schema.formats[p.dtype]
+    base = schema.route(p)
+    route = next((r for r in fmt.routes if r.family == q.kind and fmt.base_of(r) is base), None)
+    scheme = route_scheme(route or base)
+    if not any(c.kind == q.kind and c.tile_mt == q.tile_mt and c.tile_nt == q.tile_nt and c.serves(scheme)
+               for c in schema.kernels):
+        return "no accel kernel of %s on the grid %dx%d%s" % (
+            q.kind, q.tile_mt, q.tile_nt, " for %s" % scheme if (route or base).schemes else "")
+    if q.mr != a.tile_rows * q.tile_mt or q.nr != a.row_bytes // 4 * q.tile_nt:
+        return "mr=%d or nr=%d is not that of the grid %dx%d of accumulators" % (q.mr, q.nr, q.tile_mt, q.tile_nt)
+    if route is None:
+        return "no route of %s computes the problem's route" % q.kind
+    if q.gemv:
+        return "an accel plan is a plan of the tiles, not of GEMV"
+    return None
+
+
 def validate_plan(q: Plan, p: Problem, schema: Any) -> Optional[str]:
     """validate_native_plan: the first rule q breaks for p, or None."""
     narrow = q.nr in (16, 32) and q.nr <= p.pack_nr and p.pack_nr % q.nr == 0
@@ -1121,16 +1156,35 @@ def validate_plan(q: Plan, p: Problem, schema: Any) -> Optional[str]:
     if (q.mb < 1 or q.mb > p.m or q.m_blocks != ceil_div(p.m, q.mb) or q.n_tiles < 1 or n % q.nr
             or q.n_tiles != n // q.nr):
         return "tile grid mb=%d n_tiles=%d does not cover M=%d N=%d" % (q.mb, q.n_tiles, p.m, n)
-    if not 1 <= q.mr <= MAX_CALL_ROWS:
+    # The rows per call of a vec plan are its kernels', of an accel plan its grid's (accel_plan_misfit).
+    accel = q.engine == "accel" and has_accel_families(schema)
+    if q.mr < 1 or (not accel and q.mr > MAX_CALL_ROWS):
         return "mr=%d is outside 1 .. 12" % q.mr
-    if p.bf16 and not schema.covers("bf16", q.mr, q.nr):
+    family = schema.families.get(q.kind)
+    if q.engine != (family.engine if family is not None else "vec"):
+        return "engine=%s is not that of the family of the kernels (%s)" % (q.engine, q.kind)
+    if q.engine == "vec":
+        bad_engine = bool(q.tile_mt or q.tile_nt)
+    else:
+        bad_engine = schema.hw is None or not schema.hw.accel.present or q.tile_mt < 1 or q.tile_nt < 1
+    if bad_engine:
+        return ("a vec plan has a grid of accumulators, or the machine does not offer the accel engine or the "
+                "plan has no grid")
+    if accel:
+        why = accel_plan_misfit(q, p, schema)
+        if why:
+            return why
+        # A float plan's K passes are whole K steps of its family's kernels.
+        if not p.int8 and q.kc < p.k and (q.kc < family.k_step or q.kc % family.k_step):
+            return "kc=%d is below K and not a whole number of the %s kernels' K steps" % (q.kc, q.kind)
+    if p.bf16 and not accel and not schema.covers("bf16", q.mr, q.nr):
         return "no BF16 kernel for every row count 1 .. %d at nr %d" % (q.mr, q.nr)
-    if p.bf16 and q.kc < p.k and (q.kc < 2 or q.kc % 2):
+    if p.bf16 and not accel and q.kc < p.k and (q.kc < 2 or q.kc % 2):
         return "kc=%d is below K and not an even number of at least 2" % q.kc
-    if p.f32 and not schema.covers("f32", q.mr, q.nr):
+    if p.f32 and not accel and not schema.covers("f32", q.mr, q.nr):
         return "no FP32 kernel for every row count 1 .. %d at nr %d" % (q.mr, q.nr)
     f16_ph = q.kind == "f16_ph"
-    if p.f16 and not f16_ph and not schema.covers("f16", q.mr, q.nr):
+    if p.f16 and not f16_ph and not accel and not schema.covers("f16", q.mr, q.nr):
         return "no F16 kernel for every row count 1 .. %d at nr %d" % (q.mr, q.nr)
     if f16_ph and (not p.f16 or not schema.covers("f16_ph", q.mr, q.nr)):
         return "no F16_PH kernel for every row count 1 .. %d at nr %d" % (q.mr, q.nr)
@@ -1205,19 +1259,21 @@ def paired_width(q: Plan, p: Problem) -> int:
     """native_paired_width: the width at which the tiles of a gated call pair its [gate | up] halves,
     from the plan's tiles, row blocks and team; 0 for another call, or for one that stages its rows
     instead (N not whole 32-column blocks, or halves not whole blocks of an M = 1 f32 or f16 call,
-    whose GEMV kernels read a block's second 16 columns right after its first)."""
+    whose GEMV kernels read a block's second 16 columns right after its first).  An accel plan keeps the
+    columns of its grid: it pairs at its own width, else stages its rows."""
     if p.epilogue != "gated" or q.nr <= 0 or q.nr % 16 or p.n % 32:
         return 0
     if (p.f16 or p.f32) and gemv_kind(q, p) != "none" and p.n // 2 % 32:
         return 0
+    width = 32
     if q.nr >= 64:
-        return q.nr
-    if p.n % 64 == 0:
+        width = q.nr
+    elif p.n % 64 == 0:
         team = max(1, q.threads)
         tiles = p.n // 64 * q.m_blocks
         if tiles % team == 0 or tiles >= 8 * team:
-            return 64
-    return 32
+            width = 64
+    return 0 if q.engine == "accel" and width != q.nr else width
 
 
 def paired_log_fields(planned: Plan, p: Problem) -> Dict[str, Dict[str, str]]:

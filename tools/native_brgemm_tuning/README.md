@@ -29,7 +29,7 @@ run time, gradient-boosted trees when present, numpy models otherwise).
 | `results.py` | Results store (JSONL) and the statistics: per-session ratios, noise, significance. |
 | `backends/` | `jobs.py` (pod sessions), `benchdnn.py`, `replay.py`, `synthetic.py`, `common.py` (API-log line). |
 | `replay/` | The cold-weight replay driver (`replay.cpp`), its build script and a pod-side A/B runner. |
-| `ab/` | The A/B gate of a library change: a corpus of calls, layouts and layout rule verdicts (`ab_corpus.cpp`, its build script) and `ab.py`, which compares two builds on it, their code size and their pack and unpack time (see Comparing two builds). |
+| `ab/` | The A/B gate of a library change: a corpus of calls, layouts and layout rule verdicts (`ab_corpus.cpp`, its build script) and `ab.py`, which compares two builds on it, their code size, their objects and their pack and unpack time (see Comparing two builds). |
 | `plan_dump/`, `refresh_fixtures.sh` | The library's plans for the cases of `tests/plan_cases.py` (`plan_dump.cpp` and its build script), and the refresh of both fixtures from a build (see Tests). |
 | `search.py`, `surrogate.py` | Grid, random and model-guided search; surrogate models. |
 | `export.py`, `rules.py` | Class winners, confirmation, the tuning file and its validation; the learned rules. |
@@ -567,6 +567,7 @@ packing, kernels or planner) is checked against the build it starts from on a fi
     tools/native_brgemm_tuning/ab/build.sh <worktree of B> /tmp/ab_b <build dir of B>
     python3 tools/native_brgemm_tuning/ab/ab.py run /tmp/ab_a /tmp/ab_b --out /tmp/ab
     python3 tools/native_brgemm_tuning/ab/ab.py size <build dir of A> <build dir of B> --budget 0.1 --same-kernels
+    python3 tools/native_brgemm_tuning/ab/ab.py objects <build dir of A> <build dir of B> --list <objects>
 
 Each binary holds its build's library (the static archive), so a binary built once keeps
 standing for its build. Both binaries build from the corpus of the checkout that runs `build.sh`,
@@ -622,6 +623,34 @@ are none). The op-level time of the calls is
 `replay/run_replay.sh` with the two builds' replay binaries. `layout` and `pack` exit with
 status 2 on a CPU without the native BRGEMM's base instruction sets (`native_base_isa`).
 
+`objects` is the object gate of a change that should leave the machine code as it is: every
+object of the archive under `matmul_native` and `group_matmul` (`--parts`), found as `size`
+finds them, must have the same bytes in both builds, but those `--list` names (paths under the
+archive target, or tails of them such as `common/native_hw.cpp.o`). For each object that differs
+it prints how many of its functions are the same, the same up to the registers they use, or
+differ (each function by its symbol, without the padding after its end, and the section it is
+in), the same for their loops (the instructions from a backward branch's target to the branch),
+the instruction counts, whether the functions keep their order and which non-code sections
+differ (their bytes, or what their relocations reach) with the data symbols in them that differ,
+and names the functions that differ (`--show`, demangled). A relocation counts as what it
+reaches: a symbol and offset, with what a data symbol holds (its bytes and the relocations in
+them, each by what it reaches: a function or other symbol by name and offset, a string by its
+text), and what a local label or a section symbol reaches (a string by its text); a branch to
+another function without a relocation by the symbol and offset it lands on. A table of
+pointers to code thus differs when its entries do, and strings that move with the same texts do
+not. Registers: a name
+without a digit (the stack and instruction pointers among them) is never renamed, the views of a
+numbered register are renamed together (their number), and code that transfers control to other
+code (through a relocation, to another function or through an operand) or holds an instruction
+of implicit operands only (a return) is compared as it is, so "the same up to the registers"
+never hides another computation. It exits with status 1 when an object `--list` does not name
+differs or is in one build only, and 2 when a build tree lacks an object of its archive or
+`--parts` names no directory or one under which neither build has an archive object, so the
+gate never passes having compared nothing; a listed object of one build only (a change that
+adds a source) is printed and passes. The same
+function at another address may differ in the padding its loops take, and functions of another
+order move the code that follows them: both are listed as changes.
+
 ## Tests
 
 `python3 -m unittest discover -s tools/native_brgemm_tuning/tests -t tools`
@@ -635,6 +664,8 @@ the search by headroom and the calibration, on the op performance utility's
 synthetic machine. `test_sync.py` checks the tuner against the planner's schema: every key is
 mirrored at its built-in value and has search values, the match keys and
 their names, the rule features and comparisons, the tuning-file names, the
+items of a machine model and their ranges (each path's fields, the memory
+terms and the accel engine's terms, `tuning_file.uarch_keys`), the
 kernel kinds, the plan-line fields and `gemv` values and the uarch fields are
 the tuner's. With `ZENDNNL_NATIVE_SCHEMA=<SchemaDump JSON or gtest log>` it
 also checks that dump, which must agree with the fixture. The planner's side is
