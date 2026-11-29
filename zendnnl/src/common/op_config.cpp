@@ -723,5 +723,73 @@ eb_thread_algo_t embag_config_t::str_to_thread_algo(std::string algo) {
     return eb_thread_algo_t::batch_threaded;
 }
 
+void conv_config_t::set_default_config() {
+    set_algo(-1);
+}
+
+status_t conv_config_t::set_user_config(json config_json) {
+    auto runtime_variables_json = config_json["runtime_variables"];
+    if (runtime_variables_json.empty()) { return status_t::failure; }
+    auto conv_json = runtime_variables_json["conv"];
+    if (conv_json.empty()) { return status_t::success; }
+    auto algo_json = conv_json["algo"];
+    if (algo_json.empty()) { return status_t::success; }
+    std::string text;
+    if (algo_json.is_number_integer()) {
+        text = std::to_string(algo_json.get<int32_t>());
+    } else if (algo_json.is_string()) {
+        text = algo_json.get<std::string>();
+    }
+    const int32_t algo = str_to_conv_algo(text);
+    // The logger is not up while the configuration is read: plain stderr.
+    if (algo < 0) {
+        std::fprintf(stderr,
+                "ZenDNN warning: runtime_variables.conv.algo: unknown "
+                "algorithm '%s' ignored.\n",
+                text.c_str());
+    }
+    set_algo(algo);
+    return status_t::success;
+}
+
+void conv_config_t::set_env_config() {
+    const char *algo_env = std::getenv("ZENDNNL_CONV_ALGO");
+    if (algo_env != nullptr && algo_env[0] != '\0') {
+        const int32_t algo = str_to_conv_algo(algo_env);
+        if (algo < 0) {
+            std::fprintf(stderr,
+                    "ZenDNN warning: ZENDNNL_CONV_ALGO: unknown algorithm '%s' "
+                    "ignored.\n",
+                    algo_env);
+        }
+        set_algo(algo);
+    }
+}
+
+void conv_config_t::set_algo(int32_t algo) {
+    conv_algo.store(algo, std::memory_order_relaxed);
+}
+
+int32_t conv_config_t::get_algo() const {
+    return conv_algo.load(std::memory_order_relaxed);
+}
+
+conv_config_t &conv_config_t::instance() {
+    static conv_config_t instance;
+    return instance;
+}
+
+int32_t conv_config_t::str_to_conv_algo(std::string algo) {
+    std::transform(algo.begin(), algo.end(), algo.begin(),
+            [](unsigned char c) { return std::tolower(c); });
+    if (algo == "onednn_blocked" || algo == "2") { return 2; }
+    if (algo == "onednn" || algo == "5") { return 5; }
+    if (algo == "reference" || algo == "9") { return 9; }
+    if (algo == "native" || algo == "native_direct" || algo == "10") {
+        return 10;
+    }
+    return -1;
+}
+
 } // namespace common
 } // namespace zendnnl

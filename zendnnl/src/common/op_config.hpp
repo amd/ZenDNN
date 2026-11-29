@@ -524,6 +524,38 @@ private:
                     f32}; /**< Accumulation type for reference kernel. Default F32. */
 };
 
+/**
+* @class conv_config_t
+* @brief Convolution runtime configuration: the algorithm a call runs when it
+* selects none.
+*
+* ZENDNNL_CONV_ALGO, or the JSON config's runtime_variables.conv.algo, takes a
+* lowoha::conv::conv_algo_t number (2 onednn_blocked, 5 onednn, 9 reference,
+* 10 native_direct) or its name (onednn_blocked, onednn, reference, native or
+* native_direct). Unset or unrecognized, a call keeps the library default.
+* The algorithm is kept as its number, since conv_algo_t lives with the
+* operator.
+*/
+class conv_config_t final : public op_config_t {
+public:
+    void set_default_config() override;
+    status_t set_user_config(json config_json) override;
+    void set_env_config() override;
+    /** @brief Sets the algorithm (a conv_algo_t number, -1 for none). */
+    void set_algo(int32_t algo);
+    /** @brief The algorithm (a conv_algo_t number, -1 for none). */
+    int32_t get_algo() const;
+    static conv_config_t &instance();
+    /** @brief The conv_algo_t number of a name or number; -1 when the string
+   *  names none of them.
+   */
+    static int32_t str_to_conv_algo(std::string algo);
+
+private:
+    conv_config_t() = default;
+    std::atomic<int32_t> conv_algo {-1}; /**< The configured algorithm. */
+};
+
 } // namespace common
 } // namespace zendnnl
 

@@ -64,6 +64,7 @@ struct TimingStats {
 } // namespace zendnnl
 
 // Include the main benchmarking interfaces
+#include "conv/conv_benchdnn.hpp"
 #include "embag/embag_benchdnn.hpp"
 #include "gdn/gdn_benchdnn.hpp"
 #include "grp_matmul/grp_matmul_benchdnn.hpp"

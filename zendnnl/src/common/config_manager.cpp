@@ -147,6 +147,7 @@ void config_manager_t::set_default_config() {
     // Retrieve the singleton instance of matmul_config_t and set default configuration.
     matmul_config_t &matmul_config = matmul_config_t::instance();
     matmul_config.set_default_config();
+    conv_config_t::instance().set_default_config();
 }
 
 void config_manager_t::set_user_config() {
@@ -161,6 +162,7 @@ void config_manager_t::set_user_config() {
     matmul_config_t &matmul_config = matmul_config_t::instance();
     matmul_config.set_user_config(config_json);
     apply_global_cache_off_to_matmul(matmul_config, global_cache_off);
+    conv_config_t::instance().set_user_config(config_json);
 }
 
 void config_manager_t::set_env_config() {
@@ -174,6 +176,7 @@ void config_manager_t::set_env_config() {
     matmul_config_t &matmul_config = matmul_config_t::instance();
     matmul_config.set_env_config();
     apply_global_cache_off_to_matmul(matmul_config, global_cache_off);
+    conv_config_t::instance().set_env_config();
 }
 
 status_t config_manager_t::set_default_logger_config() {

@@ -1,0 +1,174 @@
+/*******************************************************************************
+ * Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ ******************************************************************************/
+
+#ifndef LOWOHA_CONV_NATIVE_PLANNER_HPP
+#define LOWOHA_CONV_NATIVE_PLANNER_HPP
+
+#include <cstdint>
+#include <string>
+#include "common/data_types.hpp"
+#include "lowoha_operators/conv/conv_native/common/conv_native_format.hpp"
+
+namespace zendnnl {
+namespace lowoha {
+namespace conv {
+namespace native {
+
+using zendnnl::common::data_type_t;
+
+/// How a tile sums its filter taps.
+enum class conv_kernel_kind_t : uint8_t {
+    /// One call of the native matmul kernel per tap, the sums carried through
+    /// memory between them.
+    per_tap,
+    /// One batch-reduce call over every tap, the sums in registers.
+    brgemm,
+};
+
+inline const char *conv_kernel_name(conv_kernel_kind_t k) {
+    return k == conv_kernel_kind_t::per_tap ? "per_tap" : "brgemm";
+}
+
+/// A native convolution, as the plan sees it.
+struct conv_problem_t {
+    conv_family_t family = conv_family_t::bf16;
+    bool src_signed = false; ///< An s8 input (int8)
+    data_type_t dst_dt = data_type_t::f32;
+    int64_t n = 0, ih = 0, iw = 0, ic = 0;
+    int64_t oh = 0, ow = 0, oc = 0;
+    int64_t kh = 0, kw = 0;
+    int64_t sh = 1, sw = 1, dh = 1, dw = 1;
+    int64_t pt = 0, pl = 0, pb = 0, pr = 0;
+    /// The packed filter's: one segment per filter row (conv_pack_geom_t).
+    bool fold_kw = false;
+    int64_t ic_pad = 0;
+    int threads = 1;
+};
+
+/// How a plan runs through the output pixels.
+enum class conv_mode_t : uint8_t {
+    /// Tiles inside one output row; unstaged, a tile's pixels share their
+    /// taps (the border pixels of a row take tiles of their own).
+    rows,
+    /// Staged at stride 1: the pixels of an image run across rows of the
+    /// staged width, kw - 1 columns per row computed and not stored.
+    flat,
+    /// A 1x1 convolution of stride 1 and no padding: the pixels of every
+    /// image run as one matrix.
+    gemm,
+};
+
+inline const char *conv_mode_name(conv_mode_t m) {
+    return m == conv_mode_t::rows    ? "rows"
+            : m == conv_mode_t::flat ? "flat"
+                                     : "gemm";
+}
+
+/// How the convolution runs. The output pixels split into items: one of
+/// row_chunks runs of the columns of row_group rows (rows), or chunk_pixels
+/// pixels (gemm; flat: of one image). In rows, the rows of an item run row
+/// by row, but a border column narrower than the group (its pixels' taps
+/// along the width cut by the padding) runs down the group's rows of one
+/// class at once, so its pixels fill whole tiles. The threads form a grid of oc_threads by T / oc_threads:
+/// thread t takes the (t % oc_threads)-th share of the blocks of 32 output
+/// channels and the (t / oc_threads)-th contiguous share of the items, so
+/// that neighbouring threads (one L3 domain) cover one region of the output
+/// and read the input the previous layer's same region wrote. A thread runs
+/// its blocks oc_blocks at a time (a chunk its L2 keeps), each over all its
+/// items; inside an item, tiles of up to mr pixels run inside each block, or
+/// with tiles_outer every block of the chunk inside each tile.
+struct conv_plan_t {
+    conv_kernel_kind_t kernel = conv_kernel_kind_t::brgemm;
+    conv_mode_t mode = conv_mode_t::rows;
+    /// The input is first copied with its padding and ic_pad channels, so
+    /// every tile takes every tap: always for fold_kw and IC not a multiple
+    /// of v, and where the copy costs less than the border tiles.
+    bool staged = false;
+    bool tiles_outer = false;
+    /// Columns per tile: 32 (one block) or 64 (two; kernel brgemm only).
+    int nr = 32;
+    int mr = 12;
+    int64_t oc_threads = 1;
+    int64_t oc_blocks = 1;
+    int64_t row_group = 1;
+    int64_t row_chunks = 1;
+    int64_t chunk_pixels = 0;
+    int64_t items = 0;
+    int threads = 1;
+    const char *source = "heuristic";
+};
+
+/// Rows and columns of p's staged input, and the pixels of one image a flat
+/// plan runs: (OH - 1) * staged columns + OW.
+int64_t conv_staged_rows(const conv_problem_t &p);
+int64_t conv_staged_cols(const conv_problem_t &p);
+int64_t conv_flat_pixels(const conv_problem_t &p);
+
+/// The tuning file's format and version (ZENDNNL_CONV_NATIVE_TUNING_FILE).
+inline constexpr const char *kConvTuningFormat = "zendnnl-native-conv-tuning";
+inline constexpr int64_t kConvTuningVersion = 1;
+
+/// The plan of p, from the plan cache, or on a miss the heuristic's with the
+/// fields ZENDNNL_CONV_NATIVE_CONFIG sets, or, without it, those of the first
+/// entry of the tuning file p matches; created, when given, says whether it
+/// was a miss.
+///
+/// ZENDNNL_CONV_NATIVE_TUNING_FILE is a JSON file of format
+/// "zendnnl-native-conv-tuning", version 1, whose "entries" array holds
+/// objects of a "match" object (match keys of conv_native_tuning_schema to
+/// their values: integers, or names for family, src and dst; a key it lacks
+/// takes any value) and a "config" string of ZENDNNL_CONV_NATIVE_CONFIG
+/// clauses. A file of another format or version is ignored with a warning,
+/// and so is an entry with another match value or without a config string.
+///
+/// ZENDNNL_CONV_NATIVE_CONFIG is key=value clauses joined by ':' or ',':
+/// kernel (per_tap or brgemm), mode (rows, flat or gemm, where the problem
+/// allows it: flat needs stride 1 along both axes, gemm a 1x1 filter of
+/// stride 1 and no padding, unstaged), staged (0 or 1; 0 only where the
+/// problem need not stage), tiles_outer (0 or 1), nr (32 or 64), mr (1 .. 12;
+/// at most 6 at nr 64), oc_threads (a divisor of the threads), and
+/// oc_blocks, row_group, row_chunks and chunk_pixels (at least 1; each at
+/// most what the problem holds). A clause of another key, or of a value out
+/// of range, and an oc_threads that does not divide the threads, are ignored
+/// with a warning.
+conv_plan_t conv_native_plan(const conv_problem_t &p, bool *created = nullptr);
+
+/// Reads ZENDNNL_CONV_NATIVE_CONFIG and ZENDNNL_CONV_NATIVE_TUNING_FILE again
+/// (each is read once, by the first plan) and drops the cached plans.
+void conv_native_reload_config();
+
+/// The modeled microseconds of plan over p: the busiest thread's tiles (dot
+/// products at the slower of the dot and load ports, the filter from L2
+/// when a thread's chunk outgrows L1, a fixed cost per tile), plus the
+/// parallel region and the staging copy. It ranks candidate plans; it is
+/// not calibrated to any machine.
+double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan);
+
+/// The planner's tuning schema as JSON: the config keys and their values,
+/// the match keys, the fields of the [CONV.NATIVE] line and this machine's
+/// cache sizes, which tools/native_conv_tuning reads.
+std::string conv_native_tuning_schema();
+
+/// One log line of the plan of p.
+std::string conv_native_plan_line(
+        const conv_problem_t &p, const conv_plan_t &plan);
+
+} // namespace native
+} // namespace conv
+} // namespace lowoha
+} // namespace zendnnl
+
+#endif // LOWOHA_CONV_NATIVE_PLANNER_HPP

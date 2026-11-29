@@ -59,7 +59,7 @@ ZENDNNL_API status_t pooling_direct(
  *
  * @return status_t::success or status_t::failure
  */
-void pooling_kernel_wrapper(
+status_t pooling_kernel_wrapper(
         const void *input, void *output, pool_params &params);
 
 } // namespace pooling

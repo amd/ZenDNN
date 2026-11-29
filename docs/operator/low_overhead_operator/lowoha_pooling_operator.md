@@ -99,6 +99,9 @@ struct pool_params {
   char data_format[8];           // "NHWC" (default)
   
   uint64_t num_threads;          // Number of threads (0 = auto)
+
+  // u8 / s8: the zero point the input and output share (average pooling)
+  int32_t zero_point;            // 0 by default
 };
 ```
 
@@ -138,6 +141,15 @@ struct pooling_data_types {
 |------------|-------------|----------|----------|-------|
 | FP32 | FP32 | ✓ | ✓ | Standard floating-point |
 | BF16 | BF16 | ✓ | ✓ | Mixed-precision for inference |
+| U8 | U8 | ✓ | ✓ | Quantized; native kernels (input and output share the quantization) |
+| S8 | S8 | ✓ | ✓ | Quantized; native kernels (input and output share the quantization) |
+
+A u8 or s8 tensor keeps its quantization: max pooling takes the largest stored value, and average
+pooling rounds the mean of the stored values relative to `zero_point`, as PyTorch's
+`quantize(mean(dequantize(x)))` with the same scale and zero point:
+q = round_half_even((sum − valid · zero_point) / count) + zero_point, saturated to the type, where
+sum and valid run over the window's positions inside the input and count is those positions
+(`exclude_padding`) or the whole window (`include_padding`): the padding enters as real zero.
 
 ### Average Pooling Modes
 
@@ -399,20 +411,25 @@ enum class pooling_algo_t {
   none = -1,             // Auto-select (default)
   dynamic_dispatch = 0,  // Not implemented
   onednn = 1,            // OneDNN backend
-  reference = 2          // Reference implementation
+  reference = 2,         // Reference implementation
+  native = 3             // ZenDNN's u8 / s8 kernels (AVX-512)
 };
 ```
 
 ### Algorithm Selection Priority
 
 1. **Auto-selection** (`algo = pooling_algo_t::none`):
-   - If OneDNN is available: Uses OneDNN backend
+   - A u8 or s8 NHWC tensor (input and output of the same type) on a CPU with AVX-512 F, BW, VL
+     and DQ: the native kernels. Neither OneDNN nor the reference takes u8 or s8: on other CPUs
+     such a call returns `status_t::failure`
+   - Otherwise, if OneDNN is available: Uses OneDNN backend
    - Otherwise: Falls back to reference implementation
 
 2. **Explicit selection**:
    ```cpp
    params.algo = pooling_algo_t::onednn;     // Use OneDNN
    params.algo = pooling_algo_t::reference;  // Use reference
+   params.algo = pooling_algo_t::native;     // u8 / s8 only; fails for other calls
    ```
 
 ## Performance Considerations
@@ -450,6 +467,7 @@ enum class pooling_algo_t {
 
 | Backend | Best For | Notes |
 |---------|----------|-------|
+| Native | U8 / S8 (quantized CNNs) | 64 channels per vector, threads over output pixels |
 | OneDNN | Large feature maps, BF16 | Vectorized, optimized for AVX-512 |
 | Reference | Small inputs, debugging | Simple implementation, portable |
 

@@ -15,6 +15,7 @@
 # *******************************************************************************/
 
 #include "lowoha_pooling.hpp"
+#include "lowoha_operators/pooling/native_kernel.hpp"
 #include "lowoha_operators/pooling/onednn_kernel.hpp"
 #include "lowoha_operators/pooling/reference_kernel.hpp"
 
@@ -22,9 +23,14 @@ namespace zendnnl {
 namespace lowoha {
 namespace pooling {
 
-void pooling_kernel_wrapper(
+status_t pooling_kernel_wrapper(
         const void *input, void *output, pool_params &params) {
-    // Auto-select algorithm if not explicitly set
+    // Auto-select algorithm if not explicitly set: u8 and s8 tensors take the
+    // native kernels.
+    if (params.algo == pooling_algo_t::none
+            && pooling_native_supported(params)) {
+        params.algo = pooling_algo_t::native;
+    }
     if (params.algo == pooling_algo_t::none) {
 #if ZENDNNL_DEPENDS_ONEDNN
         params.algo = pooling_algo_t::onednn;
@@ -35,22 +41,26 @@ void pooling_kernel_wrapper(
 #endif
     }
 
+    if (params.algo == pooling_algo_t::native) {
+        log_info("Using native kernel for Pooling");
+        return pooling_native_wrapper(input, output, params);
+    }
+
 #if ZENDNNL_DEPENDS_ONEDNN
     if (params.algo == pooling_algo_t::onednn) {
         log_info("Using OneDNN kernel for Pooling");
-        pooling_onednn_wrapper(input, output, params);
-        return;
+        return pooling_onednn_wrapper(input, output, params);
     }
 #endif
 
     // Fallback to reference implementation
     if (params.algo == pooling_algo_t::reference) {
         log_info("Using reference kernel for Pooling");
-        pooling_reference_wrapper(input, output, params);
-        return;
+        return pooling_reference_wrapper(input, output, params);
     }
 
     log_error("Pooling: No suitable backend available");
+    return status_t::failure;
 }
 
 status_t pooling_direct(const void *input, void *output, pool_params &params) {
@@ -85,8 +95,10 @@ status_t pooling_direct(const void *input, void *output, pool_params &params) {
     }
     apilog_info(ss.str());
 
-    // Execute pooling
-    pooling_kernel_wrapper(input, output, params);
+    // Execute pooling: every kernel reports its status.
+    if (pooling_kernel_wrapper(input, output, params) != status_t::success) {
+        return status_t::failure;
+    }
 
     if (is_profile) {
         profiler.tbp_stop();

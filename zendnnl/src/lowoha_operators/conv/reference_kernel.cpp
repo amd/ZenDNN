@@ -28,231 +28,245 @@ namespace conv {
 
 using namespace zendnnl::common;
 
-/**
- * @brief Apply post-operation to a value
- */
-template <typename T>
-inline float apply_postop(float val, const conv_postop &postop,
-        const void *binary_buff, const int64_t idx) {
-    switch (postop.po_type) {
+namespace {
+
+/// Element i of a buffer of dt, as f32.
+inline float load_as_f32(const void *buff, data_type_t dt, int64_t i) {
+    switch (dt) {
+        case data_type_t::bf16:
+            return bfloat16_t::bf16_to_f32_val(
+                    static_cast<const int16_t *>(buff)[i]);
+        case data_type_t::u8:
+            return static_cast<float>(static_cast<const uint8_t *>(buff)[i]);
+        case data_type_t::s8:
+            return static_cast<float>(static_cast<const int8_t *>(buff)[i]);
+        case data_type_t::s32:
+            return static_cast<float>(static_cast<const int32_t *>(buff)[i]);
+        default: return static_cast<const float *>(buff)[i];
+    }
+}
+
+/// y quantized to u8 or s8 as PyTorch's quantize_per_tensor quantizes it.
+template <typename Q>
+inline Q requantize(float y, float inv_scale, int32_t zp) {
+    const float q = std::nearbyint(y * inv_scale) + static_cast<float>(zp);
+    const float lo = static_cast<float>(std::numeric_limits<Q>::min());
+    const float hi = static_cast<float>(std::numeric_limits<Q>::max());
+    return static_cast<Q>(std::min(std::max(q, lo), hi));
+}
+
+/// The value a binary or sum operand of `po` adds or multiplies, element
+/// idx of buff (dt): (v - zero_point) * scale.
+inline float operand(
+        const conv_postop &po, const void *buff, data_type_t dt, int64_t idx) {
+    return (load_as_f32(buff, dt, idx) - static_cast<float>(po.zero_point))
+            * po.scale;
+}
+
+/// The post-op applied to val, the output element idx (old: the output as
+/// it was before the call, of out_dt).
+inline float apply_postop(float val, const conv_postop &po, int64_t idx,
+        const void *old, data_type_t out_dt) {
+    switch (po.po_type) {
         case post_op_type_t::relu: return std::max(0.0f, val);
-
+        case post_op_type_t::leaky_relu:
+            return val >= 0.0f ? val : val * po.alpha;
         case post_op_type_t::clip:
-            // Clip can be used for relu6: clip(0, 6)
-            return std::min(std::max(val, postop.alpha), postop.beta);
-
+            return std::min(std::max(val, po.alpha), po.beta);
+        case post_op_type_t::elu:
+            return val >= 0.0f ? val : po.alpha * (std::exp(val) - 1.0f);
         case post_op_type_t::gelu_tanh: {
-            // GELU approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-            float x = val;
-            float x3 = x * x * x;
-            float inner = 0.7978845608f * (x + 0.044715f * x3);
-            return 0.5f * x * (1.0f + std::tanh(inner));
+            const float x3 = val * val * val;
+            const float inner = 0.7978845608f * (val + 0.044715f * x3);
+            return 0.5f * val * (1.0f + std::tanh(inner));
         }
-
-        case post_op_type_t::gelu_erf: {
-            // GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+        case post_op_type_t::gelu_erf:
             return 0.5f * val * (1.0f + std::erf(val * 0.7071067812f));
-        }
-
         case post_op_type_t::swish:
-            // Swish/SiLU: x * sigmoid(x)
-            return val / (1.0f + std::exp(-val));
-
+            return val
+                    / (1.0f
+                            + std::exp(-(po.alpha == 0.0f ? 1.0f : po.alpha)
+                                    * val));
         case post_op_type_t::sigmoid: return 1.0f / (1.0f + std::exp(-val));
-
         case post_op_type_t::tanh: return std::tanh(val);
-
         case post_op_type_t::binary_add:
-            if (binary_buff) {
-                const T *buff_typed = static_cast<const T *>(binary_buff);
-                return val + static_cast<float>(buff_typed[idx]);
-            }
-            return val;
-
+            return po.buff ? val + operand(po, po.buff, po.dtype, idx) : val;
         case post_op_type_t::binary_mul:
-            if (binary_buff) {
-                const T *buff_typed = static_cast<const T *>(binary_buff);
-                return val * static_cast<float>(buff_typed[idx]);
-            }
-            return val;
-
+            return po.buff ? val * operand(po, po.buff, po.dtype, idx) : val;
+        case post_op_type_t::sum: return val + operand(po, old, out_dt, idx);
         default: return val;
     }
 }
 
+/// Stores y as output element idx of out_dt; u8 and s8 are requantized.
+inline void store(void *out, data_type_t out_dt, int64_t idx, float y,
+        float inv_dst_scale, int32_t dst_zp) {
+    switch (out_dt) {
+        case data_type_t::u8:
+            static_cast<uint8_t *>(out)[idx]
+                    = requantize<uint8_t>(y, inv_dst_scale, dst_zp);
+            break;
+        case data_type_t::s8:
+            static_cast<int8_t *>(out)[idx]
+                    = requantize<int8_t>(y, inv_dst_scale, dst_zp);
+            break;
+        case data_type_t::bf16:
+            static_cast<bfloat16_t *>(out)[idx] = bfloat16_t(y);
+            break;
+        default: static_cast<float *>(out)[idx] = y; break;
+    }
+}
+
 /**
- * @brief Reference implementation of 2D convolution
- * 
- * Supports standard, depthwise, and grouped convolutions with dilations
+ * @brief Reference 2D convolution over an input of TI and a filter of TW
+ *
+ * Standard convolutions read the filter in params.weight_layout; grouped and
+ * depthwise ones in HWIO. A float convolution accumulates in f32; an INT8
+ * one accumulates (x - src_zp) * w exactly and scales once.
  */
-template <typename T>
-void conv2d_reference_impl(const T *input, const T *filter, const T *bias,
-        T *output, const conv_params &params, const int num_threads) {
-    const uint64_t batch = params.dims.batch;
-    const uint64_t in_h = params.dims.in_height;
-    const uint64_t in_w = params.dims.in_width;
-    const uint64_t in_c = params.dims.in_channels;
-    const uint64_t out_h = params.dims.out_height;
-    const uint64_t out_w = params.dims.out_width;
-    const uint64_t out_c = params.dims.out_channels;
-    const uint64_t kh = params.dims.filter_height;
-    const uint64_t kw = params.dims.filter_width;
-
-    const uint32_t stride_h = params.stride_h;
-    const uint32_t stride_w = params.stride_w;
-    const int32_t pad_t = params.pad_top;
-    const int32_t pad_l = params.pad_left;
-    const uint32_t dilation_h = params.dilation_h;
-    const uint32_t dilation_w = params.dilation_w;
-
-    const uint32_t groups = params.depthwise.groups;
+template <typename TI, typename TW, bool Int8>
+void conv2d_reference_impl(const TI *input, const TW *filter, const void *bias,
+        void *output, const conv_params &params, const int num_threads) {
+    const conv_dims_t &d = params.dims;
+    const int64_t batch = d.batch, in_h = d.in_height, in_w = d.in_width;
+    const int64_t in_c = d.in_channels, out_h = d.out_height;
+    const int64_t out_w = d.out_width, out_c = d.out_channels;
+    const int64_t kh = d.filter_height, kw = d.filter_width;
+    const int64_t stride_h = params.stride_h, stride_w = params.stride_w;
+    const int64_t pad_t = params.pad_top, pad_l = params.pad_left;
+    const int64_t dilation_h = params.dilation_h;
+    const int64_t dilation_w = params.dilation_w;
+    const int64_t groups = params.depthwise.groups;
     const bool is_depthwise = params.depthwise.is_depthwise;
+    const int64_t dm = params.depthwise.depth_multiplier;
+    const int64_t in_c_per_group = in_c / groups;
+    const int64_t out_c_per_group = out_c / groups;
+    const conv_quantization_params_t &q = params.quant;
+    const data_type_t out_dt = params.dtypes.output;
+    const data_type_t bias_dt = params.dtypes.bias == data_type_t::none
+            ? params.dtypes.input
+            : params.dtypes.bias;
+    const float src_scale = Int8 ? conv_scale_value(q.src_scale, 0) : 1.0f;
+    const int32_t src_zp = Int8 ? conv_zp_value(q.src_zp) : 0;
+    const bool quantized_dst
+            = out_dt == data_type_t::u8 || out_dt == data_type_t::s8;
+    const float inv_dst_scale = quantized_dst
+            ? static_cast<float>(1.0 / conv_scale_value(q.dst_scale, 0))
+            : 1.0f;
+    const int32_t dst_zp = quantized_dst ? conv_zp_value(q.dst_zp) : 0;
 
-    // Calculate channels per group
-    const uint64_t in_c_per_group = in_c / groups;
-    const uint64_t out_c_per_group = out_c / groups;
-
-    log_info("Conv2D Reference: batch=", batch, " in=[", in_h, ",", in_w, ",",
-            in_c, "] out=[", out_h, ",", out_w, ",", out_c, "] kernel=[", kh,
-            ",", kw, "]");
-    log_info("Conv2D Reference: stride=[", stride_h, ",", stride_w, "] pad=[",
-            pad_t, ",", pad_l, "] dilation=[", dilation_h, ",", dilation_w,
-            "] groups=", groups);
-
-// NHWC format: [batch, height, width, channels]
-// Parallelize over batch and output spatial dimensions
 #pragma omp parallel for collapse(3) num_threads(num_threads)
-    for (int64_t n = 0; n < static_cast<int64_t>(batch); ++n) {
-        for (int64_t oh = 0; oh < static_cast<int64_t>(out_h); ++oh) {
-            for (int64_t ow = 0; ow < static_cast<int64_t>(out_w); ++ow) {
-                // Process all output channels
-                for (uint64_t oc = 0; oc < out_c; ++oc) {
-                    float sum = 0.0f;
-
-                    // Determine which group this output channel belongs to
-                    uint64_t group = oc / out_c_per_group;
-                    uint64_t oc_in_group = oc % out_c_per_group;
-
-                    // Input channel range for this group
-                    uint64_t ic_start = group * in_c_per_group;
-                    uint64_t ic_end = ic_start + in_c_per_group;
-
-                    // Iterate over kernel spatial dimensions
-                    for (uint64_t kh_idx = 0; kh_idx < kh; ++kh_idx) {
-                        for (uint64_t kw_idx = 0; kw_idx < kw; ++kw_idx) {
-                            // Calculate input position with dilation
-                            int64_t ih = static_cast<int64_t>(oh * stride_h)
-                                    + static_cast<int64_t>(kh_idx * dilation_h)
-                                    - pad_t;
-                            int64_t iw = static_cast<int64_t>(ow * stride_w)
-                                    + static_cast<int64_t>(kw_idx * dilation_w)
-                                    - pad_l;
-
-                            // Check bounds
-                            if (ih >= 0 && ih < static_cast<int64_t>(in_h)
-                                    && iw >= 0
-                                    && iw < static_cast<int64_t>(in_w)) {
-
-                                // Iterate over input channels in this group
-                                for (uint64_t ic = ic_start; ic < ic_end;
-                                        ++ic) {
-                                    // NHWC layout: index = n*H*W*C + h*W*C + w*C + c
-                                    uint64_t in_idx = n * in_h * in_w * in_c
-                                            + ih * in_w * in_c + iw * in_c + ic;
-
-                                    // Filter layout: [KH, KW, C_in, C_out]
-                                    // For grouped: each group has its own set of filters
-                                    uint64_t ic_offset = ic - ic_start;
-                                    uint64_t filter_idx = kh_idx * kw
-                                                    * in_c_per_group
-                                                    * out_c_per_group
-                                            + kw_idx * in_c_per_group
-                                                    * out_c_per_group
-                                            + ic_offset * out_c_per_group
+    for (int64_t n = 0; n < batch; ++n) {
+        for (int64_t oh = 0; oh < out_h; ++oh) {
+            for (int64_t ow = 0; ow < out_w; ++ow) {
+                for (int64_t oc = 0; oc < out_c; ++oc) {
+                    const int64_t group = oc / out_c_per_group;
+                    const int64_t oc_in_group = oc % out_c_per_group;
+                    const int64_t ic_start = group * in_c_per_group;
+                    float fsum = 0.0f;
+                    int64_t isum = 0;
+                    for (int64_t y = 0; y < kh; ++y) {
+                        const int64_t ih
+                                = oh * stride_h + y * dilation_h - pad_t;
+                        if (ih < 0 || ih >= in_h) continue;
+                        for (int64_t x = 0; x < kw; ++x) {
+                            const int64_t iw
+                                    = ow * stride_w + x * dilation_w - pad_l;
+                            if (iw < 0 || iw >= in_w) continue;
+                            for (int64_t i = 0; i < in_c_per_group; ++i) {
+                                const int64_t ic = ic_start + i;
+                                const int64_t in_idx
+                                        = ((n * in_h + ih) * in_w + iw) * in_c
+                                        + ic;
+                                int64_t f_idx;
+                                if (is_depthwise) {
+                                    f_idx = ((y * kw + x) * in_c + ic) * dm
                                             + oc_in_group;
-
-                                    // For depthwise: adjust filter indexing
-                                    if (is_depthwise) {
-                                        filter_idx = kh_idx * kw * in_c
-                                                        * params.depthwise
-                                                                  .depth_multiplier
-                                                + kw_idx * in_c
-                                                        * params.depthwise
-                                                                  .depth_multiplier
-                                                + ic
-                                                        * params.depthwise
-                                                                  .depth_multiplier
-                                                + oc_in_group;
-                                    } else {
-                                        // Standard or grouped convolution
-                                        filter_idx = group * kh * kw
-                                                        * in_c_per_group
-                                                        * out_c_per_group
-                                                + kh_idx * kw * in_c_per_group
-                                                        * out_c_per_group
-                                                + kw_idx * in_c_per_group
-                                                        * out_c_per_group
-                                                + ic_offset * out_c_per_group
-                                                + oc_in_group;
-                                    }
-
-                                    float in_val
-                                            = static_cast<float>(input[in_idx]);
-                                    float filter_val = static_cast<float>(
-                                            filter[filter_idx]);
-                                    sum += in_val * filter_val;
+                                } else if (groups > 1) {
+                                    f_idx = (((group * kh + y) * kw + x)
+                                                            * in_c_per_group
+                                                    + i)
+                                                    * out_c_per_group
+                                            + oc_in_group;
+                                } else {
+                                    f_idx = static_cast<int64_t>(
+                                            conv_filter_index(
+                                                    params.weight_layout, d, y,
+                                                    x, ic, oc));
+                                }
+                                if constexpr (Int8) {
+                                    isum += (static_cast<int64_t>(input[in_idx])
+                                                    - src_zp)
+                                            * static_cast<int64_t>(
+                                                    filter[f_idx]);
+                                } else {
+                                    fsum += static_cast<float>(input[in_idx])
+                                            * static_cast<float>(filter[f_idx]);
                                 }
                             }
                         }
                     }
-
-                    // Add bias if provided
+                    float acc = fsum;
+                    if constexpr (Int8) {
+                        acc = static_cast<float>(isum)
+                                * (src_scale
+                                        * conv_scale_value(q.wei_scale, oc));
+                    }
                     if (bias != nullptr) {
-                        sum += static_cast<float>(bias[oc]);
+                        acc += load_as_f32(bias, bias_dt, oc);
                     }
-
-                    // Apply post-operations
-                    uint64_t out_idx = n * out_h * out_w * out_c
-                            + oh * out_w * out_c + ow * out_c + oc;
-
-                    for (const auto &postop : params.postop_) {
-                        sum = apply_postop<T>(
-                                sum, postop, postop.buff, out_idx);
+                    const int64_t out_idx
+                            = ((n * out_h + oh) * out_w + ow) * out_c + oc;
+                    for (const conv_postop &po : params.postop_) {
+                        acc = apply_postop(acc, po, out_idx, output, out_dt);
                     }
-
-                    // Write output
-                    output[out_idx] = static_cast<T>(sum);
+                    store(output, out_dt, out_idx, acc, inv_dst_scale, dst_zp);
                 }
             }
         }
     }
 }
 
+} // namespace
+
 status_t conv_reference_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
         conv_params &params) {
-    const int32_t num_threads = thread_guard::max_threads();
-
+    (void)is_weights_const;
+    const int32_t num_threads = params.num_threads > 0
+            ? params.num_threads
+            : thread_guard::max_threads();
+    const conv_data_types &dt = params.dtypes;
     log_info("Conv2D Reference: Starting reference kernel execution");
 
-    // Dispatch based on data type
-    if (params.dtypes.input == data_type_t::f32) {
-        conv2d_reference_impl<float>(static_cast<const float *>(input),
-                static_cast<const float *>(filter),
-                static_cast<const float *>(bias), static_cast<float *>(output),
-                params, num_threads);
-        log_info("Conv2D Reference: FP32 execution completed");
-        return status_t::success;
-    } else if (params.dtypes.input == data_type_t::bf16) {
-        conv2d_reference_impl<bfloat16_t>(
-                static_cast<const bfloat16_t *>(input),
-                static_cast<const bfloat16_t *>(filter),
-                static_cast<const bfloat16_t *>(bias),
-                static_cast<bfloat16_t *>(output), params, num_threads);
-        log_info("Conv2D Reference: BF16 execution completed");
+    if (conv_is_int8(dt)) {
+        if (dt.input == data_type_t::u8) {
+            conv2d_reference_impl<uint8_t, int8_t, true>(
+                    static_cast<const uint8_t *>(input),
+                    static_cast<const int8_t *>(filter), bias, output, params,
+                    num_threads);
+        } else {
+            conv2d_reference_impl<int8_t, int8_t, true>(
+                    static_cast<const int8_t *>(input),
+                    static_cast<const int8_t *>(filter), bias, output, params,
+                    num_threads);
+        }
         return status_t::success;
     }
-
+    if (dt.input == data_type_t::f32) {
+        conv2d_reference_impl<float, float, false>(
+                static_cast<const float *>(input),
+                static_cast<const float *>(filter), bias, output, params,
+                num_threads);
+        return status_t::success;
+    }
+    if (dt.input == data_type_t::bf16) {
+        conv2d_reference_impl<bfloat16_t, bfloat16_t, false>(
+                static_cast<const bfloat16_t *>(input),
+                static_cast<const bfloat16_t *>(filter), bias, output, params,
+                num_threads);
+        return status_t::success;
+    }
     log_error("Conv2D Reference: Unsupported data type");
     return status_t::failure;
 }

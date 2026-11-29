@@ -42,8 +42,11 @@ struct Key_conv {
     uint64_t filter_height = 0;
     uint64_t filter_width = 0;
 
-    // Data type affects memory layout (FP32 vs BF16)
+    // Data type affects memory layout (0 FP32, 1 BF16, 2 s8 over u8, 3 s8 over
+    // s8)
     uint32_t dtype = 0;
+    // The filter's source layout (conv_weight_layout_t)
+    uint32_t layout = 0;
 
     // OneDNN's chosen blocking format (captures algorithm + layout)
     size_t blocking_hash = 0;
@@ -58,6 +61,7 @@ struct Key_conv {
                 && out_channels == other.out_channels
                 && filter_height == other.filter_height
                 && filter_width == other.filter_width && dtype == other.dtype
+                && layout == other.layout
                 && blocking_hash == other.blocking_hash;
     }
 };
@@ -78,6 +82,7 @@ struct hash<zendnnl::lowoha::conv::Key_conv> {
         seed = zendnnl::common::hash_combine(seed, key.filter_height);
         seed = zendnnl::common::hash_combine(seed, key.filter_width);
         seed = zendnnl::common::hash_combine(seed, key.dtype);
+        seed = zendnnl::common::hash_combine(seed, key.layout);
         seed = zendnnl::common::hash_combine(seed, key.blocking_hash);
         return seed;
     }

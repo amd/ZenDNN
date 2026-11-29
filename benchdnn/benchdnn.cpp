@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     if (op.empty()) {
         commonlog_error("Usage: ", argv[0],
                 " --op=<matmul|reorder|embag|normalization|grp_matmul|sdpa|"
-                "gdn> ...");
+                "gdn|conv> ...");
         return NOT_OK;
     }
 
@@ -194,11 +194,14 @@ int main(int argc, char **argv) {
     } else if (op == "gdn") {
         return benchdnn::gdn::bench(in_filename, out_filename, inputMode,
                 options, isLOWOHA, cache_size);
+    } else if (op == "conv") {
+        return benchdnn::conv::bench(in_filename, out_filename, inputMode,
+                options, isLOWOHA, cache_size);
     } else {
         commonlog_error("Unsupported operator: ", op);
         commonlog_error(
                 "Supported operators: matmul, reorder, embag, normalization, "
-                "grp_matmul, sdpa, gdn");
+                "grp_matmul, sdpa, gdn, conv");
         return NOT_OK;
     }
 }

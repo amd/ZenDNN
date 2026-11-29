@@ -1,0 +1,113 @@
+{
+  "config_keys": {
+    "chunk_pixels": {
+      "min": 1,
+      "type": "int"
+    },
+    "kernel": {
+      "default": "brgemm",
+      "type": "enum",
+      "values": [
+        "per_tap",
+        "brgemm"
+      ]
+    },
+    "mode": {
+      "type": "enum",
+      "values": [
+        "rows",
+        "flat",
+        "gemm"
+      ]
+    },
+    "mr": {
+      "max": 12,
+      "max_at_nr64": 6,
+      "min": 1,
+      "type": "int"
+    },
+    "nr": {
+      "type": "enum",
+      "values": [
+        32,
+        64
+      ]
+    },
+    "oc_blocks": {
+      "min": 1,
+      "type": "int"
+    },
+    "oc_threads": {
+      "divides": "threads",
+      "min": 1,
+      "type": "int"
+    },
+    "row_chunks": {
+      "min": 1,
+      "type": "int"
+    },
+    "row_group": {
+      "min": 1,
+      "type": "int"
+    },
+    "staged": {
+      "type": "flag"
+    },
+    "tiles_outer": {
+      "type": "flag"
+    }
+  },
+  "format": "zendnnl-native-conv-schema",
+  "hardware": {
+    "avx512bf16": true,
+    "avx512vnni": true,
+    "l1d_kib": 32,
+    "l2_kib": 1024,
+    "l3_kib": 32768,
+    "l3_threads": 12,
+    "logical_cpus": 192
+  },
+  "match_keys": [
+    "family",
+    "src",
+    "dst",
+    "n",
+    "ih",
+    "iw",
+    "ic",
+    "oh",
+    "ow",
+    "oc",
+    "kh",
+    "kw",
+    "sh",
+    "sw",
+    "dh",
+    "dw",
+    "pt",
+    "pl",
+    "pb",
+    "pr",
+    "threads"
+  ],
+  "plan_line": [
+    "kernel",
+    "mode",
+    "staged",
+    "tiles_outer",
+    "nr",
+    "mr",
+    "oc_threads",
+    "oc_blocks",
+    "row_group",
+    "row_chunks",
+    "chunk_pixels",
+    "items",
+    "threads",
+    "source",
+    "model_us"
+  ],
+  "tuning_format": "zendnnl-native-conv-tuning",
+  "tuning_version": 1,
+  "version": 1
+}

@@ -17,8 +17,11 @@
 #ifndef _LOWOHA_CONV_UTILS_HPP
 #define _LOWOHA_CONV_UTILS_HPP
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "common/logging.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_conv_common.hpp"
@@ -53,6 +56,91 @@ status_t validate_conv_inputs(const void *input, const void *filter,
  * @return status_t::success if valid, status_t::failure otherwise
  */
 status_t validate_depthwise_params(conv_params &params);
+
+/**
+ * @brief Validate the data types, quantization, filter layout and post-ops
+ *
+ * A float convolution takes f32 or bf16 input and filter of the same type, an
+ * output of either, and an f32 or input-typed bias; an INT8 one
+ * (conv_is_int8) takes an s8 filter, an f32 or bf16 bias, a u8, s8, f32 or
+ * bf16 output, an input scale and a filter scale per tensor or per output
+ * channel, an output scale for a u8 or s8 output, and no filter zero point
+ * other than zero. A binary post-op needs its buffer; the native layout needs
+ * the native_direct algorithm.
+ *
+ * @param params       Convolution parameters
+ * @return status_t::success if valid, status_t::failure otherwise
+ */
+status_t validate_conv_types(const conv_params &params);
+
+/**
+ * @brief Value i of a scale (f32 or bf16); dflt when absent
+ */
+float conv_scale_value(const conv_quant_t &q, int64_t i, float dflt = 1.0f);
+
+/**
+ * @brief Value i of a zero point (s32, u8 or s8); 0 when absent
+ */
+int32_t conv_zp_value(const conv_quant_t &q, int64_t i = 0);
+
+/**
+ * @brief Whether a quantization parameter holds one value per output channel
+ */
+bool conv_quant_per_channel(const conv_quant_t &q, uint64_t out_channels);
+
+/**
+ * @brief One f32 input value quantized as conv_quantizes_input does:
+ * saturate(round_half_even(x * inv) + zp) to s8 with sgn, else u8, where inv
+ * is 1 / src_scale rounded to f32; NaN takes the lower bound.
+ */
+inline int32_t conv_quantize_value(float x, float inv, int32_t zp, bool sgn) {
+    float r = x * inv;
+    r = r > -1024.0f ? r : -1024.0f;
+    r = r < 1024.0f ? r : 1024.0f;
+    const int32_t q = static_cast<int32_t>(std::nearbyint(r)) + zp;
+    return std::clamp(q, sgn ? -128 : 0, sgn ? 127 : 255);
+}
+
+/**
+ * @brief The f32 input of a call that quantizes it (conv_quantizes_input),
+ * quantized into dst (N x H x W x C bytes) by the call's threads; params
+ * then describe a u8 or s8 input (quant.src_dt).
+ *
+ * @return dst, the input to run the call on
+ */
+const void *conv_quantize_input(
+        const void *input, conv_params &params, uint8_t *dst);
+
+/**
+ * @brief Index of filter element (kh, kw, ic, oc) of a standard convolution
+ * in the filter's layout (hwio, oihw or ohwi)
+ */
+inline uint64_t conv_filter_index(conv_weight_layout_t layout,
+        const conv_dims_t &d, uint64_t kh, uint64_t kw, uint64_t ic,
+        uint64_t oc) {
+    const uint64_t KH = d.filter_height, KW = d.filter_width;
+    const uint64_t IC = d.in_channels, OC = d.out_channels;
+    switch (layout) {
+        case conv_weight_layout_t::oihw:
+            return ((oc * IC + ic) * KH + kh) * KW + kw;
+        case conv_weight_layout_t::ohwi:
+            return ((oc * KH + kh) * KW + kw) * IC + ic;
+        default: return ((kh * KW + kw) * IC + ic) * OC + oc;
+    }
+}
+
+/**
+ * @brief The algorithm ZENDNNL_CONV_ALGO (or the JSON config) selects for a
+ * call that sets none; conv_algo_t::none when neither does
+ */
+conv_algo_t conv_configured_algo();
+
+/**
+ * @brief Whether a constant filter's reordered or packed copy may be kept
+ * between calls: false under the global kill switch (ZENDNNL_CACHE_OFF or
+ * JSON global_cache_off) or ZENDNNL_CONV_WEIGHT_CACHE=0, read once
+ */
+bool conv_weight_cache_enabled();
 
 } // namespace conv
 } // namespace lowoha

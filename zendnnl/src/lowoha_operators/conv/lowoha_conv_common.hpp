@@ -78,6 +78,12 @@ struct conv_data_types {
 
 /**
  * @brief Structure for post-operation parameters
+ *
+ * A binary post-op (binary_add, binary_mul) reads its operand from `buff`, an
+ * [N, H_out, W_out, C_out] NHWC tensor of `dtype`; a sum post-op reads the
+ * output as it was before the call, in the output's data type. Either operand
+ * enters as (v - zero_point) * scale, so a u8 or s8 operand is dequantized
+ * with its own quantization and a float one, at the defaults, as it is.
  */
 struct conv_postop {
     zendnnl::common::post_op_type_t po_type; ///< Type of post-operation
@@ -86,6 +92,8 @@ struct conv_postop {
     std::vector<int64_t> dims; ///< Dimensions of the buffer
     float alpha; ///< Alpha parameter for post-operation
     float beta; ///< Beta parameter for post-operation
+    float scale; ///< Scale of a binary or sum operand (1: as it is)
+    int32_t zero_point; ///< Zero point of a binary or sum operand
 
     /**
      * @brief Default constructor for postop
@@ -96,7 +104,56 @@ struct conv_postop {
         , dtype(data_type_t::none)
         , dims()
         , alpha(0.0f)
-        , beta(0.0f) {}
+        , beta(0.0f)
+        , scale(1.0f)
+        , zero_point(0) {}
+};
+
+/**
+ * @brief The layout of a filter
+ */
+enum class conv_weight_layout_t : uint8_t {
+    hwio, ///< [KH, KW, C_in, C_out], the TensorFlow layout (the default)
+    oihw, ///< [C_out, C_in, KH, KW], PyTorch's contiguous layout
+    ohwi, ///< [C_out, KH, KW, C_in], PyTorch's channels-last layout
+    native, ///< A buffer conv_native_prepack wrote (native_direct only)
+};
+
+/**
+ * @brief One quantization parameter of a convolution: a scale or zero point
+ *
+ * `dims` empty or {1} is one value for the tensor; {C_out} is one per output
+ * channel, which only the weight scale takes.
+ */
+struct conv_quant_t {
+    const void *buff = nullptr; ///< The values, or nullptr when absent
+    data_type_t dt = data_type_t::none; ///< f32 or bf16 scales, s32 zero points
+    std::vector<int64_t> dims; ///< {} or {1}: per tensor; {C_out}: per channel
+};
+
+/**
+ * @brief Quantization of an INT8 convolution
+ *
+ * Over a u8 or s8 input and an s8 filter, the convolution computes, for each
+ * output element, y = src_scale * wei_scale[oc] * sum((x - src_zp) * w) plus
+ * the bias in f32, then the post-ops, then for a u8 or s8 output
+ * q = saturate(round_half_even(y * (1 / dst_scale)) + dst_zp), the order and
+ * rounding of PyTorch's quantize_per_tensor. The filter takes no zero point.
+ *
+ * An f32 input with src_dt u8 or s8 is quantized first, as quantize_per_tensor
+ * of src_scale and src_zp: x = saturate(round_half_even(x_f32 * (1 /
+ * src_scale)) + src_zp) of type src_dt; the convolution then runs as over that
+ * input (conv_quantizes_input).
+ */
+struct conv_quantization_params_t {
+    conv_quant_t src_scale; ///< Input scale, per tensor (required)
+    conv_quant_t wei_scale; ///< Filter scale, per tensor or per channel
+    conv_quant_t dst_scale; ///< Output scale (required for a u8 or s8 output)
+    conv_quant_t src_zp; ///< Input zero point, per tensor (0 when absent)
+    conv_quant_t wei_zp; ///< Filter zero point: absent or zero
+    conv_quant_t dst_zp; ///< Output zero point (0 when absent)
+    /// The type (u8 or s8) an f32 input is quantized to; none otherwise.
+    data_type_t src_dt = data_type_t::none;
 };
 
 /**
@@ -128,6 +185,7 @@ enum class conv_algo_t {
     onednn = 5, /*!< OneDNN */
     auto_tuner = 8, /*!< Auto Tuner - Not implemented */
     reference = 9, /*!< Reference implementation */
+    native_direct = 10, /*!< Native direct convolution (conv_native) */
 };
 
 /**
@@ -167,6 +225,10 @@ struct conv_params {
 
     std::vector<conv_postop> postop_;
 
+    conv_weight_layout_t weight_layout; ///< The filter's layout (hwio)
+    conv_quantization_params_t quant; ///< INT8 quantization (u8 or s8 input)
+    int32_t num_threads; ///< Threads of the call (0: OpenMP's max threads)
+
     /**
      * @brief Default constructor
      */
@@ -183,10 +245,33 @@ struct conv_params {
         , dims()
         , algo(conv_algo_t::none)
         , dtypes()
-        , postop_() {
+        , postop_()
+        , weight_layout(conv_weight_layout_t::hwio)
+        , quant()
+        , num_threads(0) {
         std::strncpy(data_format, "NHWC", 8);
     }
 };
+
+/**
+ * @brief Whether a convolution of these data types is an INT8 one: a u8 or
+ * s8 input over an s8 filter, which takes `conv_params::quant`.
+ */
+inline bool conv_is_int8(const conv_data_types &dt) {
+    return (dt.input == data_type_t::u8 || dt.input == data_type_t::s8)
+            && dt.filter == data_type_t::s8;
+}
+
+/**
+ * @brief Whether the convolution quantizes an f32 input over an s8 filter to
+ * `quant.src_dt` (u8 or s8) before running as an INT8 one.
+ */
+inline bool conv_quantizes_input(const conv_params &params) {
+    const conv_data_types &dt = params.dtypes;
+    const data_type_t to = params.quant.src_dt;
+    return dt.input == data_type_t::f32 && dt.filter == data_type_t::s8
+            && (to == data_type_t::u8 || to == data_type_t::s8);
+}
 
 } // namespace conv
 } // namespace lowoha

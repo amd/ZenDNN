@@ -18,7 +18,13 @@ set(lowoha_conv_sources
   lowoha_conv.cpp
   lowoha_conv_utils.cpp
   onednn_kernel.cpp
-  reference_kernel.cpp)
+  reference_kernel.cpp
+  conv_native/native_conv.cpp
+  conv_native/common/conv_native_epilogue.cpp
+  conv_native/common/conv_native_pack.cpp
+  conv_native/kernel/conv_native_kernels.cpp
+  conv_native/looper/conv_native_looper.cpp
+  conv_native/planner/conv_native_planner.cpp)
 
 set(lowoha_conv_public_headers
   lowoha_conv.hpp
@@ -28,7 +34,14 @@ set(lowoha_conv_public_headers
 set(lowoha_conv_private_headers
   onednn_kernel.hpp
   conv_cache_key.hpp
-  reference_kernel.hpp)
+  reference_kernel.hpp
+  conv_native/native_conv.hpp
+  conv_native/common/conv_native_epilogue.hpp
+  conv_native/common/conv_native_format.hpp
+  conv_native/common/conv_native_pack.hpp
+  conv_native/kernel/conv_native_kernels.hpp
+  conv_native/looper/conv_native_looper.hpp
+  conv_native/planner/conv_native_planner.hpp)
 
 if(ZENDNNL_LIB_BUILD_ARCHIVE)
   target_sources(zendnnl_archive

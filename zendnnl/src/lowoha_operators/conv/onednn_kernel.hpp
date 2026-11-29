@@ -81,6 +81,10 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
         conv_params &params);
 
+/// Drops the reordered constant filters and the primitives the oneDNN
+/// convolution keeps (clear_conv_onednn_weight_caches).
+void clear_onednn_conv_caches();
+
 #endif // ZENDNNL_DEPENDS_ONEDNN
 
 } // namespace conv

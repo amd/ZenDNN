@@ -15,6 +15,9 @@
 # *******************************************************************************/
 
 #include "lowoha_conv.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/conv/conv_native/common/conv_native_pack.hpp"
+#include "lowoha_operators/conv/conv_native/native_conv.hpp"
 #include "lowoha_operators/conv/onednn_kernel.hpp"
 #include "lowoha_operators/conv/reference_kernel.hpp"
 
@@ -26,6 +29,41 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
         conv_params &params) {
 
+    if (params.algo == conv_algo_t::native_direct) {
+        const status_t status = native::native_conv(
+                input, filter, bias, output, is_weights_const, params);
+        if (status == status_t::success) { return status; }
+        if (params.weight_layout == conv_weight_layout_t::native) {
+            log_error(
+                    "Conv: the native direct convolution refused a call "
+                    "over a natively packed filter");
+            return status;
+        }
+        // The native direct convolution hands the calls it refuses back.
+        params.algo = conv_algo_t::none;
+#if ZENDNNL_DEPENDS_ONEDNN
+        params.algo = conv_algo_t::onednn;
+#endif
+    }
+
+    // The other kernels take the u8 or s8 input an f32 one quantizes to, on
+    // a copy of params: the caller's keep describing its f32 input.
+    if (conv_quantizes_input(params)) {
+        const conv_dims_t &d = params.dims;
+        auto *buf = static_cast<uint8_t *>(native::conv_kept_buffer(
+                native::conv_kept_t::wrapper_quantized_input,
+                static_cast<size_t>(
+                        d.batch * d.in_height * d.in_width * d.in_channels)));
+        if (buf == nullptr) {
+            log_error("Conv: cannot allocate the quantized input");
+            return status_t::failure;
+        }
+        conv_params quantized = params;
+        const void *q = conv_quantize_input(input, quantized, buf);
+        return conv_kernel_wrapper(
+                q, filter, bias, output, is_weights_const, quantized);
+    }
+
 #if ZENDNNL_DEPENDS_ONEDNN
     // Handle OneDNN implementation (when available)
     if (params.algo == conv_algo_t::onednn
@@ -34,7 +72,9 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
         status_t status = conv_onednn_wrapper(
                 input, filter, bias, output, is_weights_const, params);
         if (status != status_t::success) {
-            log_error("Conv: OneDNN kernel execution failed");
+            if (status != status_t::unimplemented) {
+                log_error("Conv: OneDNN kernel execution failed");
+            }
             // Fallback to reference implementation
             log_info("Conv: Falling back to reference implementation");
             return conv_reference_wrapper(
@@ -83,18 +123,49 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
         }
     }
 
-    for (const conv_postop &po : params.postop_) {
-        if (po.po_type == zendnnl::common::post_op_type_t::sum) {
-            log_error(
-                    "conv_direct: no convolution kernel applies a sum "
-                    "post-op");
-            return status_t::unimplemented;
+    // A float filter or output of no type takes the input's.
+    conv_data_types &dtypes = params.dtypes;
+    if (!conv_is_int8(dtypes)) {
+        if (dtypes.filter == data_type_t::none) {
+            dtypes.filter = dtypes.input;
+        }
+        if (dtypes.output == data_type_t::none) {
+            dtypes.output = dtypes.input;
         }
     }
+    // Omitted types, resolved once for every algorithm: a binary operand is
+    // of the input's type in a float convolution (as before INT8 support)
+    // and of the output's in an INT8 one; a bias is f32 in an INT8
+    // convolution and of the input's type in a float one. Post-ops of no
+    // type are dropped.
+    const bool int8 = conv_is_int8(dtypes) || conv_quantizes_input(params);
+    for (conv_postop &po : params.postop_) {
+        if ((po.po_type == post_op_type_t::binary_add
+                    || po.po_type == post_op_type_t::binary_mul)
+                && po.dtype == data_type_t::none) {
+            po.dtype = int8 ? dtypes.output : dtypes.input;
+        }
+    }
+    params.postop_.erase(
+            std::remove_if(params.postop_.begin(), params.postop_.end(),
+                    [](const conv_postop &po) {
+        return po.po_type == post_op_type_t::none;
+    }),
+            params.postop_.end());
+    if (bias != nullptr && dtypes.bias == data_type_t::none) {
+        dtypes.bias = int8 ? data_type_t::f32 : dtypes.input;
+    }
+    if (params.algo == conv_algo_t::none) {
+        params.algo = conv_configured_algo();
+    }
+    if (validate_conv_types(params) != status_t::success) {
+        return status_t::failure;
+    }
 
-    // Log API call
-    [[maybe_unused]] std::ostringstream ss;
+    // Log API call; the line is built only for an enabled log.
+    std::string call_info;
     if (apilog_info_enabled() || is_profile) {
+        std::ostringstream ss;
         ss << "LOWOHA conv_direct";
         if (params.depthwise.is_depthwise) { ss << " (DEPTHWISE)"; }
         ss << ": batch=" << dims.batch << ", in_h=" << dims.in_height
@@ -153,10 +224,17 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
                 case zendnnl::common::post_op_type_t::binary_mul:
                     ss << "binary_mul";
                     break;
+                case zendnnl::common::post_op_type_t::mish: ss << "mish"; break;
+                case zendnnl::common::post_op_type_t::sum: ss << "sum"; break;
                 default: ss << "unknown"; break;
             }
         }
         ss << "]";
+        ss << ", dtypes=" << dtype_info(dtypes.input) << ":"
+           << dtype_info(dtypes.filter) << ":" << dtype_info(dtypes.output)
+           << ", bias_dt=" << dtype_info(dtypes.bias)
+           << ", weight_layout=" << static_cast<int>(params.weight_layout)
+           << ", algo=" << static_cast<int>(params.algo);
 
         if (params.depthwise.is_depthwise) {
             ss << ", groups=" << params.depthwise.groups
@@ -164,8 +242,9 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
         }
         ss << ", bias=" << (bias != nullptr ? "true" : "false")
            << ", is_weights_const=" << (is_weights_const ? "true" : "false");
+        call_info = ss.str();
+        apilog_info(call_info);
     }
-    apilog_info(ss.str());
 
     // Select kernel algorithm
     // If algo is not set (none), choose default based on available backends
@@ -178,17 +257,45 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
 #endif
     }
 
-    // Execute convolution
+    // Execute convolution on the call's threads; the guard restores the
+    // calling task's own budget, which a call nested in a parallel region
+    // holds apart from the process's.
+    const int32_t current = effective_num_threads();
+    thread_guard guard(
+            params.num_threads > 0 ? params.num_threads : current, current);
     status_t exec_status = conv_kernel_wrapper(
             input, filter, bias, output, is_weights_const, params);
 
     if (is_profile) {
         profiler.tbp_stop();
-        profilelog_verbose(ss.str(), ", time=", profiler.tbp_elapsedtime(),
+        profilelog_verbose(call_info, ", time=", profiler.tbp_elapsedtime(),
                 profiler.get_res_str());
     }
 
     return exec_status;
+}
+
+size_t conv_native_packed_bytes(const conv_params &params) {
+    return native::native_packed_bytes(params);
+}
+
+status_t conv_native_prepack(
+        const void *filter, void *dst, const conv_params &params) {
+    return native::native_prepack(filter, dst, params);
+}
+
+std::string conv_native_plan_line(const conv_params &params) {
+    return native::native_plan_line(params);
+}
+
+void clear_conv_native_weight_caches() {
+    native::native_cache_clear();
+}
+
+void clear_conv_onednn_weight_caches() {
+#if ZENDNNL_DEPENDS_ONEDNN
+    clear_onednn_conv_caches();
+#endif
 }
 
 } // namespace conv

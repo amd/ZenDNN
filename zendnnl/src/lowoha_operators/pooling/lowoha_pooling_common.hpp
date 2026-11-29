@@ -34,7 +34,8 @@ enum class pooling_algo_t {
     none = -1, /*!< No algorithm selected */
     dynamic_dispatch = 0, /*!< Dynamic dispatch - Not implemented */
     onednn = 1, /*!< OneDNN backend */
-    reference = 2 /*!< Reference implementation */
+    reference = 2, /*!< Reference implementation */
+    native = 3 /*!< ZenDNN's u8 / s8 kernels (native_kernel.hpp) */
 };
 
 /**
@@ -129,6 +130,10 @@ struct pool_params {
     //num_threads is int32_t to match the type used by OpenMP APIs
     int32_t num_threads; ///< Number of threads (0 = auto)
 
+    /// u8 and s8 average pooling: the zero point the input and output share
+    /// (with one scale).
+    int32_t zero_point;
+
     /**
      * @brief Default constructor
      */
@@ -145,7 +150,8 @@ struct pool_params {
         , pad_right(0)
         , is_max_pooling(true)
         , avg_mode(avg_pooling_mode_t::exclude_padding)
-        , num_threads(0) {
+        , num_threads(0)
+        , zero_point(0) {
         std::strncpy(data_format, "NHWC", 8);
     }
 };

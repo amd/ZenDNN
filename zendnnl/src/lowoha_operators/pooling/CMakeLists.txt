@@ -17,6 +17,7 @@
 set(lowoha_pooling_sources
   lowoha_pooling.cpp
   lowoha_pooling_utils.cpp
+  native_kernel.cpp
   onednn_kernel.cpp
   reference_kernel.cpp)
 
@@ -26,6 +27,7 @@ set(lowoha_pooling_public_headers
   lowoha_pooling_utils.hpp)
 
 set(lowoha_pooling_private_headers
+  native_kernel.hpp
   onednn_kernel.hpp
   reference_kernel.hpp)
 

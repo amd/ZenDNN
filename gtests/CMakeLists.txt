@@ -105,6 +105,10 @@ if(ZENDNNL_BUILD_GTEST)
   add_subdirectory(reorder)
   # Adds matmul_native/ test sources to the gtests target.
   add_subdirectory(matmul_native)
+  # Adds conv_native/ test sources to the gtests target.
+  add_subdirectory(conv_native)
+  # Adds pooling_native/ test sources to the gtests target.
+  add_subdirectory(pooling_native)
 
   target_include_directories(gtests
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../zendnnl/src"

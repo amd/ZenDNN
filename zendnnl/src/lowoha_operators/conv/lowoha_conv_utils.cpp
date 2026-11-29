@@ -16,6 +16,12 @@
 
 #include "lowoha_conv_utils.hpp"
 #include <cmath>
+#include <cstdlib>
+#include <limits>
+#include "common/bfloat16.hpp"
+#include "common/config_params.hpp"
+#include "common/op_config.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -137,6 +143,301 @@ status_t validate_depthwise_params(conv_params &params) {
             dims.in_channels, ", depth_multiplier=", dw.depth_multiplier,
             ", out_channels=", dims.out_channels, ", groups=", dw.groups);
     return status_t::success;
+}
+
+namespace {
+
+bool float_type(data_type_t dt) {
+    return dt == data_type_t::f32 || dt == data_type_t::bf16;
+}
+
+bool per_tensor(const conv_quant_t &q) {
+    return q.dims.empty() || (q.dims.size() == 1 && q.dims[0] == 1);
+}
+
+} // namespace
+
+float conv_scale_value(const conv_quant_t &q, int64_t i, float dflt) {
+    if (q.buff == nullptr) { return dflt; }
+    const int64_t at = per_tensor(q) ? 0 : i;
+    if (q.dt == data_type_t::bf16) {
+        return bfloat16_t::bf16_to_f32_val(
+                static_cast<const int16_t *>(q.buff)[at]);
+    }
+    return static_cast<const float *>(q.buff)[at];
+}
+
+int32_t conv_zp_value(const conv_quant_t &q, int64_t i) {
+    if (q.buff == nullptr) { return 0; }
+    const int64_t at = per_tensor(q) ? 0 : i;
+    switch (q.dt) {
+        case data_type_t::u8: return static_cast<const uint8_t *>(q.buff)[at];
+        case data_type_t::s8: return static_cast<const int8_t *>(q.buff)[at];
+        default: return static_cast<const int32_t *>(q.buff)[at];
+    }
+}
+
+bool conv_quant_per_channel(const conv_quant_t &q, uint64_t out_channels) {
+    return q.buff != nullptr && q.dims.size() == 1
+            && static_cast<uint64_t>(q.dims[0]) == out_channels
+            && out_channels > 1;
+}
+
+/// Whether the first n values of scale s are finite and positive: the
+/// convolution divides by its input and output scales.
+static bool positive_scales(const conv_quant_t &s, int64_t n) {
+    constexpr float kMax = std::numeric_limits<float>::max();
+    if (s.dt == data_type_t::f32) {
+        // Every call checks its per-channel scales: branch-free, in lanes.
+        const auto *v = static_cast<const float *>(s.buff);
+        int bad = 0;
+#pragma omp simd reduction(| : bad)
+        for (int64_t i = 0; i < n; ++i)
+            bad |= static_cast<int>(!(v[i] > 0.0f))
+                    | static_cast<int>(!(v[i] <= kMax));
+        return bad == 0;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const float v = conv_scale_value(s, i);
+        if (!(v > 0.0f && v <= kMax)) return false;
+    }
+    return true;
+}
+
+status_t validate_conv_types(const conv_params &params) {
+    const conv_data_types &dt = params.dtypes;
+    const conv_quantization_params_t &q = params.quant;
+    const uint64_t OC = params.dims.out_channels;
+    if (params.weight_layout == conv_weight_layout_t::native
+            && params.algo != conv_algo_t::native_direct) {
+        log_error(
+                "Conv validation failed: a natively packed filter needs "
+                "the native_direct algorithm");
+        return status_t::failure;
+    }
+    if (params.weight_layout != conv_weight_layout_t::hwio
+            && (params.depthwise.groups != 1
+                    || params.depthwise.is_depthwise)) {
+        log_error(
+                "Conv validation failed: grouped and depthwise filters "
+                "take the hwio layout only ([G][KH][KW][C_in / G][C_out / G] "
+                "grouped, [KH][KW][C_in][multiplier] depthwise)");
+        return status_t::failure;
+    }
+    const auto valid_scale = [OC](const conv_quant_t &s, bool channel_ok) {
+        if (s.buff == nullptr) { return false; }
+        if (s.dt != data_type_t::f32 && s.dt != data_type_t::bf16) {
+            return false;
+        }
+        if (per_tensor(s)) return positive_scales(s, 1);
+        return channel_ok && s.dims.size() == 1
+                && static_cast<uint64_t>(s.dims[0]) == OC
+                && positive_scales(s, static_cast<int64_t>(OC));
+    };
+    const auto valid_zp = [](const conv_quant_t &z) {
+        return z.buff == nullptr
+                || ((z.dt == data_type_t::s32 || z.dt == data_type_t::u8
+                            || z.dt == data_type_t::s8)
+                        && per_tensor(z));
+    };
+    const bool quantizes_input = conv_quantizes_input(params);
+    if (q.src_dt != data_type_t::none && !quantizes_input) {
+        log_error(
+                "Conv validation failed: quant.src_dt (u8 or s8) takes an f32 "
+                "input over an s8 filter");
+        return status_t::failure;
+    }
+    if (conv_is_int8(dt) || quantizes_input) {
+        if (dt.bias != data_type_t::none && !float_type(dt.bias)) {
+            log_error(
+                    "Conv validation failed: an INT8 convolution takes an "
+                    "f32 or bf16 bias");
+            return status_t::failure;
+        }
+        if (dt.output != data_type_t::u8 && dt.output != data_type_t::s8
+                && !float_type(dt.output)) {
+            log_error(
+                    "Conv validation failed: an INT8 convolution writes "
+                    "u8, s8, f32 or bf16");
+            return status_t::failure;
+        }
+        if (!valid_scale(q.src_scale, false)
+                || !valid_scale(q.wei_scale, true)) {
+            log_error(
+                    "Conv validation failed: an INT8 convolution needs an "
+                    "f32 or bf16 input scale per tensor and filter scale per "
+                    "tensor or per output channel, each finite and positive");
+            return status_t::failure;
+        }
+        const bool quantized_dst
+                = dt.output == data_type_t::u8 || dt.output == data_type_t::s8;
+        if (quantized_dst && !valid_scale(q.dst_scale, false)) {
+            log_error(
+                    "Conv validation failed: a u8 or s8 output needs an "
+                    "output scale per tensor, finite and positive");
+            return status_t::failure;
+        }
+        if (!valid_zp(q.src_zp) || !valid_zp(q.dst_zp)) {
+            log_error(
+                    "Conv validation failed: zero points are s32, u8 or s8 "
+                    "values per tensor");
+            return status_t::failure;
+        }
+        if (quantizes_input) {
+            const int32_t zp = conv_zp_value(q.src_zp);
+            const bool s8 = q.src_dt == data_type_t::s8;
+            if (zp < (s8 ? -128 : 0) || zp > (s8 ? 127 : 255)) {
+                log_error(
+                        "Conv validation failed: the input zero point is "
+                        "outside quant.src_dt");
+                return status_t::failure;
+            }
+        }
+        const bool wei_zp_per_channel = q.wei_zp.dims.size() == 1
+                && static_cast<uint64_t>(q.wei_zp.dims[0]) == OC;
+        if (q.wei_zp.buff != nullptr
+                && ((q.wei_zp.dt != data_type_t::s32
+                            && q.wei_zp.dt != data_type_t::u8
+                            && q.wei_zp.dt != data_type_t::s8)
+                        || (!per_tensor(q.wei_zp) && !wei_zp_per_channel))) {
+            log_error(
+                    "Conv validation failed: a filter zero point is s32, u8 "
+                    "or s8, per tensor or per output channel");
+            return status_t::failure;
+        }
+        if (q.wei_zp.buff != nullptr) {
+            const int64_t n = per_tensor(q.wei_zp) ? 1 : q.wei_zp.dims[0];
+            for (int64_t i = 0; i < n; ++i) {
+                if (conv_zp_value(q.wei_zp, i) != 0) {
+                    log_error(
+                            "Conv validation failed: the filter takes no "
+                            "zero point other than zero");
+                    return status_t::failure;
+                }
+            }
+        }
+        if (params.depthwise.groups != 1) {
+            log_error(
+                    "Conv validation failed: INT8 grouped and depthwise "
+                    "convolutions are not supported");
+            return status_t::failure;
+        }
+    } else {
+        if (!float_type(dt.input) || dt.filter != dt.input) {
+            log_error(
+                    "Conv validation failed: unsupported input / filter "
+                    "data types");
+            return status_t::failure;
+        }
+        if (!float_type(dt.output)) {
+            log_error(
+                    "Conv validation failed: a float convolution writes f32 "
+                    "or bf16");
+            return status_t::failure;
+        }
+        if (dt.bias != data_type_t::none && !float_type(dt.bias)) {
+            log_error("Conv validation failed: the bias is f32 or bf16");
+            return status_t::failure;
+        }
+    }
+    for (const conv_postop &po : params.postop_) {
+        switch (po.po_type) {
+            case post_op_type_t::relu:
+            case post_op_type_t::leaky_relu:
+            case post_op_type_t::clip:
+            case post_op_type_t::elu:
+            case post_op_type_t::gelu_tanh:
+            case post_op_type_t::gelu_erf:
+            case post_op_type_t::swish:
+            case post_op_type_t::sigmoid:
+            case post_op_type_t::tanh:
+            case post_op_type_t::binary_add:
+            case post_op_type_t::binary_mul:
+            case post_op_type_t::sum: break;
+            default:
+                log_error("Conv validation failed: unsupported post-op type ",
+                        static_cast<int>(po.po_type));
+                return status_t::failure;
+        }
+        const bool binary = po.po_type == post_op_type_t::binary_add
+                || po.po_type == post_op_type_t::binary_mul;
+        if (binary && po.buff == nullptr) {
+            log_error(
+                    "Conv validation failed: a binary post-op needs its "
+                    "buffer");
+            return status_t::failure;
+        }
+        if (binary && !float_type(po.dtype) && po.dtype != data_type_t::u8
+                && po.dtype != data_type_t::s8) {
+            log_error(
+                    "Conv validation failed: a binary operand is f32, bf16, "
+                    "u8 or s8");
+            return status_t::failure;
+        }
+        if (binary && !po.dims.empty()) {
+            const conv_dims_t &d = params.dims;
+            uint64_t n = 1;
+            for (int64_t v : po.dims)
+                n *= static_cast<uint64_t>(std::max<int64_t>(v, 0));
+            if (n != d.batch * d.out_height * d.out_width * d.out_channels) {
+                log_error(
+                        "Conv validation failed: a binary operand covers the "
+                        "whole output [N, H_out, W_out, C_out]");
+                return status_t::failure;
+            }
+        }
+    }
+    return status_t::success;
+}
+
+const void *conv_quantize_input(
+        const void *input, conv_params &params, uint8_t *dst) {
+    const conv_dims_t &d = params.dims;
+    const int64_t n = static_cast<int64_t>(
+            d.batch * d.in_height * d.in_width * d.in_channels);
+    const float inv = static_cast<float>(1.0
+            / static_cast<double>(conv_scale_value(params.quant.src_scale, 0)));
+    const int32_t zp = conv_zp_value(params.quant.src_zp);
+    const bool sgn = params.quant.src_dt == data_type_t::s8;
+    const float *x = static_cast<const float *>(input);
+    const int threads = params.num_threads > 0 ? params.num_threads
+                                               : effective_num_threads();
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int64_t i = 0; i < n; ++i)
+        dst[i] = static_cast<uint8_t>(conv_quantize_value(x[i], inv, zp, sgn));
+    params.dtypes.input = params.quant.src_dt;
+    params.quant.src_dt = data_type_t::none;
+    return dst;
+}
+
+conv_algo_t conv_configured_algo() {
+    const int32_t algo = conv_config_t::instance().get_algo();
+    switch (algo) {
+        case 2: return conv_algo_t::onednn_blocked;
+        case 5: return conv_algo_t::onednn;
+        case 9: return conv_algo_t::reference;
+        case 10: return conv_algo_t::native_direct;
+        default: return conv_algo_t::none;
+    }
+}
+
+bool conv_weight_cache_enabled() {
+    static const bool enabled = []() {
+        if (zendnnl::common::is_global_cache_off()) return false;
+        bool on = true;
+        if (const char *env = std::getenv("ZENDNNL_CONV_WEIGHT_CACHE")) {
+            bool parsed = on;
+            if (zendnnl::common::parse_cache_bool(env, parsed))
+                on = parsed;
+            else
+                apilog_warning("Unrecognized ZENDNNL_CONV_WEIGHT_CACHE value '",
+                        env,
+                        "'; expected 0/1, false/true, off/on or no/yes. "
+                        "Keeping local cache default.");
+        }
+        return on;
+    }();
+    return enabled;
 }
 
 } // namespace conv

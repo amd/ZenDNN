@@ -5,7 +5,7 @@
 
 ## Overview
 
-The **LOWOHA Conv2D Operator** is a high-performance, low-overhead 2D convolution operator designed for **latency-sensitive inference workloads**. It provides a direct API to backend libraries (OneDNN, AOCL) with built-in weight caching and fused post-operations.
+The **LOWOHA Conv2D Operator** is a high-performance, low-overhead 2D convolution operator designed for **latency-sensitive inference workloads**. It provides a direct API to ZenDNN's native direct convolution and to backend libraries (OneDNN), with built-in weight caching and fused post-operations, in FP32, BF16 and INT8 (u8 or s8 activations over s8 filters, as PyTorch's PT2E static quantization produces them).
 
 Unlike the standard Conv2D operator which uses the operator factory pattern, LOWOHA Conv2D provides a **function-based interface** optimized for:
 - Minimal execution overhead
@@ -83,9 +83,13 @@ struct conv_params {
   char data_format[8];                    // Data format string (currently "NHWC" only)
 
   conv_dims_t dims;                       // Convolution dimensions
-  conv_algo_t algo;                       // Convolution algorithm
+  conv_algo_t algo;                       // Convolution algorithm (none: ZENDNNL_CONV_ALGO)
   conv_data_types dtypes;                 // Data types for tensors
   std::vector<conv_postop> postop_;       // Post-operations
+
+  conv_weight_layout_t weight_layout;     // The filter's layout (default: hwio)
+  conv_quantization_params_t quant;       // INT8 quantization (u8 or s8 input)
+  int32_t num_threads;                    // Threads of the call (0: OpenMP's max threads)
 };
 ```
 
@@ -142,6 +146,8 @@ struct conv_data_types {
 |------------|-------------|-----------|-------------|-------|
 | FP32 | FP32 | FP32 | FP32 | Standard floating-point |
 | BF16 | BF16 | FP32/BF16 | FP32/BF16 | Mixed-precision BFloat16 |
+| U8/S8 | S8 | FP32/BF16 | U8/S8/FP32/BF16 | INT8; takes `conv_params::quant` (see INT8 Quantization) |
+| FP32 | S8 | FP32/BF16 | U8/S8/FP32/BF16 | INT8 over the input quantized to `quant.src_dt` (U8 or S8) first |
 
 
 ### `conv_postop`
@@ -156,8 +162,14 @@ struct conv_postop {
   std::vector<int64_t> dims;   // Dimensions of the buffer
   float alpha;                 // Alpha parameter
   float beta;                  // Beta parameter
+  float scale;                 // Scale of a binary or sum operand (default 1)
+  int32_t zero_point;          // Zero point of a binary or sum operand (default 0)
 };
 ```
+
+A binary operand enters as `(v - zero_point) * scale`, and so does the output before the call
+for a `sum` post-op: a u8 or s8 residual is dequantized with its own quantization, and a float one,
+at the defaults, enters as it is.
 
 **Supported Post-Op Types:**
 
@@ -170,20 +182,19 @@ struct conv_postop {
 | `post_op_type_t::swish` | SiLU / Swish | No |
 | `post_op_type_t::sigmoid` | Sigmoid | No |
 | `post_op_type_t::tanh` | Hyperbolic Tangent | No |
+| `post_op_type_t::leaky_relu` | Leaky ReLU (slope alpha) | No |
+| `post_op_type_t::elu` | ELU (alpha) | No |
 | `post_op_type_t::binary_add` | Element-wise Add | Yes |
 | `post_op_type_t::binary_mul` | Element-wise Multiply | Yes |
+| `post_op_type_t::sum` | Adds the output as it was before the call | No (reads the output) |
 
-> **Note:** `post_op_type_t::sum` is a matmul post-op. `conv_direct` returns `status_t::unimplemented` for a chain that holds one, before any kernel writes the output.
+Other post-op types are refused (`status_t::failure`); a post-op of type `none` is dropped.
 
 **Binary Post-Op Dimensions:**
 
-For binary post-ops (`binary_add` and `binary_mul`), the `dims` field specifies the tensor shape:
-
-| Shape | Format | Description |
-|-------|--------|-------------|
-| `{N, H_out, W_out, C_out}` | Full tensor | Element-wise operation on entire output |
-| `{1, 1, 1, C_out}` | Broadcast | Same values broadcast across spatial dimensions |
-| `{1, H_out, W_out, 1}` | Spatial | Same spatial pattern across all channels |
+A binary operand (`binary_add` and `binary_mul`) covers the whole output: `dims` is empty or
+`{N, H_out, W_out, C_out}` (any shape of that many elements), NHWC like the output. Broadcast shapes
+are refused. An operand of no `dtype` takes the output's type.
 
 
 ### `depthwise_params`
@@ -210,6 +221,53 @@ struct depthwise_params {
 - Used in MobileNet architectures
 - Dramatically reduces parameters: `KH × KW × C_in × multiplier` vs `KH × KW × C_in × C_out`
 - Often combined with pointwise (1×1) convolution
+
+
+## INT8 Quantization
+
+Over a u8 or s8 input and an s8 filter, `conv_direct` computes PyTorch's quantized convolution:
+
+```cpp
+struct conv_quant_t {
+  const void *buff;            // The values, or nullptr when absent
+  data_type_t dt;              // f32 or bf16 scales, s32 (or u8 / s8) zero points
+  std::vector<int64_t> dims;   // {} or {1}: per tensor; {C_out}: per output channel
+};
+
+struct conv_quantization_params_t {
+  conv_quant_t src_scale;      // Input scale, per tensor (required)
+  conv_quant_t wei_scale;      // Filter scale, per tensor or per output channel
+  conv_quant_t dst_scale;      // Output scale (required for a u8 or s8 output)
+  conv_quant_t src_zp;         // Input zero point, per tensor (0 when absent)
+  conv_quant_t wei_zp;         // Filter zero point: absent or zero
+  conv_quant_t dst_zp;         // Output zero point (0 when absent)
+  data_type_t src_dt;          // u8 or s8: the type an f32 input is quantized to; none otherwise
+};
+```
+
+Each output element is y = src_scale · wei_scale[c] · Σ (x − src_zp) · w, plus the bias in f32,
+then the post-ops; a u8 or s8 output is requantized as
+saturate(round_half_even(y · (1 / dst_scale)) + dst_zp), the order and rounding of
+`quantize_per_tensor`; a NaN saturates to the type's largest value unless a post-op maps it first
+(relu takes it to zero). INT8 convolutions take `groups = 1`.
+
+An f32 input with `src_dt` u8 or s8 is quantized first, as `quantize_per_tensor` of `src_scale` and
+`src_zp` over the type's whole range: x = saturate(round_half_even(x_f32 · (1 / src_scale)) +
+src_zp), with 1 / src_scale rounded to f32; the convolution then runs over that input. The native
+direct convolution quantizes it as it copies its input for a staged plan (the 3-channel stem of a
+CNN), so the quantized input is never written whole; the other algorithms, and unstaged native
+plans, quantize it into a buffer first.
+
+## Filter Layouts
+
+`conv_params::weight_layout` names the filter's layout:
+
+| Layout | Filter | Note |
+|--------|--------|------|
+| `hwio` | [KH, KW, C_in, C_out] | The default (TensorFlow's layout) |
+| `oihw` | [C_out, C_in, KH, KW] | PyTorch's contiguous weight |
+| `ohwi` | [C_out, KH, KW, C_in] | PyTorch's channels-last weight |
+| `native` | A buffer `conv_native_prepack` wrote | `native_direct` only |
 
 
 ## Usage Examples
@@ -617,9 +675,102 @@ One of the key features of LOWOHA Conv2D is **automatic filter reordering and ca
 - Cache provides significant speedup for repeated inference
 
 
+## Native Direct Convolution
+
+`conv_algo_t::native_direct` (algo 10) runs ZenDNN's own direct convolution of NHWC tensors: BF16
+(f32 accumulation, a bf16 or f32 output) and INT8 (int32 accumulation, a u8, s8, f32 or bf16
+output), on CPUs with AVX512-BF16 and AVX512-VNNI respectively, `groups = 1`, any stride, padding
+and dilation. A call it does not take (other types, grouped convolutions, an unsupported post-op)
+runs on oneDNN, or the reference without oneDNN; the API log gives the reason. A call over a
+natively packed filter (`weight_layout = native`) that it does not take has no other algorithm and
+returns `status_t::unimplemented`.
+
+- **Filter.** Packed per block of 32 output channels: one segment of [K / v][32][v] per filter
+  position (v = 2 for bf16, 4 for s8), or per filter row when few input channels fold the row into
+  K (a 3-channel stem); an s8 segment ends in its 32 int32 column sums. A constant filter
+  (`is_weights_const`) is packed once and cached by its address, filter layout, data types and
+  dims (up to 1024 filters or 2 GiB of packs, then the cache starts over), unless
+  `ZENDNNL_CONV_WEIGHT_CACHE=0` or the global kill switch (`ZENDNNL_CACHE_OFF=1`, JSON
+  `global_cache_off`) turns the cache off: then every call packs its filter. The cache finds a
+  pack again while 8 words of 8 bytes, sampled evenly over the filter, hash as they did when it
+  was packed: a filter whose other bytes change at the same address keeps its old pack, so after
+  changing a constant filter in place call `clear_conv_native_weight_caches()`, or pass
+  `is_weights_const = false` for a filter that changes. A call running during the clear keeps the
+  pack it took. Each calling thread also keeps, for its next calls, the largest staged input
+  (N × staged rows × staged columns × padded channels × the element size) and quantized f32 input
+  (one byte per input element) it has used; one past 256 MiB is freed by the thread's next call
+  that needs less. The clear has every thread release them at its next call, and a thread's exit
+  frees them. Grouped and depthwise filters are not packed. A caller can pack a filter ahead of
+  time and pass the pack with `weight_layout = native`:
+
+  ```cpp
+  size_t conv_native_packed_bytes(const conv_params &params);
+  status_t conv_native_prepack(const void *filter, void *dst, const conv_params &params);
+  std::string conv_native_plan_line(const conv_params &params);  // the plan, without running
+  void clear_conv_native_weight_caches();                        // drops the cached packs
+  void clear_conv_onednn_weight_caches();  // drops oneDNN's reordered filters and primitives
+  ```
+- **Threads and processes.** Calls from several threads at once share the caches under mutexes;
+  each call runs on its own team (`num_threads`, else the calling thread's OpenMP setting). The
+  caches and the plan state are never destroyed, so a call from an exit handler, or from a thread
+  still running at exit, finds them. A process forked while another thread is inside a
+  convolution may inherit a held mutex: fork only while no convolution runs, as for OpenMP
+  itself.
+- **Kernels.** Tiles of up to 12 output pixels by 32 output channels, or (INT8) of up to 6 by 64,
+  two blocks, sum every filter tap in registers (u8 × s8 dot products, or bf16 pairs), and finish
+  a residual add, relu and the requantization in registers, a full 64-channel u8 or s8 row in one
+  store; other post-op chains run after each tile. One kernel call takes a run of pixels, a row's
+  or a chunk's, in tiles of balanced height. Border pixels, whose taps the padding cuts, run over
+  the taps inside the input: down a group of output rows at once, a border column a run of its
+  own, or, on rows too few for groups, in tiles of their own.
+- **Plan.** The threads form a grid of output-channel shares by spatial shares, neighbouring
+  threads (one L3 domain) on one region of the output; on few pixels the planner's cost model may
+  spread the channels over more threads, each then running all its pixels over fewer blocks. A
+  new plan is logged at info level as a `[CONV.NATIVE]` line. `ZENDNNL_CONV_NATIVE_CONFIG`
+  overrides its fields and `ZENDNNL_CONV_NATIVE_TUNING_FILE` sets them per problem, from files
+  `tools/native_conv_tuning` writes (see the runtime environment page).
+
+```cpp
+// A PT2E quantized convolution: u8 activation, s8 weight with per-channel scales, the residual
+// add (u8, its own quantization) and relu fused, a u8 output.
+conv_params params;
+params.dims = dims;                            // N, H, W, C_in, KH, KW, C_out, H_out, W_out
+params.stride_h = params.stride_w = 1;
+params.pad_top = params.pad_bottom = params.pad_left = params.pad_right = 1;
+params.dtypes = {data_type_t::u8, data_type_t::s8, data_type_t::f32, data_type_t::u8};
+params.weight_layout = conv_weight_layout_t::oihw;
+params.quant.src_scale = {&src_scale, data_type_t::f32, {1}};
+params.quant.src_zp = {&src_zp, data_type_t::s32, {1}};
+params.quant.wei_scale = {wei_scales, data_type_t::f32, {C_out}};
+params.quant.dst_scale = {&dst_scale, data_type_t::f32, {1}};
+params.quant.dst_zp = {&dst_zp, data_type_t::s32, {1}};
+conv_postop add;
+add.po_type = post_op_type_t::binary_add;
+add.buff = residual;
+add.dtype = data_type_t::u8;
+add.scale = residual_scale;
+add.zero_point = residual_zp;
+params.postop_.push_back(add);
+conv_postop relu;
+relu.po_type = post_op_type_t::relu;
+params.postop_.push_back(relu);
+
+std::vector<uint8_t> packed(conv_native_packed_bytes(params));
+conv_native_prepack(filter, packed.data(), params);   // once, at load time
+params.weight_layout = conv_weight_layout_t::native;
+params.algo = conv_algo_t::native_direct;
+conv_direct(input, packed.data(), bias, output, true, params);
+```
+
 ## Backend Selection
 
-LowOHA Conv2D supports multiple backends. The backend is selected via `conv_params`:
+LowOHA Conv2D supports multiple backends. The backend is selected via `conv_params`, or for a
+call that sets `conv_algo_t::none`, by `ZENDNNL_CONV_ALGO` (or the JSON configuration's
+`runtime_variables.conv.algo`); without either, oneDNN. On oneDNN a grouped convolution (not
+depthwise), a sum of a zero point into a float output, and an INT8 sum beside a quantized residual
+run on the reference. oneDNN's primitives are kept by their whole configuration (shapes, types,
+post-ops and their exact values, quantization and the call's thread count), up to 4096, after which
+the set starts over:
 
 ```cpp
 conv_params params;
@@ -634,6 +785,7 @@ params.algo = conv_algo_t::onednn_blocked;
 - `conv_algo_t::onednn` - OneDNN backend
 - `conv_algo_t::auto_tuner` - Auto Tuner (not implemented)
 - `conv_algo_t::reference` - Reference implementation
+- `conv_algo_t::native_direct` - Native direct convolution (BF16 and INT8)
 
 ### Supported LowOHA Conv2D Kernels
 
@@ -646,6 +798,7 @@ params.algo = conv_algo_t::onednn_blocked;
 | 5    | onednn                |
 | 8    | auto_tuner            |
 | 9    | reference             |
+| 10   | native_direct         |
 
 ## Troubleshooting
 
