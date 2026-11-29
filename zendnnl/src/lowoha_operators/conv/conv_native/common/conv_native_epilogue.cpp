@@ -27,9 +27,9 @@ namespace native {
 
 namespace {
 
-using matmul::native::apply_fused_postop;
 using matmul::native::avx512_exp;
 using matmul::native::avx512_sigmoid;
+using matmul::native::avx512_store_op;
 using matmul::native::avx512_swish;
 using matmul::native::avx512_tanh;
 using matmul::native::fused_postop_t;
@@ -62,9 +62,9 @@ inline __m512 apply_op(const conv_epi_op_t &op, const conv_epilogue_t &e,
             return _mm512_mask_mul_ps(v, neg, em1, _mm512_set1_ps(op.alpha));
         }
         case post_op_type_t::gelu_tanh:
-            return apply_fused_postop(v, fused_postop_t::gelu_tanh);
+            return avx512_store_op(v, fused_postop_t::gelu_tanh);
         case post_op_type_t::gelu_erf:
-            return apply_fused_postop(v, fused_postop_t::gelu_erf);
+            return avx512_store_op(v, fused_postop_t::gelu_erf);
         case post_op_type_t::swish:
             return avx512_swish(v, op.alpha == 0.0f ? 1.0f : op.alpha);
         case post_op_type_t::sigmoid: return avx512_sigmoid(v);
