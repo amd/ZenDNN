@@ -75,6 +75,19 @@ protected:
     bool use_LOWOHA;
     matmul_algo_t algo;
     int32_t num_threads;
+
+    /** layout 0: {B,M,K}x{B,K,N}; 1: {B,M,K}x{K,N}; 2: {M,K}x{B,K,N}. */
+    void make_operands(
+            int layout, data_type_t dt, tensor_t &input, tensor_t &weight) {
+        input = (layout == 2)
+                ? tensor_factory.uniform_dist_tensor({m, k}, dt, 2.0, transA)
+                : tensor_factory.uniform_dist_tensor(
+                          {batch_size, m, k}, dt, 2.0, transA);
+        weight = (layout == 1)
+                ? tensor_factory.uniform_dist_tensor({k, n}, dt, 2.0, transB)
+                : tensor_factory.uniform_dist_tensor(
+                          {batch_size, k, n}, dt, 2.0, transB);
+    }
 };
 
 /** @fn TEST_P
@@ -313,16 +326,14 @@ TEST_P(TestBatchMatmul, DIFFERENT_COL_INVALID) {
 
 /** @fn TEST_P
  *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param F32_3D user-defined name of test
- *  @brief Test to validate batchmatmul F32 aocl kernel support wrt Reference kernel
+ *  @param F32 user-defined name of test
+ *  @brief Test to validate batchmatmul F32 aocl kernel support wrt Reference kernel.
+ *  Each parameter runs one layout: 3D, 2D weight, or 2D input.
  */
-TEST_P(TestBatchMatmul, F32_3D) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::f32, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::f32, 2.0, transB);
+TEST_P(TestBatchMatmul, F32) {
+    int layout = GetParam().test_index % 3;
+    tensor_t input_tensor, weight_tensor;
+    make_operands(layout, data_type_t::f32, input_tensor, weight_tensor);
     auto bias_tensor = tensor_factory.uniform_dist_tensor(
             {1, 1, n}, data_type_t::f32, 2.0);
     //Binary Tensor {}
@@ -342,6 +353,14 @@ TEST_P(TestBatchMatmul, F32_3D) {
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
     if (native_refusal_verified()) return;
+    // oneDNN has no 2D input or weight support. That failure is expected.
+    bool is_test_failed = (status != status_t::success);
+    if (layout != 0 && is_test_failed
+            && (algo == matmul_algo_t::onednn
+                    || algo == matmul_algo_t::onednn_blocked)) {
+        EXPECT_TRUE(is_test_failed);
+        return;
+    }
     status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor_ref, po_types, binary_tensors,
             use_LOWOHA, algo, alpha, beta, true);
@@ -360,127 +379,18 @@ TEST_P(TestBatchMatmul, F32_3D) {
 
 /** @fn TEST_P
  *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param F32_2D_WEI user-defined name of test
- *  @brief Test to validate batchmatmul(2D Weight) F32 aocl kernel support wrt Reference kernel
- */
-TEST_P(TestBatchMatmul, F32_2D_WEI) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::f32, 2.0, transA);
-    //WEI {K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {k, n}, data_type_t::f32, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor(
-            {1, 1, n}, data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
-    bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
-            && (algo == matmul_algo_t::onednn
-                    || algo == matmul_algo_t::onednn_blocked)) {
-        EXPECT_TRUE(is_test_failed);
-        return;
-    }
-
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-
-    bool enable_f32_relaxation = false;
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param F32_2D_INP user-defined name of test
- *  @brief Test to validate batchmatmul(2D Input) F32 aocl kernel support wrt Reference kernel
- */
-TEST_P(TestBatchMatmul, F32_2D_INP) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {m, k}, data_type_t::f32, 2.0, transA);
-    //WEI {K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::f32, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor(
-            {1, 1, n}, data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
-    bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
-            && (algo == matmul_algo_t::onednn
-                    || algo == matmul_algo_t::onednn_blocked)) {
-        EXPECT_TRUE(is_test_failed);
-        return;
-    }
-
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-
-    bool enable_f32_relaxation = false;
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_F32_3D user-defined name of test
- *  @brief Test to validate batchmatmul BF16 aocl kernel support wrt Reference kernel
+ *  @param BF16 user-defined name of test
+ *  @brief Test to validate batchmatmul BF16 aocl kernel support wrt Reference kernel.
+ *  test_index % 3 picks the layout and test_index % 2 picks the output type:
+ *  f32 output for even indices, bf16 output for odd indices.
  *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
  */
-TEST_P(TestBatchMatmul, BF16_F32_3D) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::bf16, 2.0, transB);
+TEST_P(TestBatchMatmul, BF16) {
+    int layout = GetParam().test_index % 3;
+    bool out_bf16 = (GetParam().test_index % 2 == 1);
+    data_type_t out_dtype = out_bf16 ? data_type_t::bf16 : data_type_t::f32;
+    tensor_t input_tensor, weight_tensor;
+    make_operands(layout, data_type_t::bf16, input_tensor, weight_tensor);
     auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
             rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
     //Binary Tensor {}
@@ -493,299 +403,51 @@ TEST_P(TestBatchMatmul, BF16_F32_3D) {
             tensor_factory, po_types, binary_tensor_shape);
     //OUTPUT {MB,M,N}
     auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
+            = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
     auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
+            = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
     if (native_refusal_verified()) return;
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-
-    bool enable_f32_relaxation = false;
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_F32_2D_WEI user-defined name of test
- *  @brief Test to validate batchmatmul(2D Weight) BF16 aocl kernel support wrt Reference kernel
- *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
- */
-TEST_P(TestBatchMatmul, BF16_F32_2D_WEI) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {k, n}, data_type_t::bf16, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
-            rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
+    // oneDNN has no 2D input or weight support. That failure is expected.
     bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
+    if (layout != 0 && is_test_failed
             && (algo == matmul_algo_t::onednn
                     || algo == matmul_algo_t::onednn_blocked)) {
         EXPECT_TRUE(is_test_failed);
         return;
     }
-
     status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor_ref, po_types, binary_tensors,
             use_LOWOHA, algo, alpha, beta, true);
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 
-    bool enable_f32_relaxation = false;
     if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
+        if (out_bf16) {
+            compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
+                    batch_size, m, n, k, rtol_bf16, epsilon_bf16,
+                    is_test_successful, false, alpha, beta);
+        } else {
+            bool enable_f32_relaxation = false;
+            compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
+                    batch_size, m, n, k, rtol_f32, epsilon_f32,
+                    is_test_successful, enable_f32_relaxation, alpha, beta);
+        }
     }
     EXPECT_TRUE(is_test_successful);
 }
 
 /** @fn TEST_P
  *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_F32_2D_INP user-defined name of test
- *  @brief Test to validate batchmatmul(2D Input) BF16 aocl kernel support wrt Reference kernel
- *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
+ *  @param F16 user-defined name of test
+ *  @brief Test to validate batchmatmul F16 input/weight with F16 or F32 output.
+ *  test_index % 2 picks the output type: f16 for even indices, f32 for odd.
  */
-TEST_P(TestBatchMatmul, BF16_F32_2D_INP) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::bf16, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
-            rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
-    bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
-            && (algo == matmul_algo_t::onednn
-                    || algo == matmul_algo_t::onednn_blocked)) {
-        EXPECT_TRUE(is_test_failed);
-        return;
-    }
-
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-
-    bool enable_f32_relaxation = false;
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_BF16_3D user-defined name of test
- *  @brief Test to validate batchmatmul BF16 aocl kernel support wrt Reference kernel
- *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
- */
-TEST_P(TestBatchMatmul, BF16_BF16_3D) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::bf16, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
-            rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_bf16, epsilon_bf16, is_test_successful, false,
-                alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_BF16_2D_WEI user-defined name of test
- *  @brief Test to validate batchmatmul(2D Weight) BF16 aocl kernel support wrt Reference kernel
- *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
- */
-TEST_P(TestBatchMatmul, BF16_BF16_2D_WEI) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {k, n}, data_type_t::bf16, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
-            rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
-    bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
-            && (algo == matmul_algo_t::onednn
-                    || algo == matmul_algo_t::onednn_blocked)) {
-        EXPECT_TRUE(is_test_failed);
-        return;
-    }
-
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_bf16, epsilon_bf16, is_test_successful, false,
-                alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param BF16_BF16_2D_INP user-defined name of test
- *  @brief Test to validate batchmatmul(2D Input) BF16 aocl kernel support wrt Reference kernel
- *  @todo: BF16 comparison logic and reference correctness to handle BF16 tensor
- */
-TEST_P(TestBatchMatmul, BF16_BF16_2D_INP) {
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {m, k}, data_type_t::bf16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::bf16, 2.0, transB);
-    auto bias_tensor = tensor_factory.uniform_dist_tensor({1, 1, n},
-            rand() % 2 == 0 ? data_type_t::bf16 : data_type_t::f32, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::bf16);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-
-    bool is_test_failed = (status != status_t::success);
-    if (is_test_failed
-            && (algo == matmul_algo_t::onednn
-                    || algo == matmul_algo_t::onednn_blocked)) {
-        EXPECT_TRUE(is_test_failed);
-        return;
-    }
-
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-    if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_bf16, epsilon_bf16, is_test_successful, false,
-                alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param F16_3D user-defined name of test
- *  @brief Test to validate batchmatmul F16
- */
-TEST_P(TestBatchMatmul, F16_3D) {
+TEST_P(TestBatchMatmul, F16) {
+    bool out_f32 = (GetParam().test_index % 2 == 1);
+    data_type_t out_dtype = out_f32 ? data_type_t::f32 : data_type_t::f16;
     bool skip_bias = false;
     if (algo == matmul_algo_t::batched_sgemm) {
         skip_bias = true;
@@ -814,9 +476,9 @@ TEST_P(TestBatchMatmul, F16_3D) {
             tensor_factory, po_types, binary_tensor_shape, binary_dtype);
     //OUTPUT {MB,M,N}
     auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f16);
+            = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
     auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f16);
+            = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
@@ -831,74 +493,24 @@ TEST_P(TestBatchMatmul, F16_3D) {
             = (status == status_t::success && ref_status == status_t::success);
 
     if (is_test_successful) {
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol_bf16, epsilon_bf16, is_test_successful, false,
-                alpha, beta);
-    }
-    EXPECT_TRUE(is_test_successful);
-}
-
-/** @fn TEST_P
- *  @param TestBatchMatmul parameterized test class to initialize parameters
- *  @param F16_F32_3D user-defined name of test
- *  @brief Test to validate batchmatmul F16 input/weight with F32 output
- */
-TEST_P(TestBatchMatmul, F16_F32_3D) {
-    bool skip_bias = false;
-    if (algo == matmul_algo_t::batched_sgemm) {
-        skip_bias = true;
-        po_types.assign(1, post_op_type_t::none);
-    }
-    auto bias_dtype
-            = (rand() + k) % 2 == 0 ? data_type_t::f16 : data_type_t::f32;
-    auto binary_dtype
-            = (rand() + k) % 2 == 0 ? data_type_t::f16 : data_type_t::f32;
-    //INPUT {MB,M,K}
-    auto input_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, m, k}, data_type_t::f16, 2.0, transA);
-    //WEI {MB,K,N}
-    auto weight_tensor = tensor_factory.uniform_dist_tensor(
-            {batch_size, k, n}, data_type_t::f16, 2.0, transB);
-    auto bias_tensor = skip_bias
-            ? tensor_t {}
-            : tensor_factory.uniform_dist_tensor({1, 1, n}, bias_dtype, 2.0);
-    //Binary Tensor {}
-    auto binary_tensor_shape_3d = {batch_size, m, n};
-    auto binary_tensor_shape_2d = {m, n};
-    auto binary_tensor_shape = (use_LOWOHA && rand() % 2 == 0)
-            ? binary_tensor_shape_3d
-            : binary_tensor_shape_2d;
-    auto binary_tensors = make_binary_postop_tensors(
-            tensor_factory, po_types, binary_tensor_shape, binary_dtype);
-    //OUTPUT {MB,M,N}
-    auto output_tensor
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    auto output_tensor_ref
-            = tensor_factory.zero_tensor({batch_size, m, n}, data_type_t::f32);
-    status_t status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
-            algo, alpha, beta);
-    if (native_refusal_verified()) return;
-    if (status == status_t::isa_unsupported) {
-        GTEST_SKIP() << "F16 not supported: requires F16-capable ISA";
-    }
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
-            bias_tensor, output_tensor_ref, po_types, binary_tensors,
-            use_LOWOHA, algo, alpha, beta, true);
-    bool is_test_successful
-            = (status == status_t::success && ref_status == status_t::success);
-
-    if (is_test_successful) {
-        const float rtol = (algo == matmul_algo_t::onednn
-                                   || algo == matmul_algo_t::onednn_blocked)
-                ? rtol_f32
-                : rtol_bf16;
-        const float epsilon = (algo == matmul_algo_t::onednn
-                                      || algo == matmul_algo_t::onednn_blocked)
-                ? epsilon_f32
-                : epsilon_bf16;
-        compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
-                m, n, k, rtol, epsilon, is_test_successful, false, alpha, beta);
+        if (out_f32) {
+            const float rtol = (algo == matmul_algo_t::onednn
+                                       || algo == matmul_algo_t::onednn_blocked)
+                    ? rtol_f32
+                    : rtol_bf16;
+            const float epsilon
+                    = (algo == matmul_algo_t::onednn
+                              || algo == matmul_algo_t::onednn_blocked)
+                    ? epsilon_f32
+                    : epsilon_bf16;
+            compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
+                    batch_size, m, n, k, rtol, epsilon, is_test_successful,
+                    false, alpha, beta);
+        } else {
+            compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
+                    batch_size, m, n, k, rtol_bf16, epsilon_bf16,
+                    is_test_successful, false, alpha, beta);
+        }
     }
     EXPECT_TRUE(is_test_successful);
 }

@@ -689,7 +689,9 @@ SoftmaxType::SoftmaxType() {
     }
 }
 
-BatchMatmulType::BatchMatmulType(const MatmulInput &matmul_input) {
+BatchMatmulType::BatchMatmulType(
+        const MatmulInput &matmul_input, uint32_t test_index) {
+    this->test_index = test_index;
     batch_size = (matmul_input.batch_size && *matmul_input.batch_size > 0)
             ? *matmul_input.batch_size
             : BATCH_START + rand() % batch_size_end();
@@ -1763,7 +1765,10 @@ void PrintTo(const MatmulType &value, ::std::ostream *os) {
 // `group_matmul/group_matmul_test_helpers.cpp`.
 
 void PrintTo(const BatchMatmulType &value, ::std::ostream *os) {
-    *os << "batch_size=" << value.batch_size << ", ";
+    *os << "batch_size=" << value.batch_size
+        << ", test_index=" << value.test_index << " (layout "
+        << value.test_index % 3 << ", out-type parity " << value.test_index % 2
+        << "), ";
     PrintTo(value.mat, os);
 }
 

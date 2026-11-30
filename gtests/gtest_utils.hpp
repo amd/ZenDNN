@@ -223,8 +223,14 @@ struct MatmulType {
 /** @brief BatchMatmul Op Parameters Structure */
 struct BatchMatmulType {
     uint64_t batch_size;
+    /** Variant selector: index among the test_num variants generated for one
+     *  input line (0..test_num-1). layout = test_index % 3 (used by F32 and
+     *  BF16 tests; F16 ignores it). BF16/F16 output type = test_index % 2
+     *  (F32 always outputs f32). */
+    uint32_t test_index;
     MatmulType mat {};
-    BatchMatmulType(const MatmulInput &matmul_input = MatmulInput());
+    BatchMatmulType(const MatmulInput &matmul_input = MatmulInput(),
+            uint32_t test_index = 0);
 };
 
 // `ReorderType` was lifted into `reorder/reorder_test_helpers.hpp` (`ReorderInput` stays — it's a `CLIParams` member).

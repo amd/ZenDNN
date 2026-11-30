@@ -253,7 +253,8 @@ int main(int argc, char **argv) {
             for (const auto &input : matmul_inputs) {
                 try {
                     for (uint32_t i = 0; i < test_num; ++i) {
-                        batchmatmul_test.push_back(BatchMatmulType(input));
+                        batchmatmul_test.push_back(
+                                BatchMatmulType(input, i));
                     }
                 } catch (const std::exception &e) { commonlog_error(e.what()); }
             }
@@ -268,7 +269,8 @@ int main(int argc, char **argv) {
             // Creating Random parameters for BatchMatmul
             batchmatmul_test.resize(test_num);
             for (uint32_t i = 0; i < test_num; ++i) {
-                batchmatmul_test[i] = BatchMatmulType(cli_params.matmul_input);
+                batchmatmul_test[i]
+                        = BatchMatmulType(cli_params.matmul_input, i);
             }
         }
         if (input_file_mode && cmd_operator == "reorder") {
