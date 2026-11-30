@@ -1202,6 +1202,12 @@ TEST_F(NativeBrgemmHardeningEpilogue, TheClearsReleaseStagedRows) {
 
 // ── BF16 kernel addresses ────────────────────────────────────────────────
 
+// Used by tests outside the Linux-only block below, so it is defined for
+// every platform.
+uint16_t bf16_of(float f) {
+    return static_cast<uint16_t>(bits_of(f) >> 16);
+}
+
 #if defined(__linux__)
 /// A read-only mapping of bytes bytes that reads zero (MAP_NORESERVE) until
 /// a page of it is made writable.
@@ -1233,10 +1239,6 @@ private:
     uint8_t *map_ = nullptr;
     size_t bytes_ = 0;
 };
-
-uint16_t bf16_of(float f) {
-    return static_cast<uint16_t>(bits_of(f) >> 16);
-}
 
 // The bf16 kernels offset the K pairs of a weight and the rows of a source
 // in an int.  The layout rule takes bf16 weights of K up to kMaxNativeBf16K

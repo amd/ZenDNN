@@ -514,19 +514,19 @@ TEST(ConvNative, RunsFromExitHandlers) {
 TEST(ConvNative, KeptBuffersFollowTheirBound) {
     using nat::conv_kept_t;
     const conv_kept_t staged = conv_kept_t::staged_input;
-    const size_t small = 4096, mid = size_t {64} << 20;
-    const size_t big = nat::kConvKeptBytes + small;
+    const size_t small_bytes = 4096, mid = size_t {64} << 20;
+    const size_t big = nat::kConvKeptBytes + small_bytes;
     ASSERT_NE(nat::conv_kept_buffer(staged, mid), nullptr);
-    ASSERT_NE(nat::conv_kept_buffer(staged, small), nullptr);
+    ASSERT_NE(nat::conv_kept_buffer(staged, small_bytes), nullptr);
     EXPECT_GE(nat::conv_kept_bytes(staged), mid);
     ASSERT_NE(nat::conv_kept_buffer(staged, big), nullptr);
     EXPECT_GE(nat::conv_kept_bytes(staged), big);
-    ASSERT_NE(nat::conv_kept_buffer(staged, small), nullptr);
+    ASSERT_NE(nat::conv_kept_buffer(staged, small_bytes), nullptr);
     EXPECT_LE(nat::conv_kept_bytes(staged), nat::kConvKeptBytes);
     ASSERT_NE(
             nat::conv_kept_buffer(conv_kept_t::quantized_input, mid), nullptr);
     lc::clear_conv_native_weight_caches();
-    ASSERT_NE(nat::conv_kept_buffer(staged, small), nullptr);
+    ASSERT_NE(nat::conv_kept_buffer(staged, small_bytes), nullptr);
     EXPECT_LT(nat::conv_kept_bytes(staged), mid);
     EXPECT_EQ(nat::conv_kept_bytes(conv_kept_t::quantized_input), 0u);
 }

@@ -191,7 +191,11 @@ static bool positive_scales(const conv_quant_t &s, int64_t n) {
         // Every call checks its per-channel scales: branch-free, in lanes.
         const auto *v = static_cast<const float *>(s.buff);
         int bad = 0;
+// MSVC's default -openmp is OpenMP 2.0 and rejects `simd` (C7660); the loop is
+// branch-free, so its auto-vectorizer handles it without the pragma.
+#if !defined(_MSC_VER) || defined(__clang__)
 #pragma omp simd reduction(| : bad)
+#endif
         for (int64_t i = 0; i < n; ++i)
             bad |= static_cast<int>(!(v[i] > 0.0f))
                     | static_cast<int>(!(v[i] <= kMax));
