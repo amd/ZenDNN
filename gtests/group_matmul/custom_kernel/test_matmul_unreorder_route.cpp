@@ -1813,6 +1813,16 @@ TEST(TestMatmulUnreorderRoute, RejectsAoclBlockedFallbackWithoutAocl) {
 
 // ── Single-expert policy (see single_expert/ for the policy tests) ──
 
+// Presub keeps M=256 (prompt), M=1 (decode), and M=100 (prompt), in
+// prompt -> decode -> prompt order so the prompt's in-place pack is read by
+// the decode.  M=100 is above kDecodeMaxM (64), so it is prompt-class.  The
+// full run keeps every size.
+const std::vector<int> &narrow_phase_m_values() {
+    static const std::vector<int> presub {256, 1, 100};
+    static const std::vector<int> full {256, 4, 32, 33, 100, 1, 512};
+    return cmd_presub.value_or(false) ? presub : full;
+}
+
 // One raw narrow-N weight goes prompt -> decode -> prompt through
 // `matmul_direct`.  At 32 threads it is below decode's N-tile count (only
 // FORCE_CK covers it); at 8 threads its 40 NR32 tiles pass the gate, so the
@@ -1853,7 +1863,7 @@ void run_narrow_phase_switch(int weight_cache_mode, bool with_bias, int knob,
             || matmul::has_enough_single_expert_tiles(N, K, threads);
     const bool prompt_cov = knob != 0 && n_ok;
     const bool decode_cov = decode_knob != 0 && n_ok;
-    for (const int M : {256, 4, 32, 33, 100, 1, 512}) {
+    for (const int M : narrow_phase_m_values()) {
         SCOPED_TRACE("M=" + std::to_string(M));
         std::vector<bfloat16_t> src(static_cast<size_t>(M) * K);
         for (int m = 0; m < M; ++m)
@@ -1925,24 +1935,32 @@ TEST(TestMatmulUnreorderRoute, NarrowWeightPromptDecodeShareCkPack) {
     if (!ck::bf16_isa_supported()) {
         GTEST_SKIP() << "AVX-512 BF16 custom kernel is unavailable";
     }
+    // Presub keeps WEIGHT_CACHE=2 (the in-place custom-kernel pack) with bias
+    // off. The full run covers both cache modes and both bias settings.
+    const std::vector<int> wcs = cmd_presub.value_or(false)
+            ? std::vector<int> {2}
+            : std::vector<int> {1, 2};
+    const std::vector<bool> biases = cmd_presub.value_or(false)
+            ? std::vector<bool> {false}
+            : std::vector<bool> {false, true};
     for (const int knob : {1, 0})
-        for (const int wc : {1, 2})
-            for (const bool bias : {false, true}) {
+        for (const int wc : wcs)
+            for (const bool bias : biases) {
                 SCOPED_TRACE("knob=" + std::to_string(knob) + " wc="
                         + std::to_string(wc) + " bias=" + std::to_string(bias));
                 run_narrow_phase_switch(wc, bias, knob, 0, 0, 0, -1,
                         /*threads=*/knob != 0 ? 8 : 32);
             }
-    for (const int wc : {1, 2})
-        for (const bool bias : {false, true}) {
+    for (const int wc : wcs)
+        for (const bool bias : biases) {
             SCOPED_TRACE("force_ck wc=" + std::to_string(wc)
                     + " bias=" + std::to_string(bias));
             run_narrow_phase_switch(wc, bias, /*knob=*/1, 0, 0, /*force_ck=*/1);
         }
     // One phase on the custom kernel, the other on AOCL.
     for (const auto &[pk, dk] : {std::pair {1, 0}, std::pair {0, 1}})
-        for (const int wc : {1, 2})
-            for (const bool bias : {false, true}) {
+        for (const int wc : wcs)
+            for (const bool bias : biases) {
                 SCOPED_TRACE("prompt=" + std::to_string(pk) + " decode="
                         + std::to_string(dk) + " wc=" + std::to_string(wc)
                         + " bias=" + std::to_string(bias));

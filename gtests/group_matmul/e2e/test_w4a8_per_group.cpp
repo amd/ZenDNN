@@ -1297,12 +1297,22 @@ TEST(GroupMatmulW4A8PerGroup, Algo1PrepackOffBF16) {
 // Reproduces the Qwen3-30B-A3B vLLM deployment shape that previously
 // triggered an AOCL per-tile reorder validation failure. K=2048, N=1024,
 // group_size=128 exercises the same irregular N-tile decomposition in
-// whichever W4A8 mode the pinned inner kernel selects.
+// whichever W4A8 mode the pinned inner kernel selects. The per-expert row
+// count is NOT neutral: classify_grp_matmul_phase returns decode for
+// max_M <= kDecodeMaxM, and the phase picks the N-tile executor and the
+// minimum tile size. The deployment shape (4096 rows) is prompt-class, so
+// presub must stay prompt-class too: kDecodeMaxM + 1 is the smallest prompt
+// size (M == kDecodeMaxM is decode). Nightly keeps the deployment size of 4096.
+namespace {
+int vllm_qwen3_rows_per_expert() {
+    return cmd_presub.value_or(false) ? zendnnl::lowoha::matmul::kDecodeMaxM + 1
+                                      : 4096;
+}
+} // namespace
+
 TEST(GroupMatmulW4A8PerGroup, Algo3VllmQwen3ShapeBF16) {
     moe_test_utils::AlgoEnvGuard algo3(3);
-    std::vector<int> rows(8, 0);
-    for (int e : {0, 1, 2, 3, 4, 5, 6, 7})
-        rows[e] = 4096;
+    std::vector<int> rows(8, vllm_qwen3_rows_per_expert());
     run_w4a8_per_group_scenario(
             "vllm qwen3 K2048 N1024", rows, 2048, 1024, 128);
 }
@@ -1311,9 +1321,7 @@ TEST(GroupMatmulW4A8PerGroup, Algo3VllmQwen3ShapeBF16) {
 // the bug is in the per-tile N-tile path specifically.
 TEST(GroupMatmulW4A8PerGroup, Algo1VllmQwen3ShapeBF16) {
     moe_test_utils::AlgoEnvGuard algo1(1);
-    std::vector<int> rows(8, 0);
-    for (int e : {0, 1, 2, 3, 4, 5, 6, 7})
-        rows[e] = 4096;
+    std::vector<int> rows(8, vllm_qwen3_rows_per_expert());
     run_w4a8_per_group_scenario(
             "vllm qwen3 algo1 K2048 N1024", rows, 2048, 1024, 128);
 }
