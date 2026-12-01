@@ -114,6 +114,7 @@
  * released with free().
  * ------------------------------------------------------------------------- */
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #if defined(_WIN32)
 #include <cerrno>
@@ -128,6 +129,14 @@ static inline void *zendnnl_aligned_alloc(size_t alignment, size_t size) {
     // callers pass any size and get identical behavior on both platforms; it only
     // ever over-allocates by < alignment bytes. (`alignment` is always a power of
     // two - a requirement of both underlying allocators.)
+    //
+    // No object may span more than PTRDIFF_MAX bytes, and the rounding wraps
+    // around for a size within `alignment` of SIZE_MAX, which would hand back a
+    // short block for a huge request. Such sizes fail here instead.
+    const size_t max_size = alignment != 0
+            ? (static_cast<size_t>(PTRDIFF_MAX) & ~(alignment - 1))
+            : static_cast<size_t>(PTRDIFF_MAX);
+    if (size > max_size) { return nullptr; }
     if (alignment != 0) { size = (size + alignment - 1) & ~(alignment - 1); }
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
