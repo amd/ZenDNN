@@ -55,19 +55,21 @@
 #   --date YYYYMMDD     Override the date stamp (default: today's UTC date,
 #                       chosen to match the UTC ISO-8601 stamps used in logs)
 #   --ops LIST          Comma-separated subset of ops to run; default =
-#                       full nightly sweep (everything except batchmatmul).
+#                       full nightly sweep (includes batchmatmul at --test 100).
 #                       Valid names: matmul, matmul_native, matmul_aocl_dlp,
-#                                    group_matmul, group_matmul_unit,
-#                                    custom_kernel, reorder, softmax, sdpa,
-#                                    hstu_attention, normalization, embedding,
-#                                    embedding_bag, group_embedding,
-#                                    group_embag, static_quant_prepack,
-#                                    quant_layout, weight_cache_inplace,
-#                                    lru_cache, postop_cache, omp_api,
-#                                    matmul_ai_lowoha, embag_ai_lowoha,
-#                                    gemv_ai_lowoha, batchmatmul_ai_lowoha,
-#                                    others (every test no other op selects),
-#                                    batchmatmul (opt-in only; ~38h)
+#                                    batchmatmul, conv, group_matmul,
+#                                    group_matmul_unit, custom_kernel, reorder,
+#                                    softmax, sdpa, hstu_attention,
+#                                    normalization, embedding, embedding_bag,
+#                                    group_embedding, group_embag,
+#                                    static_quant_prepack, quant_layout,
+#                                    weight_cache_inplace, lru_cache,
+#                                    postop_cache, omp_api, matmul_ai_lowoha,
+#                                    embag_ai_lowoha, gemv_ai_lowoha,
+#                                    batchmatmul_ai_lowoha,
+#                                    others (every test no other op selects)
+#                       (batchmatmul pins --test 100, ~10h. The gtests default
+#                        --test 400 is ~38h and is not used for this op.)
 #                       (*_ai_* ops pin --ai_test_mode postsub. There is no
 #                        primitive twin: AI fixtures GTEST_SKIP on
 #                        --lowoha false.)
@@ -95,7 +97,7 @@
 #                                   --output-dir /scratch/nightly
 #   ./scripts/run_nightly_gtests.sh \
 #       --ops matmul_ai_lowoha,embag_ai_lowoha,gemv_ai_lowoha,batchmatmul_ai_lowoha
-#   ./scripts/run_nightly_gtests.sh --ops batchmatmul   # opt-in; ~38h
+#   ./scripts/run_nightly_gtests.sh --ops batchmatmul   # --test 100; ~10h
 # ===== USAGE_END =====
 #
 
@@ -149,16 +151,18 @@ log_error()  { _log ERROR "$@"; }
 # group_matmul uses a wildcard (GroupMatmul*) so every group_matmul
 # instantiation lands in one log file.
 #
-# OP_NAMES is the *default* nightly sweep (order = run order). The only
-# registered op kept out of this list is batchmatmul: it takes ~38h on
-# default test_num=400. It stays in OP_FILTER so users can opt in via
-# `--ops batchmatmul`. All other suites, including the large group_embedding /
-# group_embag / gemv_ai / batchmatmul_ai sweeps, run by default.
+# OP_NAMES is the *default* nightly sweep (order = run order). batchmatmul
+# is included with --test 100 (see OP_EXTRA): the gtests default of 400
+# takes ~38h, and 100 cases is about a quarter of that (~10h). Every
+# registered suite, including the large group_embedding / group_embag /
+# gemv_ai / batchmatmul_ai sweeps, runs by default.
 # ------------------------------------------------------------------------------
 OP_NAMES=(
   matmul
   matmul_native
   matmul_aocl_dlp
+  batchmatmul
+  conv
   group_matmul
   group_matmul_unit
   custom_kernel
@@ -193,6 +197,12 @@ declare -A OP_FILTER=(
   [matmul_native]='Native*:*/Native*'
   [matmul_aocl_dlp]='AoclDlp*'
   [batchmatmul]='BatchMatmul/*'
+  # Convolution suites (gtests/conv_native/). Non-parameterized TEST/TEST_F
+  # suites match the bare 'Conv*' prefix; the parameterized ones live under
+  # Sweep/ (ConvInt8, ConvBf16, ConvNativeInt8, ConvNativeBf16) and are
+  # matched by '*/Conv*'. Their case lists are fixed in code (int8_cases(),
+  # bf16_cases()), not sized by --test, so no OP_EXTRA is needed.
+  [conv]='Conv*:*/Conv*'
   [group_matmul]='GroupMatmul*'
   # TEST_F (non-parameterized) group_matmul suites. These carry no
   # instantiation prefix, so the 'GroupMatmul*' pattern above cannot reach
@@ -246,6 +256,11 @@ unset _op _others
 # deterministic. --lowoha is not pinned here: nightly defaults it to true
 # for every op (see LOWOHA below).
 declare -A OP_EXTRA=(
+  # 11 BatchMatmul TEST_P fixtures each take this many parameter tuples.
+  # Pins --test so a caller --extra --test N cannot expand the nightly
+  # budget back to the ~38h default of 400. Appended after COMMON_ARGS,
+  # so this wins on last-write-wins.
+  [batchmatmul]='--test 100'
   [matmul_ai_lowoha]='--ai_test_mode postsub'
   [embag_ai_lowoha]='--ai_test_mode postsub'
   [gemv_ai_lowoha]='--ai_test_mode postsub'
@@ -256,9 +271,9 @@ declare -A OP_EXTRA=(
 # SIGKILL after a 30s grace) so it cannot block the rest of the sweep.
 # Defaults are observed-runtime * generous safety margin; --timeout SEC on the
 # command line overrides for all ops. --timeout 0 disables the timeout.
-TIMEOUT_DEFAULT=18000   # 5 h — covers every default-sweep op with margin.
+TIMEOUT_DEFAULT=21600   # 6 h — covers every default-sweep op with margin.
 declare -A OP_TIMEOUT=(
-  [batchmatmul]=172800  # 48 h — observed ~38 h on test_num=400.
+  [batchmatmul]=43200   # 12 h — ~38 h at --test 400; ~10 h at --test 100.
 )
 
 # ------------------------------------------------------------------------------
@@ -403,8 +418,7 @@ if [[ -n "$OPS_REQUESTED" ]]; then
     op="${op%"${op##*[![:space:]]}"}"
     [[ -z "$op" ]] && continue
     if [[ -z "${OP_FILTER[$op]:-}" ]]; then
-      # List every accepted op (OP_FILTER keys), not just the default sweep,
-      # so users can discover opt-in entries like batchmatmul.
+      # List every accepted op (OP_FILTER keys), not just the default sweep.
       valid_ops=$(printf '%s\n' "${!OP_FILTER[@]}" | sort | paste -sd, -)
       log_error "unknown op '$op'. Valid: $valid_ops" >&2
       exit 2
