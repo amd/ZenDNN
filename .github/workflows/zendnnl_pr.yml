@@ -30,7 +30,7 @@ on:
         default: '4.0.0'
         type: string
       gtest_filter:
-        description: 'GTest filter pattern (e.g. Matmul/*)'
+        description: 'GTest filter pattern (e.g. *)'
         required: false
         default: '*'
         type: string
@@ -97,7 +97,7 @@ jobs:
     env:
       PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.10' }}
       CMAKE_VERSION: ${{ github.event.inputs.cmake_version || '4.0.0' }}
-      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || 'Matmul/*' }}
+      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || '*' }}
       AI_GTEST_FILTER: ${{ github.event.inputs.ai_gtest_filter || 'AIMinimalTests/*' }}
       TEST_ITERATIONS: ${{ github.event.inputs.test_iterations || '50' }}
       # Isolate conda's package/repodata cache per job to avoid a shared-cache
@@ -397,10 +397,10 @@ jobs:
         # Move to the build directory
         cd $WORKSPACE/build
         
-        echo "Running gtests with filter: $GTEST_FILTER and iterations: $TEST_ITERATIONS"
+        echo "Running gtests with iterations: $TEST_ITERATIONS"
         
         # Run the gtests with configurable parameters
-        ./install/gtests/gtests --gtest_filter=$GTEST_FILTER --test $TEST_ITERATIONS --num_threads $ZENDNNL_CI_TEST_NPROC --presub true |& tee $WORKSPACE/gtest_output.log
+        ./install/gtests/gtests --gtest_filter="*:-AITests/*" --test $TEST_ITERATIONS --num_threads $ZENDNNL_CI_TEST_NPROC --presub true |& tee $WORKSPACE/gtest_output.log
         
         # Check for test failures
         if grep -F -q "[  FAILED  ]" "$WORKSPACE/gtest_output.log"; then
@@ -561,7 +561,7 @@ jobs:
     env:
       PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.10' }}
       CMAKE_VERSION: ${{ github.event.inputs.cmake_version || '4.0.0' }}
-      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || 'Matmul/*' }}
+      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || '*' }}
       AI_GTEST_FILTER: ${{ github.event.inputs.ai_gtest_filter || 'AIMinimalTests/*' }}
       TEST_ITERATIONS: ${{ github.event.inputs.test_iterations || '50' }}
       CLANG_PATH: ${{ github.event.inputs.clang_path || '/usr/bin' }}
@@ -774,10 +774,10 @@ jobs:
         # Move to the build directory
         cd $WORKSPACE/build
 
-        echo "Running gtests with filter: $GTEST_FILTER and iterations: $TEST_ITERATIONS"
-
+        echo "Running gtests with iterations: $TEST_ITERATIONS"
+        
         # Run the gtests with configurable parameters
-        ./install/gtests/gtests --gtest_filter=$GTEST_FILTER --test $TEST_ITERATIONS --num_threads $ZENDNNL_CI_TEST_NPROC --presub true |& tee $WORKSPACE/clang_gtest_output.log
+        ./install/gtests/gtests --gtest_filter="*:-AITests/*" --test $TEST_ITERATIONS --num_threads $ZENDNNL_CI_TEST_NPROC --presub true |& tee $WORKSPACE/clang_gtest_output.log
 
         # Check for test failures
         if grep -F -q "[  FAILED  ]" "$WORKSPACE/clang_gtest_output.log"; then
@@ -872,7 +872,7 @@ jobs:
     needs: [jira-id-check, license-header-check, clang-format-check]
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch' }}
     env:
-      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || 'Matmul/*' }}
+      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || '*' }}
       TEST_ITERATIONS: ${{ github.event.inputs.test_iterations || '50' }}
       # Point to the runner's CMake and Ninja (adjust to the runner's installs).
       # The configure/build commands invoke these explicitly so they work
@@ -999,8 +999,8 @@ jobs:
         # takes a while. Artifacts are installed under build-msvc/install/.
         "$CMAKE" --build build-msvc --parallel $ZENDNNL_CI_BUILD_NPROC |& tee -a "$GITHUB_WORKSPACE/msvc_build_output.log"
 
-        echo "Running gtests with filter: $GTEST_FILTER iterations: $TEST_ITERATIONS num_threads=$ZENDNNL_CI_TEST_NPROC"
-        ./build-msvc/install/gtests/gtests.exe --gtest_filter="$GTEST_FILTER" \
+        echo "Running gtests with iterations: $TEST_ITERATIONS num_threads=$ZENDNNL_CI_TEST_NPROC"
+        ./build-msvc/install/gtests/gtests.exe --gtest_filter="*:-AITests/*" \
           --test "$TEST_ITERATIONS" --num_threads "$ZENDNNL_CI_TEST_NPROC" --presub true \
           |& tee "$GITHUB_WORKSPACE/msvc_gtest_output.log"
 
