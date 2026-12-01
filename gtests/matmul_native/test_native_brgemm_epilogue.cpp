@@ -2010,7 +2010,7 @@ TEST(NativeBrgemmEpilogueE2E, RoutedGatedBetaAndPostOps) {
 // A gated call with post-ops, beta over a dst of N columns or more, or an
 // f16 dst is the native BRGEMM's, with the bits of the call on its own; with
 // beta over a narrower dst (which the one-op group route refuses too) it
-// returns unimplemented, and dst untouched.
+// hands the call back with unimplemented status and dst untouched.
 TEST(NativeBrgemmEpilogueE2E, GatedCallsTheNativeBrgemmServes) {
     SKIP_WITHOUT_AVX512_BF16();
     for (int variant = 0; variant < 4; ++variant) {
@@ -2036,7 +2036,7 @@ TEST(NativeBrgemmEpilogueE2E, GatedCallsTheNativeBrgemmServes) {
                 c.M, c.N, c.K, c.alpha, d.a.data(), c.lda(), d.w.data(),
                 c.ldb(), d.bias_ptr(c), c.beta, dst.data(), c.ldc(), true, 1,
                 c.threads, c.gated, p, nullptr, st);
-        EXPECT_TRUE(served);
+        EXPECT_EQ(served, variant != 3);
         if (variant == 3) {
             EXPECT_EQ(st, status_t::unimplemented);
             for (int64_t i = 0; i < static_cast<int64_t>(c.M) * c.ldc(); ++i)

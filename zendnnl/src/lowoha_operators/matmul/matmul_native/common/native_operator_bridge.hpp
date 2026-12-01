@@ -42,9 +42,14 @@ using zendnnl::error_handling::status_t;
 
 // ── Weights held as an AOCL prepack ─────────────────────────────────────
 
-/// The weight is an AOCL prepack: mem_format_b 'r' with no lowoha_algo or
-/// aocl_dlp_blocked.
+/// The weight is an AOCL prepack: mem_format_b 'r' with lowoha_algo
+/// aocl_dlp_blocked, or unset outside process-wide native_brgemm_blocked.
 bool aocl_prepacked_weight(const matmul_params &params);
+
+/// The weight is the native layout a reorder_direct prepack with algo
+/// native_brgemm wrote: mem_format_b 'r' with lowoha_algo native_brgemm, or
+/// unset under process-wide native_brgemm_blocked.
+bool native_prepacked_weight(const matmul_params &params);
 
 /// The aocl_dlp_blocked prepack of the call's weight has an inverse: a bf16
 /// weight, or a static u8 x s8 one, prepacked without a DLP M hint.

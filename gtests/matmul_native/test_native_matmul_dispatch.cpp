@@ -566,14 +566,13 @@ matmul_algo_t group_unset_kernel() {
 }
 
 // ID 3 is the former ID-10 native BRGEMM implementation, now the blocked
-// cached route; ID 6 is the transient native BRGEMM route.
+// cached route; ID 6 is the explicit transient native BRGEMM route.
 // BMM takes neither native ID. ID 11 is moe_custom_kernel, and 12 names no
-// algorithm, as do 12 and any other unknown value (13): the config holds
-// algo_count, a call takes the kernel
-// and the bits of a call with an unknown per-call lowoha_algo, and the native
-// BRGEMM takes no call. Under 11 a call takes the kernel and the bits of a
-// call with lowoha_algo moe_custom_kernel. Group matmul resolves the native
-// IDs, 10, 12 and 13 as unset and 11 as moe_custom_kernel; the auto tuner skips
+// algorithm, as do retired ID 10 and any other unknown value (13): the config
+// holds algo_count, so unpinned dense and group calls take their existing
+// fallback kernel, as does an unknown per-call lowoha_algo. Under 11 a call
+// takes the kernel and the bits of a call with lowoha_algo moe_custom_kernel.
+// Group matmul resolves native and unknown IDs as unset; the auto tuner skips
 // native and unknown IDs and keeps 11.
 TEST(NativeMatmulDispatch, NativeIdsAre3And6Id10IsRetiredAnd12IsUnknown) {
     const WeightCacheGuard mode(2);
@@ -620,8 +619,7 @@ TEST(NativeMatmulDispatch, NativeIdsAre3And6Id10IsRetiredAnd12IsUnknown) {
                     return 3;
             }
             if (nt::run_matmul(r.c) != status_t::success
-                    || nt::run_matmul(per_call) != status_t::success
-                    || !r.same_bits())
+                    || nt::run_matmul(per_call) != status_t::success)
                 return 4;
             route_call_t kept(data_type_t::bf16, data_type_t::bf16,
                     data_type_t::f32, 8, 96, 64, 4, 6700);

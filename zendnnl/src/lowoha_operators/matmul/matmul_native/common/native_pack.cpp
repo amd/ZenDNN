@@ -622,34 +622,82 @@ void pack_tile(const native_geometry_t &g, const uint8_t *w, int K, size_t ldb,
                 w, K, ldb * 2, kg0, kg1, nb0, nb1, block_bytes, out);
 }
 
-/// Inverse of the pack of block nb of a weight of 2-byte elements in words
-/// of KPerWord K values: each element the block holds of the weight's K,
-/// back to the weight.  The word width is a template argument: with a width
-/// known only at run time the copies of a row do not vectorize.
-template <bool TransB, int KPerWord>
-void unpack_block(const uint16_t *blk, int K, size_t ldb, int pack_nr, int nb,
-        uint16_t *w) {
-    static_assert(KPerWord == 1 || KPerWord == 2,
-            "words of one or two 2-byte elements");
+/// Byte offset of weight element (k, n), whose elements are elem_bytes wide,
+/// stored [K, N] ldb elements apart or [N, K] when TransB.
+template <bool TransB>
+size_t unpack_element_offset(int k, int n, size_t ldb, size_t elem_bytes) {
+    const size_t i = TransB ? static_cast<size_t>(n) * ldb + k
+                            : static_cast<size_t>(k) * ldb + n;
+    return i * elem_bytes;
+}
+
+/// Inverse of a copy-encoded block: each K group holds pack_nr words, each
+/// word its k_per_word consecutive K elements. Block-tail sides (the S8
+/// column sums) lie after these words and are intentionally ignored.
+template <bool TransB>
+void unpack_copy_block(const native_geometry_t &g, const uint8_t *blk, int K,
+        int N, size_t ldb, int pack_nr, int nb, uint8_t *w) {
+    const size_t elem_bytes = static_cast<size_t>(g.elem_bits / 8);
     const int p0 = nb * pack_nr;
-    const int groups = K / KPerWord + (K % KPerWord != 0);
+    const int cols = std::min(pack_nr, N - p0);
+    const int groups = native_k_groups(g, K);
     for (int kg = 0; kg < groups; ++kg) {
-        const int k = kg * KPerWord;
-        // The second element of the last word of an odd K is past the
-        // weight.
-        const bool second = KPerWord == 2 && k + 1 < K;
-        const uint16_t *d = blk + static_cast<size_t>(kg) * pack_nr * KPerWord;
-        for (int j = 0; j < pack_nr; ++j) {
-            const size_t c = static_cast<size_t>(p0 + j);
-            if constexpr (TransB) {
-                uint16_t *s = w + c * ldb + k;
-                s[0] = d[KPerWord * j];
-                if (second) s[1] = d[KPerWord * j + 1];
-            } else {
-                w[static_cast<size_t>(k) * ldb + c] = d[KPerWord * j];
-                if (second)
-                    w[static_cast<size_t>(k + 1) * ldb + c]
-                            = d[KPerWord * j + 1];
+        const uint8_t *row
+                = blk + static_cast<size_t>(kg) * pack_nr * g.word_bytes;
+        for (int j = 0; j < cols; ++j) {
+            const int n = p0 + j;
+            const uint8_t *word = row + static_cast<size_t>(j) * g.word_bytes;
+            for (int q = 0; q < g.k_per_word; ++q) {
+                const int k = kg * g.k_per_word + q;
+                if (k >= K) break;
+                std::memcpy(w
+                                + unpack_element_offset<TransB>(
+                                        k, n, ldb, elem_bytes),
+                        word + static_cast<size_t>(q) * elem_bytes, elem_bytes);
+            }
+        }
+    }
+}
+
+/// Store one raw two's-complement nibble at logical element i without
+/// changing the other nibble of its byte (which may be destination padding).
+void store_nibble(uint8_t *w, size_t i, uint8_t value) {
+    const int shift = static_cast<int>((i & 1) * 4);
+    const uint8_t mask = static_cast<uint8_t>(0x0F << shift);
+    w[i >> 1] = static_cast<uint8_t>(
+            (w[i >> 1] & ~mask) | ((value & 0x0F) << shift));
+}
+
+/// Inverse of an S4 nibble-offset block. Byte q of a column's word holds the
+/// q-th nibble of the low K plane and the q-th nibble of the high K plane,
+/// each XOR 8 in the packed image.
+template <bool TransB>
+void unpack_nibble_block(const native_geometry_t &g, const uint8_t *blk, int K,
+        int N, size_t ldb, int pack_nr, int nb, uint8_t *w) {
+    const int p0 = nb * pack_nr;
+    const int cols = std::min(pack_nr, N - p0);
+    const int groups = native_k_groups(g, K);
+    for (int kg = 0; kg < groups; ++kg) {
+        const uint8_t *row
+                = blk + static_cast<size_t>(kg) * pack_nr * g.word_bytes;
+        for (int j = 0; j < cols; ++j) {
+            const int n = p0 + j;
+            const uint8_t *word = row + static_cast<size_t>(j) * g.word_bytes;
+            for (int q = 0; q < g.word_bytes; ++q) {
+                const uint8_t encoded = word[q];
+                const int k0 = kg * g.k_per_word + q;
+                const int k1 = k0 + g.k_per_word / 2;
+                const auto store = [&](int k, uint8_t nibble) {
+                    if (k >= K) return;
+                    const size_t i = TransB ? static_cast<size_t>(n) * ldb + k
+                                            : static_cast<size_t>(k) * ldb + n;
+                    store_nibble(w, i,
+                            nibble
+                                    ^ native_encode<native_encode_t::
+                                                    nibble_offset>::kOffset);
+                };
+                store(k0, encoded & 0x0F);
+                store(k1, encoded >> 4);
             }
         }
     }
@@ -696,17 +744,27 @@ void pack_layout(const native_block_desc_t &b, const native_geometry_t &g,
                 out + static_cast<size_t>(n_blocks) * block_bytes);
 }
 
-template <bool TransB, int KPerWord>
+template <bool TransB>
 void unpack_layout(const native_block_desc_t &b, const native_geometry_t &g,
         const void *packed, int K, int N, size_t ldb, int pack_nr, void *weight,
         int num_threads) {
     const size_t block_bytes = native_block_bytes(b, g, K, pack_nr);
     const uint8_t *in = static_cast<const uint8_t *>(packed);
-    uint16_t *w = static_cast<uint16_t *>(weight);
-    for_each_part(N / pack_nr, num_threads, [=](int nb) {
-        unpack_block<TransB, KPerWord>(
-                reinterpret_cast<const uint16_t *>(in + nb * block_bytes), K,
-                ldb, pack_nr, nb, w);
+    uint8_t *w = static_cast<uint8_t *>(weight);
+    const int blocks = ceil_div(N, pack_nr);
+    // S4 writes one nibble at a time. With row-major output and an odd ldb,
+    // columns 31 and 32 of an odd row share one byte across block workers.
+    // Serialize that uncommon form to avoid a read-modify-write race.
+    const int threads
+            = g.encode == native_encode_t::nibble_offset && !TransB && (ldb & 1)
+            ? 1
+            : num_threads;
+    for_each_part(blocks, threads, [=, &g](int nb) {
+        const uint8_t *blk = in + static_cast<size_t>(nb) * block_bytes;
+        if (g.encode == native_encode_t::copy)
+            unpack_copy_block<TransB>(g, blk, K, N, ldb, pack_nr, nb, w);
+        else
+            unpack_nibble_block<TransB>(g, blk, K, N, ldb, pack_nr, nb, w);
     });
 }
 
@@ -770,12 +828,9 @@ status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
 
 void native_unpack_weight(data_type_t wei_dt, const void *packed, int K, int N,
         int ldb, int pack_nr, bool transB, void *weight, int num_threads) {
-    assert(native_format(wei_dt).cache.unpack);
     const native_format_desc_t &f = native_format(wei_dt);
     const native_geometry_t g = f.geometry;
-    const auto unpack = g.k_per_word == 2
-            ? (transB ? unpack_layout<true, 2> : unpack_layout<false, 2>)
-            : (transB ? unpack_layout<true, 1> : unpack_layout<false, 1>);
+    const auto unpack = transB ? unpack_layout<true> : unpack_layout<false>;
     unpack(native_block(f.id), g, packed, K, N, static_cast<size_t>(ldb),
             pack_nr, weight, num_threads);
 }

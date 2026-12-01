@@ -14,8 +14,8 @@
 # * limitations under the License.
 # *******************************************************************************/
 
-#ifndef ZENDNNL_LOWOHA_MATMUL_AOCL_UNREORDER_CACHE_HPP
-#define ZENDNNL_LOWOHA_MATMUL_AOCL_UNREORDER_CACHE_HPP
+#ifndef ZENDNNL_LOWOHA_MATMUL_UNREORDER_CACHE_HPP
+#define ZENDNNL_LOWOHA_MATMUL_UNREORDER_CACHE_HPP
 
 #include <cstdint>
 #include <memory>
@@ -86,11 +86,25 @@ status_t get_or_cache_aocl_ck_weight_s4(const void *aocl_packed, int K, int N,
         std::shared_ptr<void> &ck_weight, bool *was_hit = nullptr,
         int32_t weight_cache_mode = -1);
 
-/** Clear every cached AOCL-derived CK weight. */
+/**
+ * Convert a caller-owned native BRGEMM prepack to an AOCL-DLP prepack for a
+ * fallback call. Native unreorder writes temporary raw storage and the AOCL
+ * prepack API writes the retained final arena. The returned shared pointer is
+ * a call-scoped lease.
+ */
+status_t get_or_cache_native_aocl_weight(const void *native_packed, int K,
+        int N, int ldb, bool transB, int32_t num_threads,
+        const matmul_params &params, bool is_weights_const,
+        std::shared_ptr<void> &aocl_weight, bool *was_hit = nullptr);
+
+/** Clear every AOCL-derived custom-kernel weight. */
 void clear_aocl_ck_weight_cache();
+
+/** Clear every native-derived AOCL-DLP weight. */
+void clear_native_aocl_weight_cache();
 
 } // namespace matmul
 } // namespace lowoha
 } // namespace zendnnl
 
-#endif // ZENDNNL_LOWOHA_MATMUL_AOCL_UNREORDER_CACHE_HPP
+#endif // ZENDNNL_LOWOHA_MATMUL_UNREORDER_CACHE_HPP

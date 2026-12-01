@@ -22,11 +22,11 @@
 #include <mutex>
 #include "common/op_config.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
-#include "lowoha_operators/matmul/aocl_unreorder_cache.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_postop.hpp"
 #include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/lru_cache/lowoha_cache.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include <unordered_map>
 #include <unordered_set> // in-place mutation registry
 
@@ -547,6 +547,7 @@ void clear_aocl_matmul_weight_caches() {
     clear_ggml_weight_unpack_cache();
     clear_zp_compensation_cache();
     clear_aocl_ck_weight_cache();
+    clear_native_aocl_weight_cache();
 }
 
 template <typename T>

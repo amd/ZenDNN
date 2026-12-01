@@ -312,7 +312,8 @@ ZENDNNL_API void clear_matmul_aocl_postop_metadata_cache();
 ZENDNNL_API void clear_matmul_onednn_weight_caches();
 
 /**
- * @brief Clear native prepacked weight caches (FP32/BF16/INT8 native paths).
+ * @brief Clear native prepacked weight caches and native-derived AOCL-DLP
+ *        fallback prepacks.
  *
  * @note Same quiescent-window contract as @ref clear_matmul_aocl_weight_caches.
  */

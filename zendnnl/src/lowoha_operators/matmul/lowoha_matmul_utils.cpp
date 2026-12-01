@@ -349,6 +349,73 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         log_error("WOQ requires constant weights (is_weights_const=true)");
         return status_t::failure;
     }
+    if (is_woq) {
+        const auto validate_woq_shape
+                = [&](const matmul_quantization_params_t::matmul_quant_t &q,
+                          const char *name) -> int64_t {
+            if (q.buff == nullptr) {
+                log_error("WOQ requires ", name, ".buff");
+                return -1;
+            }
+            if (quant_param_dims_are_per_tensor(q.dims)
+                    || quant_param_is_per_channel(q, N))
+                return 1;
+            if (quant_param_dims_are_per_group_wei(q.dims, N)) {
+                const int64_t groups = q.dims[0];
+                if (!quant_groups_divide(K, groups)) {
+                    log_error("WOQ ", name, " group count ", groups,
+                            " must divide K=", K);
+                    return -1;
+                }
+                const int64_t group_size = K / groups;
+                if (group_size != K && (group_size % 2) != 0) {
+                    log_error("WOQ ", name, " group size ", group_size,
+                            " must be even");
+                    return -1;
+                }
+                return groups;
+            }
+            log_error("WOQ ", name,
+                    " dims must be per-tensor, {N}, {1,N}, or {G>1,N}");
+            return -1;
+        };
+
+        const auto &scale = params.quant_params.wei_scale;
+        if (scale.dt != data_type_t::f32 && scale.dt != data_type_t::bf16) {
+            log_error("WOQ weight scale supports only f32 or bf16");
+            return status_t::failure;
+        }
+        const int64_t scale_groups = validate_woq_shape(scale, "weight scale");
+        if (scale_groups < 0) return status_t::failure;
+
+        const auto &zp = params.quant_params.wei_zp;
+        if (native && params.dtypes.wei == data_type_t::s4
+                && zp.buff != nullptr) {
+            log_error("WOQ s4 weights do not support a weight zero point");
+            return status_t::failure;
+        }
+        if (params.dtypes.wei == data_type_t::u4) {
+            if (zp.buff == nullptr) {
+                log_error("Weights quant zero is mandatory for u4 weights");
+                return status_t::failure;
+            }
+            if (zp.dt != data_type_t::bf16 && zp.dt != data_type_t::s8) {
+                log_error(
+                        "Weights quant zero supports only bf16 or s8 data type "
+                        "(mandatory) for u4 weights");
+                return status_t::failure;
+            }
+            const int64_t zp_groups
+                    = validate_woq_shape(zp, "weight zero point");
+            if (zp_groups < 0) return status_t::failure;
+            if (zp_groups > 1 && zp_groups != scale_groups) {
+                log_error(
+                        "WOQ per-group zero point count must match the "
+                        "weight scale group count");
+                return status_t::failure;
+            }
+        }
+    }
 
     // Src/dst quant params: INT8 or W4A8 only.
     if ((params.quant_params.src_scale.buff
@@ -475,7 +542,7 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
     // Only u8-source static-quant prepacks carry the appended column sums.
     // Reject asymmetric s8-source prepacks because blocked weights cannot be
     // reduced as a plain matrix to recover the missing compensation.
-    if (is_int8 && params.mem_format_b == 'r'
+    if (is_int8 && is_aocl_prepacked_weight(params)
             && params.dtypes.src == data_type_t::s8
             && params.quant_params.src_zp.buff) {
         const int32_t src_zp = zendnnl::memory::read_and_cast<int32_t>(
@@ -608,6 +675,25 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
                 log_error("Post-op[", i,
                         "]: mish is not supported on AOCL INT8 "
                         "sym_quant / dynamic_quant / W4A8 / GGML packed paths");
+                return status_t::failure;
+            }
+        } else if (native && is_woq && po.po_type == post_op_type_t::binary_mul
+                && po.dtype == data_type_t::bf16) {
+            // AOCL maps a row-broadcast {1, N} binary_mul to SCALE and
+            // currently misreads a BF16 scale-factor buffer. Reject it while
+            // validating a selected-native call before fallback; ordinary
+            // AOCL validation remains unchanged.
+            const bool is_row_bcast
+                    = (po.dims.size() == 2 && po.dims[0] == 1
+                              && po.dims[1] == static_cast<int64_t>(N))
+                    || (po.dims.size() == 1
+                            && po.dims[0] == static_cast<int64_t>(N));
+            // At M=1 the operand is a dense 1xN matrix, not a SCALE.
+            if (is_row_bcast && M != 1) {
+                log_error("Post-op[", i,
+                        "]: WOQ AOCL DLP does not support bf16 "
+                        "row-broadcast binary_mul {1,N}; use f32 for the "
+                        "binary_mul tensor");
                 return status_t::failure;
             }
         } else if (po.po_type == post_op_type_t::sum) {

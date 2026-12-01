@@ -32,6 +32,11 @@ namespace native {
 native_layout_query_t native_layout_query_for(
         const matmul_params &params, int K, int N, int ldb, bool transB);
 
+/// A reordered weight under a native selection whose prepack request the same
+/// native layout rule necessarily leaves on AOCL-DLP.
+bool selected_prepacked_weight_is_aocl(
+        const matmul_params &params, int K, int N, bool transB);
+
 inline bool is_native_brgemm_algo(matmul_algo_t algo) {
     return algo == matmul_algo_t::native_brgemm_blocked
             || algo == matmul_algo_t::native_brgemm;
@@ -63,18 +68,12 @@ inline bool native_brgemm_requested(
 
 /// Runs a matmul_direct call that selects the native BRGEMM
 /// (native_brgemm_selected) on it when the call is the native BRGEMM's:
-///   * a call with either native lowoha_algo, whatever it carries;
-///   * a single call without lowoha_algo under a process-wide native algorithm
-///     (native_brgemm_requested), unless the native BRGEMM does not
-///     implement what it carries or the CPU lacks the instruction set it
-///     needs (unimplemented, isa_unsupported), with N and K of at least 1
-///     and ldb at least the weight row: that call goes back to the caller
-///     for the default route, with one warning line per process for each
-///     reason (a batched call without lowoha_algo too, which a process-wide
-///     native matmul algorithm does not select), unless the default route
-///     returns success for its form with a wrong or unwritten dst or does
-///     not implement its activation (gelu_tanh_and_mul): that call keeps
-///     its error, whose line says why it is not handed back;
+///   * a call with either native lowoha_algo, or a single call without one
+///     under a process-wide native algorithm (native_brgemm_requested).
+///     A safe unimplemented / isa_unsupported refusal goes back to the caller
+///     for AOCL-DLP fallback; a native prepack is converted there first.
+///     Wrong arguments, damaged/in-place images and forms AOCL does not
+///     compute correctly keep their error;
 ///   * a call on a buffer an earlier native call rewrote in place (whatever
 ///     algorithm the call selects);
 ///   * a call on an aocl_dlp_blocked prepack under a process-wide native mode
@@ -83,7 +82,11 @@ inline bool native_brgemm_requested(
 /// caller continues on its other routes.  Returns true otherwise, with
 /// status the call's status.  The native BRGEMM serves a call whose weight
 /// decide_native_layout places on the layout (a raw ('n') weight, the
-/// prepack's raw weight, or the image), single and row-major, with a plain
+/// prepack's raw weight, the image, or a native prepack: mem_format_b 'r'
+/// with lowoha_algo native_brgemm, or lowoha_algo unset under process-wide
+/// native_brgemm_blocked; the layout a reorder_direct prepack under the same
+/// selection wrote, read where it lies with no cache or rewrite),
+/// single and row-major, with a plain
 /// source, that uses only what the native BRGEMM implements, over the
 /// weight's layout: M = 1 on the GEMV kernels, every other M on the native
 /// tiles.  Any other call it takes is
@@ -91,8 +94,7 @@ inline bool native_brgemm_requested(
 /// (isa_unsupported on a CPU without the instruction set its data types
 /// need; failure for a buffer rewritten in place, which no other route
 /// reads, or for bad arguments), checked before any work, with dst and the
-/// weight untouched, and one line at the error level names the reason (and,
-/// with a native lowoha_algo, that no other route takes the call).
+/// weight untouched. A call that cannot fall back logs one error line.
 /// Weight cache mode 2 rewrites a buffer in place only under
 /// process-wide native_brgemm_blocked; a per-call blocked selection alone
 /// caches out of place. native_brgemm always forces transient packing.

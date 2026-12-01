@@ -14,18 +14,21 @@
 # * limitations under the License.
 # *******************************************************************************/
 
-#include "aocl_unreorder_cache.hpp"
+#include "unreorder_cache.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/lru_cache/lru_cache.hpp"
 #include "lowoha_operators/matmul/lru_cache/zendnnl_key.hpp"
+#include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
 
@@ -39,6 +42,11 @@ constexpr size_t kWeightAlignment = 64;
 using cache_value_t = std::shared_ptr<void>;
 
 lru_cache_t<Key_matmul, cache_value_t> &aocl_ck_weight_cache() {
+    static lru_cache_t<Key_matmul, cache_value_t> cache;
+    return cache;
+}
+
+lru_cache_t<Key_matmul, cache_value_t> &native_aocl_weight_cache() {
     static lru_cache_t<Key_matmul, cache_value_t> cache;
     return cache;
 }
@@ -267,8 +275,109 @@ status_t get_or_cache_aocl_ck_weight_s4(const void *aocl_packed, int K, int N,
             weight_cache_mode, derived_ck_family::s4_w4a8, group_size);
 }
 
+status_t get_or_cache_native_aocl_weight(const void *native_packed, int K,
+        int N, int ldb, bool transB, int32_t num_threads,
+        const matmul_params &params, bool is_weights_const,
+        std::shared_ptr<void> &aocl_weight, bool *was_hit) {
+    aocl_weight.reset();
+    if (was_hit != nullptr) *was_hit = false;
+    if (native_packed == nullptr || K <= 0 || N <= 0 || ldb <= 0)
+        return status_t::failure;
+
+    const native::native_layout_query_t q
+            = native::native_layout_query_for(params, K, N, ldb, transB);
+    size_t extra = 0;
+    extra = zendnnl::common::hash_combine(extra, static_cast<size_t>(q.src_dt));
+    extra = zendnnl::common::hash_combine(extra, static_cast<size_t>(q.wei_dt));
+    extra = zendnnl::common::hash_combine(
+            extra, static_cast<size_t>(std::max(q.wei_group_size, 0)));
+    extra = zendnnl::common::hash_combine(
+            extra, static_cast<size_t>(num_threads));
+    extra = zendnnl::common::hash_combine(extra,
+            static_cast<size_t>(zendnnl::common::matmul_config_t::instance()
+                                        .get_dlp_m_hint()));
+    const Key_matmul key(transB, static_cast<unsigned int>(K),
+            static_cast<unsigned int>(N), static_cast<unsigned int>(ldb),
+            native_packed,
+            static_cast<uint32_t>(matmul_algo_t::aocl_dlp_blocked), extra);
+
+    const int32_t cache_mode
+            = effective_weight_cache_type(params.weight_cache_type);
+    const bool cacheable = is_weights_const && cache_mode != 0
+            && zendnnl::common::matmul_config_t::instance()
+                            .get_lru_cache_capacity()
+                    != 0;
+    auto &cache = native_aocl_weight_cache();
+    if (cacheable && cache.try_get(key, aocl_weight)) {
+        if (was_hit != nullptr) *was_hit = true;
+        return status_t::success;
+    }
+
+    auto &stripes = unreorder_mutexes();
+    auto &stripe = stripes[std::hash<Key_matmul> {}(key) % stripes.size()];
+    std::lock_guard<std::mutex> lock(stripe);
+    if (cacheable && cache.try_get(key, aocl_weight)) {
+        if (was_hit != nullptr) *was_hit = true;
+        return status_t::success;
+    }
+
+    reorder::reorder_params_t native;
+    native.is_unreorder = true;
+    native.num_threads = num_threads;
+    native.prepack.algo = matmul_algo_t::native_brgemm;
+    native.prepack.resolved_algo = matmul_algo_t::native_brgemm;
+    native.prepack.wei_dtype = params.dtypes.wei;
+    native.prepack.K = K;
+    native.prepack.N = N;
+    native.prepack.ldb = ldb;
+    native.prepack.transposed = transB;
+
+    reorder::reorder_params_t aocl;
+    aocl.is_prepack = true;
+    aocl.num_threads = num_threads;
+    aocl.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    aocl.prepack.wei_dtype = params.dtypes.wei;
+    aocl.prepack.src_dtype = q.src_dt;
+    aocl.prepack.K = K;
+    aocl.prepack.N = N;
+    aocl.prepack.ldb = ldb;
+    aocl.prepack.transposed = transB;
+    if (q.src_dt != data_type_t::u8)
+        aocl.prepack.sym_group_size = std::max(q.wei_group_size, 0);
+
+    const size_t raw_bytes = reorder::weight_unreorder_size(native);
+    const size_t aocl_bytes
+            = reorder::weight_prepack_size_for_requested_algo(aocl);
+    if (raw_bytes == 0 || aocl_bytes == 0) return status_t::unimplemented;
+    aligned_ptr_t raw = allocate_buffer(raw_bytes);
+    aligned_ptr_t packed = allocate_buffer(aocl_bytes);
+    if (!raw || !packed) return status_t::failure;
+    status_t st = reorder::reorder_direct(native_packed, raw.get(), native);
+    if (st != status_t::success) return st;
+    st = reorder::weight_prepack_into_for_requested_algo(
+            raw.get(), aocl, packed.get());
+    if (st != status_t::success) return st;
+
+    try {
+        cache_value_t candidate(packed.release(), aligned_deleter {});
+        if (!cacheable) {
+            aocl_weight = std::move(candidate);
+            return status_t::success;
+        }
+        aocl_weight = cache.get_or_add(key, candidate);
+        return aocl_weight ? status_t::success : status_t::failure;
+    } catch (const std::bad_alloc &) {
+        aocl_weight.reset();
+        return status_t::failure;
+    }
+}
+
 void clear_aocl_ck_weight_cache() {
     aocl_ck_weight_cache().clear();
+}
+
+void clear_native_aocl_weight_cache() {
+    native_aocl_weight_cache().clear();
 }
 
 } // namespace matmul

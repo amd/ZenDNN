@@ -944,12 +944,10 @@ TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
     mm::clear_matmul_weight_caches();
 }
 
-// A batched call: the native BRGEMM serves only single calls.  A batched
-// call that names it (lowoha_algo native_brgemm_blocked) returns unimplemented,
-// with dst untouched; one with no lowoha_algo takes its kernel from
-// ZENDNNL_BMM_ALGO, so under ZENDNNL_MATMUL_ALGO=3, which selects the
-// kernel of single calls, it runs on its batched route with the bits it has
-// with the algorithm unset, and the weight stays raw.
+// A batched call: the native BRGEMM serves only single calls. A process-wide
+// ALGO 3 selection does not select it, and an explicit native lowoha_algo
+// safely falls back. All three modes run on ZENDNNL_BMM_ALGO with the same
+// bits, and the weight stays raw.
 TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
@@ -976,22 +974,23 @@ TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
             mm::matmul_batch_params_t bp;
             bp.Batch_A = batch;
             bp.Batch_B = batch;
-            const bool named = mode == algo_mode_t::per_call;
             EXPECT_EQ(mm::native_brgemm_refusal('r', false, false, M, N, K,
                               1.0f, src.get(), K, wei.back().get(), N, nullptr,
                               0.0f, dst.back().get(), N, true, bp, p),
-                    named ? status_t::unimplemented : status_t::success);
+                    status_t::success);
             EXPECT_EQ(run_matmul_direct('r', false, false, M, N, K, 1.0f,
                               src.get(), K, wei.back().get(), N, nullptr, 0.0f,
                               dst.back().get(), N, true, bp, p),
-                    named ? status_t::unimplemented : status_t::success);
-            EXPECT_EQ(native_refusal_checked(), named);
+                    status_t::success);
+            EXPECT_FALSE(native_refusal_checked());
             EXPECT_EQ(nbt::native_layouts(wei.back().get()), 0u);
             EXPECT_EQ(std::memcmp(wei.back().get(), raw.get(), raw.bytes), 0)
                     << "the weight was rewritten";
         }
-        EXPECT_EQ(std::memcmp(dst[0].get(), dst[1].get(), dst_bytes), 0)
-                << "ZENDNNL_MATMUL_ALGO=3 changed the batched call's bits";
+        for (size_t i = 1; i < dst.size(); ++i)
+            EXPECT_EQ(std::memcmp(dst[0].get(), dst[i].get(), dst_bytes), 0)
+                    << mode_name(kModes[i])
+                    << " changed the batched call's bits";
     }
     mm::clear_matmul_weight_caches();
 }

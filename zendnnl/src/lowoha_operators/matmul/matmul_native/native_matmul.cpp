@@ -34,6 +34,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_operator_bridge.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 
@@ -95,6 +96,19 @@ native_layout_query_t native_layout_query_for(
     return q;
 }
 
+bool selected_prepacked_weight_is_aocl(
+        const matmul_params &params, int K, int N, bool transB) {
+    if (params.mem_format_b != 'r') return false;
+    const bool selected = is_native_brgemm_algo(params.lowoha_algo)
+            || (params.lowoha_algo == matmul_algo_t::none
+                    && matmul_config_t::get_native_brgemm_algo()
+                            == matmul_algo_t::native_brgemm_blocked);
+    if (!selected) return false;
+    return !decide_native_layout(
+            native_layout_query_for(params, K, N, transB ? K : N, transB))
+                    .native;
+}
+
 namespace {
 
 /// Why the kernel did not serve a call it was given.
@@ -149,8 +163,7 @@ ZENDNNL_NOINLINE void note_other_default_route(const char *reason) {
         if (known) return;
     }
     apilog_warning(
-            "matmul_direct: under a process-wide native matmul algorithm a "
-            "call the native "
+            "matmul_direct: under a native matmul selection a call the native "
             "BRGEMM does not serve (",
             reason, ") takes the default route (logged once per reason)");
 }
@@ -225,10 +238,9 @@ const char *kept_from_default_route(char layout, int M, int N, float alpha,
                    "with a source it does not quantize) correctly";
         if ((wei == data_type_t::s4 || wei == data_type_t::u4)
                 && qp.wei_scale.buff != nullptr
-                && (qp.wei_scale.dt == data_type_t::f16
-                        || has_per_group_wei_scale(qp, N)))
-            return "the default route does not compute W4A16 with "
-                   "per-group or f16 weight scales correctly";
+                && qp.wei_scale.dt == data_type_t::f16)
+            return "the default route does not compute W4A16 with f16 "
+                   "weight scales correctly";
         if (wei == data_type_t::s4 && qp.wei_zp.buff != nullptr)
             return "the default route does not compute W4A16 with a zero "
                    "point of its s4 weight correctly";
@@ -331,11 +343,14 @@ enum class native_source_t : uint8_t {
     /// it until a weight cache mode 2 pack rewrites it in place.
     aocl_prepacked,
     in_place, ///< a buffer an earlier native call rewrote in place
+    /// The native layout a reorder_direct prepack wrote, read where it lies
+    /// (native_prepacked_weight).
+    prepacked,
 };
 
 /// The bytes at weight a call of layout reads from a bf16 / s8 / s4 / f32 /
-/// f16 weight: an AOCL prepack this route unreorders, or the span of a
-/// plain weight as the caller lays it out; 0 when not known.
+/// f16 weight: an AOCL prepack this route unreorders, a native prepack, or
+/// the span of a plain weight as the caller lays it out; 0 when not known.
 ZENDNNL_ALWAYS_INLINE inline size_t weight_read_bytes(char layout,
         const matmul_params &params, int K, int N, int ldb, bool transB) {
     size_t reads = 0;
@@ -346,7 +361,10 @@ ZENDNNL_ALWAYS_INLINE inline size_t weight_read_bytes(char layout,
         // A column-major weight spans as the row-major one of the other
         // transB.
         const bool row_trans = transB != (layout != 'r' && layout != 'R');
-        if (params.mem_format_b == 'r') {
+        if (native_prepacked_weight(params)) {
+            if (native_layout_fits(wdt, K, N, kNativeLayoutPackNr))
+                reads = native_packed_bytes(wdt, K, N, kNativeLayoutPackNr);
+        } else if (params.mem_format_b == 'r') {
             if (aocl_prepacked_weight(params)
                     && aocl_prepack_unreorderable(params))
                 reads = aocl_prepack_bytes(K, N, ldb, row_trans,
@@ -383,6 +401,8 @@ ZENDNNL_NOINLINE size_t handed_back_weight_bytes(char layout,
         // 32 s8 values (Q8_0) or 16 bytes of s4 values (Q4_0, an s4 weight).
         reads = static_cast<size_t>(N) * ceil_div(K, 32)
                 * (wdt == data_type_t::s4 ? 18 : 34);
+    } else if (native_prepacked_weight(params)) {
+        reads = owned;
     } else if (params.mem_format_b == 'r') {
         // The default route reads the column sums after the prepack of a u8
         // source at any weight scale groups.
@@ -457,22 +477,69 @@ ZENDNNL_NOINLINE bool prepack_holds_no_image(const matmul_params &params,
                     weight, owned, image, reads);
 }
 
-/// The source of the weight of a call the native BRGEMM looks at.  A call
-/// that asks for it (native_brgemm_requested) is the native BRGEMM's
-/// whatever it carries: refused, with reason and status (what matmul_direct
-/// returns for it), when the native BRGEMM does not serve its weight.  So is
+/// The source of the weight of a call the native BRGEMM looks at. A call
+/// that asks for it (native_brgemm_requested) is checked here whatever it
+/// carries. A safe refusal can later fall back; other refusals retain reason
+/// and status. So does
 /// a call on a buffer an earlier native call rewrote in place, which no
 /// other route reads: its reason (native_image_refusal) is set when it
 /// cannot read the image, reads into it from below, or starts inside it and
-/// no layout the cache carried across the image's rewrite serves it.
-/// requested is native_brgemm_requested of the call, wc its weight cache
-/// mode, owned its weight_buffer_bytes, reads its weight_read_bytes; image
-/// is what its check for an in-place image found.
+/// no layout the cache carried across the image's rewrite serves it.  A
+/// native prepack (native_prepacked_weight) is taken as the caller declares
+/// it, before the check for an image.  requested is
+/// native_brgemm_requested of the call, wc its weight cache mode, owned its
+/// weight_buffer_bytes, reads its weight_read_bytes; image is what its check
+/// for an in-place image found.
 ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
         const matmul_params &params, const void *weight, int K, int N, int ldb,
         bool transB, int batch_count, bool requested, bool process_blocked,
         int32_t wc, size_t owned, size_t reads, int &pack_nr,
         const char *&reason, status_t &status, native_image_check_t &image) {
+    const auto refuse = [&](const char *why, status_t st) {
+        if (!requested) return native_source_t::none;
+        reason = why;
+        status = st;
+        return native_source_t::refused;
+    };
+    const auto layout_checks = [&](int query_ldb, native_source_t &declined) {
+        if (batch_count != 1) {
+            declined = refuse("a batched call", status_t::unimplemented);
+            return false;
+        }
+        if (params.packing.pack_format_b != 0) {
+            declined = refuse("a GGML pack format", status_t::unimplemented);
+            return false;
+        }
+        const native_layout_decision_t rule = decide_native_layout(
+                native_layout_query_for(params, K, N, query_ldb, transB));
+        if (!rule.native) {
+            declined = refuse(rule.reason,
+                    rule.isa ? status_t::isa_unsupported
+                             : status_t::unimplemented);
+            return false;
+        }
+        pack_nr = rule.pack_nr;
+        return true;
+    };
+    // The corresponding prepack request must have stayed on AOCL because the
+    // native layout rule declined this weight. Leave those AOCL bytes to the
+    // caller, which tags the fallback route with their actual provenance.
+    if (selected_prepacked_weight_is_aocl(params, K, N, transB))
+        return native_source_t::none;
+    // A native prepack is the layout as the caller wrote it, which only this
+    // route reads (either explicit native provenance, or unset provenance
+    // under process-wide native_brgemm_blocked).
+    if (native_prepacked_weight(params)) {
+        native_source_t declined = native_source_t::none;
+        if (!layout_checks(transB ? K : N, declined)) return declined;
+        const size_t required
+                = native_packed_bytes(params.dtypes.wei, K, N, pack_nr);
+        if (params.wei_buffer_capacity_bytes != 0
+                && params.wei_buffer_capacity_bytes < required)
+            return refuse("a native prepack smaller than its layout",
+                    status_t::failure);
+        return native_source_t::prepacked;
+    }
     // A native in-place image has this route as its only reader, whatever
     // algorithm the call selects.
     if (native_weight_find_image(weight, owned, image, true, reads)
@@ -500,29 +567,18 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
             return native_source_t::in_place;
         }
     }
-    const auto refuse = [&](const char *why, status_t st) {
-        if (!requested) return native_source_t::none;
-        reason = why;
-        status = st;
-        return native_source_t::refused;
-    };
     bool aocl = false;
     if (params.mem_format_b == 'r') {
-        // Only blocked process mode owns AOCL prepacks: it may retain their
-        // inverse in the native cache or rewrite them in place. Transient
-        // process mode leaves an untagged AOCL prepack on its AOCL route.
-        if (!process_blocked && params.lowoha_algo == matmul_algo_t::none)
+        // Native provenance under process-wide ALGO 3 took the branch above.
+        // Only process-wide blocked native may inspect an explicit AOCL
+        // prepack; transient native leaves it on its AOCL route.
+        if (!process_blocked || !aocl_prepacked_weight(params)) {
+            if (params.lowoha_algo == matmul_algo_t::native_brgemm_blocked)
+                return refuse(
+                        "a reordered weight without native prepack provenance",
+                        status_t::unimplemented);
             return native_source_t::none;
-        if (!process_blocked)
-            return refuse(
-                    "a reordered weight without process-wide "
-                    "native_brgemm_blocked",
-                    status_t::unimplemented);
-        if (!aocl_prepacked_weight(params))
-            return refuse(
-                    "a reordered weight other than an AOCL-DLP blocked one "
-                    "under process-wide native_brgemm_blocked",
-                    status_t::unimplemented);
+        }
         aocl = true;
     } else if (!requested) {
         return native_source_t::none;
@@ -531,26 +587,23 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
                 status_t::unimplemented);
     }
 
-    if (batch_count != 1)
-        return refuse("a batched call", status_t::unimplemented);
-    if (params.packing.pack_format_b != 0)
-        return refuse("a GGML pack format", status_t::unimplemented);
-    const native_layout_decision_t rule = decide_native_layout(
-            native_layout_query_for(params, K, N, ldb, transB));
-    if (!rule.native)
-        return refuse(rule.reason,
-                rule.isa ? status_t::isa_unsupported : status_t::unimplemented);
-    pack_nr = rule.pack_nr;
+    native_source_t declined = native_source_t::none;
+    if (!layout_checks(ldb, declined)) return declined;
     if (aocl)
         return aocl_prepack_unreorderable(params)
                 ? native_source_t::aocl_prepacked
                 : refuse("an AOCL-DLP blocked weight without an unreorder",
                           status_t::unimplemented);
     // A buffer a custom-kernel pack rewrote in place has its reader on that
-    // route.
-    if (custom_kernel_packed_in_place(weight))
+    // route.  A call the default policy alone brought here (no per-call
+    // algorithm, no process-wide native mode) goes back to that reader.
+    if (custom_kernel_packed_in_place(weight)) {
+        if (!matmul_config_t::is_native_brgemm_algo()
+                && params.lowoha_algo == matmul_algo_t::none)
+            return native_source_t::none;
         return refuse("a buffer the custom kernel rewrote in place",
                 status_t::failure);
+    }
     return native_source_t::raw;
 }
 
@@ -566,17 +619,19 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         const char *&reason, const matmul_batch_params_t *batch) {
     const matmul_algo_t requested_algo
             = native_brgemm_requested_algo(params, batch_count);
-    const bool requested = requested_algo != matmul_algo_t::none;
+    // A native prepack is checked by this route whatever else the call carries
+    // (a batched call among them). A safe refusal can be converted for AOCL.
+    const bool requested = requested_algo != matmul_algo_t::none
+            || native_prepacked_weight(params);
     const matmul_algo_t process_algo
             = matmul_config_t::get_native_brgemm_algo();
     const bool process_native = is_native_brgemm_algo(process_algo);
     const bool process_blocked
             = process_algo == matmul_algo_t::native_brgemm_blocked;
-    // A call that a process-wide native mode alone brings here goes to the
-    // default route when the native BRGEMM does not implement what it carries,
-    // unless its shape or ldb describe no matmul or the default route does not
-    // compute it correctly (kept says why); an explicit native lowoha_algo
-    // gets the error.
+    // Process-wide and explicit native calls go to the fallback route when
+    // native does not implement what they carry, unless their shape or ldb
+    // describe no matmul or the fallback does not compute it correctly
+    // (kept says why).
     const char *kept = nullptr;
     const bool row_major = layout == 'r' || layout == 'R';
     // ldb spans a weight row as the caller lays the weight out: K elements
@@ -584,9 +639,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     const auto row_spanned
             = [&]() { return ldb >= (transB == row_major ? K : N); };
     const auto hands_back = [&]() {
-        if (!requested || params.lowoha_algo != matmul_algo_t::none || N < 1
-                || K < 1 || !row_spanned())
-            return false;
+        if (!requested || N < 1 || K < 1 || !row_spanned()) return false;
         // lda and ldc span a row of the source and of dst as the caller
         // lays them out: a call refused before the native BRGEMM's operand
         // checks would reach a default route whose checks do not see them.
@@ -597,8 +650,11 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
             status = status_t::failure;
             return false;
         }
+        matmul_params fallback = params;
+        fallback.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        if (native_prepacked_weight(params)) fallback.mem_format_b = 'n';
         kept = kept_in_this_build(
-                layout, M, N, alpha, is_weights_const, gated_act, params);
+                layout, M, N, alpha, is_weights_const, gated_act, fallback);
         return kept == nullptr;
     };
     const auto out_of_scope = [](status_t st) {
@@ -665,6 +721,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     ref.pack_nr = pack_nr;
     ref.aocl_blocked = source == native_source_t::aocl_prepacked
             || (in_place && aocl_prepacked_weight(params));
+    ref.prepacked = source == native_source_t::prepacked;
     ref.capacity_bytes = params.wei_buffer_capacity_bytes;
 
     // A concurrent first call may have rewritten the buffer since it was
@@ -756,6 +813,8 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         // A weight inside an image reads the layout cached for it.
         if (in_place && !ref.image.interior)
             ss << "inplace";
+        else if (ref.prepacked)
+            ss << "prepacked";
         else
             ss << ref.weight_cache_mode;
         ss << ", gated_act=" << gated_act_name(gated_act);
@@ -784,18 +843,18 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                << ref.image.record_bytes << " bytes";
             record = os.str();
         }
+        std::ostringstream suffix;
+        if (in_place) {
+            suffix << "; no other route reads a buffer it rewrote";
+        } else if (is_native_brgemm_algo(params.lowoha_algo)) {
+            suffix << "; lowoha_algo " << explicit_algo
+                   << " takes no other route";
+            if (kept != nullptr) suffix << "; fallback unavailable: " << kept;
+        } else if (kept != nullptr) {
+            suffix << "; not handed back: " << kept;
+        }
         apilog_error("matmul_direct: native BRGEMM did not serve the call (",
-                reason, record, ")",
-                in_place ? "; no other route reads a buffer it rewrote"
-                        : is_native_brgemm_algo(params.lowoha_algo)
-                        ? "; lowoha_algo "
-                        : kept != nullptr ? "; not handed back: "
-                                          : "",
-                explicit_algo,
-                is_native_brgemm_algo(params.lowoha_algo)
-                        ? " takes no other route"
-                        : "",
-                kept != nullptr ? kept : "");
+                reason, record, ")", suffix.str());
     }
     return true;
 }

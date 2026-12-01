@@ -68,6 +68,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_view.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
+#include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "native_brgemm_test_utils.hpp"
 
 namespace {
@@ -1283,15 +1284,25 @@ TEST(NativeBrgemmHardeningBf16Kernel, KAndSourceRowsWithinTheKernelsInt) {
         c.params.dtypes.wei = kBf16;
         c.params.dtypes.dst = kBf16;
         c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-        std::string reason;
-        const status_t st = nt::refusal_of(c, &reason);
+        status_t native_status = status_t::success;
+        const char *native_reason = nullptr;
+        const bool taken = nat::native_layout_check('r', c.transA, c.transB,
+                c.M, c.N, c.K, c.alpha, c.src, c.lda_or_tight(), c.wei,
+                c.ldb_or_tight(), c.bias, c.beta, c.dst, c.ldc_or_tight(),
+                c.is_weights_const, 1, 1,
+                zendnnl::lowoha::matmul::matmul_gated_act_t::none, c.params,
+                native_status, native_reason);
         if (M == 1) {
-            EXPECT_EQ(st, status_t::success) << reason;
+            EXPECT_TRUE(taken);
+            EXPECT_EQ(native_status, status_t::success);
         } else {
-            EXPECT_EQ(st, status_t::unimplemented);
-            EXPECT_EQ(reason,
+            EXPECT_FALSE(taken);
+            EXPECT_EQ(native_status, status_t::unimplemented);
+            EXPECT_STREQ(native_reason,
                     "a bf16 source of rows past the bf16 kernels' int "
                     "offsets");
+            EXPECT_EQ(nt::refusal_of(c), status_t::success)
+                    << "the safe native refusal should fall back";
         }
     }
 

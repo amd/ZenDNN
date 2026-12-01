@@ -167,8 +167,9 @@ inline int native_paired_width(int N, int nr, int m_blocks, int threads) {
 
 /// How the call's weight reaches the native BRGEMM.
 struct native_weight_ref_t {
-    /// The raw weight, an AOCL prepack (aocl_blocked), or an image an earlier
-    /// native call rewrote in place.
+    /// The raw weight, an AOCL prepack (aocl_blocked), the native layout the
+    /// caller packed (prepacked), or an image an earlier native call rewrote
+    /// in place.
     const void *weight = nullptr;
     int pack_nr = 0;
     /// Effective weight cache mode (see get_native_layout): 0 packs for this
@@ -184,6 +185,10 @@ struct native_weight_ref_t {
     /// image an earlier native call rewrote in place): the raw weight is its
     /// AOCL inverse, rows transB ? K : N elements apart.
     bool aocl_blocked = false;
+    /// The buffer holds the weight in the native layout of pack_nr columns
+    /// per block (reorder_direct prepack with algo native_brgemm), read as
+    /// it is: no cache, no pack, no rewrite.
+    bool prepacked = false;
     /// The call's check of the buffer for an in-place image, which the
     /// layout lookup does not repeat (get_native_layout).
     native_image_check_t image;
@@ -204,7 +209,8 @@ private:
 };
 
 /// Resolves ref to a view through get_native_layout under its weight cache
-/// mode, for a weight native_layout_fits takes; a missing pack uses up to
+/// mode (a prepacked ref is viewed where it lies), for a weight
+/// native_layout_fits takes; a missing pack uses up to
 /// num_threads threads.  Fails rather than guessing when the buffer cannot be
 /// read as the layout.
 status_t acquire_native_weight(const native_weight_ref_t &ref,

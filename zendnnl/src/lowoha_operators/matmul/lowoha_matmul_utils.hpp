@@ -38,11 +38,25 @@ namespace matmul {
 std::mutex &get_lowoha_mutex();
 
 inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
-    // Scalar ZenTorch prepack currently publishes only mem_format_b='r', so
-    // unset provenance is the legacy AOCL representation.
     return params.mem_format_b == 'r'
-            && (params.lowoha_algo == matmul_algo_t::none
-                    || params.lowoha_algo == matmul_algo_t::aocl_dlp_blocked);
+            && (params.lowoha_algo == matmul_algo_t::aocl_dlp_blocked
+                    || (params.lowoha_algo == matmul_algo_t::none
+                            && matmul_config_t::get_native_brgemm_algo()
+                                    != matmul_algo_t::native_brgemm_blocked));
+}
+
+/// A weight in the native BRGEMM layout (reorder_direct prepack with algo
+/// native_brgemm), selected by either explicit native reader. Unset provenance
+/// is native only under process-wide native_brgemm_blocked: the same setting
+/// switches reorder_direct's legacy/default AOCL prepack to this layout.
+inline bool is_native_prepacked_weight(const matmul_params &params) noexcept {
+    return params.mem_format_b == 'r'
+            && (params.lowoha_algo == matmul_algo_t::native_brgemm
+                    || params.lowoha_algo
+                            == matmul_algo_t::native_brgemm_blocked
+                    || (params.lowoha_algo == matmul_algo_t::none
+                            && matmul_config_t::get_native_brgemm_algo()
+                                    == matmul_algo_t::native_brgemm_blocked));
 }
 
 inline bool is_foreign_prepacked_weight(const matmul_params &params) noexcept {

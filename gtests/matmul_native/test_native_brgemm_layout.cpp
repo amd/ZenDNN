@@ -673,7 +673,7 @@ TEST_F(NativeBrgemmLayoutTest, UnpackRebuildsTheWeight) {
     constexpr uint16_t kKept = 0x5A5A;
     int i = 0;
     for (const int K : {1, 2, 3, 63, 64, 1031})
-        for (const int N : {32, 96})
+        for (const int N : {1, 31, 32, 33, 96})
             for (const bool transB : {false, true})
                 for (const int pad : {0, 3}) {
                     const int ldb = (transB ? K : N) + pad;

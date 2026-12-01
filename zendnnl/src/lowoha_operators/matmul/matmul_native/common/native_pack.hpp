@@ -124,12 +124,11 @@ status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
 /// the threads' loop counts in, and such a weight packs block by block.
 int native_pack_tiles(int n_blocks, int k_groups);
 
-/// Inverse of native_pack_weight for a weight whose format unpacks
-/// (native_cache_rules_t::unpack: bf16, f16), from the same geometry:
-/// writes every weight element the image packed back to weight (same
-/// arguments as the pack).  The padding of a padded ldb is not written.
-/// For an image of N a multiple of pack_nr, the only images an in-place
-/// rewrite makes.
+/// Inverse of native_pack_weight for bf16, f16, f32, s8 and s4, from the same
+/// geometry: writes every real weight element the image packed back to weight
+/// (same arguments as the pack).  K/N padding, S8 column sums and the padding
+/// of a padded ldb are not written.  S4 destination padding shares bytes with
+/// real nibbles and keeps its original nibble values.
 void native_unpack_weight(data_type_t wei_dt, const void *packed, int K, int N,
         int ldb, int pack_nr, bool transB, void *weight, int num_threads);
 

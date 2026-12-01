@@ -16,7 +16,7 @@ Unlike the standard Reorder operator which uses the operator factory pattern, Lo
 - Per-tensor, per-channel (row and column), and per-group (row and column) quantization granularities
 - Strided (non-contiguous) source memory support
 - Weight prepack (`is_prepack = true`) — produce a backend-blocked weight buffer once at model load and reuse it across matmul calls; for static-INT8 with a `u8` source it also precomputes the per-column weight sums the matmul needs for zero-point compensation (see *Weight Prepack Mode*)
-- Weight unreorder (`is_unreorder = true`) — the inverse of weight prepack: recover a plain `K×N` weight from an AOCL-DLP blocked buffer, for debug, export, or feeding another backend (see *Weight Unreorder Mode*)
+- Weight unreorder (`is_unreorder = true`) — the inverse of weight prepack: recover a plain `K×N` weight from an AOCL-DLP or native BRGEMM blocked buffer, for debug, export, or feeding another backend (see *Weight Unreorder Mode*)
 - For per-tensor FP16 source/destination, the optimal AVX-512 path has two backends — F32-FMA (AVX-512F + F16C convert) and FP16-FMA (`__m512h`-native, AVX512-FP16 ISA) — auto-selected at dispatch time via `can_use_f16_fma_kernel()`. Build with `-DZENDNNL_NATIVE_F32_ACCUM=ON` to pin reorder to the F32-FMA path. No runtime env var.
 
 
@@ -180,7 +180,7 @@ status_t reorder_direct(
 | Value | Description |
 |-------|-------------|
 | `status_t::success` | Operation completed successfully |
-| `status_t::unimplemented` | Mode/dtype/layout not available (e.g. unreorder of a non-AOCL pack or a build without AOCL-DLP) |
+| `status_t::unimplemented` | Mode/dtype/layout not available (e.g. unreorder of a custom-kernel pack or an AOCL request in a build without AOCL-DLP) |
 | `status_t::failure` | Invalid parameters, both `is_prepack` and `is_unreorder`, null pointers, an AOCL unreorder error, etc. |
 
 **Note:** When `dynamic_quant = true` and `dst = nullptr`, the function computes and fills the scale/zero-point output buffers without performing quantization. This is useful for pre-computing quantization parameters.
@@ -449,17 +449,18 @@ The mode is selected by setting `reorder_params_t::is_prepack = true` on the sam
 
 ### Supported Algos
 
-Two layouts are supported — **AOCL DLP blocked** and the **group_matmul
-custom-kernel (CK) VNNI** layout:
+Three layouts are supported — **AOCL DLP blocked**, the **group_matmul
+custom-kernel (CK) VNNI** layout, and the **native BRGEMM** layout:
 
 | `prepack.algo` | Supported | Notes |
 |----------------|-----------|-------|
-| `matmul_algo_t::aocl_dlp_blocked` | ✅ Yes | f32 / bf16 / f16 / s8 (+ s8 sym-quant variant) / s4 / u4 |
+| `matmul_algo_t::aocl_dlp_blocked` | ✅ Yes | Default. f32 / bf16 / f16 / s8 (+ s8 sym-quant variant) / s4 / u4. Process-wide `ZENDNNL_MATMUL_ALGO=3` selects native BRGEMM where its layout rule supports the request; unsupported forms such as WOQ remain AOCL-DLP. |
 | `matmul_algo_t::moe_custom_kernel` | ✅ Yes | bf16 (VDPBF16PS) / f16 (AVX-512-FP16 slab) / s8 (DQ-INT8 VPDPBUSD). Packs into the caller `dst`; consumed by `group_matmul` with `mem_format_b='r'` (see *Custom-Kernel (group_matmul) Prepack*). |
+| `matmul_algo_t::native_brgemm` | ✅ Yes | Explicit bf16 / f16 / f32 / s8 / s4 native layout. Packs into caller `dst`; consumed by `matmul_direct` with `mem_format_b='r'` and either native `lowoha_algo` (see *Native BRGEMM Prepack*). |
 | `matmul_algo_t::onednn_blocked`   | ❌ No  | OneDNN's blocked layout depends on (M, K, N, dtypes, post-ops, ISA) — the prepack can't reproduce the matmul-time layout. |
 | Anything else                     | ❌ No  | Non-blocked variants consume raw weights; no prepack needed. |
 
-Anything other than `aocl_dlp_blocked` or `moe_custom_kernel` is rejected at validation: `weight_prepack_size` returns `0` and the `reorder_direct` prepack path returns `status_t::failure` (with a clear error in the log). `status_t::unimplemented` is reserved for an unsupported `wei_dtype` inside the AOCL DLP backend.
+Anything other than `aocl_dlp_blocked`, `moe_custom_kernel` or `native_brgemm` is rejected at validation: `weight_prepack_size` returns `0` and the `reorder_direct` prepack path returns `status_t::failure` (with a clear error in the log). `status_t::unimplemented` is reserved for an unsupported `wei_dtype` inside the AOCL DLP backend, and for a native prepack on a CPU without the native kernels' instruction set.
 
 ### Two-Step Caller Workflow
 
@@ -477,8 +478,12 @@ The contract is: **call `weight_prepack_size` first, allocate exactly that many 
 ```cpp
 struct prepack_params_t {
   matmul_algo_t algo;           // Prepack layout selector:
-                                //   matmul_algo_t::aocl_dlp_blocked  -> AOCL DLP blocked
+                                //   matmul_algo_t::aocl_dlp_blocked  -> default:
+                                //     AOCL DLP blocked, or native under
+                                //     process-wide MATMUL_ALGO=3
                                 //   matmul_algo_t::moe_custom_kernel -> group_matmul CK VNNI
+                                //                                       (packs into caller dst)
+                                //   matmul_algo_t::native_brgemm     -> native BRGEMM layout
                                 //                                       (packs into caller dst)
   data_type_t   wei_dtype;      // Weight data type (f32 / bf16 / f16 / s8 / s4 / u4)
   data_type_t   src_dtype;      // Effective A dtype consumed with this packed
@@ -498,9 +503,13 @@ struct prepack_params_t {
   // --- group_matmul custom-kernel (CK) prepack: used only when
   //     algo == matmul_algo_t::moe_custom_kernel (see "Custom-Kernel
   //     (group_matmul) Prepack" above) ---
-  int           pack_nr;                  // CK pack width; 0 = auto (plan_pack_nr)
+  int           pack_nr;                  // CK pack width; 0 = auto (plan_pack_nr).
+                                          // native_brgemm: 0 or 32 only
   bool          interleave_split_halves;  // silu/gelu [gate|up] -> interleaved (even N)
 
+  matmul_algo_t resolved_algo; // (out) actual layout selected by the last
+                               // successful size query or pack. ALGO 3 changes
+                               // a supported AOCL request to native_brgemm here.
   size_t        cached_size;    // (out, internal) — last successful weight_prepack_size; unreorder does not write this
 };
 ```
@@ -628,6 +637,37 @@ over the logical `[K, N]` weight, so `colsum[n]` is the same value either way.
 - the decode custom-kernel path engaged (`ZENDNNL_GRP_MATMUL_CUSTOM_KERNEL=1` + ALGO 3)
 
 `mem_format_b = 'r'` tells the custom kernel "the `weight` pointer is already in the CK VNNI layout — consume it directly, do not pack and do not cache". The kernel **aliases** the caller buffer (no copy, no LRU). A `'r'` weight is **CK-only**: if the call cannot be served by the custom kernel (CK off, unsupported shape/host, ALGO ≠ 3), `group_matmul_direct` **fails the call** (`status_t::failure`) rather than let a non-CK executor mis-read the packed bytes. See the group_matmul docs for the full *CK-only-or-fail* contract.
+
+**Native BRGEMM** — hand the prepacked buffer to `matmul_direct` with:
+
+- `matmul_params::mem_format_b = 'r'`
+- either native `matmul_params::lowoha_algo` (`native_brgemm` or
+  `native_brgemm_blocked`), or
+  `lowoha_algo` unset with process-wide `ZENDNNL_MATMUL_ALGO=3`
+- the same `K`, `N` and weight dtype the buffer was packed with (`transB` and `ldb` of the call do not change how the buffer is read: the layout is the same for a `[K, N]` and an `[N, K]` source)
+
+The native BRGEMM reads the buffer where it lies: no weight cache, pack or
+in-place rewrite, whatever `weight_cache_type` says. If a selected native
+kernel safely declines the call, the library unreorders this buffer, caches a
+derived AOCL-DLP prepack and runs AOCL; the caller's native bytes remain
+unchanged. With both `lowoha_algo` and `ZENDNNL_MATMUL_ALGO` unset, an `'r'`
+buffer keeps the normal AOCL-DLP default. Under ALGO 3 an AOCL prepack request
+resolves to native only where the native layout rule supports it; WOQ and other
+unsupported forms stay AOCL. After the size query or pack, propagate
+`prepack.resolved_algo` when explicitly tagging the reader; it records the
+actual layout rather than the requested selector.
+
+Native prepacks are not consumed directly by `group_matmul_direct` or a BMM
+backend. Under scalar ALGO 3, grouped callers must request the
+`moe_custom_kernel` prepack explicitly. A selected native prepack passed to
+batched `matmul_direct` is converted to a cached AOCL-DLP prepack before a call
+with one shared weight (`Batch_B = 1` or `batch_stride_wei = 0`) runs on
+`ZENDNNL_BMM_ALGO`; the caller's bytes remain unchanged. Several distinct
+native-prepacked BMM weights are rejected because each needs its own conversion.
+A grouped call that the custom kernel does not serve must still pass raw or
+AOCL-DLP weights. Reusing the same descriptor for unreorder recovers the native
+prepack into the requested plain orientation; `resolved_algo` selects the
+correct inverse automatically.
 
 ### End-to-End Example
 
@@ -770,16 +810,57 @@ Constraints (mirror the CK runtime gate in `prepare_for_call`): `pack_nr ∈ {32
 
 A single CK prepack op covers one weight; prepacking a **group** of experts is done with `group_reorder` (below).
 
+### Native BRGEMM Prepack
+
+`prepack.algo = matmul_algo_t::native_brgemm` explicitly writes the native layout. With `ZENDNNL_MATMUL_ALGO=3`, the default `prepack.algo = aocl_dlp_blocked` writes the native layout when the native layout rule supports the request; unsupported forms remain AOCL-DLP. Without that process setting the default retains the AOCL-DLP prepack used on main. Under ALGO 3, an unpinned `matmul_direct` call reads the caller-owned native layout, so one environment setting selects both the ahead-of-time pack and the persistent native kernel. A call then does no pack or cache lookup. Columns go in blocks of 32; a weight whose N is not a multiple of 32 is padded with zero columns to whole blocks.
+
+| `prepack_params_t` field | Native BRGEMM meaning |
+|---|---|
+| `wei_dtype` | `bf16` → `[N/32][ceil(K/2)][32][2]` K pairs; `f16` / `f32` → `[N/32][K][32]`; `s8` → `[N/32][ceil(K/4)][32][4]` K quads, then 32 int32 column sums per block; `s4` → `[N/32][ceil(K/8)][32][4 bytes]` K octets |
+| `src_dtype` | the effective source the call multiplies with: the weight's own type for bf16 / f16 / f32; `u8` or `s8` after any dynamic quantization for s8 / s4 weights (`none` defaults integer weights to `s8`) |
+| `sym_group_size` | `> 0` is checked as the weight scale group (whole K quads; for s4 at most the int32 accumulation bound); it does not change the layout |
+| `pack_nr` | `0` or `32` |
+| `interleave_split_halves` | must be `false`: the native layout keeps the weight's columns and the gated tiles pair the halves at run time |
+| `K`, `N`, `ldb`, `transposed` | same meaning as the AOCL path; K, N and ldb at most `INT_MAX` |
+
+The weight must be one the native layout rule (`decide_native_layout`) takes on this CPU: AVX-512 F / BW / VL / DQ and FMA, plus AVX512-BF16 for bf16 or AVX512-VNNI for s8 / s4. Otherwise `weight_prepack_size` returns `0` and `reorder_direct` returns `status_t::isa_unsupported` (missing instruction set) or `status_t::failure`. The size is `native_packed_bytes(wei_dtype, K, N, 32)`, already a multiple of 64.
+
+```cpp
+reorder_params_t rp;
+rp.is_prepack = true;
+// Leave rp.prepack.algo at its aocl_dlp_blocked default. Process-wide
+// ZENDNNL_MATMUL_ALGO=3 overrides that supported request to this native prepack.
+rp.prepack.wei_dtype = data_type_t::bf16;
+rp.prepack.src_dtype = data_type_t::bf16;
+rp.prepack.K = K;
+rp.prepack.N = N;
+rp.prepack.ldb = N;            // [K, N] row-major source
+rp.prepack.transposed = false;
+
+const size_t bytes = weight_prepack_size(rp);
+void *packed = std::aligned_alloc(64, bytes);
+reorder_direct(weights, packed, rp);
+
+matmul_params mp;
+mp.dtypes.src = mp.dtypes.wei = data_type_t::bf16;
+mp.dtypes.dst = data_type_t::f32;
+// Leave mp.lowoha_algo unset: the same ZENDNNL_MATMUL_ALGO=3 selects
+// native_brgemm_blocked as the reader.
+mp.mem_format_b = 'r';
+matmul_direct('r', false, false, M, N, K, 1.0f, src, K, packed, N, nullptr,
+        0.0f, dst, N, true, batch_params, mp);
+```
+
 
 ## Weight Unreorder Mode
 
-Weight unreorder is the **inverse** of the AOCL-DLP weight prepack: it takes a blocked weight buffer and recovers the plain `K×N` weight it was packed from, same dtype, into a caller-owned buffer. Use it for debug, export, or to feed the weights to another backend. The normal AOCL GEMM path keeps `mem_format_b = 'r'` blocked and consumes it directly. For scalar prepack compatibility, an `'r'` weight is treated as AOCL-DLP blocked unless `lowoha_algo = moe_custom_kernel` explicitly identifies CK-VNNI. The ALGO-3 CK path unreorders into temporary raw storage and packs directly into one right-sized, library-owned final CK arena before publishing it; no persistent raw copy or full-size CK memcpy remains. Prompt/AOCL paths and CK fallbacks retain the original blocked pointer.
+Weight unreorder is the **inverse** of AOCL-DLP and native BRGEMM weight prepack: it takes a blocked weight buffer and recovers the plain `K×N` weight it was packed from, same dtype, into a caller-owned buffer. Use it for debug, export, or to feed the weights to another backend. The input layout comes from `prepack.resolved_algo` when a preceding prepack call set it, otherwise `prepack.algo`. The normal GEMM path keeps `mem_format_b = 'r'` blocked and consumes it directly.
 
 The mode is selected by setting `reorder_params_t::is_unreorder = true` on the same `reorder_params_t` you hand to `reorder_direct`, reusing the embedded `prepack` sub-struct (algo / wei_dtype / src_dtype / K / N / ldb / transposed). `is_prepack` and `is_unreorder` are **mutually exclusive** — setting both makes `reorder_direct` return `status_t::failure`.
 
 ### Supported Layouts and dtypes
 
-Only `matmul_algo_t::aocl_dlp_blocked` is invertible, and only for the dtypes AOCL exposes an unreorder API for:
+`matmul_algo_t::aocl_dlp_blocked` is invertible for the dtypes AOCL exposes:
 
 | `prepack.wei_dtype` | `src_dtype` | Unpack |
 |---------------------|-------------|--------|
@@ -791,6 +872,11 @@ Only `matmul_algo_t::aocl_dlp_blocked` is invertible, and only for the dtypes AO
 | `s8` | s8 or bf16, `sym_group_size > 0` | yes, via the symmetric-S8 inverse |
 | `s4` | s8 | yes, via the native W4A8 S8×S4 inverse |
 | `s4` or `u4` | other effective source | yes, via the BF16×S4 inverse |
+
+`matmul_algo_t::native_brgemm` is invertible for `bf16`, `f16`, `f32`,
+`s8`, and `s4`. The inverse needs no source dtype, quantization metadata, or
+native-kernel ISA. It ignores packed K/N padding and S8 column sums; `pack_nr`
+is `0` (native default) or `32`.
 
 Everything else is rejected — `weight_unreorder_size` returns `0` and `reorder_direct` returns `status_t::unimplemented`:
 
@@ -810,9 +896,9 @@ For a `u8` source (`wei_dtype = s8` + `src_dtype = u8`), the prepacked buffer ca
 
 Mirrors prepack: **query the size, allocate, then call `reorder_direct`.** Here `src` is the packed (blocked) buffer and `dst` is the plain output.
 
-1. **Query the size** with `weight_unreorder_size(rp)`. Returns the destination size in bytes — `rows * ldb * sizeof(element)`, where `rows` is `K` (or `N` when transposed) and `ldb` is `prepack.ldb`. Packed S4/U4 uses `ceil(rows * ldb / 2)` bytes. This is **not** the AOCL pack size and does not include a column-sum tail. `0` on validation/dispatch failure or a build without AOCL-DLP.
+1. **Query the size** with `weight_unreorder_size(rp)`. Returns the destination size in bytes — `rows * ldb * sizeof(element)`, where `rows` is `K` (or `N` when transposed) and `ldb` is `prepack.ldb`. Packed S4/U4 uses `ceil(rows * ldb / 2)` bytes. This is **not** the blocked pack size and does not include an S8 column-sum tail. `0` on validation/dispatch failure, or for an AOCL layout in a build without AOCL-DLP.
 2. **Allocate a buffer of at least that size.**
-3. **Call `reorder_direct(packed, dst, rp)`** with the same `rp` (`is_unreorder = true`). The library writes the plain layout into `dst` and never mutates `packed` or touches the AOCL weight/LRU caches.
+3. **Call `reorder_direct(packed, dst, rp)`** with the same `rp` (`is_unreorder = true`). The library writes the plain layout into `dst`, preserves destination padding, and never mutates `packed` or touches MatMul weight caches.
 
 > **`prepack.ldb` is the destination leading dimension.** AOCL requires `ldb >= N` when not transposed and `ldb >= K` when transposed. A larger `ldb` is legal padding: element `(i, j)` is written at `i * ldb + j`. It does not have to equal the `ldb` used to pack. A dense buffer is the `ldb == N` (or `ldb == K` when transposed) case, which is `K * N * sizeof(element)`.
 
@@ -2138,7 +2224,7 @@ The operator performs the following validations:
 18. **Null pointer checks:** `weights` must not be null; `dst` must not be null (both the AOCL and custom-kernel paths write the prepacked layout into the caller's `dst`)
 19. **Dimensions:** `prepack.K > 0` and `prepack.N > 0`
 20. **Leading dimension:** `prepack.ldb` must be ≥ `prepack.K` (transposed) or ≥ `prepack.N` (non-transposed)
-21. **Algo:** `prepack.algo` must be `matmul_algo_t::aocl_dlp_blocked` or `matmul_algo_t::moe_custom_kernel` (any other value is rejected at validation: `reorder_direct` returns `status_t::failure` and `weight_prepack_size` returns `0`)
+21. **Algo:** `prepack.algo` may be `aocl_dlp_blocked` (the default, overridden to native for supported requests by process-wide `ZENDNNL_MATMUL_ALGO=3`), `native_brgemm` or `moe_custom_kernel` (any other value is rejected at validation: `reorder_direct` returns `status_t::failure` and `weight_prepack_size` returns `0`)
 22. **Buffer size:** the caller is responsible — `dst` must hold at least `weight_prepack_size(params)` bytes (both paths). The library does **not** verify this; an undersized buffer causes silent out-of-bounds writes.
 23. **Appended column-sum buffer (AOCL, static-INT8):** for `wei_dtype = s8` + `src_dtype = u8` + `sym_group_size <= 0`, `weight_prepack_size` returns the packed-weight size **plus** `round_up(N * sizeof(int32_t), 64)` for the appended column-sum. This is implicit — there is no flag to enable or disable it, and no separate validation. Sizing the allocation from a raw `aocl_get_reorder_buf_size_*` call instead of `weight_prepack_size` under-allocates by exactly that tail.
 

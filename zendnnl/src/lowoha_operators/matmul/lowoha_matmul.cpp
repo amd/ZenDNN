@@ -25,9 +25,9 @@
 #include "lowoha_matmul_utils.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/common/operator_instrumentation.hpp"
-#include "lowoha_operators/matmul/aocl_unreorder_cache.hpp"
 #include "lowoha_operators/matmul/auto_tuner/auto_tuner.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include <type_traits>
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "lowoha_operators/matmul/backends/aocl/aocl_postop.hpp"
@@ -748,6 +748,8 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     }
     matmul_params &exec_params = call.params;
     matmul_batch_params_t exec_batch_params = batch_params;
+    const void *exec_weight = weight;
+    std::shared_ptr<void> native_aocl_weight;
 
     size_t src_type_size = size_of(exec_params.dtypes.src);
     const size_t weight_type_size = size_of(exec_params.dtypes.wei);
@@ -762,11 +764,17 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     const int32_t num_threads
             = resolve_num_threads(exec_params.num_threads, omp_mt);
     // The native BRGEMM takes the calls that ask for it: it serves them or
-    // returns their error, except process-wide native calls it hands back
-    // (native_layout_matmul); those and the others continue below as without
-    // it. MXFP4 is never among them: its one backend is the custom kernel.
+    // hands safe refusals back for AOCL-DLP fallback (native_layout_matmul).
+    // Those and the calls it only inspects continue below as without it.
+    // MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
     if (!mxfp4 && native::native_brgemm_selected(exec_params)) {
+        const bool native_requested
+                = native::native_brgemm_requested(exec_params, batch_count);
+        const bool native_prepacked = is_native_prepacked_weight(exec_params);
+        const bool selected_aocl_prepacked
+                = native::selected_prepacked_weight_is_aocl(
+                        exec_params, K, N, transB);
         status_t native_status = status_t::success;
         if (native::native_layout_matmul(layout, transA, transB, M, N, K, alpha,
                     src, lda, weight, ldb, bias, beta, dst, ldc,
@@ -783,29 +791,75 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                     "(requires AVX512-FP16).");
             return status_t::isa_unsupported;
         }
-        // A call without lowoha_algo runs on the default route, through its
-        // checks: those of a single call took what only the native BRGEMM
-        // serves.  Its weight stays raw (weight cache mode 1 at most), as a
-        // later call on the buffer may read it on the native BRGEMM, and the
-        // call holds the bytes it reads of it (every matrix of a batched
-        // call) against an in-place rewrite by a concurrent native call
-        // until it returns.
-        if (exec_params.lowoha_algo == matmul_algo_t::none
-                && matmul_config_t::is_native_brgemm_algo()) {
-            if (batch_count == 1) {
-                const status_t status
-                        = zendnnl::common::op_instrumentation::validate([&]() {
-                    return validate_matmul_direct_inputs(src, weight, dst, M, N,
-                            K, batch_params.Batch_A, batch_params.Batch_B,
-                            call.quant_defaults ? call.params : params,
-                            is_weights_const, false);
-                });
-                if (status != status_t::success) { return status; }
+        if (native_requested || native_prepacked || selected_aocl_prepacked) {
+            // Native is a preferred backend, including an explicit per-call
+            // selection. A caller-owned native prepack that the kernel declines
+            // is converted once to an AOCL prepack; a prepack whose ALGO-3 size
+            // query already resolved to AOCL is merely tagged with that
+            // provenance. Raw weights stay raw and let AOCL own their normal
+            // reorder/cache path.
+            if (native_prepacked && exec_batch_params.Batch_B > 1
+                    && exec_batch_params.batch_stride_wei != 0) {
+                log_error(
+                        "matmul_direct: native-prepacked BMM supports only one "
+                        "shared weight (Batch_B=1 or batch_stride_wei=0)");
+                return status_t::unimplemented;
             }
+            if (native_prepacked && !selected_aocl_prepacked) {
+                const status_t converted = get_or_cache_native_aocl_weight(
+                        weight, K, N, ldb, transB, num_threads, exec_params,
+                        is_weights_const, native_aocl_weight);
+                if (converted != status_t::success) return converted;
+                exec_weight = native_aocl_weight.get();
+                exec_params.mem_format_b = 'r';
+                exec_params.wei_buffer_capacity_bytes = 0;
+                // The derived cache owns this pointer. Do not let AOCL retain
+                // a separate pointer-keyed sentinel beyond the shared lease.
+                exec_params.weight_cache_type = 0;
+            }
+            const bool ggml_fallback = exec_params.packing.pack_format_b == 1;
+            // A raw BMM must retain its normal ZENDNNL_BMM_ALGO selection.
+            // AOCL-prepacked fallback weights need the blocked reader.
+            if (!ggml_fallback)
+                exec_params.lowoha_algo
+                        = batch_count > 1 && exec_params.mem_format_b == 'n'
+                        ? matmul_algo_t::none
+                        : matmul_algo_t::aocl_dlp_blocked;
+            // A call without lowoha_algo runs on the default route, through its
+            // checks: those of a single call took what only the native BRGEMM
+            // serves.  Its weight stays raw (weight cache mode 1 at most), as a
+            // later call on the buffer may read it on the native BRGEMM, and the
+            // call holds the bytes it reads of it (every matrix of a batched
+            // call) against an in-place rewrite by a concurrent native call
+            // until it returns.
+            const matmul_params &params_to_validate = ggml_fallback
+                    ? (call.quant_defaults ? call.params : params)
+                    : exec_params;
+            const status_t status
+                    = zendnnl::common::op_instrumentation::validate([&]() {
+                return validate_matmul_direct_inputs(src, exec_weight, dst, M,
+                        N, K, batch_params.Batch_A, batch_params.Batch_B,
+                        params_to_validate, is_weights_const, false);
+            });
+            if (status != status_t::success) { return status; }
+            if (!native_prepacked) {
+                const status_t held = native::native_hold_handed_back_weight(
+                        handed_back_weight, layout, weight, K, N, ldb, transB,
+                        exec_params, &exec_batch_params);
+                if (held != status_t::success) { return held; }
+            }
+            exec_params.weight_cache_type
+                    = std::min<int32_t>(exec_params.weight_cache_type, 1);
+        } else if (matmul_config_t::is_native_brgemm_algo()
+                && (exec_params.lowoha_algo == matmul_algo_t::none
+                        || is_aocl_prepacked_weight(exec_params))) {
+            // A process-wide native mode inspects batched and other
+            // non-requested calls to protect them from a concurrent in-place
+            // native rewrite. They keep their original backend selection.
             const status_t held = native::native_hold_handed_back_weight(
                     handed_back_weight, layout, weight, K, N, ldb, transB,
                     exec_params, &exec_batch_params);
-            if (held != status_t::success) { return held; }
+            if (held != status_t::success) return held;
             exec_params.weight_cache_type
                     = std::min<int32_t>(exec_params.weight_cache_type, 1);
         }
@@ -822,7 +876,6 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // unpack the weight is raw per-group s8 in a buffer sized for the AOCL
     // blocked image, and the same route that accepts a caller-provided s8
     // weight can hand that buffer to group_matmul_direct.
-    const void *exec_weight = weight;
     if (exec_params.packing.pack_format_b == 1) {
         status_t ggml_val_status
                 = zendnnl::common::op_instrumentation::validate([&]() {
@@ -1205,6 +1258,7 @@ ZENDNNL_API void clear_matmul_aocl_postop_metadata_cache() {
 }
 
 ZENDNNL_API void clear_matmul_native_weight_caches() {
+    zendnnl::lowoha::matmul::clear_native_aocl_weight_cache();
     zendnnl::lowoha::matmul::native::clear_all_weight_caches();
 }
 

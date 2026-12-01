@@ -296,6 +296,16 @@ struct matmul_params {
     ///<               directly by the ALGO 3 (N-tile) custom kernel.  This
     ///<               weight is CK-only: a call that cannot route to the
     ///<               custom kernel fails rather than mis-reading it.
+    ///<           * @c lowoha_algo == matmul_algo_t::none (default)
+    ///<               AOCL DLP blocked layout normally. Under process-wide
+    ///<               ZENDNNL_MATMUL_ALGO=3, supported prepack requests use
+    ///<               native BRGEMM and unsupported ones remain AOCL DLP.
+    ///<           * @c lowoha_algo == matmul_algo_t::native_brgemm or
+    ///<             @c matmul_algo_t::native_brgemm_blocked
+    ///<               explicitly selected native BRGEMM layout, read in place
+    ///<               by matmul_direct with no native weight-cache lookup.
+    ///<               A safe native refusal converts it to a cached AOCL-DLP
+    ///<               prepack for fallback without changing caller bytes.
     ///<         The prepack must also have used matching
     ///<         K / N / ldb / dtypes / transposed / sym_group_size --
     ///<         a mismatch (including a wrong @c lowoha_algo) produces

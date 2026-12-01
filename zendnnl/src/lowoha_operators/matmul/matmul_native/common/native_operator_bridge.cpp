@@ -55,6 +55,10 @@ bool aocl_prepacked_weight(const matmul_params &params) {
     return is_aocl_prepacked_weight(params);
 }
 
+bool native_prepacked_weight(const matmul_params &params) {
+    return is_native_prepacked_weight(params);
+}
+
 bool aocl_prepack_unreorderable(const matmul_params &params) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
     (void)params;
@@ -105,7 +109,8 @@ size_t aocl_prepack_bytes(int K, int N, int ldb, bool transB, bool int8_u8s8) {
     reorder::reorder_params_t params
             = aocl_prepack_params(K, N, ldb, transB, int8_u8s8);
     params.is_prepack = true;
-    const size_t bytes = reorder::weight_prepack_size(params);
+    const size_t bytes
+            = reorder::weight_prepack_size_for_requested_algo(params);
     if (bytes != 0) {
         entry_t &e = entries[next];
         e.K = K;
@@ -135,9 +140,13 @@ size_t aocl_prepack_bytes(data_type_t src, data_type_t wei, int group, int K,
             = aocl_prepack_params(K, N, ldb, transB, false);
     params.prepack.wei_dtype = wei;
     params.prepack.src_dtype = src;
-    params.prepack.sym_group_size = group;
+    // sym_group_size selects the AOCL symmetric S8/W4A8 pack. WOQ's
+    // per-group scales stay caller metadata and use the normal BF16xS4 pack.
+    if (src == data_type_t::s8
+            && (wei == data_type_t::s8 || wei == data_type_t::s4))
+        params.prepack.sym_group_size = group;
     params.is_prepack = true;
-    return reorder::weight_prepack_size(params);
+    return reorder::weight_prepack_size_for_requested_algo(params);
 #endif
 }
 

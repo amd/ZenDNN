@@ -62,7 +62,7 @@ o-block-outer decisions; and `prepack/prepack.cpp`, which includes
    `lowoha_common.hpp`, `lowoha_matmul_utils.hpp`, `quantization/` and
    `common/`.
 2. `custom_kernel/` and `epilogue/` may also use `backends/`,
-   `matmul_native/common/`, `lru_cache/` and `aocl_unreorder_cache.hpp`.
+   `matmul_native/common/`, `lru_cache/` and `unreorder_cache.hpp`.
 3. `prepack/` may also include `custom_kernel/`.
 4. `executors/` may also include `epilogue/` and `prepack/`. From the
    workload folders it may include only the seam headers

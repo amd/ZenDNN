@@ -30,7 +30,6 @@
 #include "common/op_config.hpp"
 #include "common/zendnnl_compat.hpp"
 #include "gtest_utils.hpp"
-#include "lowoha_operators/matmul/aocl_unreorder_cache.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/group_matmul_parallel_common.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
@@ -39,6 +38,7 @@
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_policy.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_route.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
 #include "moe_test_utils.hpp"
@@ -166,9 +166,9 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.bias = data_type_t::f32;
     params.mem_format_b = packed_input ? 'r' : 'n';
-    // The default matches scalar ZenTorch prepack (layout-only provenance);
-    // targeted cases can publish the explicit producing backend.
-    params.lowoha_algo = per_op_algo;
+    params.lowoha_algo = packed_input && per_op_algo == matmul_algo_t::none
+            ? matmul_algo_t::aocl_dlp_blocked
+            : per_op_algo;
     params.num_threads = threads;
     if (relu_postop) {
         matmul::matmul_post_op relu;
@@ -432,6 +432,7 @@ TEST(TestMatmulUnreorderRoute, RawWc2IneligiblePromptPreservesFutureDecode) {
     mt::AlgoEnvGuard auto_algo(0);
     mt::CustomKernelOverride custom_on(true);
     mt::NTileStrategyOverride rounds(2);
+    mt::SingleExpertCkPolicy force_ck(1, 1, 1);
     auto &config = matmul_config_t::instance();
     const bool old_mixed = config.get_grp_auto_mixed_inplace();
     config.set_grp_auto_mixed_inplace(false);
@@ -535,6 +536,8 @@ static void run_narrow_prompt_case(bool packed_input, bool knob_on) {
     params.dtypes.wei = data_type_t::bf16;
     params.dtypes.dst = data_type_t::bf16;
     params.mem_format_b = packed_input ? 'r' : 'n';
+    params.lowoha_algo = packed_input ? matmul_algo_t::aocl_dlp_blocked
+                                      : matmul_algo_t::none;
     params.num_threads = threads;
     matmul::matmul_batch_params_t batch;
     std::vector<bfloat16_t> dst(static_cast<size_t>(M) * N);
@@ -688,7 +691,7 @@ TEST(TestMatmulUnreorderRoute, StaticU8S8AoclPackedUsesCachedDerivedCkPath) {
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.bias = data_type_t::f32;
     params.mem_format_b = 'r';
-    params.lowoha_algo = matmul_algo_t::none;
+    params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
     params.quant_params.src_scale.buff = &src_scale;
@@ -816,6 +819,7 @@ void run_symmetric_quant_aocl_packed_route(
     params.dtypes.compute = data_type_t::s8;
     params.dynamic_quant = true;
     params.mem_format_b = 'r';
+    params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
     params.quant_params.src_scale.buff
@@ -955,6 +959,7 @@ TEST(TestMatmulUnreorderRoute, DynamicAsymmetricAoclPackedKeepsAoclFallback) {
     params.dtypes.compute = data_type_t::u8;
     params.dynamic_quant = true;
     params.mem_format_b = 'r';
+    params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
     params.quant_params.src_scale.buff = src_scale.data();
@@ -1495,6 +1500,7 @@ TEST(TestMatmulUnreorderRoute, SimulatedW4A8SkipsAoclBlockedPlainConversion) {
     params[0].dtypes.compute = data_type_t::s8;
     params[0].dynamic_quant = true;
     params[0].mem_format_b = 'r';
+    params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     static float src_scale = 1.0f, wei_scale = 1.0f;
     params[0].quant_params.src_scale.buff = &src_scale;
     params[0].quant_params.src_scale.dt = data_type_t::f32;
@@ -1668,7 +1674,7 @@ TEST(TestMatmulUnreorderRoute,
         p.num_threads = threads;
     }
     params[0].mem_format_b = 'r';
-    params[0].lowoha_algo = matmul_algo_t::none;
+    params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
 
     mt::ExecutionPathCaptureGuard mode_capture;
     ASSERT_EQ(matmul::group_matmul_direct(layout, trans_a, trans_b, ms, ns, ks,
@@ -1795,9 +1801,7 @@ TEST(TestMatmulUnreorderRoute, RejectsAoclBlockedFallbackWithoutAocl) {
     params[0].dtypes.wei = data_type_t::bf16;
     params[0].dtypes.dst = data_type_t::bf16;
     params[0].mem_format_b = 'r';
-    // Legacy scalar-prepack representation: mem_format_b carries AOCL
-    // provenance while lowoha_algo remains unset.
-    params[0].lowoha_algo = matmul_algo_t::none;
+    params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
 
     mt::AlgoEnvGuard algo3(3);
     mt::CustomKernelOverride custom_off(false);
@@ -1987,11 +1991,10 @@ TEST(TestMatmulUnreorderRoute, NarrowWeightInPlaceCkPackWithoutMixedMode) {
 }
 
 // With both phases covered (here by FORCE_CK), WEIGHT_CACHE=2 may pack a raw
-// BF16 single-expert weight in place.  A later call on that buffer that the route
-// does not take (here an F32 destination) cannot read the image and must fail
-// closed, not compute on packed bytes.
+// BF16 single-expert weight in place. A later unpinned dense call must return
+// to its valid one-op grouped consumer rather than fail or read packed bytes.
 TEST(TestMatmulUnreorderRoute,
-        NonRoutedCallOnSingleExpertInPlaceImageFailsClosed) {
+        DefaultRouteReturnsSingleExpertInPlaceImageToGroupedRoute) {
     if (!ck::bf16_isa_supported()) {
         GTEST_SKIP() << "AVX-512 BF16 custom kernel is unavailable";
     }
@@ -2007,7 +2010,6 @@ TEST(TestMatmulUnreorderRoute,
     WeightCacheGuard cache_mode(2);
     mt::AlgoEnvGuard algo(3);
     mt::CustomKernelOverride custom_on(true);
-    mt::SingleExpertCkPolicy force(1, 1, 1);
     matmul::clear_aocl_ck_weight_cache();
     ::reset_grp_matmul_caches();
 
@@ -2018,21 +2020,25 @@ TEST(TestMatmulUnreorderRoute,
     params.num_threads = threads;
     matmul::matmul_batch_params_t batch;
     std::vector<bfloat16_t> dst(static_cast<size_t>(M) * N);
-    ASSERT_EQ(matmul::matmul_direct('r', false, /*transB=*/true, M, N, K, 1.0f,
-                      src.data(), K, weight.data(), K, nullptr, 0.0f,
-                      dst.data(), N, true, batch, params),
-            status_t::success);
+    {
+        mt::SingleExpertCkPolicy force(1, 1, 1);
+        ASSERT_EQ(matmul::matmul_direct('r', false, /*transB=*/true, M, N, K,
+                          1.0f, src.data(), K, weight.data(), K, nullptr, 0.0f,
+                          dst.data(), N, true, batch, params),
+                status_t::success);
+    }
     if (!ck::weight_packed_in_place(weight.data())) {
         ::reset_grp_matmul_caches();
         GTEST_SKIP() << "the pack did not go in place on this configuration";
     }
-    params.dtypes.dst = data_type_t::f32;
-    const float canary = -7.0f;
-    std::vector<float> dst_f32(static_cast<size_t>(M) * N, canary);
-    EXPECT_NE(matmul::matmul_direct('r', false, /*transB=*/true, M, N, K, 1.0f,
+    std::vector<bfloat16_t> reused(static_cast<size_t>(M) * N);
+    EXPECT_EQ(matmul::matmul_direct('r', false, /*transB=*/true, M, N, K, 1.0f,
                       src.data(), K, weight.data(), K, nullptr, 0.0f,
-                      dst_f32.data(), N, true, batch, params),
+                      reused.data(), N, true, batch, params),
             status_t::success);
+    EXPECT_EQ(
+            std::memcmp(dst.data(), reused.data(), dst.size() * sizeof(dst[0])),
+            0);
     ::reset_grp_matmul_caches();
     matmul::clear_aocl_ck_weight_cache();
 }

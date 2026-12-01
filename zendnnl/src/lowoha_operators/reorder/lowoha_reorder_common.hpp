@@ -175,8 +175,8 @@ struct reorder_params_t {
    * constructed @c is_prepack is false, so existing reorder_direct
    * callers are unaffected.
    *
-   * When @c is_unreorder is true, @ref reorder_direct unpacks an
-   * AOCL-DLP blocked buffer back to a plain layout, using the same
+   * When @c is_unreorder is true, @ref reorder_direct unpacks an AOCL-DLP
+   * or native BRGEMM blocked buffer back to a plain layout, using the same
    * @c prepack fields. @c src is packed and @c dst is plain. Setting
    * both flags returns @c status_t::failure.
    *

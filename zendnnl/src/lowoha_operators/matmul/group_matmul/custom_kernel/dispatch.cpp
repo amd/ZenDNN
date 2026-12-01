@@ -31,11 +31,11 @@
 #include "../single_expert/single_expert_policy.hpp"
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
-#include "lowoha_operators/matmul/aocl_unreorder_cache.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_env.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_machine.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "pack.hpp"
 #include "qwen_gemma_llama/bf16_decode_microkernel.hpp"
 

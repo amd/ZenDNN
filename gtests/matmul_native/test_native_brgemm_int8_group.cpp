@@ -1620,10 +1620,9 @@ TEST(NativeBrgemmInt8PerGroupCheck, ServedCalls) {
     EXPECT_EQ(problem_of(c).epilogue, nat::native_epilogue_class_t::store);
 }
 
-// Calls the native BRGEMM does not serve return unimplemented with
-// lowoha_algo native_brgemm_blocked, with dst untouched and no layout of their
-// weight: groups of other than whole K quads, and an s8 source with a zero
-// point.
+// Calls the native BRGEMM does not serve fall back to the same AOCL-DLP
+// result as an explicit AOCL selection, with no native layout of their weight:
+// groups of other than whole K quads, and an s8 source with a zero point.
 TEST(NativeBrgemmInt8PerGroupDecline, UnservedCallsReturnUnimplemented) {
     if (!vnni()) GTEST_SKIP() << "no AVX-512 VNNI";
     mm::clear_matmul_weight_caches();
@@ -1656,11 +1655,19 @@ TEST(NativeBrgemmInt8PerGroupDecline, UnservedCallsReturnUnimplemented) {
         if (d.src_zp)
             set_quant(o.params.quant_params.src_zp, &zp, kS32, {1, 1});
         buffer_t dst = copy_of(o.init);
-        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
+        buffer_t expected = copy_of(o.init);
+        const nt::algo_pin_t pin(matmul_algo_t::none);
         nt::call_t call
                 = make_call(d.c, o, o.wei.get(), dst.get(), o.src_scale);
         call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-        EXPECT_TRUE(nt::refused_with(call, status_t::unimplemented));
+        call.params.weight_cache_type = 1;
+        nt::call_t baseline = call;
+        baseline.dst = expected.get();
+        baseline.params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        const status_t want = nt::run_matmul(baseline);
+        EXPECT_EQ(nt::refusal_of(call), status_t::success);
+        EXPECT_EQ(nt::run_matmul(call), want);
+        EXPECT_EQ(std::memcmp(dst.get(), expected.get(), dst.bytes), 0);
         EXPECT_EQ(nt::native_layouts(o.wei.get()), 0u)
                 << "served by the native BRGEMM";
     }

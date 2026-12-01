@@ -58,6 +58,10 @@ status_t acquire_native_weight(const native_weight_ref_t &ref,
     view.k_groups = native_k_groups(wei_dt, K);
     view.block_bytes = native_block_bytes(wei_dt, K, pack_nr);
 
+    if (ref.prepacked) {
+        view.base = static_cast<const uint8_t *>(ref.weight);
+        return status_t::success;
+    }
     if (ref.weight_cache_mode < 0 || ref.weight_cache_mode > 2) {
         log_error("native weight: weight cache mode ", ref.weight_cache_mode,
                 " is not 0, 1 or 2");

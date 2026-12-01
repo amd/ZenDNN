@@ -604,7 +604,7 @@ TEST(NativeBrgemmF16Layout, PackPlacesEveryElement) {
 TEST(NativeBrgemmF16Layout, UnpackRebuildsTheWeight) {
     SKIP_WITHOUT_NATIVE_ISA();
     for (const int K : {1, 3, 64, 1031})
-        for (const int N : {32, 96})
+        for (const int N : {1, 31, 32, 33, 96})
             for (const bool transB : {false, true})
                 for (const int pad : {0, 3}) {
                     SCOPED_TRACE("K=" + std::to_string(K)
@@ -676,7 +676,7 @@ TEST(NativeBrgemmF16Layout, KWhoseStepsExceedAnInt) {
         p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         status_t status = status_t::success;
         const char *why = nullptr;
-        EXPECT_TRUE(nat::native_layout_check('r', false, true, M, N, K, 1.0f,
+        EXPECT_FALSE(nat::native_layout_check('r', false, true, M, N, K, 1.0f,
                 buf, K, buf, K, nullptr, 0.0f, buf, N, true, 1, 1,
                 gated_t::none, p, status, why));
         EXPECT_EQ(status, status_t::unimplemented);
@@ -2317,16 +2317,13 @@ TEST(NativeBrgemmF16Route, F16OperandsOfOtherCallsNeedNoAvx512Fp16) {
     mm::clear_matmul_weight_caches();
 }
 
-// The f16 calls the native BRGEMM does not serve, each with the status the
-// tests of the native suites take from native_brgemm_refusal, and dst and
-// the weight untouched. With lowoha_algo native_brgemm_blocked: an f16 source
-// quantized to s8 for an s8 weight and an f16 weight with a bf16 source
-// (unimplemented, with their reasons); under ZENDNNL_MATMUL_ALGO=3 too: an
-// f16 call into an s8 dst and a column-major call on a constant weight,
-// whose errors the hand-back keeps (unimplemented), and a batched call that
-// names the native BRGEMM (unimplemented).  matmul_direct's checks refuse
-// before any route an f16 source quantized to s8 for an s4 weight, an f16
-// call with a weight zero point and an f16 call into a bf16 dst (failure).
+// The f16 calls the native BRGEMM does not serve. Forms the default route
+// cannot compute retain their native status with dst and weight untouched.
+// A column-major call on a constant weight retains the native error because
+// the default route cannot compute it correctly. An explicitly named batched
+// call falls back and matches the algorithm-unset route. matmul_direct's
+// checks refuse before any route an f16 source quantized to s8 for an s4
+// weight, an f16 call with a weight zero point and an f16 call into a bf16 dst.
 TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
@@ -2413,17 +2410,27 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             batch.Batch_B = 1;
             mm::matmul_params p = d.call.params;
             p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+            std::vector<uint16_t> expected(dst.size(), kUnwrittenF16);
+            mm::matmul_params fallback = p;
+            fallback.lowoha_algo = matmul_algo_t::none;
+            status_t fallback_status = status_t::success;
+            {
+                const nt::algo_pin_t none(matmul_algo_t::none);
+                fallback_status = mm::matmul_direct('r', false, false, s.M, s.N,
+                        s.K, 1.0f, src.data(), s.lda(), d.wei.get(), s.ldb(),
+                        nullptr, 0.0f, expected.data(), s.ldc(), true, batch,
+                        fallback);
+            }
             const status_t refused = mm::native_brgemm_refusal('r', false,
                     false, s.M, s.N, s.K, 1.0f, src.data(), s.lda(),
                     d.wei.get(), s.ldb(), nullptr, 0.0f, dst.data(), s.ldc(),
                     true, batch, p);
-            EXPECT_EQ(refused, status_t::unimplemented);
+            EXPECT_EQ(refused, status_t::success);
             const status_t st = mm::matmul_direct('r', false, false, s.M, s.N,
                     s.K, 1.0f, src.data(), s.lda(), d.wei.get(), s.ldb(),
                     nullptr, 0.0f, dst.data(), s.ldc(), true, batch, p);
-            EXPECT_EQ(st, refused);
-            EXPECT_TRUE(std::all_of(dst.begin(), dst.end(),
-                    [](uint16_t v) { return v == kUnwrittenF16; }));
+            EXPECT_EQ(st, fallback_status);
+            EXPECT_EQ(dst, expected);
         }
         {
             // W4A8 with an f16 source: the checks take W4A8 only from an s8

@@ -14,13 +14,11 @@
  * limitations under the License.
  ******************************************************************************/
 
-// The calls that ask for the native BRGEMM and that it does not serve: with
-// lowoha_algo native_brgemm_blocked each returns its error from matmul_direct,
-// with dst untouched, the weight left raw, and one error line naming the
-// reason; under ZENDNNL_MATMUL_ALGO=3 a call without lowoha_algo takes the
-// default route instead, unless its arguments are wrong, its buffer holds
-// an image the native BRGEMM wrote, or the default route does not compute
-// its form correctly.  Calls of N not a multiple of 32 are served.
+// Calls that ask for the native BRGEMM and that it does not serve: both an
+// explicit lowoha_algo and ZENDNNL_MATMUL_ALGO=3 take a safe refusal to the
+// default route. They retain the native error when arguments are wrong, the
+// buffer holds an image native wrote, or the default route does not compute
+// the form correctly. Calls of N not a multiple of 32 are served.
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +35,7 @@
 #include <gtest/gtest.h>
 
 #include "gtest_utils.hpp"
+#include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
@@ -81,6 +80,7 @@ struct refused_t {
     const char *kept = nullptr;
     char layout = 'r';
     std::vector<uint16_t> half_scales;
+    std::vector<uint16_t> half_zps;
     std::vector<int8_t> wei_zps;
     /// A binary_add operand of [M, N] whose rows are operand_ld apart.
     std::vector<float> operand;
@@ -274,16 +274,14 @@ std::string default_route_line(const std::string &reason) {
             + ") takes the default route";
 }
 
-// Each class, per call (lowoha_algo native_brgemm_blocked): native_brgemm_refusal
-// gives its status and names its reason, and matmul_direct returns that
-// status, with dst holding its values, the weight its bytes, no native
-// layout of the weight, and an error line naming the reason
-// (run_matmul_direct) and that no other route takes the call.
-TEST(NativeBrgemmRefusal, EveryClassReturnsItsStatus) {
+// Classes that AOCL cannot serve keep their native refusal after an explicit
+// native selection, with dst and weight bytes unchanged.
+TEST(NativeBrgemmRefusal, ClassesWithoutAoclFallbackReturnTheirStatus) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     for (const auto &rp : refused_cases()) {
         refused_t &r = *rp;
+        if (r.kept == nullptr) continue;
         SCOPED_TRACE(
                 std::string(r.name) + ", lowoha_algo native_brgemm_blocked");
         r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
@@ -307,6 +305,201 @@ TEST(NativeBrgemmRefusal, EveryClassReturnsItsStatus) {
         EXPECT_EQ(std::memcmp(r.wei.get(), raw.data(), raw.size()), 0);
         EXPECT_EQ(nt::native_layouts(r.wei.get()), 0u);
     }
+}
+
+TEST(NativeBrgemmRefusal, NativeSelectionsFallbackToAoclForWoq) {
+    if (!ZENDNNL_DEPENDS_AOCLDLP) GTEST_SKIP() << "WOQ fallback needs AOCL-DLP";
+    constexpr int M = 4, N = 64, K = 64;
+    uint32_t seed = 7300;
+    for (const data_type_t wei_dt : {s4, u4})
+        for (int granularity = 0; granularity < 3; ++granularity)
+            for (const data_type_t scale_dt : {f32, bf16}) {
+                const std::vector<data_type_t> zp_dts = wei_dt == u4
+                        ? std::vector<data_type_t> {s8, bf16}
+                        : std::vector<data_type_t> {data_type_t::none};
+                for (const data_type_t zp_dt : zp_dts)
+                    for (const bool process_selection : {false, true})
+                        for (const int32_t wc : {1, 2}) {
+                            const char *granularity_name = granularity == 0
+                                    ? "per-tensor"
+                                    : granularity == 1 ? "per-channel"
+                                                       : "per-group";
+                            SCOPED_TRACE(std::string(wei_dt == s4 ? "s4" : "u4")
+                                    + " " + granularity_name
+                                    + " scale=" + dtype_info(scale_dt)
+                                    + " zp=" + dtype_info(zp_dt)
+                                    + (process_selection ? " process"
+                                                         : " explicit")
+                                    + " wc=" + std::to_string(wc));
+                            auto rp = make_case("WOQ fallback", "", bf16,
+                                    wei_dt, bf16, M, N, K, seed += 4);
+                            refused_t &r = *rp;
+                            auto &q = r.c.params.quant_params;
+                            const size_t count = granularity == 0
+                                    ? 1
+                                    : static_cast<size_t>(
+                                              granularity == 1 ? N : 2 * N);
+                            const std::vector<int64_t> dims = granularity == 0
+                                    ? std::vector<int64_t> {1, 1}
+                                    : granularity == 1
+                                    ? std::vector<int64_t> {1, N}
+                                    : std::vector<int64_t> {2, N};
+                            if (scale_dt == f32) {
+                                r.wei_scales.assign(count, 0.25f);
+                                q.wei_scale.buff = r.wei_scales.data();
+                            } else {
+                                r.half_scales.assign(count, 0x3e80);
+                                q.wei_scale.buff = r.half_scales.data();
+                            }
+                            q.wei_scale.dt = scale_dt;
+                            q.wei_scale.dims = dims;
+                            if (wei_dt == u4) {
+                                if (zp_dt == s8) {
+                                    r.wei_zps.assign(count, 8);
+                                    q.wei_zp.buff = r.wei_zps.data();
+                                } else {
+                                    r.half_zps.assign(count, 0x4100);
+                                    q.wei_zp.buff = r.half_zps.data();
+                                }
+                                q.wei_zp.dt = zp_dt;
+                                q.wei_zp.dims = dims;
+                            }
+                            const std::vector<uint8_t> raw(
+                                    static_cast<uint8_t *>(r.wei.get()),
+                                    static_cast<uint8_t *>(r.wei.get())
+                                            + r.wei.bytes);
+
+                            nt::buffer_t expected
+                                    = nt::make_buffer(r.dst.bytes);
+                            nt::call_t baseline = r.c;
+                            baseline.dst = expected.get();
+                            baseline.params.lowoha_algo
+                                    = matmul_algo_t::aocl_dlp_blocked;
+                            baseline.params.weight_cache_type = 1;
+                            {
+                                const nt::algo_pin_t pin(matmul_algo_t::none);
+                                ASSERT_EQ(nt::run_matmul(baseline),
+                                        status_t::success);
+                            }
+
+                            std::memset(r.dst.get(), 0, r.dst.bytes);
+                            r.c.params.weight_cache_type = wc;
+                            if (!process_selection)
+                                r.c.params.lowoha_algo
+                                        = matmul_algo_t::native_brgemm_blocked;
+                            const nt::algo_pin_t pin(process_selection
+                                            ? matmul_algo_t::
+                                                      native_brgemm_blocked
+                                            : matmul_algo_t::none);
+                            ASSERT_EQ(nt::run_matmul(r.c), status_t::success);
+                            EXPECT_EQ(std::memcmp(r.dst.get(), expected.get(),
+                                              r.dst.bytes),
+                                    0);
+                            EXPECT_EQ(std::memcmp(r.wei.get(), raw.data(),
+                                              raw.size()),
+                                    0);
+                            mm::clear_matmul_weight_caches();
+                        }
+            }
+}
+
+TEST(NativeBrgemmRefusal, WoqBf16RowBroadcastMulIsRejectedBeforeFallback) {
+    if (!ZENDNNL_DEPENDS_AOCLDLP) GTEST_SKIP() << "WOQ fallback needs AOCL-DLP";
+    constexpr int M = 4, N = 64, K = 64;
+    const nt::buffer_t operand = nt::random_buffer(bf16, N, 7390, -1.0f, 1.0f);
+    for (const bool process_selection : {false, true}) {
+        auto rp = make_case("WOQ bf16 binary_mul", "", bf16, s4, bf16, M, N, K,
+                process_selection ? 7392 : 7396);
+        refused_t &r = *rp;
+        mm::matmul_post_op mul;
+        mul.po_type = zendnnl::common::post_op_type_t::binary_mul;
+        mul.buff = operand.get();
+        mul.dtype = bf16;
+        mul.dims = {1, N};
+        mul.leading_dim = N;
+        r.c.params.postop_.push_back(mul);
+        EXPECT_EQ(mm::validate_matmul_direct_inputs(r.c.src, r.c.wei, r.c.dst,
+                          M, N, K, 1, 1, r.c.params, r.c.is_weights_const,
+                          /*native=*/false),
+                status_t::success)
+                << "the algorithm-unset AOCL validation changed";
+        if (!process_selection)
+            r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        const nt::algo_pin_t pin(process_selection
+                        ? matmul_algo_t::native_brgemm_blocked
+                        : matmul_algo_t::none);
+        EXPECT_EQ(nt::run_matmul(r.c), status_t::failure);
+        EXPECT_EQ(std::memcmp(r.dst.get(), r.prior.get(), r.dst.bytes), 0);
+    }
+}
+
+TEST(NativeBrgemmRefusal, InvalidWoqMetadataIsRejectedBeforeFallback) {
+    constexpr int M = 4, N = 64;
+    struct invalid_t {
+        const char *name;
+        data_type_t wei;
+        int K;
+        int form;
+    };
+    const invalid_t cases[] = {
+            {"missing weight scale", s4, 64, 0},
+            {"f16 weight scale", s4, 64, 1},
+            {"malformed weight scale dims", s4, 64, 2},
+            {"odd weight scale group", s4, 60, 3},
+            {"s4 weight zero point", s4, 64, 4},
+            {"mismatched u4 zero-point groups", u4, 64, 5},
+    };
+    uint32_t seed = 7400;
+    for (const bool process_selection : {false, true})
+        for (const invalid_t &cs : cases) {
+            SCOPED_TRACE(std::string(cs.name)
+                    + (process_selection ? ", process" : ", explicit"));
+            auto rp = make_case(
+                    cs.name, "", bf16, cs.wei, bf16, M, N, cs.K, seed += 4);
+            refused_t &r = *rp;
+            auto &q = r.c.params.quant_params;
+            if (cs.form == 0) {
+                q.wei_scale = {};
+            } else if (cs.form == 1) {
+                q.wei_scale.buff = nullptr;
+                r.half_scales.assign(N, 0x3400);
+                q.wei_scale.buff = r.half_scales.data();
+                q.wei_scale.dt = data_type_t::f16;
+            } else if (cs.form == 2) {
+                q.wei_scale.dims = {2, N - 1};
+            } else if (cs.form == 3) {
+                r.wei_scales.assign(static_cast<size_t>(4) * N, 0.25f);
+                q.wei_scale.buff = r.wei_scales.data();
+                q.wei_scale.dims = {4, N};
+            } else if (cs.form == 4) {
+                q.wei_zp.buff = &r.zp;
+                q.wei_zp.dt = s32;
+                q.wei_zp.dims = {1};
+            } else {
+                r.wei_scales.assign(static_cast<size_t>(2) * N, 0.25f);
+                q.wei_scale.buff = r.wei_scales.data();
+                q.wei_scale.dims = {2, N};
+                r.wei_zps.assign(static_cast<size_t>(4) * N, 8);
+                q.wei_zp.buff = r.wei_zps.data();
+                q.wei_zp.dt = s8;
+                q.wei_zp.dims = {4, N};
+            }
+            if (cs.form == 4) {
+                EXPECT_EQ(mm::validate_matmul_direct_inputs(r.c.src, r.c.wei,
+                                  r.c.dst, M, N, cs.K, 1, 1, r.c.params,
+                                  r.c.is_weights_const, /*native=*/false),
+                        status_t::success)
+                        << "the algorithm-unset AOCL validation changed";
+            }
+            if (!process_selection)
+                r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+            const nt::algo_pin_t pin(process_selection
+                            ? matmul_algo_t::native_brgemm_blocked
+                            : matmul_algo_t::none);
+            EXPECT_EQ(nt::run_matmul(r.c), status_t::failure);
+            EXPECT_EQ(std::memcmp(r.dst.get(), r.prior.get(), r.dst.bytes), 0);
+            EXPECT_EQ(nt::native_layouts(r.wei.get()), 0u);
+        }
 }
 
 /// The values of r's dst that differ from the f64 model of its call (an
@@ -579,9 +772,9 @@ TEST(NativeBrgemmRefusal, WrongArgumentsKeepTheirStatus) {
 // A call matmul_direct's checks take only for the native BRGEMM (f16 weight
 // scales of W4A8) that the native BRGEMM hands back (a gated call with beta
 // over a dst of N / 2 columns)
-// fails the default route's checks under ZENDNNL_MATMUL_ALGO=3: no route
-// reads its scales, and dst keeps its values.  With lowoha_algo
-// native_brgemm_blocked it is the native BRGEMM's refusal.
+// fails the default route's checks for both ZENDNNL_MATMUL_ALGO=3 and an
+// explicit native lowoha_algo: no route reads its scales, and dst keeps its
+// values.
 TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -628,13 +821,12 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
         q.src_scale.dt = bf16;
         q.src_scale.dims = {M, 1};
         std::string log;
-        EXPECT_EQ(run_logged(c, log),
-                per_call ? status_t::unimplemented : status_t::failure);
+        EXPECT_EQ(run_logged(c, log), status_t::failure);
         if (commonlog_error_enabled()) {
             EXPECT_EQ(lines_with(log,
                               "W4A8 weight scale supports only f32 or "
                               "bf16 data type"),
-                    per_call ? 0 : 1)
+                    1)
                     << log;
         }
         EXPECT_EQ(std::memcmp(dst.get(), prior.get(), prior.bytes), 0);
@@ -1144,7 +1336,6 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
         GTEST_SKIP() << "an AOCL-DLP prepack needs AOCL-DLP";
     WeightCacheGuard global_cache(2);
     const DlpMHintGuard m_hint(4);
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const int M = 4, K = 64, N = 512;
     const nt::buffer_t raw = nt::random_buffer(
             s8, static_cast<size_t>(K) * N, 8700, -8.0f, 8.0f);
@@ -1156,14 +1347,22 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
     rp.prepack.K = K;
     rp.prepack.N = N;
     rp.prepack.ldb = N;
-    const size_t bytes = rdr::weight_prepack_size(rp),
-                 sums = static_cast<size_t>(N) * sizeof(int32_t);
+    size_t bytes = 0;
+    nt::buffer_t packed;
+    {
+        // Produce an AOCL image before process ALGO 3 is enabled. Once ALGO 3
+        // is active, every public AOCL prepack request becomes native.
+        const nt::algo_pin_t prepack_pin(matmul_algo_t::none);
+        bytes = rdr::weight_prepack_size(rp);
+        packed = nt::kept_until_exit(nt::make_buffer(bytes));
+        ASSERT_EQ(rdr::reorder_direct(raw.get(), packed.get(), rp),
+                status_t::success);
+    }
+    const size_t sums = static_cast<size_t>(N) * sizeof(int32_t);
     ASSERT_GE(bytes, static_cast<size_t>(K) * N + sums);
-    nt::buffer_t packed = nt::kept_until_exit(nt::make_buffer(bytes));
-    ASSERT_EQ(rdr::reorder_direct(raw.get(), packed.get(), rp),
-            status_t::success);
     const std::vector<uint8_t> prepack(
             packed.as<uint8_t>(), packed.as<uint8_t>() + bytes);
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
     const nt::buffer_t src = nt::random_buffer(
             u8, static_cast<size_t>(M) * K, 8702, 0.0f, 255.0f);
     const float src_scale = 0.03125f, wei_scale = 0.0625f;
@@ -1173,6 +1372,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
     p.dtypes.wei = s8;
     p.dtypes.dst = f32;
     p.mem_format_b = 'r';
+    p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     p.weight_cache_type = 2;
     p.quant_params.src_scale.buff = &src_scale;
     p.quant_params.src_scale.dt = f32;
@@ -1934,6 +2134,7 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     for (const auto &rp : refused_cases()) {
         refused_t &r = *rp;
+        if (r.kept == nullptr) continue;
         SCOPED_TRACE(r.name);
         r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         const nt::call_t &c = r.c;
@@ -1948,46 +2149,6 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
         else
             EXPECT_TRUE(native_refusal_verified());
     }
-}
-
-// A call that names native_brgemm_blocked on a reordered weight (mem_format_b 'r'),
-// bf16 and u8 x s8: unimplemented, with dst holding its values and the
-// weight its bytes, and a reason naming what the call lacks: with the
-// algorithm unset, ZENDNNL_MATMUL_ALGO=3; under it, a weight the native
-// BRGEMM takes as AOCL-DLP blocked.
-TEST(NativeBrgemmRefusal, AReorderedWeightIsRefusedForWhatTheCallLacks) {
-    if (!native_isa())
-        GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
-    uint32_t seed = 7400;
-    for (const bool algo3 : {false, true})
-        for (const bool int8 : {false, true}) {
-            const nt::algo_pin_t pin(algo3
-                            ? matmul_algo_t::native_brgemm_blocked
-                            : matmul_algo_t::none);
-            auto rp = make_case(int8 ? "u8 x s8 on a reordered weight"
-                                     : "bf16 on a reordered weight",
-                    algo3 ? "a reordered weight other than an AOCL-DLP "
-                            "blocked one under process-wide "
-                            "native_brgemm_blocked"
-                          : "a reordered weight without process-wide "
-                            "native_brgemm_blocked",
-                    int8 ? u8 : bf16, int8 ? s8 : bf16, int8 ? f32 : bf16, 4,
-                    64, 64, seed += 4);
-            refused_t &r = *rp;
-            SCOPED_TRACE(std::string(r.name)
-                    + (algo3 ? ", ZENDNNL_MATMUL_ALGO=3"
-                             : ", ZENDNNL_MATMUL_ALGO unset"));
-            r.c.params.mem_format_b = 'r';
-            r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-            const std::vector<uint8_t> raw(static_cast<uint8_t *>(r.wei.get()),
-                    static_cast<uint8_t *>(r.wei.get()) + r.wei.bytes);
-            std::string reason;
-            EXPECT_EQ(nt::refusal_of(r.c, &reason), status_t::unimplemented);
-            EXPECT_EQ(reason, r.reason);
-            EXPECT_TRUE(nt::refused_with(r.c, status_t::unimplemented));
-            EXPECT_EQ(std::memcmp(r.dst.get(), r.prior.get(), r.dst.bytes), 0);
-            EXPECT_EQ(std::memcmp(r.wei.get(), raw.data(), raw.size()), 0);
-        }
 }
 
 // The same calls with the algorithm unset are not the native BRGEMM's:
@@ -2023,39 +2184,10 @@ std::vector<std::unique_ptr<refused_t>> kept_cases() {
         r.half_scales.assign(n, bits);
         return static_cast<void *>(r.half_scales.data());
     };
-    const char *w4a16 = "W4A16 with per-group or f16 weight scales";
     const char *column
             = "a column-major call on a constant weight or with "
               "integer operands";
     const char *scales = "these weight and source scale types";
-    v.push_back(make_case("bf16 x s4 per group",
-            "s4 weight with a source other than s8", bf16, s4, bf16, M, N, K,
-            seed += 4));
-    per_group(*v.back());
-    v.back()->kept = w4a16;
-    v.push_back(make_case("bf16 x u4 per group with zero points",
-            "weight type other than bf16 / s8 / s4 / f32 / f16", bf16, u4, bf16,
-            M, N, K, seed += 4));
-    {
-        refused_t &r = *v.back();
-        per_group(r);
-        r.wei_zps.assign(static_cast<size_t>(G) * N, 8);
-        auto &q = r.c.params.quant_params;
-        q.wei_zp.buff = r.wei_zps.data();
-        q.wei_zp.dt = s8;
-        q.wei_zp.dims = {G, N};
-        r.kept = w4a16;
-    }
-    v.push_back(make_case("bf16 x s4 with f16 weight scales",
-            "s4 weight with a source other than s8", bf16, s4, bf16, M, N, K,
-            seed += 4));
-    {
-        refused_t &r = *v.back();
-        auto &q = r.c.params.quant_params;
-        q.wei_scale.buff = half_scales(r, N, 0x3400);
-        q.wei_scale.dt = data_type_t::f16;
-        r.kept = w4a16;
-    }
     for (const data_type_t src_dt : {bf16, f32}) {
         v.push_back(make_case(
                 src_dt == bf16 ? "W8A16, bf16 source" : "W8A16, f32 source",
@@ -2166,19 +2298,7 @@ std::vector<std::unique_ptr<refused_t>> kept_cases() {
         q.src_scale.dt = bf16;
         r.kept = scales;
     }
-    // W4A16 of {4, N} weight scales, and an f32 column-major call on a
-    // constant weight.
-    v.push_back(make_case("bf16 x s4 with {4, N} weight scales",
-            "s4 weight with a source other than s8", bf16, s4, bf16, M, N, K,
-            7880));
-    {
-        refused_t &r = *v.back();
-        r.wei_scales.assign(static_cast<size_t>(4) * N, 0.25f);
-        auto &q = r.c.params.quant_params;
-        q.wei_scale.buff = r.wei_scales.data();
-        q.wei_scale.dims = {4, N};
-        r.kept = w4a16;
-    }
+    // An f32 column-major call on a constant weight.
     v.push_back(make_case("f32 column-major on a constant weight",
             "a column-major call", f32, f32, f32, M, N, K, 7884));
     column_major(*v.back());
@@ -2214,22 +2334,12 @@ std::vector<std::unique_ptr<refused_t>> kept_cases() {
         v.back()->c.params.quant_params.wei_scale = {};
         v.back()->kept = types;
     }
-    // Weight zero points: of an s4 weight, of one value per column, over a
-    // source the call quantizes, and with alpha.
+    // S8 weight zero points: one value per column, over a source the call
+    // quantizes, and with alpha. An s4 WOQ zero point is rejected by common
+    // validation before native selection.
     const char *zero_point
             = "a weight zero point of more than one value, or over a source "
               "it quantizes";
-    v.push_back(make_case("bf16 x s4 with a weight zero point",
-            "s4 weight with a source other than s8", bf16, s4, f32, M, N, K,
-            7916));
-    {
-        refused_t &r = *v.back();
-        auto &q = r.c.params.quant_params;
-        q.wei_zp.buff = &r.zp;
-        q.wei_zp.dt = s32;
-        q.wei_zp.dims = {1};
-        r.kept = "W4A16 with a zero point of its s4 weight";
-    }
     v.push_back(make_case("u8 x s8 with a weight zero point per column",
             "weight zero points", u8, s8, f32, M, N, K, 7920));
     {
@@ -2293,8 +2403,8 @@ std::vector<std::unique_ptr<refused_t>> kept_cases() {
 // and matmul_direct give unimplemented), with dst holding its values, the
 // weight its bytes, no native layout, and one error line that names the
 // native reason and why the call is not handed back, and no default-route
-// line. With lowoha_algo native_brgemm_blocked the error and its line are as for
-// any other refusal.
+// line. An explicit native lowoha_algo retains the same error when AOCL-DLP
+// cannot compute the call correctly.
 TEST(NativeBrgemmRefusal, WhatTheDefaultRouteComputesWronglyKeepsItsError) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -2326,7 +2436,7 @@ TEST(NativeBrgemmRefusal, WhatTheDefaultRouteComputesWronglyKeepsItsError) {
                         lines_with(log, "; not handed back: the default route"),
                         per_call ? 0 : 1)
                         << log;
-                EXPECT_EQ(lines_with(log, r.kept), per_call ? 0 : 1) << log;
+                EXPECT_EQ(lines_with(log, r.kept), 1) << log;
                 EXPECT_EQ(lines_with(log,
                                   "lowoha_algo native_brgemm_blocked takes no "
                                   "other "

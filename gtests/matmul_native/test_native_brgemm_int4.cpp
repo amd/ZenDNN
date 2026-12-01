@@ -2198,10 +2198,10 @@ TEST(NativeBrgemmInt4LayoutRule, TakesAndDeclines) {
 
 // matmul_direct's checks take f16 weight scales of a DA8W4 call only when
 // the call asks for blocked native BRGEMM (the process-wide ALGO 3, or
-// lowoha_algo native_brgemm_blocked on one call): every other call is refused, a
-// batched call or one that names another algorithm under ALGO 3 too. An
-// f32 source or dst is taken on every route; an f32 source with a bf16 dst
-// on none, as for any call.
+// lowoha_algo native_brgemm_blocked on one call): every other call is refused,
+// a batched call or one that names another algorithm under ALGO 3 too. An f32
+// source or dst is taken on every route; an f32 source with a bf16 dst on
+// none, as for any call.
 TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
     struct combo_t {
         src_t src;
@@ -2563,14 +2563,7 @@ TEST(NativeBrgemmInt4Refusal, UnservedCallsReturnUnimplemented) {
         k.params.packing.pack_format_b = 1;
         EXPECT_EQ(nt::refusal_of(k), handed_back);
         k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-        EXPECT_TRUE(nt::refused_with(k, status_t::unimplemented));
-    }
-    {
-        nt::call_t k = good;
-        k.params.mem_format_b = 'r';
         EXPECT_EQ(nt::refusal_of(k), handed_back);
-        k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-        EXPECT_TRUE(nt::refused_with(k, status_t::unimplemented));
     }
     {
         nt::call_t k = good;
@@ -2584,8 +2577,8 @@ TEST(NativeBrgemmInt4Refusal, UnservedCallsReturnUnimplemented) {
                         k.K, k.alpha, k.src, k.lda_or_tight(), k.wei,
                         k.ldb_or_tight(), k.bias, k.beta, k.dst,
                         k.ldc_or_tight(), true, batch, k.params, nullptr, &why),
-                status_t::unimplemented);
-        EXPECT_STREQ(why, "a batched call");
+                status_t::success);
+        EXPECT_EQ(why, nullptr);
     }
     EXPECT_EQ(std::memcmp(dst.get(), o.init.get(), dst.bytes), 0)
             << "dst written by a refused call";

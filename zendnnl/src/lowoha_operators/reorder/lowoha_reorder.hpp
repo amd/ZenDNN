@@ -53,7 +53,7 @@ using zendnnl::memory::status_t;
  *
  *   - Weight unreorder
  *       Selected when @c params.is_unreorder is true (the inverse of
- *       weight prepack). Unpacks an AOCL-DLP blocked weight buffer
+ *       weight prepack). Unpacks an AOCL-DLP or native BRGEMM blocked buffer
  *       (@p src) back into a plain (or transposed) buffer
  *       (@p dst), same dtype, reusing the @c params.prepack fields.
  *       The caller must have queried the destination size via
@@ -108,8 +108,8 @@ using zendnnl::memory::status_t;
  *
  * @return @c status_t::success on success;
  *         @c status_t::unimplemented when the selected mode is not
- *         available (e.g. unreorder of a non-AOCL layout or unsupported
- *         dtype, or a build without AOCL-DLP);
+ *         available (e.g. unreorder of an unsupported layout/dtype, or an
+ *         AOCL layout in a build without AOCL-DLP);
  *         @c status_t::failure otherwise (invalid parameters, both
  *         @c is_prepack and @c is_unreorder, null pointers, an AOCL
  *         unreorder error, ...).

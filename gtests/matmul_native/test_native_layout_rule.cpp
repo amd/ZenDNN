@@ -41,7 +41,6 @@
 #endif
 
 #include "gtest_utils.hpp"
-#include "lowoha_operators/matmul/aocl_unreorder_cache.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_route.hpp"
@@ -56,6 +55,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
 #include "moe_test_utils.hpp"
@@ -294,7 +294,7 @@ TEST(NativeLayoutRule, NWhoseBlocksExceedAnInt) {
         p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         status_t status = status_t::success;
         const char *why = nullptr;
-        EXPECT_TRUE(native::native_layout_check('r', false, false, 1, N, 1,
+        EXPECT_FALSE(native::native_layout_check('r', false, false, 1, N, 1,
                 1.0f, buf, 1, buf, N, nullptr, 0.0f, buf, N, true, 1, 1,
                 matmul_gated_act_t::none, p, status, why));
         EXPECT_EQ(status, status_t::unimplemented);
@@ -335,7 +335,7 @@ TEST(NativeLayoutRule, Bf16KWhosePairsExceedAnInt) {
         p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         status_t status = status_t::success;
         const char *why = nullptr;
-        EXPECT_TRUE(native::native_layout_check('r', false, false, M, N, K,
+        EXPECT_FALSE(native::native_layout_check('r', false, false, M, N, K,
                 1.0f, buf, K, buf, N, nullptr, 0.0f, buf, N, true, 1, 1,
                 matmul_gated_act_t::none, p, status, why));
         EXPECT_EQ(status, status_t::unimplemented);
@@ -1277,12 +1277,11 @@ TEST_F(NativeLayoutRuleRoute, GatedActivationOnRawWeightReachesNative) {
             }
 }
 
-// A gated call with a softmax: with lowoha_algo native_brgemm_blocked the native
-// BRGEMM returns unimplemented, with dst untouched; with ALGO unset the
-// one-op group route runs it on AOCL-DLP, which takes a gated activation only
-// with post-ops its chain applies (unimplemented, dst untouched), and serves
-// it in a build without AOCL-DLP; under ALGO 3 native BRGEMM hands it to
-// that route.  A gated call over a weight of N not a multiple of 32 is
+// A gated call with a softmax: process-wide and explicit native selections
+// hand it to the same default route as an unset call. AOCL-DLP takes a gated
+// activation only with post-ops its chain applies (unimplemented, dst
+// untouched), and a build without AOCL-DLP serves it. A gated call over a
+// weight of N not a multiple of 32 is
 // served over its padded layout, with the group route's result within its
 // band.
 TEST_F(NativeLayoutRuleRoute, GatedCallsNativeDoesNotServeReturnAnError) {
@@ -1334,12 +1333,13 @@ TEST_F(NativeLayoutRuleRoute, GatedCallsNativeDoesNotServeReturnAnError) {
                 matmul_params named = p;
                 named.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
                 std::vector<float> refused(want.size(), kCanary);
-                EXPECT_EQ(refused_call(c.M, c.N, c.K, c.src.data(), c.K,
+                EXPECT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K,
                                   w_native.data(), c.ldb, false, refused.data(),
-                                  c.N, named, 1, act),
-                        status_t::unimplemented);
-                EXPECT_EQ(std::count(refused.begin(), refused.end(), kCanary),
-                        static_cast<std::ptrdiff_t>(refused.size()));
+                                  c.N, named, 1, true, nullptr, act),
+                        want_status);
+                EXPECT_EQ(std::memcmp(refused.data(), want.data(),
+                                  want.size() * sizeof(float)),
+                        0);
                 EXPECT_EQ(native::native_weight_layouts(w_native.data()), 0u);
             } else {
                 ASSERT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K,
@@ -1568,9 +1568,7 @@ TEST_F(NativeLayoutRuleRoute, RefusedCallOnARawWeightReturnsAnError) {
                                                                : &act);
             };
             const status_t st = run(w, out);
-            if (per_call) {
-                EXPECT_NE(st, status_t::success);
-            } else if (call.layout != 'r' || call.mem_format_a != 'n'
+            if (call.layout != 'r' || call.mem_format_a != 'n'
                     || call.src_dt != data_type_t::bf16) {
                 EXPECT_EQ(st, status_t::unimplemented);
                 EXPECT_TRUE(std::all_of(out.begin(), out.end(),
@@ -1578,6 +1576,7 @@ TEST_F(NativeLayoutRuleRoute, RefusedCallOnARawWeightReturnsAnError) {
             } else {
                 reset_grp_matmul_caches();
                 config_.cfg.set_algo(kAlgoNone);
+                p.lowoha_algo = matmul_algo_t::none;
                 std::vector<bfloat16_t> w_unset = c.wei;
                 std::vector<float> out_unset(out.size(), kCanary);
                 EXPECT_EQ(run(w_unset, out_unset), st);
@@ -1595,10 +1594,9 @@ TEST_F(NativeLayoutRuleRoute, RefusedCallOnARawWeightReturnsAnError) {
 }
 
 // A GGML-packed weight is never read in the native layout: the native
-// BRGEMM returns unimplemented for a call on it that names it and leaves dst
-// untouched; under ALGO 3 without lowoha_algo it hands the call back, or
-// in a build without AOCL-DLP, whose reference kernel does not read the
-// pack, returns unimplemented.
+// BRGEMM returns unimplemented and hands both process-wide and explicit
+// native selections back to AOCL-DLP; without AOCL-DLP the reference route
+// cannot read the pack and the native refusal is retained.
 TEST_F(NativeLayoutRuleRoute, GgmlPackedWeightReturnsAnError) {
     if (!has_vnni()) GTEST_SKIP() << "needs AVX512-VNNI";
     config_.cfg.set_algo(kAlgoNative);
@@ -1614,9 +1612,11 @@ TEST_F(NativeLayoutRuleRoute, GgmlPackedWeightReturnsAnError) {
                       matmul_gated_act_t::none, p, nullptr, st),
             !ZENDNNL_DEPENDS_AOCLDLP);
     p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-    EXPECT_TRUE(native::native_layout_matmul('r', false, false, c.M, c.N, c.K,
-            1.0f, c.src.data(), c.K, w.data(), c.N, nullptr, 0.0f, dst.data(),
-            c.N, true, 1, kThreads, matmul_gated_act_t::none, p, nullptr, st));
+    EXPECT_EQ(native::native_layout_matmul('r', false, false, c.M, c.N, c.K,
+                      1.0f, c.src.data(), c.K, w.data(), c.N, nullptr, 0.0f,
+                      dst.data(), c.N, true, 1, kThreads,
+                      matmul_gated_act_t::none, p, nullptr, st),
+            !ZENDNNL_DEPENDS_AOCLDLP);
     EXPECT_EQ(st, status_t::unimplemented);
     EXPECT_EQ(native::native_weight_layouts(w.data()), 0u);
     EXPECT_TRUE(std::all_of(
@@ -1732,9 +1732,9 @@ TEST_F(NativeLayoutRuleRoute, F16DstIsServedEndToEnd) {
     }
 }
 
-// A batched call that asks for the native BRGEMM returns unimplemented, with
-// dst untouched and the weight left raw.
-TEST_F(NativeLayoutRuleRoute, BatchedCallReturnsAnError) {
+// A batched call that asks for native falls back to the normal BMM route and
+// leaves the weight raw.
+TEST_F(NativeLayoutRuleRoute, BatchedCallFallsBack) {
     if (!has_bf16()) GTEST_SKIP() << "needs AVX512-BF16";
     const Bf16Case c(4, 64, 64);
     std::vector<bfloat16_t> w = c.wei;
@@ -1745,9 +1745,9 @@ TEST_F(NativeLayoutRuleRoute, BatchedCallReturnsAnError) {
     p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     p.weight_cache_type = 2;
     std::vector<float> dst(2 * static_cast<size_t>(c.M) * c.N, kCanary);
-    EXPECT_EQ(refused_call(c.M, c.N, c.K, src.data(), c.K, w.data(), c.ldb,
+    EXPECT_EQ(routed_call(c.M, c.N, c.K, src.data(), c.K, w.data(), c.ldb,
                       false, dst.data(), c.N, p, /*batch_a=*/2),
-            status_t::unimplemented);
+            status_t::success);
     EXPECT_EQ(native::native_weight_layouts(w.data()), 0u);
     EXPECT_FALSE(packed_in_place(w));
 }
@@ -1796,6 +1796,10 @@ TEST_F(NativeLayoutRuleRoute, DefaultRouteEngagesCustomKernel) {
 /// asks for.
 std::vector<uint8_t> aocl_prepack(const void *w, data_type_t wei,
         data_type_t src, int K, int N, int ldb, bool transB, int group = 0) {
+    // Build the historical AOCL image before enabling process ALGO 3. Under
+    // ALGO 3 every public aocl_dlp_blocked prepack request becomes native.
+    MatmulConfigGuard prepack_config;
+    prepack_config.cfg.set_algo(kAlgoNone);
     rdr::reorder_params_t rp = prepack_request(matmul_algo_t::aocl_dlp_blocked,
             wei, src, K, N, ldb, transB, false, 0, group);
     rp.num_threads = kThreads;
@@ -1804,6 +1808,22 @@ std::vector<uint8_t> aocl_prepack(const void *w, data_type_t wei,
     EXPECT_GT(bytes, 0u);
     EXPECT_EQ(rdr::reorder_direct(w, out.data(), rp), status_t::success);
     return out;
+}
+
+TEST_F(NativeLayoutRuleRoute, AoclNtailExtentBypassesAlgo3PrepackOverride) {
+    if (!has_vnni()) GTEST_SKIP() << "needs AVX512-VNNI";
+    if (!ZENDNNL_DEPENDS_AOCLDLP)
+        GTEST_SKIP() << "an AOCL-DLP prepack needs AOCL-DLP";
+    constexpr int K = 64, N = 48;
+    const Int8Case c(1, N, K);
+    config_.cfg.set_algo(kAlgoNative);
+    const std::vector<uint8_t> packed = aocl_prepack(
+            c.wei.data(), data_type_t::s8, data_type_t::u8, K, N, N, false);
+    ASSERT_EQ(packed.size(), 3264u);
+    EXPECT_EQ(native::aocl_prepack_bytes(K, N, N, false, true), packed.size());
+    EXPECT_EQ(native::aocl_prepack_bytes(data_type_t::u8, data_type_t::s8,
+                      /*group=*/0, K, N, N, false),
+            packed.size());
 }
 
 /// The request an ALGO 3 call on an AOCL prepack makes of the native weight
@@ -1912,8 +1932,9 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedBf16IsUnreorderedOnceUnderAlgo3) {
         GTEST_SKIP() << "no AOCL inverse in this build";
     for (int K : {63, 64})
         for (bool transB : {false, true})
-            for (matmul_algo_t tag :
-                    {matmul_algo_t::aocl_dlp_blocked, matmul_algo_t::none})
+            // An untagged reordered weight is now a native prepack.  AOCL
+            // prepack bytes therefore require explicit AOCL provenance.
+            for (matmul_algo_t tag : {matmul_algo_t::aocl_dlp_blocked})
                 for (int32_t wc : {0, 1, 2}) {
                     SCOPED_TRACE("K=" + std::to_string(K)
                             + " transB=" + std::to_string(transB)
@@ -1951,7 +1972,8 @@ TEST_F(NativeLayoutRuleRoute, ProcessTransientModeLeavesAoclPrepacksOnAocl) {
     std::vector<uint8_t> packed = aocl_prepack(c.wei.data(), data_type_t::bf16,
             data_type_t::bf16, c.K, c.N, c.ldb, false);
     const std::vector<uint8_t> original = packed;
-    const matmul_params p = on_aocl_prepack(c.params(), matmul_algo_t::none, 2);
+    const matmul_params p
+            = on_aocl_prepack(c.params(), matmul_algo_t::aocl_dlp_blocked, 2);
     std::vector<float> want(static_cast<size_t>(c.M) * c.N, kCanary);
     std::vector<float> got(want.size(), kCanary);
     config_.cfg.set_algo(kAlgoNone);
@@ -1973,8 +1995,7 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedInt8IsUnreorderedOnceUnderAlgo3) {
     if (!aocl_inverse_available(Int8Case(1, 32, 32).params()))
         GTEST_SKIP() << "no AOCL inverse in this build";
     for (int K : {64, 66})
-        for (matmul_algo_t tag :
-                {matmul_algo_t::aocl_dlp_blocked, matmul_algo_t::none})
+        for (matmul_algo_t tag : {matmul_algo_t::aocl_dlp_blocked})
             for (int32_t wc : {0, 1, 2}) {
                 SCOPED_TRACE("K=" + std::to_string(K)
                         + " tag=" + mm::kernel_to_string(tag)
@@ -2126,8 +2147,8 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackedPaddedWeightPacksOutOfPlace) {
                         expect_reference_algorithm(ic, false, want);
                     else
                         expect_reference_algorithm(bc, transB, want);
-                    const matmul_params p
-                            = on_aocl_prepack(base, matmul_algo_t::none, wc);
+                    const matmul_params p = on_aocl_prepack(
+                            base, matmul_algo_t::aocl_dlp_blocked, wc);
                     for (int call = 0; call < 2; ++call) {
                         SCOPED_TRACE("call " + std::to_string(call));
                         std::vector<float> dst(want.size(), kCanary);
@@ -2468,9 +2489,13 @@ TEST_F(NativeLayoutRuleRoute, ClearingNativeCachesDropsAoclPrepackLayouts) {
             data_type_t::bf16, data_type_t::bf16, c.K, c.N, c.ldb, false,
             false);
     rp.num_threads = kThreads;
-    ASSERT_EQ(rdr::weight_prepack_size(rp), packed.size());
-    ASSERT_EQ(rdr::reorder_direct(negated.data(), packed.data(), rp),
-            status_t::success);
+    {
+        MatmulConfigGuard prepack_config;
+        prepack_config.cfg.set_algo(kAlgoNone);
+        ASSERT_EQ(rdr::weight_prepack_size(rp), packed.size());
+        ASSERT_EQ(rdr::reorder_direct(negated.data(), packed.data(), rp),
+                status_t::success);
+    }
     native::clear_all_weight_caches();
     std::fill(dst.begin(), dst.end(), kCanary);
     ASSERT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K, packed.data(),
@@ -2518,8 +2543,7 @@ TEST_F(NativeLayoutRuleRoute, AoclPrepackRewritesThatWriteNothing) {
         GTEST_SKIP() << "no AOCL inverse in this build";
     config_.cfg.set_algo(kAlgoNative);
     for (const bool zero : {false, true})
-        for (const matmul_algo_t tag :
-                {matmul_algo_t::aocl_dlp_blocked, matmul_algo_t::none}) {
+        for (const matmul_algo_t tag : {matmul_algo_t::aocl_dlp_blocked}) {
             SCOPED_TRACE(std::string(zero ? "an all-zero weight"
                                           : "no memory for the checks")
                     + ", tag " + mm::kernel_to_string(tag));
