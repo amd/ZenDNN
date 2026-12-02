@@ -1607,6 +1607,62 @@ native_tuning_sources_t load_native_tuning_file(
     }
 }
 
+std::string native_hardware_refusal(
+        const std::string &block, const native_hw_t &hw) {
+    try {
+        const json h = json::parse(block.begin(), block.end(), nullptr, false);
+        if (h.is_discarded()) return "hardware is not JSON";
+        std::vector<hw_condition_t> conditions;
+        std::string why;
+        if (!parse_hardware(h, conditions, why)
+                || !hardware_holds(conditions, hw, false, why))
+            return why;
+        return "";
+    } catch (...) { return "hardware could not be checked"; }
+}
+
+std::string native_hardware_text(const native_hw_t &hw) {
+    return hardware_text(hw);
+}
+
+std::string native_tuning_text(const std::string &path, std::string &text) {
+    try {
+        text.clear();
+        std::error_code ec;
+        const std::filesystem::file_status st
+                = std::filesystem::status(path, ec);
+        if (ec || !std::filesystem::exists(st)) return "it cannot be read";
+        if (!std::filesystem::is_regular_file(st))
+            return "it is not a regular file";
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        const std::streamoff size
+                = f ? static_cast<std::streamoff>(f.tellg()) : -1;
+        if (size >= 0 && static_cast<uint64_t>(size) > kMaxFileBytes)
+            return "it is larger than 64 MiB";
+        text.assign(size > 0 ? static_cast<size_t>(size) : 0, '\0');
+        if (size > 0) {
+            f.seekg(0, std::ios::beg);
+            f.read(&text[0], size);
+        }
+        if (size < 0 || !f) return "it cannot be read";
+        const json_shape_t shape = json_shape(text);
+        if (shape.depth > kMaxJsonNesting)
+            return "it nests arrays and objects deeper than "
+                    + std::to_string(kMaxJsonNesting) + " levels";
+        if (shape.values > kMaxJsonValues)
+            return "it has more than " + std::to_string(kMaxJsonValues)
+                    + " values";
+        return "";
+    } catch (...) {
+        text.clear();
+        return "it could not be read";
+    }
+}
+
+std::string native_name_text(const std::string &s) {
+    return name_text(s);
+}
+
 } // namespace native
 } // namespace matmul
 } // namespace lowoha

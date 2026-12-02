@@ -459,6 +459,16 @@ jobs:
         ZENDNNL_NATIVE_SCHEMA=$WORKSPACE/native_tuner_gtest.log python -m unittest discover -s $WORKSPACE/tools/native_brgemm_tuning/tests -t $WORKSPACE/tools
       shell: bash
 
+    - name: Run native convolution tuner tests
+      run: |
+        # Source miniforge profile and activate conda environment
+        source ~/.miniforge_profile
+        conda activate $CONDA_ENV_NAME
+
+        # The tuner's own tests (problems, candidates, the file check, the gates), on the host
+        python -m unittest discover -s $WORKSPACE/tools/native_conv_tuning/tests -t $WORKSPACE/tools
+      shell: bash
+
     - name: Run op performance utility tests
       run: |
         # Source miniforge profile and activate conda environment

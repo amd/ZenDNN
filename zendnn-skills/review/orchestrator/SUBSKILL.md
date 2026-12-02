@@ -25,9 +25,11 @@ Every review opens, in this order:
    [matmul.md](../matmul.md) for the rest of `matmul/`,
    [reorder.md](../reorder.md) for `reorder/`,
    [embedding_bag.md](../embedding_bag.md) for `embedding_bag/`, and
-   [normalization.md](../normalization.md) for `normalization/`. Operators that
-   share checks share one file: [attention.md](../attention.md) covers `sdpa/`
-   and `hstu_attention/`. A change that touches several operators opens each
+   [normalization.md](../normalization.md) for `normalization/`,
+   [conv.md](../conv.md) for `conv/`, and [pooling.md](../pooling.md) for
+   `pooling/`. Operators that share checks share one file:
+   [attention.md](../attention.md) covers `sdpa/` and `hstu_attention/`. A
+   change that touches several operators opens each
    of their files. When an operator file says to also apply another operator
    file, open that one too.
 

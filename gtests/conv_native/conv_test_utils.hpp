@@ -39,6 +39,16 @@ using zendnnl::lowoha::conv::conv_weight_layout_t;
 /// (sum); or none.
 enum class fusion_t { none, relu, add, add_relu, sum, sum_relu };
 
+/// A post-op of a case's chain, after its fusion's: an activation of alpha
+/// and beta, or a binary add or multiply by an operand of the output's
+/// shape and type (a u8 or s8 one of its own scale and zero point).
+/// A post-op of a chain: an activation's alpha and beta; a binary one's, when
+/// alpha is not 0, its float operand's scale and zero point.
+struct post_t {
+    zendnnl::common::post_op_type_t type;
+    float alpha = 0.0f, beta = 0.0f;
+};
+
 /// One convolution: shape, types, filter layout, quantization and fusion.
 struct conv_case {
     int64_t n = 1, ih = 8, iw = 8, ic = 16, oc = 32, kh = 3, kw = 3;
@@ -53,6 +63,7 @@ struct conv_case {
     conv_weight_layout_t layout = conv_weight_layout_t::oihw;
     bool per_channel = true; ///< INT8: weight scales per output channel
     fusion_t fusion = fusion_t::relu;
+    std::vector<post_t> chain; ///< post-ops after the fusion's, in order
     uint32_t seed = 1;
     int threads = 0; ///< the call's num_threads; 0 leaves OpenMP's
 
@@ -99,6 +110,11 @@ struct conv_data {
     std::vector<int32_t> src_zp, dst_zp;
     float residual_scale = 1.0f;
     int32_t residual_zp = 0;
+    /// The operand of each binary post-op of the chain, in order, with its
+    /// scale and zero point.
+    std::vector<bytes_t> operands;
+    std::vector<float> operand_scale;
+    std::vector<int32_t> operand_zp;
     /// The oracle's output, in f64 before any requantization.
     std::vector<double> expected;
 };
@@ -155,6 +171,12 @@ std::vector<conv_case> int8_cases();
 
 /// BF16 cases: f32 and bf16 outputs, float residuals, the same shapes.
 std::vector<conv_case> bf16_cases();
+
+/// Post-op chain cases: each activation (leaky relu, clip, elu, both gelus,
+/// swish, sigmoid, tanh), binary multiply, and chains no kernel fuses
+/// (relu before an add, an activation after a residual), over u8, s8, f32
+/// and bf16 outputs of INT8 and BF16 convolutions.
+std::vector<conv_case> chain_cases();
 
 /// The environment variable name set to value (unset for nullptr) while it
 /// lives; its earlier value afterwards.

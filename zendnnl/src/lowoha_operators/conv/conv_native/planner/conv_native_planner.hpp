@@ -117,22 +117,34 @@ int64_t conv_staged_rows(const conv_problem_t &p);
 int64_t conv_staged_cols(const conv_problem_t &p);
 int64_t conv_flat_pixels(const conv_problem_t &p);
 
-/// The tuning file's format and version (ZENDNNL_CONV_NATIVE_TUNING_FILE).
+/// The tuning file's format and version (ZENDNNL_CONV_NATIVE_TUNING_FILE): a
+/// version 2 file applies where its hardware block holds, by the native
+/// BRGEMM's rule; a version 1 file, whose block is not checked, is still
+/// read.
 inline constexpr const char *kConvTuningFormat = "zendnnl-native-conv-tuning";
-inline constexpr int64_t kConvTuningVersion = 1;
+inline constexpr int64_t kConvTuningVersion = 2;
+inline constexpr int64_t kConvTuningUncheckedVersion = 1;
 
 /// The plan of p, from the plan cache, or on a miss the heuristic's with the
-/// fields ZENDNNL_CONV_NATIVE_CONFIG sets, or, without it, those of the first
-/// entry of the tuning file p matches; created, when given, says whether it
-/// was a miss.
+/// fields of the first entry of the tuning file p matches, under those
+/// ZENDNNL_CONV_NATIVE_CONFIG sets (the plan's source: heuristic, tuned,
+/// override or tuned+override); created, when given, says whether it was a
+/// miss.
 ///
-/// ZENDNNL_CONV_NATIVE_TUNING_FILE is a JSON file of format
-/// "zendnnl-native-conv-tuning", version 1, whose "entries" array holds
-/// objects of a "match" object (match keys of conv_native_tuning_schema to
-/// their values: integers, or names for family, src and dst; a key it lacks
-/// takes any value) and a "config" string of ZENDNNL_CONV_NATIVE_CONFIG
-/// clauses. A file of another format or version is ignored with a warning,
-/// and so is an entry with another match value or without a config string.
+/// ZENDNNL_CONV_NATIVE_TUNING_FILE is a regular JSON file within the native
+/// BRGEMM's limits (matmul::native::native_tuning_text: at most 64 MiB, 128
+/// levels of nesting and 2^21 values), of format
+/// "zendnnl-native-conv-tuning", version 2 (it applies where its "hardware"
+/// block holds, the native BRGEMM's rule) or 1 (its block is not checked),
+/// whose "entries" array holds objects of a "match" object (match keys of
+/// conv_native_tuning_schema to their values: the names a call has for
+/// family, src and dst; for the others an integer, a list of them or an
+/// object of "min" and "max", of int64_t; a key it lacks takes any value), a
+/// "config" string of ZENDNNL_CONV_NATIVE_CONFIG clauses, and an optional
+/// "id" the warnings name. Another file is ignored with a warning, and so is
+/// an entry of another match, without a config string or whose config sets
+/// no key; the first 65536 entries are read, and the first 16 warnings of
+/// its entries logged.
 ///
 /// ZENDNNL_CONV_NATIVE_CONFIG is key=value clauses joined by ':' or ',':
 /// kernel (per_tap or brgemm), mode (rows, flat or gemm, where the problem
@@ -141,25 +153,40 @@ inline constexpr int64_t kConvTuningVersion = 1;
 /// problem need not stage), tiles_outer (0 or 1), nr (32 or 64), mr (1 .. 12;
 /// at most 6 at nr 64), oc_threads (a divisor of the threads), and
 /// oc_blocks, row_group, row_chunks and chunk_pixels (at least 1; each at
-/// most what the problem holds). A clause of another key, or of a value out
-/// of range, and an oc_threads that does not divide the threads, are ignored
-/// with a warning.
+/// most what the problem holds); and the heuristic's constants:
+/// units_per_thread (items a thread aims for, 1 .. 2^20), stage_max_ow (the
+/// widest padded output a small one stages, 0 .. 2^20), tiles_outer_kib (a
+/// group's filter that runs tiles outer, 1 .. 2^20), grid_gain_pct (0 ..
+/// 100, the gain of the cost model that takes another grid) and
+/// chunk_src_kib (a gemm chunk's source, 1 .. 2^20). A clause of another key,
+/// or of a value out of range, and an oc_threads that does not divide the
+/// threads, are ignored with a warning, and a mode the problem does not allow
+/// (gemm under a staged=1 of either source too) is ignored: the matching
+/// tuning entry's value of the key then stands.
 conv_plan_t conv_native_plan(const conv_problem_t &p, bool *created = nullptr);
 
-/// Reads ZENDNNL_CONV_NATIVE_CONFIG and ZENDNNL_CONV_NATIVE_TUNING_FILE again
-/// (each is read once, by the first plan) and drops the cached plans.
+/// Reads ZENDNNL_CONV_NATIVE_CONFIG, ZENDNNL_CONV_NATIVE_UARCH and
+/// ZENDNNL_CONV_NATIVE_TUNING_FILE again (each is read once, by the first
+/// plan) and drops the cached plans.
 void conv_native_reload_config();
 
 /// The modeled microseconds of plan over p: the busiest thread's tiles (dot
 /// products at the slower of the dot and load ports, the filter from L2
 /// when a thread's chunk outgrows L1, a fixed cost per tile), plus the
-/// parallel region and the staging copy. It ranks candidate plans; it is
-/// not calibrated to any machine.
+/// parallel region and the staging copy. It ranks candidate plans. Its
+/// machine terms are ZENDNNL_CONV_NATIVE_UARCH's items (comma separated
+/// name=value: ghz, int8_ipc, bf16_ipc, loads_per_cycle, l2_bytes_per_cycle,
+/// copy_bytes_per_cycle, src_bytes_per_cycle, tile_cycles, fork_us,
+/// barrier_us, stage_remote, chunk_l1_kib, filter_l1_kib), over the dot
+/// products a cycle of ZENDNNL_MATMUL_NATIVE_UARCH's int8 and bf16 paths,
+/// over defaults of Zen 4 and Zen 5 class cores; it is calibrated to no
+/// machine by default.
 double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan);
 
 /// The planner's tuning schema as JSON: the config keys and their values,
-/// the match keys, the fields of the [CONV.NATIVE] line and this machine's
-/// cache sizes, which tools/native_conv_tuning reads.
+/// the cost model's terms (their bounds, defaults and values here), the
+/// match keys, the fields of the [CONV.NATIVE] line and this machine's cache
+/// sizes, which tools/native_conv_tuning reads.
 std::string conv_native_tuning_schema();
 
 /// One log line of the plan of p.

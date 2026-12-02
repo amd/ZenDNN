@@ -25,6 +25,21 @@ namespace zendnnl {
 namespace lowoha {
 namespace conv {
 
+#if ZENDNNL_DEPENDS_ONEDNN
+namespace {
+thread_local uint64_t t_onednn_runs = 0;
+thread_local uint64_t t_onednn_refusals = 0;
+} // namespace
+
+uint64_t conv_onednn_runs() {
+    return t_onednn_runs;
+}
+
+uint64_t conv_onednn_refusals() {
+    return t_onednn_refusals;
+}
+#endif
+
 status_t conv_kernel_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
         conv_params &params) {
@@ -71,6 +86,8 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
         log_info("Using OneDNN kernel for Conv");
         status_t status = conv_onednn_wrapper(
                 input, filter, bias, output, is_weights_const, params);
+        if (status == status_t::success) ++t_onednn_runs;
+        if (status == status_t::unimplemented) ++t_onednn_refusals;
         if (status != status_t::success) {
             if (status != status_t::unimplemented) {
                 log_error("Conv: OneDNN kernel execution failed");

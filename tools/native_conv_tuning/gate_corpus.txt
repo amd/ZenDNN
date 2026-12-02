@@ -1,0 +1,44 @@
+# The plan gate's convolutions (gate.py), beside ResNet50's: lines that reach each path of the
+# native planner, and lines it declines.
+# name, n, ic, ih, iw, oc, kh, kw, sh, sw, ph, pw, dt, post, algo
+# 1x1, stride 1, no padding: one matrix of every pixel
+g_pw_n1, 1, 64, 56, 56, 256, 1, 1, 1, 1, 0, 0, u8s8u8, relu, native
+g_pw_n16, 16, 256, 14, 14, 1024, 1, 1, 1, 1, 0, 0, u8s8u8, add_relu, native
+g_pw_bf16, 16, 512, 7, 7, 2048, 1, 1, 1, 1, 0, 0, bf16, sum_relu, native
+g_pw_one_pixel, 1, 2048, 1, 1, 1000, 1, 1, 1, 1, 0, 0, u8s8f32, none, native
+# 1x1 of stride 2, and 1x1 with padding
+g_pw_s2, 16, 256, 56, 56, 512, 1, 1, 2, 2, 0, 0, u8s8u8, none, native
+g_pw_pad, 1, 64, 28, 28, 64, 1, 1, 1, 1, 1, 1, bf16, relu, native
+# 3x3: rows, staged rows, flat; output blocks of 32 and 64; odd thread splits
+g_33_56, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, native
+g_33_28_n16, 16, 128, 28, 28, 128, 3, 3, 1, 1, 1, 1, u8s8u8, relu, native
+g_33_14_n64, 64, 256, 14, 14, 256, 3, 3, 1, 1, 1, 1, u8s8u8, relu, native
+g_33_7_n64, 64, 512, 7, 7, 512, 3, 3, 1, 1, 1, 1, bf16, relu, native
+g_33_s2, 16, 128, 56, 56, 128, 3, 3, 2, 2, 1, 1, u8s8u8, relu, native
+g_33_oc48, 1, 64, 28, 28, 48, 3, 3, 1, 1, 1, 1, u8s8u8, relu, native
+g_33_oc96, 4, 96, 28, 28, 96, 3, 3, 1, 1, 1, 1, bf16, none, native
+g_33_ic30, 2, 30, 30, 30, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, native
+g_33_nopad, 1, 64, 30, 30, 64, 3, 3, 1, 1, 0, 0, u8s8u8, relu, native
+# the stem: few input channels, a filter row folded into the reduction
+g_stem_u8, 1, 3, 224, 224, 64, 7, 7, 2, 2, 3, 3, u8s8u8, relu, native
+g_stem_n64, 64, 3, 224, 224, 64, 7, 7, 2, 2, 3, 3, u8s8u8, relu, native
+g_stem_bf16, 16, 3, 224, 224, 64, 7, 7, 2, 2, 3, 3, bf16, relu, native
+g_stem_ic6, 1, 6, 64, 64, 32, 5, 5, 1, 1, 2, 2, s8s8s8, none, native
+# other kernel shapes, pads per side, dilation
+g_55, 8, 64, 28, 28, 96, 5, 5, 1, 1, 2, 2, u8s8u8, relu, native
+g_17, 8, 128, 17, 17, 192, 1, 7, 1, 1, 0, 3, u8s8u8, relu, native
+g_71, 8, 128, 17, 17, 192, 7, 1, 1, 1, 3, 0, bf16, relu, native
+g_same_s2, 1, 64, 56, 56, 64, 3, 3, 2, 2, 0:1, 0:1, u8s8u8, relu, native
+g_asym, 4, 64, 28, 28, 64, 3, 3, 1, 1, 1:2, 2:1, bf16, none, native
+g_dil2, 4, 256, 28, 28, 256, 3, 3, 1, 1, 2, 2, u8s8u8, relu, native, dil=2
+g_dil_hw, 2, 128, 33, 33, 128, 3, 3, 1, 1, 4:4, 2:2, bf16, none, native, dil=4:2
+# output types
+g_u8s8s8, 4, 128, 28, 28, 128, 3, 3, 1, 1, 1, 1, u8s8s8, relu, native
+g_u8s8bf16, 4, 128, 28, 28, 128, 3, 3, 1, 1, 1, 1, u8s8bf16, none, native
+g_s8s8u8, 4, 128, 28, 28, 128, 3, 3, 1, 1, 1, 1, s8s8u8, relu, native
+g_bf16f32, 4, 128, 28, 28, 128, 3, 3, 1, 1, 1, 1, bf16f32, none, native
+# declined
+g_grouped, 1, 64, 28, 28, 64, 3, 3, 1, 1, 1, 1, bf16, relu, native, groups=4
+g_depthwise, 1, 64, 28, 28, 64, 3, 3, 1, 1, 1, 1, bf16, relu, native, depthwise=1
+g_stem_dil, 1, 3, 56, 56, 64, 7, 7, 2, 2, 6, 6, u8s8u8, relu, native, dil=2
+g_f32, 1, 64, 28, 28, 64, 3, 3, 1, 1, 1, 1, f32, relu, native

@@ -135,6 +135,16 @@ inline uint64_t conv_filter_index(conv_weight_layout_t layout,
  */
 conv_algo_t conv_configured_algo();
 
+#if ZENDNNL_DEPENDS_ONEDNN
+/**
+ * @brief Calls the oneDNN convolution has run on the calling thread, and
+ * calls of it the calling thread handed to the reference as calls oneDNN
+ * does not take; a failure, handed to the reference too, counts in neither
+ */
+uint64_t conv_onednn_runs();
+uint64_t conv_onednn_refusals();
+#endif
+
 /**
  * @brief Whether a constant filter's reordered or packed copy may be kept
  * between calls: false under the global kill switch (ZENDNNL_CACHE_OFF or

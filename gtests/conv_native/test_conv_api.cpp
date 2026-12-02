@@ -33,6 +33,7 @@
 #include "common/op_config.hpp"
 #include "conv_test_utils.hpp"
 #include "lowoha_operators/conv/conv_native/native_conv.hpp"
+#include "lowoha_operators/conv/lowoha_conv_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 
 using namespace conv_test;
@@ -48,6 +49,7 @@ std::string case_name(const ::testing::TestParamInfo<conv_case> &info) {
 
 class ConvInt8 : public ::testing::TestWithParam<conv_case> {};
 class ConvBf16 : public ::testing::TestWithParam<conv_case> {};
+class ConvChain : public ::testing::TestWithParam<conv_case> {};
 
 namespace nat = zendnnl::lowoha::conv::native;
 
@@ -55,6 +57,76 @@ bool has_vnni() {
     const auto &hw = zendnnl::lowoha::matmul::native::native_hw();
     return hw.base_isa && hw.uarch.avx512vnni;
 }
+
+#if ZENDNNL_DEPENDS_ONEDNN
+/// Where a call asked of oneDNN ran: on oneDNN, on the reference as a call
+/// oneDNN does not take, or on the reference after oneDNN failed.
+enum class onednn_run_t { ran, refused, failed };
+
+/// Runs c on oneDNN into d; failed also when conv_direct fails.
+onednn_run_t run_on_onednn(const conv_case &c, conv_data &d) {
+    namespace lc = zendnnl::lowoha::conv;
+    const uint64_t runs = lc::conv_onednn_runs();
+    const uint64_t refusals = lc::conv_onednn_refusals();
+    if (run_conv(c, d, conv_algo_t::onednn) != status_t::success)
+        return onednn_run_t::failed;
+    if (lc::conv_onednn_runs() == runs + 1) return onednn_run_t::ran;
+    return lc::conv_onednn_refusals() == refusals + 1 ? onednn_run_t::refused
+                                                      : onednn_run_t::failed;
+}
+
+/// Whether the oneDNN wrapper takes p, by its rules (onednn_kernel.cpp): not
+/// a grouped filter, a sum of a zero point into a float output, a sum beside
+/// a quantized residual, nor a binary operand other than an INT8 call's
+/// first quantized residual of the output's type or a float operand of scale
+/// 1 and zero point 0.
+bool onednn_takes(const conv_params &p) {
+    using zendnnl::common::post_op_type_t;
+    if (p.depthwise.groups > 1 && !p.depthwise.is_depthwise) return false;
+    const auto quantized = [](data_type_t t) {
+        return t == data_type_t::u8 || t == data_type_t::s8;
+    };
+    const bool int8 = zendnnl::lowoha::conv::conv_is_int8(p.dtypes);
+    bool sum = false, residual = false;
+    for (const auto &po : p.postop_) {
+        if (po.po_type == post_op_type_t::sum) {
+            if (!quantized(p.dtypes.output) && po.zero_point != 0) return false;
+            sum = true;
+        }
+        if (po.po_type != post_op_type_t::binary_add
+                && po.po_type != post_op_type_t::binary_mul)
+            continue;
+        const data_type_t dt = po.dtype != data_type_t::none
+                ? po.dtype
+                : (int8 ? p.dtypes.output : p.dtypes.input);
+        if (int8 && quantized(dt) && po.po_type == post_op_type_t::binary_add
+                && dt == p.dtypes.output && !residual) {
+            residual = true;
+            continue;
+        }
+        if (!quantized(dt) && po.scale == 1.0f && po.zero_point == 0) continue;
+        return false;
+    }
+    return !(sum && residual);
+}
+
+/// c on oneDNN against the oracle. A call oneDNN refuses is skipped when
+/// onednn_takes expects the refusal and fails when it does not, and a call
+/// oneDNN runs that onednn_takes expects refused fails too: the test's rule
+/// and the wrapper's move together.
+void onednn_matches_oracle(const conv_case &c) {
+    conv_data d = make_data(c);
+    const bool takes = onednn_takes(make_params(c, d, conv_algo_t::onednn));
+    const onednn_run_t ran = run_on_onednn(c, d);
+    ASSERT_NE(ran, onednn_run_t::failed);
+    if (ran == onednn_run_t::refused) {
+        ASSERT_FALSE(takes) << "oneDNN refused a call it takes";
+        GTEST_SKIP() << "oneDNN hands the call to the reference";
+    }
+    ASSERT_TRUE(takes) << "oneDNN ran a call onednn_takes expects refused";
+    EXPECT_EQ(check_output(c, d), "");
+}
+#endif
 
 } // namespace
 
@@ -240,16 +312,18 @@ TEST(ConvApi, CallLeavesTheCallerThreadSetting) {
     ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
     conv_case two = c;
     two.threads = 2;
-    int inner = 0;
+    int set = 0, inner = 0;
     status_t s = status_t::failure;
 #pragma omp parallel num_threads(1)
     {
+        // MSVC's OpenMP 2.0 runtime ignores a setting made in a region.
         omp_set_num_threads(3);
+        set = omp_get_max_threads();
         s = run_conv(two, d, conv_algo_t::reference);
         inner = omp_get_max_threads();
     }
     EXPECT_EQ(s, status_t::success);
-    EXPECT_EQ(inner, 3);
+    EXPECT_EQ(inner, set);
     EXPECT_EQ(omp_get_max_threads(), outer);
 }
 
@@ -398,8 +472,10 @@ TEST_P(ConvInt8, ReferenceMatchesOracle) {
 
 #if ZENDNNL_DEPENDS_ONEDNN
 // A constant filter's weights are reordered once and cached by address: the
-// second call reads them back and writes the same bytes.
+// second call reads them back and writes the same bytes. The caches start
+// cold: an earlier test's filter, freed, may have had this one's address.
 TEST(ConvOneDnn, CachedWeightsWriteTheSameBytes) {
+    zendnnl::lowoha::conv::clear_conv_onednn_weight_caches();
     conv_case c;
     c.fusion = fusion_t::add_relu;
     c.seed = 77;
@@ -431,10 +507,7 @@ TEST(ConvOneDnn, ClearedCachesReorderAChangedFilter) {
 }
 
 TEST_P(ConvInt8, OneDnnMatchesOracle) {
-    const conv_case &c = GetParam();
-    conv_data d = make_data(c);
-    ASSERT_EQ(run_conv(c, d, conv_algo_t::onednn), status_t::success);
-    EXPECT_EQ(check_output(c, d), "");
+    onednn_matches_oracle(GetParam());
 }
 
 // A float sum of a nonzero zero point, which oneDNN's sum drops, runs on the
@@ -492,12 +565,27 @@ TEST_P(ConvBf16, ReferenceMatchesOracle) {
 
 #if ZENDNNL_DEPENDS_ONEDNN
 TEST_P(ConvBf16, OneDnnMatchesOracle) {
-    const conv_case &c = GetParam();
-    conv_data d = make_data(c);
-    ASSERT_EQ(run_conv(c, d, conv_algo_t::onednn), status_t::success);
-    EXPECT_EQ(check_output(c, d), "");
+    onednn_matches_oracle(GetParam());
 }
 #endif
 
 INSTANTIATE_TEST_SUITE_P(
         Sweep, ConvBf16, ::testing::ValuesIn(bf16_cases()), case_name);
+
+TEST_P(ConvChain, ReferenceMatchesOracle) {
+    const conv_case &c = GetParam();
+    conv_data d = make_data(c);
+    ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+    EXPECT_EQ(check_output(c, d), "");
+}
+
+#if ZENDNNL_DEPENDS_ONEDNN
+TEST_P(ConvChain, OneDnnMatchesOracle) {
+    // A call oneDNN hands to the reference (a quantized binary_mul, an
+    // operand of its own scale) is ReferenceMatchesOracle's.
+    onednn_matches_oracle(GetParam());
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(
+        Chains, ConvChain, ::testing::ValuesIn(chain_cases()), case_name);

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <random>
 #include <sstream>
+#include <utility>
 
 #include "common/bfloat16.hpp"
 
@@ -96,6 +97,33 @@ bool has_relu(fusion_t f) {
             || f == fusion_t::sum_relu;
 }
 
+bool binary(post_op_type_t t) {
+    return t == post_op_type_t::binary_add || t == post_op_type_t::binary_mul;
+}
+
+/// Activation po of v, in f64, as the post-ops are defined (swish of alpha
+/// 0 is of alpha 1).
+double activation(const post_t &po, double v) {
+    const double a = po.alpha, b = po.beta;
+    switch (po.type) {
+        case post_op_type_t::relu: return std::max(0.0, v);
+        case post_op_type_t::leaky_relu: return v >= 0.0 ? v : v * a;
+        case post_op_type_t::clip: return std::min(std::max(v, a), b);
+        case post_op_type_t::elu: return v >= 0.0 ? v : a * std::expm1(v);
+        case post_op_type_t::gelu_tanh: {
+            const double k = std::sqrt(2.0 / 3.14159265358979323846);
+            return 0.5 * v * (1.0 + std::tanh(k * (v + 0.044715 * v * v * v)));
+        }
+        case post_op_type_t::gelu_erf:
+            return 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0)));
+        case post_op_type_t::swish:
+            return v / (1.0 + std::exp(-(a == 0.0 ? 1.0 : a) * v));
+        case post_op_type_t::sigmoid: return 1.0 / (1.0 + std::exp(-v));
+        case post_op_type_t::tanh: return std::tanh(v);
+        default: return v;
+    }
+}
+
 } // namespace
 
 std::string conv_case::name() const {
@@ -108,6 +136,8 @@ std::string conv_case::name() const {
                       : std::string())
       << (per_channel ? "_pc" : "_pt") << "_f" << static_cast<int>(fusion)
       << "_b" << static_cast<int>(bias_dt);
+    for (size_t i = 0; i < chain.size(); ++i)
+        s << (i == 0 ? "_c" : "x") << static_cast<int>(chain[i].type);
     return s.str();
 }
 
@@ -221,6 +251,38 @@ conv_data make_data(const conv_case &c) {
         for (double &v : y)
             v = std::max(0.0, v);
     }
+    // The chain after the fusion, in order: a binary operand of the
+    // output's type (quantized of its own scale and zero point), a
+    // multiplier around 1.
+    for (const post_t &po : c.chain) {
+        if (!binary(po.type)) {
+            for (double &v : y)
+                v = activation(po, v);
+            continue;
+        }
+        const bool mul = po.type == post_op_type_t::binary_mul;
+        bytes_t buf(n_out * elem_size(c.dst));
+        float scale = 1.0f;
+        int32_t zp = 0;
+        if (quantized(c.dst)) {
+            scale = mul ? 0.01f : 0.02f;
+            zp = c.dst == data_type_t::u8 ? (mul ? 20 : 7) : (mul ? -90 : 5);
+        } else if (po.alpha != 0.0f) {
+            scale = po.alpha;
+            zp = static_cast<int32_t>(po.beta);
+        }
+        for (size_t i = 0; i < n_out; ++i) {
+            const double v = quantized(c.dst)
+                    ? (c.dst == data_type_t::u8 ? u8(rng) : s8(rng))
+                    : (mul ? 1.0 + 0.5 * uf(rng) : uf(rng));
+            put(buf, c.dst, i, v);
+            const double o = (load(buf, c.dst, i) - zp) * scale;
+            y[i] = mul ? y[i] * o : y[i] + o;
+        }
+        d.operands.push_back(std::move(buf));
+        d.operand_scale.push_back(scale);
+        d.operand_zp.push_back(zp);
+    }
     // The output's quantization from the result's range.
     if (quantized(c.dst)) {
         double lo = 0.0, hi = 0.0;
@@ -310,6 +372,21 @@ conv_params make_params(const conv_case &c, conv_data &d, conv_algo_t algo) {
     if (has_relu(c.fusion)) {
         conv_postop po;
         po.po_type = post_op_type_t::relu;
+        p.postop_.push_back(po);
+    }
+    size_t operand = 0;
+    for (const post_t &step : c.chain) {
+        conv_postop po;
+        po.po_type = step.type;
+        po.alpha = step.alpha;
+        po.beta = step.beta;
+        if (binary(step.type)) {
+            po.buff = d.operands[operand].data();
+            po.dtype = c.dst;
+            po.scale = d.operand_scale[operand];
+            po.zero_point = d.operand_zp[operand];
+            ++operand;
+        }
         p.postop_.push_back(po);
     }
     return p;
@@ -547,6 +624,51 @@ std::vector<conv_case> bf16_cases() {
         }
         v.push_back(c);
     }
+    return v;
+}
+
+std::vector<conv_case> chain_cases() {
+    using t = post_op_type_t;
+    struct chain_t {
+        fusion_t fusion;
+        std::vector<post_t> steps;
+    };
+    const chain_t chains[] = {{fusion_t::none, {{t::leaky_relu, 0.1f}}},
+            {fusion_t::none, {{t::clip, -0.5f, 2.0f}}},
+            {fusion_t::none, {{t::clip, 0.0f, 6.0f}}}, // relu6
+            {fusion_t::none, {{t::elu, 0.5f}}},
+            {fusion_t::none, {{t::gelu_tanh}}},
+            {fusion_t::none, {{t::gelu_erf}}},
+            {fusion_t::none, {{t::swish, 1.5f}}},
+            {fusion_t::none, {{t::swish, 0.0f}}}, // alpha 0 is 1
+            {fusion_t::none, {{t::sigmoid}}}, {fusion_t::none, {{t::tanh}}},
+            {fusion_t::none, {{t::binary_mul}}},
+            // A float operand of its own scale and zero point.
+            {fusion_t::none, {{t::binary_add, 0.5f, 2.0f}}},
+            // Chains no kernel fuses.
+            {fusion_t::relu, {{t::binary_add}}},
+            {fusion_t::add, {{t::gelu_erf}}},
+            {fusion_t::none, {{t::binary_mul}, {t::binary_add}}},
+            {fusion_t::add_relu, {{t::sigmoid}}},
+            {fusion_t::none, {{t::leaky_relu, 0.2f}, {t::clip, -1.0f, 1.0f}}}};
+    const std::pair<data_type_t, data_type_t> types[]
+            = {{data_type_t::u8, data_type_t::u8},
+                    {data_type_t::u8, data_type_t::f32},
+                    {data_type_t::s8, data_type_t::s8},
+                    {data_type_t::bf16, data_type_t::bf16},
+                    {data_type_t::bf16, data_type_t::f32}};
+    std::vector<conv_case> v;
+    for (const auto &[src, dst] : types)
+        for (const chain_t &ch : chains) {
+            conv_case c;
+            c.src = src;
+            c.dst = dst;
+            c.oc = 48; // a block and a part
+            c.fusion = ch.fusion;
+            c.chain = ch.steps;
+            c.seed = static_cast<uint32_t>(500 + v.size());
+            v.push_back(c);
+        }
     return v;
 }
 

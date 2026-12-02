@@ -23,10 +23,12 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
 #include <vector>
+#include <string_view>
 
 #include "common/bfloat16.hpp"
 #include "common/zendnnl_compat.hpp"
@@ -48,20 +50,36 @@ using zendnnl::lowoha::conv::conv_weight_layout_t;
 struct ConvConfig {
     std::string name;
     int64_t n = 1, ic = 0, ih = 0, iw = 0, oc = 0, kh = 1, kw = 1;
-    int64_t sh = 1, sw = 1, ph = 0, pw = 0;
+    int64_t sh = 1, sw = 1;
+    /// The padding of each side: the ph field "P" or "T:B", pw "P" or "L:R".
+    int64_t pt = 0, pb = 0, pl = 0, pr = 0;
+    /// dil=D or dil=DH:DW; 1 is a dense filter.
+    int64_t dh = 1, dw = 1;
+    /// groups=G: G groups of IC / G input and OC / G output channels;
+    /// depthwise=1: one group per input channel, of OC / IC outputs.
+    int64_t groups = 1;
+    bool depthwise = false;
     std::string dt = "u8s8u8", post = "relu", algo, layout = "oihw";
     int threads = 0, iters = 100, warmup = 20;
 
-    int64_t oh() const { return (ih + 2 * ph - kh) / sh + 1; }
-    int64_t ow() const { return (iw + 2 * pw - kw) / sw + 1; }
+    int64_t filter_groups() const { return depthwise ? ic : groups; }
+    int64_t oh() const { return (ih + pt + pb - (kh - 1) * dh - 1) / sh + 1; }
+    int64_t ow() const { return (iw + pl + pr - (kw - 1) * dw - 1) / sw + 1; }
     double gflop() const {
-        return 2.0 * n * oh() * ow() * oc * ic * kh * kw * 1e-9;
+        return 2.0 * n * oh() * ow() * oc * (ic / filter_groups()) * kh * kw
+                * 1e-9;
     }
 };
+
+/// The text of a plan line before why native declined the call.
+constexpr std::string_view kDeclined = "declined: ";
 
 struct ConvResult {
     double avg_ms = 0.0, min_ms = 0.0;
     bool ok = false;
+    /// Why the native convolution declined a call asked of it ("" when it
+    /// takes it): the call ran on the fallback, whose time this is.
+    std::string declined;
 };
 
 /// The data types of a dt string: input, filter, output.
@@ -170,15 +188,112 @@ std::string trim(const std::string &s) {
     return s.substr(b, e - b + 1);
 }
 
+/// The integer s, all of it.
+int64_t to_int(const std::string &s) {
+    size_t used = 0;
+    int64_t v = 0;
+    try {
+        v = std::stoll(s, &used);
+    } catch (const std::exception &) { used = std::string::npos; }
+    if (used != s.size())
+        throw std::invalid_argument("'" + s + "' is not an integer");
+    return v;
+}
+
+/// a and b of "A:B", or both of "A".
+void parse_pair(const std::string &s, int64_t &a, int64_t &b) {
+    const size_t colon = s.find(':');
+    a = to_int(trim(s.substr(0, colon)));
+    b = colon == std::string::npos ? a : to_int(trim(s.substr(colon + 1)));
+}
+
+/// The count s of a threads, iters or warmup_iters field: an integer of lo to
+/// INT32_MAX.
+int count_of(const std::string &s, int64_t lo, const char *what) {
+    const int64_t v = to_int(s);
+    if (v < lo || v > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument(std::string(what) + " " + s
+                + " is out of range (" + std::to_string(lo) + " to "
+                + std::to_string(std::numeric_limits<int32_t>::max()) + ")");
+    return static_cast<int>(v);
+}
+
+/// The comma-separated fields of line, each without its leading and
+/// trailing blanks (a blank inside a field stays, and refuses the field).
+std::vector<std::string> fields_of(const std::string &line) {
+    std::vector<std::string> f;
+    size_t start = 0;
+    for (size_t comma; (comma = line.find(',', start)) != std::string::npos;
+            start = comma + 1)
+        f.push_back(trim(line.substr(start, comma - start)));
+    f.push_back(trim(line.substr(start)));
+    return f;
+}
+
+/// "A", or "A:B" when the two differ.
+std::string pair_text(int64_t a, int64_t b) {
+    return a == b ? std::to_string(a)
+                  : std::to_string(a) + ":" + std::to_string(b);
+}
+
+/// a * b into out; false when it overflows (a, b at least 0).
+bool mul_ok(int64_t a, int64_t b, int64_t &out) {
+    if (a != 0 && b > std::numeric_limits<int64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+/// Why c is no convolution this driver runs; empty when it is one.
+std::string config_error(const ConvConfig &c) {
+    if (c.name.empty() || c.name.find_first_of(" \t\r\n") != std::string::npos)
+        return "the name is empty or holds a blank";
+    if (c.n < 1 || c.ic < 1 || c.ih < 1 || c.iw < 1 || c.oc < 1 || c.kh < 1
+            || c.kw < 1 || c.sh < 1 || c.sw < 1)
+        return "sizes and strides must be at least 1";
+    if (c.pt < 0 || c.pb < 0 || c.pl < 0 || c.pr < 0)
+        return "pads must not be negative";
+    if (c.dh < 1 || c.dw < 1) return "dil must be at least 1";
+    if (c.groups < 1) return "groups must be at least 1";
+    // The library's dims and strides are 32-bit.
+    for (const int64_t v : {c.n, c.ic, c.ih, c.iw, c.oc, c.kh, c.kw, c.sh, c.sw,
+                 c.pt, c.pb, c.pl, c.pr, c.dh, c.dw, c.groups})
+        if (v > std::numeric_limits<int32_t>::max())
+            return "a size, stride, pad, dil or groups is past INT32_MAX";
+    if (!c.algo.empty() && c.algo != "native" && c.algo != "native_direct"
+            && c.algo != "onednn" && c.algo != "reference")
+        return "unknown algo '" + c.algo + "' (native, onednn, reference)";
+    if (c.layout != "oihw" && c.layout != "ohwi" && c.layout != "hwio")
+        return "unknown layout '" + c.layout + "' (oihw, ohwi, hwio)";
+    if (c.depthwise && c.groups != 1)
+        return "depthwise sets the groups (one per input channel)";
+    if (c.depthwise && c.oc % c.ic != 0)
+        return "a depthwise oc must be a multiple of ic";
+    if (c.ic % c.groups != 0 || c.oc % c.groups != 0)
+        return "groups must divide ic and oc";
+    // Before the output's size, whose division truncates toward zero.
+    if (c.ih + c.pt + c.pb < (c.kh - 1) * c.dh + 1
+            || c.iw + c.pl + c.pr < (c.kw - 1) * c.dw + 1)
+        return "the filter is larger than the padded input";
+    if (c.oh() < 1 || c.ow() < 1) return "the output has no pixels";
+    // Elements of the input, filter and output, 4 bytes each at most: their
+    // bytes must not wrap.
+    int64_t in_px = 0, in = 0, out_hw = 0, out_px = 0, out = 0, k = 0, w = 0;
+    const bool fits = mul_ok(c.n, c.ih * c.iw, in_px)
+            && mul_ok(in_px, c.ic * 4, in) && mul_ok(c.oh(), c.ow(), out_hw)
+            && mul_ok(c.n, out_hw, out_px) && mul_ok(out_px, c.oc * 4, out)
+            && mul_ok(c.kh * c.kw, c.ic / c.filter_groups(), k)
+            && mul_ok(k, c.oc * 4, w);
+    if (!fits) return "the tensors' bytes do not fit 64 bits";
+    return "";
+}
+
 void parse_file(std::ifstream &in, std::vector<ConvConfig> &configs,
         const global_options &options) {
     std::string line;
     while (std::getline(in, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#') continue;
-        std::vector<std::string> f;
-        for (const std::string &x : split(line, ','))
-            f.push_back(trim(x));
+        const std::vector<std::string> f = fields_of(line);
         if (f.size() < 12) {
             commonlog_error(
                     "conv: expected at least 12 fields (name, n, ic, "
@@ -190,36 +305,68 @@ void parse_file(std::ifstream &in, std::vector<ConvConfig> &configs,
         try {
             size_t i = 0;
             c.name = f[i++];
-            c.n = std::stoll(f[i++]);
-            c.ic = std::stoll(f[i++]);
-            c.ih = std::stoll(f[i++]);
-            c.iw = std::stoll(f[i++]);
-            c.oc = std::stoll(f[i++]);
-            c.kh = std::stoll(f[i++]);
-            c.kw = std::stoll(f[i++]);
-            c.sh = std::stoll(f[i++]);
-            c.sw = std::stoll(f[i++]);
-            c.ph = std::stoll(f[i++]);
-            c.pw = std::stoll(f[i++]);
+            c.n = to_int(f[i++]);
+            c.ic = to_int(f[i++]);
+            c.ih = to_int(f[i++]);
+            c.iw = to_int(f[i++]);
+            c.oc = to_int(f[i++]);
+            c.kh = to_int(f[i++]);
+            c.kw = to_int(f[i++]);
+            c.sh = to_int(f[i++]);
+            c.sw = to_int(f[i++]);
+            parse_pair(f[i++], c.pt, c.pb);
+            parse_pair(f[i++], c.pl, c.pr);
+            // The fields after the twelfth: key=value ones in any order, the
+            // others in the order dt, post, algo, layout, threads, iters,
+            // warmup.
+            std::vector<std::string> o, keys;
+            for (; i < f.size(); ++i) {
+                const size_t eq = f[i].find('=');
+                if (eq == std::string::npos) {
+                    o.push_back(f[i]);
+                    continue;
+                }
+                const std::string key = trim(f[i].substr(0, eq));
+                const std::string value = trim(f[i].substr(eq + 1));
+                if (std::find(keys.begin(), keys.end(), key) != keys.end())
+                    throw std::invalid_argument(key + " is given twice");
+                keys.push_back(key);
+                if (key == "dil")
+                    parse_pair(value, c.dh, c.dw);
+                else if (key == "groups")
+                    c.groups = to_int(value);
+                else if (key == "depthwise" && (value == "0" || value == "1"))
+                    c.depthwise = value == "1";
+                else
+                    throw std::invalid_argument("unknown field '" + f[i]
+                            + "' (dil=D[:D], groups=G, depthwise=0|1)");
+            }
+            if (o.size() > 7)
+                throw std::invalid_argument(
+                        "more than 7 fields after pw (dt, post, algo, layout, "
+                        "threads, iters, warmup_iters)");
             const auto has
-                    = [&](size_t k) { return k < f.size() && !f[k].empty(); };
-            if (has(i)) c.dt = f[i];
-            ++i;
-            if (has(i)) c.post = f[i];
-            ++i;
-            if (has(i)) c.algo = f[i];
-            ++i;
-            if (has(i)) c.layout = f[i];
-            ++i;
-            c.threads = has(i) ? std::stoi(f[i]) : options.num_threads;
-            ++i;
-            c.iters = has(i) ? std::stoi(f[i]) : options.iters;
-            ++i;
-            c.warmup = has(i)                   ? std::stoi(f[i])
+                    = [&](size_t k) { return k < o.size() && !o[k].empty(); };
+            if (has(0)) c.dt = o[0];
+            if (has(1)) c.post = o[1];
+            if (has(2)) c.algo = o[2];
+            // Grouped and depthwise filters take hwio only.
+            if (has(3))
+                c.layout = o[3];
+            else if (c.groups > 1 || c.depthwise)
+                c.layout = "hwio";
+            c.threads = has(4) ? count_of(o[4], 0, "threads")
+                               : options.num_threads;
+            c.iters = has(5) ? count_of(o[5], 1, "iters") : options.iters;
+            c.warmup = has(6) ? count_of(o[6], 0, "warmup_iters")
                     : options.warmup_iters >= 0 ? options.warmup_iters
                                                 : c.iters / 5;
         } catch (const std::exception &e) {
             commonlog_error("conv: bad line '", line, "': ", e.what());
+            continue;
+        }
+        if (const std::string why = config_error(c); !why.empty()) {
+            commonlog_error("conv: bad line '", line, "': ", why);
             continue;
         }
         configs.push_back(c);
@@ -241,13 +388,18 @@ ConvResult run_one(
     std::mt19937 rng(7);
     buffer input(c.n * c.ih * c.iw * c.ic * elem_size(src_dt),
             "CONV_BENCH_OFFSET_IN");
-    buffer filter(c.oc * c.ic * c.kh * c.kw * elem_size(wei_dt),
+    buffer filter(
+            c.oc * (c.ic / c.filter_groups()) * c.kh * c.kw * elem_size(wei_dt),
             "CONV_BENCH_OFFSET_WEI");
     buffer bias(c.oc * 4);
     buffer output(
             c.n * OH * OW * c.oc * elem_size(dst_dt), "CONV_BENCH_OFFSET_OUT");
     const bool residual = c.post != "none" && c.post != "relu";
     buffer res(residual ? output.bytes : 64);
+    if (!input.p || !filter.p || !bias.p || !output.p || !res.p) {
+        testlog_error("conv: cannot allocate the buffers of ", c.name);
+        return r;
+    }
     fill(input, src_dt, rng);
     fill(filter, wei_dt, rng);
     fill(bias, data_type_t::f32, rng);
@@ -256,8 +408,16 @@ ConvResult run_one(
     conv_params p;
     p.stride_h = static_cast<uint32_t>(c.sh);
     p.stride_w = static_cast<uint32_t>(c.sw);
-    p.pad_top = p.pad_bottom = static_cast<uint32_t>(c.ph);
-    p.pad_left = p.pad_right = static_cast<uint32_t>(c.pw);
+    p.pad_top = static_cast<uint32_t>(c.pt);
+    p.pad_bottom = static_cast<uint32_t>(c.pb);
+    p.pad_left = static_cast<uint32_t>(c.pl);
+    p.pad_right = static_cast<uint32_t>(c.pr);
+    p.dilation_h = static_cast<uint32_t>(c.dh);
+    p.dilation_w = static_cast<uint32_t>(c.dw);
+    p.depthwise.groups = static_cast<uint32_t>(c.filter_groups());
+    p.depthwise.is_depthwise = c.depthwise;
+    p.depthwise.depth_multiplier
+            = static_cast<uint32_t>(c.depthwise ? c.oc / c.ic : 1);
     p.dims.batch = c.n;
     p.dims.in_height = c.ih;
     p.dims.in_width = c.iw;
@@ -320,15 +480,36 @@ ConvResult run_one(
         return zendnnl::lowoha::conv::conv_direct(input.data(), filter.data(),
                 bias.data(), output.data(), true, q);
     };
+    // A call asked of the native convolution that it declines runs on
+    // another algorithm: its plan line says why (an empty one: no native
+    // kernels of these types).
+    conv_params planned = p;
+    if (planned.algo == conv_algo_t::none)
+        planned.algo = zendnnl::lowoha::conv::conv_configured_algo();
+    const bool native = planned.algo == conv_algo_t::native_direct;
+    const char *plan_env = std::getenv("CONV_BENCH_PLAN_ONLY");
+    const bool plan_only = plan_env != nullptr && std::string(plan_env) == "1";
+    // The native plan of a native line, and in plan-only mode of every line
+    // whatever it runs. Planning keeps it in the plan cache, so the line's
+    // first call does not log it: a timed native line logs it here.
+    std::string plan;
+    if (native || plan_only)
+        plan = zendnnl::lowoha::conv::conv_native_plan_line(planned);
+    if (native) {
+        const size_t at = plan.find(kDeclined);
+        if (plan.empty())
+            r.declined = "no native kernels of these types";
+        else if (at != std::string::npos)
+            r.declined = plan.substr(at + kDeclined.size());
+    }
     // CONV_BENCH_PLAN_ONLY=1: the native plan of each line, untimed.
-    if (const char *plan_only = std::getenv("CONV_BENCH_PLAN_ONLY");
-            plan_only && std::string(plan_only) == "1") {
-        conv_params q = p;
-        if (q.algo == conv_algo_t::none)
-            q.algo = zendnnl::lowoha::conv::conv_configured_algo();
-        std::cout << c.name << ": "
-                  << zendnnl::lowoha::conv::conv_native_plan_line(q)
-                  << std::endl;
+    if (plan_only) {
+        std::cout
+                << c.name << ": "
+                << (plan.empty() ? "[CONV.NATIVE] declined: no native kernels "
+                                   "of these types"
+                                 : plan)
+                << std::endl;
         r.ok = true;
         return r;
     }
@@ -343,6 +524,11 @@ ConvResult run_one(
             return r;
         }
     }
+    if (!r.declined.empty())
+        std::cerr << "conv: " << c.name << ": native declined (" << r.declined
+                  << "); timed on the fallback" << std::endl;
+    else if (native && !plan.empty())
+        commonlog_info(c.name, ": ", plan);
     double total = 0.0, best = 1e30;
     for (int i = 0; i < c.iters; ++i) {
         if (options.cache_mode == CacheMode::COLD) flush_cache(cache_size);
@@ -366,8 +552,8 @@ ConvResult run_one(
 
 std::vector<std::string> headers() {
     return {"name", "n", "ic", "ih", "iw", "oc", "oh", "ow", "kh", "kw", "sh",
-            "sw", "ph", "pw", "dt", "post", "algo", "layout", "threads",
-            "iters", "avg_ms", "min_ms", "gflops"};
+            "sw", "ph", "pw", "dil", "groups", "dt", "post", "algo", "layout",
+            "threads", "iters", "avg_ms", "min_ms", "gflops"};
 }
 
 std::vector<std::string> row(const ConvConfig &c, const ConvResult &r) {
@@ -380,9 +566,13 @@ std::vector<std::string> row(const ConvConfig &c, const ConvResult &r) {
             std::to_string(c.ih), std::to_string(c.iw), std::to_string(c.oc),
             std::to_string(c.oh()), std::to_string(c.ow()),
             std::to_string(c.kh), std::to_string(c.kw), std::to_string(c.sh),
-            std::to_string(c.sw), std::to_string(c.ph), std::to_string(c.pw),
-            c.dt, c.post, c.algo.empty() ? "env" : c.algo, c.layout,
-            std::to_string(c.threads), std::to_string(c.iters),
+            std::to_string(c.sw), pair_text(c.pt, c.pb), pair_text(c.pl, c.pr),
+            pair_text(c.dh, c.dw),
+            c.depthwise ? std::string("depthwise") : std::to_string(c.groups),
+            c.dt, c.post,
+            (c.algo.empty() ? std::string("env") : c.algo)
+                    + (r.declined.empty() ? "" : "(declined)"),
+            c.layout, std::to_string(c.threads), std::to_string(c.iters),
             r.ok ? a.str() : "fail", r.ok ? m.str() : "fail",
             r.ok ? g.str() : "fail"};
 }

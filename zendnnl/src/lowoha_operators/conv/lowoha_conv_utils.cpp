@@ -21,6 +21,7 @@
 #include "common/bfloat16.hpp"
 #include "common/config_params.hpp"
 #include "common/op_config.hpp"
+#include "common/zendnnl_global_block.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 
 namespace zendnnl {
@@ -415,6 +416,9 @@ const void *conv_quantize_input(
 }
 
 conv_algo_t conv_configured_algo() {
+    // The configuration is read when the library's global block is made,
+    // which a caller's first log line or call need not have done yet.
+    zendnnl::common::zendnnl_global_block_t::get();
     const int32_t algo = conv_config_t::instance().get_algo();
     switch (algo) {
         case 2: return conv_algo_t::onednn_blocked;

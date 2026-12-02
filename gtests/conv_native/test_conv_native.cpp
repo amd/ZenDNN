@@ -110,6 +110,7 @@ std::string case_name(const ::testing::TestParamInfo<conv_case> &info) {
 
 class ConvNativeInt8 : public ::testing::TestWithParam<conv_case> {};
 class ConvNativeBf16 : public ::testing::TestWithParam<conv_case> {};
+class ConvNativeChain : public ::testing::TestWithParam<conv_case> {};
 
 /// A few cases of each family and filter layout, the stem's fold among them.
 std::vector<conv_case> pack_cases() {
@@ -221,6 +222,28 @@ TEST_P(ConvNativeBf16, EveryPlanMatchesOracle) {
 
 INSTANTIATE_TEST_SUITE_P(
         Sweep, ConvNativeBf16, ::testing::ValuesIn(bf16_cases()), case_name);
+
+// Every post-op chain on the native convolution, under the heuristic's plan
+// and the per-tap kernels'.
+TEST_P(ConvNativeChain, MatchesOracle) {
+    if (!native_isa(GetParam()))
+        GTEST_SKIP() << "no native kernels of these types";
+    for (const int threads : kSweepThreads) {
+        conv_case c = GetParam();
+        c.threads = threads;
+        for (const std::string cfg : {"", "kernel=per_tap"}) {
+            SCOPED_TRACE(std::string(kConfigEnv) + "=" + cfg + " threads "
+                    + std::to_string(threads));
+            config_scope_t scope(cfg);
+            conv_data d = make_data(c);
+            ASSERT_TRUE(run_native(c, d));
+            EXPECT_EQ(check_output(c, d), "");
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        Chains, ConvNativeChain, ::testing::ValuesIn(chain_cases()), case_name);
 
 // A filter conv_native_prepack wrote, passed with the native layout, gives
 // the bytes of the same call over the filter as it is.

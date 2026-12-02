@@ -4,6 +4,18 @@
       "min": 1,
       "type": "int"
     },
+    "chunk_src_kib": {
+      "default": 64,
+      "max": 1048576,
+      "min": 1,
+      "type": "int"
+    },
+    "grid_gain_pct": {
+      "default": 5,
+      "max": 100,
+      "min": 0,
+      "type": "int"
+    },
     "kernel": {
       "default": "brgemm",
       "type": "enum",
@@ -50,23 +62,62 @@
       "min": 1,
       "type": "int"
     },
+    "stage_max_ow": {
+      "default": 7,
+      "max": 1048576,
+      "min": 0,
+      "type": "int"
+    },
     "staged": {
       "type": "flag"
     },
     "tiles_outer": {
       "type": "flag"
+    },
+    "tiles_outer_kib": {
+      "default": 32,
+      "max": 1048576,
+      "min": 1,
+      "type": "int"
+    },
+    "units_per_thread": {
+      "default": 8,
+      "max": 1048576,
+      "min": 1,
+      "type": "int"
     }
   },
   "format": "zendnnl-native-conv-schema",
   "hardware": {
     "avx512bf16": true,
     "avx512vnni": true,
-    "l1d_kib": 32,
+    "l1d_kib": 48,
     "l2_kib": 1024,
     "l3_kib": 32768,
-    "l3_threads": 12,
-    "logical_cpus": 192
+    "l3_threads": 8,
+    "logical_cpus": 64
   },
+  "hardware_keys": [
+    "vendor",
+    "family",
+    "model",
+    "stepping",
+    "isa",
+    "l1d_kib",
+    "l2_kib",
+    "l3_kib",
+    "l3_cores",
+    "smt",
+    "l3_threads",
+    "cores",
+    "logical_cpus"
+  ],
+  "isa_names": [
+    "avx512f",
+    "avx512bf16",
+    "avx512vnni",
+    "avx512fp16"
+  ],
   "match_keys": [
     "family",
     "src",
@@ -108,6 +159,126 @@
     "model_us"
   ],
   "tuning_format": "zendnnl-native-conv-tuning",
-  "tuning_version": 1,
-  "version": 1
+  "tuning_version": 2,
+  "tuning_versions": [
+    1,
+    2
+  ],
+  "uarch": {
+    "barrier_us": 2.0,
+    "bf16_ipc": 2.0,
+    "chunk_l1_kib": 48.0,
+    "copy_bytes_per_cycle": 8.0,
+    "filter_l1_kib": 32.0,
+    "fork_us": 5.0,
+    "ghz": 3.5,
+    "int8_ipc": 2.0,
+    "l2_bytes_per_cycle": 32.0,
+    "loads_per_cycle": 3.0,
+    "src_bytes_per_cycle": 16.0,
+    "stage_remote": 3.0,
+    "tile_cycles": 60.0
+  },
+  "uarch_env": "ZENDNNL_CONV_NATIVE_UARCH",
+  "uarch_keys": {
+    "barrier_us": {
+      "default": 2.0,
+      "max": 10000.0,
+      "min": 0,
+      "min_inclusive": true
+    },
+    "bf16_ipc": {
+      "default": 2.0,
+      "max": 64.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "chunk_l1_kib": {
+      "default": 48.0,
+      "max": 1048576.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "copy_bytes_per_cycle": {
+      "default": 8.0,
+      "max": 4096.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "filter_l1_kib": {
+      "default": 32.0,
+      "max": 1048576.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "fork_us": {
+      "default": 5.0,
+      "max": 10000.0,
+      "min": 0,
+      "min_inclusive": true
+    },
+    "ghz": {
+      "default": 3.5,
+      "max": 10.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "int8_ipc": {
+      "default": 2.0,
+      "max": 64.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "l2_bytes_per_cycle": {
+      "default": 32.0,
+      "max": 4096.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "loads_per_cycle": {
+      "default": 3.0,
+      "max": 64.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "src_bytes_per_cycle": {
+      "default": 16.0,
+      "max": 4096.0,
+      "min": 0,
+      "min_inclusive": false
+    },
+    "stage_remote": {
+      "default": 3.0,
+      "max": 100.0,
+      "min": 0,
+      "min_inclusive": true
+    },
+    "tile_cycles": {
+      "default": 60.0,
+      "max": 1000000.0,
+      "min": 0,
+      "min_inclusive": true
+    }
+  },
+  "version": 1,
+  "hw_match": {
+    "vendor": "ExampleVendor",
+    "family": 1,
+    "model": 1,
+    "stepping": 0,
+    "isa": [
+      "avx512f",
+      "avx512bf16",
+      "avx512vnni",
+      "avx512fp16"
+    ],
+    "l1d_kib": 48,
+    "l2_kib": 1024,
+    "l3_kib": 32768,
+    "l3_cores": 8,
+    "smt": 1,
+    "l3_threads": 8,
+    "cores": 64,
+    "logical_cpus": 64
+  }
 }

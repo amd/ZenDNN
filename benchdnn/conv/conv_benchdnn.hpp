@@ -30,12 +30,18 @@ namespace conv {
  * Each line (CSV, '#' comments and blank lines ignored):
  *   name, n, ic, ih, iw, oc, kh, kw, sh, sw, ph, pw
  *   [, dt, post, algo, layout, threads, iters, warmup_iters]
- * dt: u8s8u8 (default), u8s8s8, u8s8f32, u8s8bf16, s8s8s8, s8s8u8, bf16
- * (bf16 output), bf16f32, f32. post: none, relu (default), add, add_relu,
- * sum, sum_relu (the residual of a u8 or s8 output with its own scale and
- * zero point). algo: native, onednn, reference, or empty for
- * ZENDNNL_CONV_ALGO. layout: oihw (default), ohwi, hwio. threads: 0 for
- * OpenMP's. Reports the average and best milliseconds per call and GFLOPS.
+ *   [, dil=D[:D]] [, groups=G] [, depthwise=1]
+ * ph is P (top and bottom) or T:B, pw P or L:R. dt: u8s8u8 (default),
+ * u8s8s8, u8s8f32, u8s8bf16, s8s8s8, s8s8u8, bf16 (bf16 output), bf16f32,
+ * f32. post: none, relu (default), add, add_relu, sum, sum_relu (the
+ * residual of a u8 or s8 output with its own scale and zero point). algo:
+ * native, onednn, reference, or empty for ZENDNNL_CONV_ALGO. layout: oihw
+ * (default), ohwi, hwio (the default, and the only layout, of a grouped or
+ * depthwise filter). threads: 0 for OpenMP's. The key=value fields go
+ * anywhere after the twelfth: dil the dilation (1: dense), groups G groups
+ * of IC / G inputs and OC / G outputs, depthwise one group per input
+ * channel. Reports the average and best milliseconds per call and GFLOPS
+ * (benchdnn/doc/conv.md).
  */
 int bench(const std::string &in_filename, const std::string &out_filename,
         const InputMode inputMode, const global_options &options,

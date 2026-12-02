@@ -40,7 +40,7 @@ def parse_config(text):
 def _values(problem, threads):
     """Each key's values the problem allows."""
     blocks = (problem.oc + 31) // 32
-    padded = problem.ph > 0 or problem.pw > 0
+    padded = problem.padded
     pointwise = problem.kh == 1 and problem.kw == 1 and not padded
     int8 = not problem.dt.startswith("bf16")
     tiles = [t for t in (TILES_INT8 if int8 else TILES_BF16) if t[0] == 32 or blocks >= 2]
@@ -56,7 +56,7 @@ def _values(problem, threads):
     return {
         "mode": modes,
         "tile": tiles,
-        "oc_threads": [t for t in (1, 2, 4, 8, 16)
+        "oc_threads": [t for t in (1, 2, 4, 8, 16, 32, 64)
                        if t <= min(threads, blocks) and threads % t == 0],
         "tiles_outer": [0, 1],
         "row_chunks": list(ROW_CHUNKS),

@@ -13,6 +13,10 @@ import subprocess
 BEGIN = "BEGIN NATIVE CONV TUNING SCHEMA"
 END = "END NATIVE CONV TUNING SCHEMA"
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "schema_dump.json")
+# The blocks of a dump that describe the machine it was made on.
+MACHINE_BLOCKS = ("hardware", "hw_match", "uarch")
+# The vendor of the fixture's example machine.
+EXAMPLE_VENDOR = "ExampleVendor"
 
 
 def parse(text):
@@ -34,6 +38,23 @@ def load(path=None, gtests=None):
         return parse(out)
     with open(path or FIXTURE) as f:
         return parse(f.read())
+
+
+def with_machine_of(schema, path):
+    """schema with the machine blocks of the schema at path: a refreshed fixture keeps its example
+    machine (vendor ExampleVendor, as the native BRGEMM tuner's), as nothing measured on a lab
+    machine is committed."""
+    other = load(path)
+    out = dict(schema)
+    for key in MACHINE_BLOCKS:
+        if key in other:
+            out[key] = other[key]
+    return out
+
+
+def is_example(schema):
+    """Whether schema describes the fixture's example machine, which no file is made for."""
+    return schema.get("hw_match", {}).get("vendor") == EXAMPLE_VENDOR
 
 
 def config_keys(schema):

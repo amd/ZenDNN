@@ -27,9 +27,9 @@ These capabilities help isolate performance bottlenecks and provide a reliable f
 
 | Feature              | Supported Values                        |
 |----------------------|----------------------------------------|
-| Operators            | matmul, reorder, embag, normalization, grp_matmul, sdpa, gdn |
+| Operators            | matmul, reorder, embag, normalization, grp_matmul, sdpa, gdn, conv |
 | Multi-layer Matmul   | Supported                               |
-| Data Types           | Floating-point: `f32` and `bf16` across all operators; `f16` on reorder (src dtype + dequant dst), normalization (src/dst pairs + gamma/beta), and SDPA (Q/K/V). The `__m512h` FP16-FMA paths in reorder/normalization, and SDPA's `f16` Q/K/V, require AVX512-FP16. Integer / quantized: `s8`, `u8`, `s4` on the matmul / reorder / embag paths. See each operator's doc for the exact per-op support matrix. |
+| Data Types           | Floating-point: `f32` and `bf16` across all operators; `f16` on reorder (src dtype + dequant dst), normalization (src/dst pairs + gamma/beta), and SDPA (Q/K/V). The `__m512h` FP16-FMA paths in reorder/normalization, and SDPA's `f16` Q/K/V, require AVX512-FP16. Integer / quantized: `s8`, `u8`, `s4` on the matmul / reorder / embag paths; `u8` / `s8` inputs with `s8` filters on conv. See each operator's doc for the exact per-op support matrix. |
 | Timing Modes         | end-to-end, detailed timing breakdowns  |
 | Cache Modes          | `hot`, `cold`; matmul also `warm` (`--cache_mode`, default `hot`; `cold` for gdn) |
 | Warmup Iterations    | Supported (configurable)                |
@@ -51,7 +51,7 @@ Cache behavior is selected at run time with `--cache_mode=<value>`. Values are c
 - **`cold`**: Flush caches before each timed iteration where the operator path supports it (cold-cache style).
 - **`warm`** (matmul only): Intermediate behavior; see [matmul](doc/matmul.md) for details.
 
-Matmul supports `cold`, `warm`, and `hot`. All other operators (reorder, embag, normalization, grp_matmul, sdpa, gdn) support `cold` and `hot`; passing `--cache_mode=warm` with any non-matmul `--op` is rejected by `main()`. GDN defaults to `cold` when `--cache_mode` is not given, because back-to-back calls would keep its state pools in cache (see [gdn](doc/gdn.md)). Operator-specific examples are in the linked operator documentation.
+Matmul supports `cold`, `warm`, and `hot`. All other operators (reorder, embag, normalization, grp_matmul, sdpa, gdn, conv) support `cold` and `hot`; passing `--cache_mode=warm` with any non-matmul `--op` is rejected by `main()`. GDN defaults to `cold` when `--cache_mode` is not given, because back-to-back calls would keep its state pools in cache (see [gdn](doc/gdn.md)). Operator-specific examples are in the linked operator documentation.
 
 #### Timing Mode Selection
 The timing mode is controlled by the macro `MEASURE_INDIVIDUAL_TIMINGS` defined in `benchdnn.hpp`:
@@ -86,7 +86,7 @@ The flow is split into two main sections:
 
 
 ## Features
-- **Operator Selection via Command-Line**: Use `--op=<operator>` to specify the operation to benchmark (e.g., `--op=matmul`, `--op=reorder`, `--op=embag`, `--op=normalization`, `--op=grp_matmul`, `--op=sdpa`, `--op=gdn`).
+- **Operator Selection via Command-Line**: Use `--op=<operator>` to specify the operation to benchmark (e.g., `--op=matmul`, `--op=reorder`, `--op=embag`, `--op=normalization`, `--op=grp_matmul`, `--op=sdpa`, `--op=gdn`, `--op=conv`).
 - **Flexible Input File**: Use `--input_file=<filename>` to provide a configuration file tailored to the selected operator.
 - **Matmul Benchmarking**: Supports matrix multiplication benchmarks with options for single-layer, multi-layer, and batched matmul.
 - **Reorder Benchmarking**: Supports tensor reorder benchmarks with configurable parameters.
@@ -94,7 +94,8 @@ The flow is split into two main sections:
 - **Normalization Benchmarking**: Supports layer_norm, batch_norm, rms_norm, fused_add_rms_norm, and fused_layer_norm_add benchmarks via the LOWOHA API with configurable shapes, data types, thread counts, and in-place operation (enabled by default).
 - **SDPA Benchmarking**: Supports Scaled Dot-Product Attention (Flash Attention CPU backend) via the LOWOHA `sdpa_direct` API. Covers self-attention and cross-attention, causal and additive (2D / 4D) masks, `f32`, `bf16` and `f16` Q/K/V (the `f16` path requires AVX512-FP16), and the matching set of mask dtypes (`f32` for `f32`; `f32`/`bf16` for `bf16`; `f32`/`f16` for `f16`).
 - **GDN Benchmarking**: Supports the Gated DeltaNet linear-attention core (Qwen3.5 / Qwen3.6 / Qwen3.8) via the LOWOHA `gdn_direct` API: one call per vLLM-style batch of decodes and prefills, `f32` / `bf16` / `f16` activations and SSM state (per line, or for every line with `--src_dt` / `--state_dt`), the kv and vk state layouts, the fused gated RMSNorm, and the recurrent or chunked prefill; timed with a cold cache by default.
-- **Multiple Data Types**: Floating-point `f32` and `bf16` across all operators; `f16` on reorder (src dtype + dequant dst), normalization (src/dst pairs + gamma/beta), and SDPA (Q/K/V). The `__m512h` FP16-FMA paths in reorder/normalization and SDPA's `f16` Q/K/V require AVX512-FP16. Integer / quantized paths (`s8`, `u8`, `s4`) on matmul, reorder, and embag. Per-operator support matrices are documented in the linked operator docs (e.g. matmul's `(src, wei, dst)` triplets, normalization's `src_dt:dst_dt` pairs, and SDPA's `(qkv_dt, mask_ndims, mask_dt)` table).
+- **Conv Benchmarking**: Supports 2D convolution (NHWC) via the LOWOHA `conv_direct` API on the native direct convolution, oneDNN or the reference: u8 inputs with s8 filters (u8, s8, f32 or bf16 outputs) and s8 inputs (s8 or u8 outputs), `bf16` and `f32`, fused ReLU and residual post-ops, pads per side, dilation, grouped and depthwise filters, and the native plan of each line untimed (`CONV_BENCH_PLAN_ONLY=1`); see [conv](doc/conv.md).
+- **Multiple Data Types**: Floating-point `f32` and `bf16` across all operators; `f16` on reorder (src dtype + dequant dst), normalization (src/dst pairs + gamma/beta), and SDPA (Q/K/V). The `__m512h` FP16-FMA paths in reorder/normalization and SDPA's `f16` Q/K/V require AVX512-FP16. Integer / quantized paths (`s8`, `u8`, `s4`) on matmul, reorder, and embag, and `u8` / `s8` inputs with `s8` filters on conv. Per-operator support matrices are documented in the linked operator docs (e.g. matmul's `(src, wei, dst)` triplets, normalization's `src_dt:dst_dt` pairs, and SDPA's `(qkv_dt, mask_ndims, mask_dt)` table).
 - **Detailed Timing**: Reports total time, GFLOPS, and detailed timing statistics (context creation, operator creation, execution), including percentage breakdowns for each stage (% of total time)
 - **Warmup Iterations**: Optional warmup runs to stabilize measurements
 - **Cache control**: `--cache_mode` selects hot, cold, or (matmul) warm behavior at run time
@@ -129,6 +130,7 @@ To run a benchmark, specify the operator and input method as command-line argume
   - [grp_matmul](doc/grp_matmul.md)
   - [sdpa](doc/sdpa.md)
   - [gdn](doc/gdn.md)
+  - [conv](doc/conv.md)
 - `--input_file=<file>`: Path to a configuration file with one or more test cases.
 - `--input_model_file=<model_file>`: (Optional) Path to a model file for model-based benchmarking.
 - `[command-line options]`: Command-line arguments to specify all required parameters directly. These can be used in combination with model files.

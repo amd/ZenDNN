@@ -32,10 +32,11 @@ def _unique(problems):
 
 def _one_per_match(problems, threads):
     """The first problem of each planner match: problems that share one (other post-ops) share
-    one tuning entry."""
+    one tuning entry. A grouped or depthwise problem, which native declines, has the match of the
+    dense one of its shape and does not stand for it."""
     out, seen = [], set()
     for p in problems:
-        m = tuple(sorted(p.match(threads).items()))
+        m = (tuple(sorted(p.match(threads).items())), p.groups, p.depthwise)
         if m not in seen:
             seen.add(m)
             out.append(p)

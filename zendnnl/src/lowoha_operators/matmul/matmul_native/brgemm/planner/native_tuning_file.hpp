@@ -141,6 +141,28 @@ struct native_tuning_sources_t {
 native_tuning_sources_t load_native_tuning_file(
         const std::string &path, const native_hw_t &hw);
 
+/// Why a version 2 file's hardware block, as JSON text, does not apply to
+/// hw: an unknown key, a malformed value, or the first condition hw fails;
+/// empty when it applies. The other native operators' tuning files take
+/// this rule; never throws.
+std::string native_hardware_refusal(
+        const std::string &block, const native_hw_t &hw);
+
+/// hw's value of every hardware key, "?" where it reports none.
+std::string native_hardware_text(const native_hw_t &hw);
+
+/// The text of the tuning file at path into text, read within this loader's
+/// limits; why the file is ignored, empty when it is not: a path that is not
+/// a regular file (a FIFO would block the call), a file that cannot be read
+/// or is larger than 64 MiB (measured on the file opened), or text nesting
+/// arrays and objects deeper than 128 levels or of more than 2^21 values.
+/// The other native operators' tuning files take these limits; never throws.
+std::string native_tuning_text(const std::string &path, std::string &text);
+
+/// s for a warning: at most 64 characters, '?' for one that is not
+/// printable.
+std::string native_name_text(const std::string &s);
+
 } // namespace native
 } // namespace matmul
 } // namespace lowoha
