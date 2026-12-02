@@ -554,8 +554,8 @@ fusedlayeradd,4:4096,true,true,f32,f32
 |-------|--------|
 | **M, K, N** | Positive integers |
 | **BS** | Batch matmul or LOWOHA reorder batch size |
-| **postOp** | Chain with `:` (`relu:gelu_tanh`). Tokens: `relu`, `gelu_tanh`, `gelu_erf`, `sigmoid`, `swish`, `tanh`, `clip`, `mish`, `binary_add`, `binary_mul`, `sum`, empty/`none`. Max length `POST_OPS_LIMIT` (default 3) |
-| **kernel** | `aocl_dlp`, `aocl_dlp_blocked`, `onednn`, `onednn_blocked`, `native_brgemm_blocked`, `native_brgemm`. Native algorithms are for 2D matmul only. Overridden by matmul env vars above |
+| **postOp** | Chain with `:` (`relu:gelu_tanh`). Tokens: `relu`, `gelu_tanh`, `gelu_erf`, `sigmoid`, `swish`, `tanh`, `clip`, `mish`, `hardswish`, `hardsigmoid`, `binary_add`, `binary_mul`, `binary_sub`, `binary_div`, `sum`, empty/`none`. Max length `POST_OPS_LIMIT` (default 3) |
+| **kernel** | `aocl_dlp`, `aocl_dlp_blocked`, `onednn`, `onednn_blocked`, `native_brgemm_blocked`, `native_brgemm`, `none`. Per-call native names are for 2D MatMul; native BMM is selected by `ZENDNNL_BMM_ALGO=3/6`, or an unset BMM kernel under `ZENDNNL_MATMUL_ALGO=3/6`. |
 | **Booleans** | `true`/`1`, `false`/`0`, or empty (random). Other values skip the line |
 | **alpha, beta** | Float GEMM scales |
 | **src_dtype** | Matmul: `s8`, `u8`. LOWOHA reorder: also `f32`, `bf16` |

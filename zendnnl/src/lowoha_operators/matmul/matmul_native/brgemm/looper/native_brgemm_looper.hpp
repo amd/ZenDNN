@@ -44,7 +44,7 @@ namespace native {
 status_t native_brgemm_execute(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
         const void *bias, const matmul_params &params,
-        const char **why = nullptr);
+        const char **why = nullptr, bool quiet = false);
 
 /// native_brgemm_execute with an M = 1 call on the native tiles instead of
 /// the GEMV kernels: the reference the tests check the GEMV kernels' bits

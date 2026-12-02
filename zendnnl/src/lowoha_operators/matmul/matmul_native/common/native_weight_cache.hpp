@@ -269,6 +269,9 @@ void native_free_layout(void *owned);
 bool native_weight_packed_in_place(const void *weight, size_t owned_bytes,
         size_t read_bytes = static_cast<size_t>(-1));
 
+/// Whether any native in-place image record exists. One atomic load.
+bool native_any_weight_packed_in_place();
+
 /// native_weight_packed_in_place, which also tells found what it found.
 /// With layouts, a weight past the start of an image for which the calling
 /// thread's memo holds a cached layout made since the cache last changed,

@@ -397,9 +397,9 @@ bool spans_overlap(const thread_spans_t &tl, const void *p, size_t bytes) {
     return it != tl.spans->end() && (it->first <= at || it->first - at < bytes);
 }
 
-/// The span of tl that holds at past its start; nullptr when none does or
-/// the spans could not be copied.
-const std::pair<std::uintptr_t, std::uintptr_t> *span_inside(
+/// The span of tl that contains at; nullptr when none does or the spans could
+/// not be copied.
+const std::pair<std::uintptr_t, std::uintptr_t> *span_containing(
         const thread_spans_t &tl, std::uintptr_t at) {
     if (!tl.spans) return nullptr;
     const auto it = std::upper_bound(tl.spans->begin(), tl.spans->end(), at,
@@ -407,7 +407,14 @@ const std::pair<std::uintptr_t, std::uintptr_t> *span_inside(
                     const std::pair<std::uintptr_t, std::uintptr_t> &s) {
         return a < s.second;
     });
-    return it != tl.spans->end() && it->first < at ? &*it : nullptr;
+    return it != tl.spans->end() && it->first <= at ? &*it : nullptr;
+}
+
+/// The span of tl that holds at past its start.
+const std::pair<std::uintptr_t, std::uintptr_t> *span_inside(
+        const thread_spans_t &tl, std::uintptr_t at) {
+    const auto *span = span_containing(tl, at);
+    return span != nullptr && span->first < at ? span : nullptr;
 }
 
 /// False only when no image overlaps [p, p + bytes); takes no lock while
@@ -2290,6 +2297,7 @@ rewrite_result_t rewrite_in_place(
                 break;
         }
     }
+    weight_rewrite_guard all_backend_rewrite(done == rewrite_t::written);
     if (done == rewrite_t::written)
         // Weight cache mode 2 is the caller's consent that the weight buffer
         // is writable storage read by this backend only.
@@ -2574,13 +2582,26 @@ bool native_weight_find_image(const void *weight, size_t owned_bytes,
                 found.layout = raw_of(e->key);
                 if (e->image) {
                     found.ready = true;
+                    const auto *image = span_containing(thread_spans(), at);
+                    if (image == nullptr) {
+                        // The copied span list was unavailable: take the
+                        // regular map lookup below so callers that report a
+                        // refusal still get the image's address and size.
+                        found = native_image_check_t {};
+                        found.checked_bytes = owned_bytes;
+                    } else {
+                        found.record
+                                = reinterpret_cast<const void *>(image->first);
+                        found.record_bytes = image->second - image->first;
+                        return true;
+                    }
                 } else {
                     found.interior = true;
                     found.memo_layout = e->layout.data;
                     found.record = reinterpret_cast<const void *>(span->first);
                     found.record_bytes = span->second - span->first;
+                    return true;
                 }
-                return true;
             }
         }
     }
@@ -2666,6 +2687,10 @@ bool native_weight_packed_in_place(
     native_image_check_t found;
     return native_weight_find_image(
             weight, owned_bytes, found, false, read_bytes);
+}
+
+bool native_any_weight_packed_in_place() {
+    return cache_state().image_count.load(std::memory_order_acquire) != 0;
 }
 
 const char *native_image_refusal(const native_image_check_t &found) {

@@ -1444,6 +1444,19 @@ TEST_P(TestMatmul, INT8) {
     status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor_ref, po_types, binary_tensors,
             use_LOWOHA, algo, 1.0, 0.0, true);
+    if (ref_status == status_t::isa_unsupported
+            && output_dtype == data_type_t::f16
+            && !zendnnl_platform_info().get_avx512_f16_status())
+        ref_status = f16_reference_in_f32(tensor_factory, input_tensor,
+                tensor_factory.uniform_dist_tensor(
+                        {m, k}, data_type_t::f32, 1.0, transA),
+                weight_tensor,
+                tensor_factory.uniform_dist_tensor(
+                        {k, n}, data_type_t::f32, 1.0, transB),
+                bias_tensor, output_tensor_ref,
+                tensor_factory.uniform_dist_tensor(
+                        {m, n}, data_type_t::f32, 1.0),
+                po_types, binary_tensors, use_LOWOHA, algo, 1.0, 0.0);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, 1.0, 0.0);
@@ -3087,6 +3100,43 @@ struct typed_buffer_t {
 };
 
 } // namespace
+
+// The new binary subtraction and division post-ops honor a matrix operand's
+// physical row stride on every backend that applies them.
+TEST(MatmulBinaryPostOp, SubAndDivReadPaddedOperandRows) {
+    constexpr int M = 2, N = 2, K = 2, ld = 3;
+    const std::vector<float> src = {1.0f, 0.0f, 0.0f, 1.0f};
+    const std::vector<float> wei = {5.0f, 6.0f, 7.0f, 8.0f};
+    std::vector<float> operand = {1.0f, 2.0f, -999.0f, 3.0f, 4.0f};
+    std::vector<matmul_algo_t> routes = {matmul_algo_t::reference};
+#if ZENDNNL_DEPENDS_ONEDNN
+    routes.push_back(matmul_algo_t::onednn);
+#endif
+    for (const matmul_algo_t route : routes)
+        for (const post_op_type_t op :
+                {post_op_type_t::binary_sub, post_op_type_t::binary_div}) {
+            SCOPED_TRACE("route " + std::to_string(static_cast<int>(route))
+                    + " op " + std::to_string(static_cast<int>(op)));
+            matmul_params params = reference_params(data_type_t::f32);
+            params.lowoha_algo = route;
+            params.postop_ = {binary_post_op(op, operand, {M, N}, ld)};
+            std::vector<float> dst(M * N, 0.0f);
+            matmul_batch_params_t batch;
+            ASSERT_EQ(matmul_direct('r', false, false, M, N, K, 1.0f,
+                              src.data(), K, wei.data(), N, nullptr, 0.0f,
+                              dst.data(), N, true, batch, params),
+                    status_t::success);
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    const float base = wei[m * N + n];
+                    const float value = operand[m * ld + n];
+                    const float want = op == post_op_type_t::binary_sub
+                            ? base - value
+                            : base / value;
+                    EXPECT_FLOAT_EQ(dst[m * N + n], want);
+                }
+        }
+}
 
 /** @brief The checks of a sum post-op: one per call, no buffer, the dst data
  *  type, a finite scale, a zero point on an s8 / u8 dst only, and there an

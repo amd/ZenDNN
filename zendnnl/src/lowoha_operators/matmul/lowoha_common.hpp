@@ -18,18 +18,21 @@
 #define _LOWOHA_COMMON_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+
 #include "common/op_config.hpp"
 #include "common/post_op.hpp"
 #include "lowoha_operators/matmul/lru_cache/lru_cache.hpp"
 #include "lowoha_operators/matmul/lru_cache/zendnnl_key.hpp"
 #include "memory/memory_utils.hpp"
-#include <unordered_map>
 
 namespace zendnnl {
 namespace lowoha {
@@ -69,6 +72,17 @@ struct matmul_data_types {
  * which only an s8 / u8 destination takes. It reads dst in the destination
  * data type and takes no buffer: buff stays nullptr, and dtype is none or the
  * destination type.
+ *
+ * A hardswish post-op gives x * max(0, min(1, alpha * x + beta)), as
+ * oneDNN's eltwise_hardswish does. With alpha left unset (NaN) it is the
+ * standard hardswish, alpha = 1 / 6 and beta = 1 / 2, whatever beta holds;
+ * with alpha given, beta is read as given. A hardsigmoid post-op gives
+ * max(0, min(1, alpha * x + beta)), as oneDNN's eltwise_hardsigmoid does,
+ * with the same defaults.
+ *
+ * A binary post-op combines the result with the tensor at buff, element by
+ * element: binary_add adds it, binary_sub subtracts it, binary_mul
+ * multiplies by it and binary_div divides by it.
  */
 struct matmul_post_op {
     zendnnl::common::post_op_type_t po_type; ///< Type of post-operation
@@ -108,15 +122,36 @@ struct matmul_post_op {
             case zendnnl::common::post_op_type_t::elu:
             case zendnnl::common::post_op_type_t::swish:
             case zendnnl::common::post_op_type_t::sum: return 1.0f;
+            case zendnnl::common::post_op_type_t::hardswish:
+            case zendnnl::common::post_op_type_t::hardsigmoid:
+                return 1.0f / 6.0f;
             default: return 0.0f;
         }
     }
 
     /**
-     * @brief Materialize the post-op-specific alpha default in this object.
+     * @brief Return beta, or for a hardswish or hardsigmoid whose alpha is
+     *        unset the 1 / 2 of the standard one.
+     */
+    float beta_or_default() const noexcept {
+        return (po_type == zendnnl::common::post_op_type_t::hardswish
+                       || po_type
+                               == zendnnl::common::post_op_type_t::hardsigmoid)
+                        && !has_alpha()
+                ? 0.5f
+                : beta;
+    }
+
+    /**
+     * @brief Materialize the post-op-specific alpha default in this object,
+     *        and with it the beta of a hardswish or hardsigmoid whose alpha
+     *        is unset.
      */
     void apply_alpha_default() noexcept {
-        if (!has_alpha()) { alpha = alpha_or_default(); }
+        if (!has_alpha()) {
+            beta = beta_or_default();
+            alpha = alpha_or_default();
+        }
     }
 };
 
@@ -163,17 +198,18 @@ struct matmul_quantization_params_t {
  *
  * This structure contains batch sizes (Batch_A and Batch_B) and batch strides
  * for source, weight, and destination tensors. The batch strides specify the
- * byte offset between consecutive batches in memory.
+ * element offset between consecutive batches in memory.  Each stride is
+ * counted in elements of its own tensor's data type.
  */
 struct matmul_batch_params_t {
     int Batch_A = 1; /**< Batch size for source tensor. */
     int Batch_B = 1; /**< Batch size for weight tensor. */
     size_t batch_stride_src
-            = -1; /**< Byte stride between batches for source tensor (-1 means calculate from dimensions). */
+            = -1; /**< Element stride between source batches (-1 means calculate from dimensions). */
     size_t batch_stride_wei
-            = -1; /**< Byte stride between batches for weight tensor (-1 means calculate from dimensions). */
+            = -1; /**< Element stride between weight batches (-1 means calculate from dimensions). */
     size_t batch_stride_dst
-            = -1; /**< Byte stride between batches for destination tensor (-1 means calculate from dimensions). */
+            = -1; /**< Element stride between destination batches (-1 means calculate from dimensions). */
 
     /**
    * @brief Default constructor for `matmul_batch_params_t`.
@@ -575,8 +611,12 @@ enum class weight_rewriter : uint8_t { aocl = 1, onednn = 2 };
 /// registry for grouped AUTO calls, it refuses nothing.  Packers that read
 /// the caller's raw weights check it.
 struct rewritten_weights_t {
+    /// A raw reader holds this shared across its read; an in-place backend
+    /// holds it exclusively from before its write through its image record.
+    std::shared_mutex rewrite_mutex;
     std::mutex mutex;
     std::unordered_map<const void *, uint8_t> buffers;
+    std::atomic<size_t> count {0};
 };
 
 inline rewritten_weights_t &rewritten_weights() {
@@ -589,7 +629,9 @@ inline void record_weights_rewritten_in_place(
     if (weights == nullptr) return;
     rewritten_weights_t &r = rewritten_weights();
     std::lock_guard<std::mutex> lock(r.mutex);
-    r.buffers[weights] |= static_cast<uint8_t>(by);
+    uint8_t &entry = r.buffers[weights];
+    if (entry == 0) r.count.fetch_add(1, std::memory_order_release);
+    entry |= static_cast<uint8_t>(by);
 }
 
 inline bool weights_rewritten_in_place(const void *weights) {
@@ -598,6 +640,40 @@ inline bool weights_rewritten_in_place(const void *weights) {
     std::lock_guard<std::mutex> lock(r.mutex);
     return r.buffers.count(weights) != 0;
 }
+
+inline bool any_weights_rewritten_in_place() {
+    return rewritten_weights().count.load(std::memory_order_acquire) != 0;
+}
+
+/// Keeps every backend's in-place rewrite out while a raw-weight reader uses
+/// its buffer.  Readers run together; the first pack of a mode-2 backend is
+/// the only writer.
+class weight_raw_read_guard final {
+public:
+    explicit weight_raw_read_guard(bool hold = true)
+        : lock_(rewritten_weights().rewrite_mutex, std::defer_lock) {
+        if (hold) lock_.lock();
+    }
+    void release() {
+        if (lock_.owns_lock()) lock_.unlock();
+    }
+
+private:
+    std::shared_lock<std::shared_mutex> lock_;
+};
+
+/// Held by an AOCL, oneDNN or custom-kernel in-place rewrite until its image
+/// record is visible, so a raw reader sees either all raw bytes or the record.
+class weight_rewrite_guard final {
+public:
+    explicit weight_rewrite_guard(bool hold = true)
+        : lock_(rewritten_weights().rewrite_mutex, std::defer_lock) {
+        if (hold) lock_.lock();
+    }
+
+private:
+    std::unique_lock<std::shared_mutex> lock_;
+};
 
 /// With `by`'s weight cache, its records: a later allocation may reuse an
 /// address.  The other backends' stay, as their caches do.
@@ -608,6 +684,7 @@ inline void forget_weights_rewritten_in_place(const weight_rewriter by) {
         it->second &= static_cast<uint8_t>(~static_cast<uint8_t>(by));
         it = it->second == 0 ? r.buffers.erase(it) : std::next(it);
     }
+    r.count.store(r.buffers.size(), std::memory_order_release);
 }
 
 } // namespace matmul

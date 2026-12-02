@@ -200,6 +200,7 @@ void getOrCreateBlockedWeights(bool transA, bool transB, int M, int K, int N,
         eng_stream.wait();
 
         if (in_place) {
+            weight_rewrite_guard rewrite_guard;
             std::memcpy(dnnl_params.weights.buffer,
                     dnnl_blocked_weight_mem.get_data_handle(), blocked_size);
             record_weights_rewritten_in_place(
@@ -564,6 +565,22 @@ void matmul_onednn_wrapper(char transA, char transB, int M, int N, int K,
                             lowoha_params.postop_[po].beta);
                     break;
                 }
+                case post_op_type_t::hardswish: {
+                    log_info("Adding hardswish post-op");
+                    matmul_pops.append_eltwise(
+                            dnnl::algorithm::eltwise_hardswish,
+                            lowoha_params.postop_[po].alpha_or_default(),
+                            lowoha_params.postop_[po].beta_or_default());
+                    break;
+                }
+                case post_op_type_t::hardsigmoid: {
+                    log_info("Adding hardsigmoid post-op");
+                    matmul_pops.append_eltwise(
+                            dnnl::algorithm::eltwise_hardsigmoid,
+                            lowoha_params.postop_[po].alpha_or_default(),
+                            lowoha_params.postop_[po].beta_or_default());
+                    break;
+                }
                 case post_op_type_t::clip: {
                     log_info("Adding Clip post-op");
                     matmul_pops.append_eltwise(dnnl::algorithm::eltwise_clip,
@@ -571,8 +588,13 @@ void matmul_onednn_wrapper(char transA, char transB, int M, int N, int K,
                             lowoha_params.postop_[po].beta);
                     break;
                 }
-                case post_op_type_t::binary_add: {
-                    log_info("Adding Binary Add post-op");
+                case post_op_type_t::binary_add:
+                case post_op_type_t::binary_mul:
+                case post_op_type_t::binary_sub:
+                case post_op_type_t::binary_div: {
+                    const post_op_type_t binary
+                            = lowoha_params.postop_[po].po_type;
+                    log_info("Adding Binary post-op");
                     std::vector<int64_t> binary_dims;
                     if (lowoha_params.postop_[po].dims.size() == 2
                             && batch_count > 1) {
@@ -587,42 +609,33 @@ void matmul_onednn_wrapper(char transA, char transB, int M, int N, int K,
                     binary_tensor.dtype = lowoha_params.postop_[po].dtype;
                     binary_tensor.format_tag
                             = binary_dims.size() == 3 ? "abc" : "ab";
-
-                    auto dnnl_buff_desc = onednn_utils_t::to_dnnl_tensor(
-                            binary_tensor, eng);
-                    auto dnnl_buff_mem = dnnl::memory(
-                            dnnl_buff_desc, eng, binary_tensor.buffer);
-                    matmul_pops.append_binary(
-                            dnnl::algorithm::binary_add, dnnl_buff_desc);
-                    matmul_args.insert(
-                            {DNNL_ARG_ATTR_MULTIPLE_POST_OP(matmul_pops.len()
-                                     - 1) | DNNL_ARG_SRC_1,
-                                    dnnl_buff_mem});
-                    break;
-                }
-                case post_op_type_t::binary_mul: {
-                    log_info("Adding Binary Mul post-op");
-                    std::vector<int64_t> binary_dims;
-                    if (lowoha_params.postop_[po].dims.size() == 2
-                            && batch_count > 1) {
-                        binary_dims = {1, lowoha_params.postop_[po].dims[0],
-                                lowoha_params.postop_[po].dims[1]};
-                    } else {
-                        binary_dims = lowoha_params.postop_[po].dims;
+                    const int ld = lowoha_params.postop_[po].leading_dim;
+                    const bool matrix = binary_dims.size() == 2
+                            ? binary_dims[0] == M && binary_dims[1] == N
+                            : binary_dims.size() == 3 && binary_dims[1] == M
+                                    && binary_dims[2] == N;
+                    if (matrix && ld > N) {
+                        if (binary_dims.size() == 2) {
+                            binary_tensor.strides = {ld, 1};
+                        } else {
+                            binary_tensor.strides
+                                    = {static_cast<int64_t>(M) * ld, ld, 1};
+                        }
                     }
-                    onednn_utils_t::onednn_tensor_params binary_tensor;
-                    binary_tensor.dims = binary_dims;
-                    binary_tensor.buffer = lowoha_params.postop_[po].buff;
-                    binary_tensor.dtype = lowoha_params.postop_[po].dtype;
-                    binary_tensor.format_tag
-                            = binary_dims.size() == 3 ? "abc" : "ab";
 
                     auto dnnl_buff_desc = onednn_utils_t::to_dnnl_tensor(
                             binary_tensor, eng);
                     auto dnnl_buff_mem = dnnl::memory(
                             dnnl_buff_desc, eng, binary_tensor.buffer);
                     matmul_pops.append_binary(
-                            dnnl::algorithm::binary_mul, dnnl_buff_desc);
+                            binary == post_op_type_t::binary_add
+                                    ? dnnl::algorithm::binary_add
+                                    : binary == post_op_type_t::binary_mul
+                                    ? dnnl::algorithm::binary_mul
+                                    : binary == post_op_type_t::binary_sub
+                                    ? dnnl::algorithm::binary_sub
+                                    : dnnl::algorithm::binary_div,
+                            dnnl_buff_desc);
                     matmul_args.insert(
                             {DNNL_ARG_ATTR_MULTIPLE_POST_OP(matmul_pops.len()
                                      - 1) | DNNL_ARG_SRC_1,

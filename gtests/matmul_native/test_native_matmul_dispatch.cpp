@@ -439,13 +439,16 @@ TEST(NativeMatmulDispatch, TransientModePacksPerCallOnly) {
     }
 }
 
-/// Restores the process algo and weight cache mode a test sets.
+/// Restores the process algo, batched algo and weight cache mode a test
+/// sets.
 struct config_restore_t {
     matmul_config_t &cfg = matmul_config_t::instance();
     const int32_t algo = cfg.get_algo();
+    const int32_t bmm_algo = cfg.get_bmm_algo();
     const int32_t weight_cache = cfg.get_weight_cache();
     ~config_restore_t() {
         cfg.set_algo(algo);
+        cfg.set_bmm_algo(bmm_algo);
         cfg.set_weight_cache(weight_cache);
     }
 };
@@ -512,6 +515,10 @@ TEST(NativeMatmulDispatch, LargeNonconstantDynamicShapeUsesAoclDlp) {
     }
 }
 
+// kernel_select names the batched fallback under a native batched ID: a
+// batched call reaches it only when the native BRGEMM does not run its
+// tiles (NativeBatched), and a native lowoha_algo selects single calls
+// only.
 TEST(NativeMatmulDispatch, NativeBmmIdsUseTheBatchedFallback) {
     config_restore_t restore;
 #if ZENDNNL_DEPENDS_AOCLDLP
@@ -706,6 +713,31 @@ TEST(NativeMatmulDispatch, NativeIdsAre3And6Id10IsRetiredAnd12IsUnknown) {
                         matmul_algo_t::onednn_blocked};
         return mm::get_algo_candidates() == want ? 0 : 1;
     }, "ZENDNNL_MATMUL_AUTO_ALGO_CANDIDATES=12,3,6,1,11,13,2");
+}
+
+TEST(NativeMatmulDispatch, BmmMinusOneMeansUnset) {
+    const auto check = [](bool inherits_native, bool unknown) {
+        matmul_config_t &cfg = matmul_config_t::instance();
+        const int32_t want = unknown
+                ? static_cast<int32_t>(matmul_algo_t::algo_count)
+                : static_cast<int32_t>(matmul_algo_t::none);
+        if (cfg.get_bmm_algo() != want) return 1;
+        if (!unknown
+                && nat::native_bmm_environment_selected() != inherits_native)
+            return 2;
+        return 0;
+    };
+    nt::expect_in_child(
+            {{"ZENDNNL_MATMUL_ALGO", "3"}, {"ZENDNNL_BMM_ALGO", "-1"}}, [=] {
+        return check(true, false);
+    }, "BMM -1 inherits native MATMUL");
+    nt::expect_in_child(
+            {{"ZENDNNL_MATMUL_ALGO", "1"}, {"ZENDNNL_BMM_ALGO", "-1"}}, [=] {
+        return check(false, false);
+    }, "BMM -1 keeps the normal BMM default");
+    nt::expect_in_child(
+            {{"ZENDNNL_MATMUL_ALGO", "3"}, {"ZENDNNL_BMM_ALGO", "13"}},
+            [=] { return check(false, true); }, "unknown BMM remains invalid");
 }
 
 } // namespace

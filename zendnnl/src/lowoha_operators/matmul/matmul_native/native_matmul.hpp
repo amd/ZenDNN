@@ -66,6 +66,64 @@ inline bool native_brgemm_requested(
             != matmul_algo_t::none;
 }
 
+/// The tiles of a batched call on raw weights run on the native BRGEMM: a
+/// call without lowoha_algo where ZENDNNL_BMM_ALGO names a native algorithm
+/// (3 or 6), or where it names none and the process names one for its
+/// single calls (ZENDNNL_MATMUL_ALGO=3 or 6), on a CPU with the instruction
+/// set every native kernel needs.  The batched layer (bmm) then partitions
+/// the call as it does for any kernel, and each tile is a call of the native
+/// BRGEMM (bmm_native_execute) on a weight packed for the call, under either
+/// algorithm: a batched call caches no layout.  A call that names an
+/// algorithm, and any call of a process that names no native algorithm,
+/// keep the kernel they had.
+inline bool native_bmm_environment_selected() {
+    const int32_t bmm = matmul_config_t::instance().get_bmm_algo();
+    const bool named = is_native_brgemm_algo(static_cast<matmul_algo_t>(bmm))
+            || (bmm == static_cast<int32_t>(matmul_algo_t::none)
+                    && matmul_config_t::is_native_brgemm_algo());
+    return named && native_base_isa();
+}
+
+inline bool native_bmm_selected(const matmul_params &params) {
+    if (params.lowoha_algo != matmul_algo_t::none) return false;
+    return native_bmm_environment_selected();
+}
+
+/// The tiles of a batched call on native prepacks run on the native BRGEMM
+/// over them: in a process that names a native algorithm for its single
+/// calls (ZENDNNL_MATMUL_ALGO=3 or 6) or for its batched ones
+/// (ZENDNNL_BMM_ALGO=3 or 6), whatever the other names, on a CPU with the
+/// instruction set every native kernel needs.  In a process that names no
+/// native algorithm such a call, which names the native BRGEMM itself, keeps
+/// the route it had: a prepack the batch shares is converted for AOCL-DLP,
+/// and several prepacks are refused.
+inline bool native_bmm_prepacks_selected() {
+    const matmul_algo_t bmm = static_cast<matmul_algo_t>(
+            matmul_config_t::instance().get_bmm_algo());
+    return (matmul_config_t::is_native_brgemm_algo()
+                   || is_native_brgemm_algo(bmm))
+            && native_base_isa();
+}
+
+/// The native algorithm a batched call on the native tiles logs as its
+/// kernel: the one ZENDNNL_BMM_ALGO names, else the one the process names
+/// for its single calls, else native_brgemm_blocked.
+inline matmul_algo_t native_bmm_algo() {
+    const matmul_algo_t bmm = static_cast<matmul_algo_t>(
+            matmul_config_t::instance().get_bmm_algo());
+    if (is_native_brgemm_algo(bmm)) return bmm;
+    const matmul_algo_t process = matmul_config_t::get_native_brgemm_algo();
+    return is_native_brgemm_algo(process)
+            ? process
+            : matmul_algo_t::native_brgemm_blocked;
+}
+
+/// The line a call without lowoha_algo logs when the process brings it to
+/// the native BRGEMM and it runs on the default route instead, once per
+/// reason and process: for a batched call the tiles of which the native
+/// BRGEMM does not run.  reason is a string literal.
+void native_note_default_route(const char *reason);
+
 /// Runs a matmul_direct call that selects the native BRGEMM
 /// (native_brgemm_selected) on it when the call is the native BRGEMM's:
 ///   * a call with either native lowoha_algo, or a single call without one
@@ -98,13 +156,18 @@ inline bool native_brgemm_requested(
 /// Weight cache mode 2 rewrites a buffer in place only under
 /// process-wide native_brgemm_blocked; a per-call blocked selection alone
 /// caches out of place. native_brgemm always forces transient packing.
+/// A call it takes logs the line matmul_direct logs, batch giving its batch
+/// fields (batch_count both when null).
+///
+/// quiet: the call is one tile of a batched call (bmm_native_execute), which
+/// logs the one line of the batched call itself: the tile logs none.
 bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         int K, float alpha, const void *src, int lda, const void *weight,
         int ldb, const void *bias, float beta, void *dst, int ldc,
         bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const matmul_batch_params_t *batch = nullptr);
+        const matmul_batch_params_t *batch = nullptr, bool quiet = false);
 
 /// What native_layout_matmul does with the call, without running it and
 /// without a log line: false when the call is not the native BRGEMM's (or

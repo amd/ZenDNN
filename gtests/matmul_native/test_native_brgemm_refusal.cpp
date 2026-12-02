@@ -199,9 +199,6 @@ std::vector<std::unique_ptr<refused_t>> refused_cases() {
         r.c.params.quant_params.src_zp.dims = {1, 1};
         r.kept = "a source quantized to s8 with a source zero point";
     }
-    v.push_back(make_case("u8 x s8 with K past the int32 bound",
-            "K exceeds the int32 accumulation bound", u8, s8, f32, 1, 32,
-            nat::kMaxSafeInt8AccumK + 4, seed += 4));
     v.push_back(make_case("u8 x s8 in a GGML pack", "a GGML pack format", u8,
             s8, f32, 4, 64, 64, seed += 4));
     {
@@ -220,14 +217,13 @@ std::vector<std::unique_ptr<refused_t>> refused_cases() {
             bf16, bf16, bf16, 4, 64, 64, seed += 4));
     v.back()->c.params.mem_format_a = 'r';
     v.back()->kept = "a call with a reordered source";
-    v.push_back(make_case("u8 x s8 with a sum post-op",
+    v.push_back(make_case("u8 x s8 with a pooling post-op",
             "a post-op the epilogue does not apply", u8, s8, f32, 4, 64, 64,
             seed += 4));
     {
-        mm::matmul_post_op sum;
-        sum.po_type = zendnnl::common::post_op_type_t::sum;
-        sum.alpha = 0.5f;
-        v.back()->c.params.postop_.push_back(sum);
+        mm::matmul_post_op pool;
+        pool.po_type = zendnnl::common::post_op_type_t::pooling;
+        v.back()->c.params.postop_.push_back(pool);
     }
     return v;
 }
@@ -631,10 +627,11 @@ TEST(NativeBrgemmRefusal, UnderTheProcessAlgoEveryClassTakesTheDefaultRoute) {
 }
 
 // One warning line per reason and process: in a process of its own, two
-// classes run in turn from four threads, then every class twice and a
-// batched call twice under ZENDNNL_MATMUL_ALGO=3, log one line each that
-// the call takes the default route and why; the classes that keep their
-// error log none.  A column-major call of K below N with the
+// classes run in turn from four threads, then every class twice under
+// ZENDNNL_MATMUL_ALGO=3, log one line each that the call takes the default
+// route and why; the classes that keep their error log none, and so does a
+// batched call, whose tiles run on the native BRGEMM (NativeBatched has the
+// line of one whose tiles do not).  A column-major call of K below N with the
 // tight ldb, which the layout rule refuses for a row-major ldb, logs "a
 // column-major call" (in a build without AOCL-DLP it keeps its error, whose
 // line names that reason), and no line names the ldb.
@@ -697,7 +694,6 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteIsLoggedOncePerReason) {
         std::vector<const char *> reasons {"weight zero points",
                 "s4 weight with a source other than s8",
                 "weight type other than bf16 / s8 / s4 / f32 / f16",
-                "K exceeds the int32 accumulation bound", "a batched call",
                 "a post-op the epilogue does not apply"};
         if (ZENDNNL_DEPENDS_AOCLDLP) {
             reasons.push_back("a GGML pack format");
@@ -736,22 +732,18 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteIsLoggedOncePerReason) {
 // lda below K (failure, the native BRGEMM's check of a bad shape or leading
 // dimension), with dst untouched and no default-route line.  So do an ldc
 // below N and an lda below K of a call the layout rule refuses before
-// those checks (u8 x s8 of K past the int32 bound).
+// those checks (bf16 x s4, a source the s4 kernels do not multiply with).
 TEST(NativeBrgemmRefusal, WrongArgumentsKeepTheirStatus) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
-    const int long_k = nat::kMaxSafeInt8AccumK + 4;
     for (int form = 0; form < 4; ++form) {
         const bool short_ldb = form == 0, early = form >= 2;
         auto rp = early
-                ? make_case(form == 2
-                                  ? "u8 x s8 of K past the int32 bound, ldc "
-                                    "below N"
-                                  : "u8 x s8 of K past the int32 bound, lda "
-                                    "below K",
-                          "a bad shape or leading dimension", u8, s8, f32, 2,
-                          32, long_k, 7208 + form)
+                ? make_case(form == 2 ? "bf16 x s4, ldc below N"
+                                      : "bf16 x s4, lda below K",
+                          "a bad shape or leading dimension", bf16, s4, bf16, 2,
+                          32, 64, 7208 + form)
                 : make_case(short_ldb ? "bf16 ldb below N" : "bf16 lda below K",
                           short_ldb ? "ldb below the weight row length"
                                     : "a bad shape or leading dimension",
@@ -845,9 +837,9 @@ TEST(NativeBrgemmRefusal, TheDefaultRouteChecksWhatOnlyTheNativeRulesTake) {
 
 // Weight cache mode 2 under ZENDNNL_MATMUL_ALGO=3: once a call the native
 // BRGEMM serves has rewritten a bf16 weight in place, a call on that buffer
-// it does not serve (a reordered source, a column-major call, a batched
-// call) fails, dst untouched, with an error line saying no other route reads
-// the buffer: the default route never reads the image as a raw weight.
+// it does not serve (a reordered source, a column-major call, or terminal
+// native BMM) fails, dst untouched, with an error line saying no other route
+// reads the buffer as a raw weight.
 TEST(NativeBrgemmRefusal, ABufferRewrittenInPlaceHasNoOtherReader) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -1658,7 +1650,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallKeepsItsHoldAfterTheCacheModeDrops) {
 /// A bf16 call of two batches over Batch_B row-major 32 x 32 weights at w
 /// (ldb 32), stride elements apart (-1: the batched kernels' stride, one
 /// weight), M 4, into f32, on a weight that changes: under
-/// ZENDNNL_MATMUL_ALGO=3 the native BRGEMM hands it to the default route.
+/// ZENDNNL_MATMUL_ALGO=3 the terminal native BMM owns it.
 status_t batched_call(const void *w, const void *src, float *dst, int batch_b,
         size_t stride = static_cast<size_t>(-1)) {
     mm::matmul_batch_params_t batch;
@@ -1674,13 +1666,13 @@ status_t batched_call(const void *w, const void *src, float *dst, int batch_b,
             nullptr, 0.0f, dst, 32, false, batch, p, nullptr);
 }
 
-// A batched call that ZENDNNL_MATMUL_ALGO=3 hands to the default route,
-// whose second weight holds an in-place image, fails with one error line
+// A terminal native BMM whose second weight holds an in-place image fails
+// with one error line
 // that names the image's start and bytes and what helps: for a live image,
 // writing the raw weight back into the image's buffer, a clear and a reload
 // of every weight a mode 2 call rewrote; for its tombstone after a clear,
 // the raw weight of the image's whole buffer, with no further clear.
-TEST(NativeBrgemmRefusal, AHandedBackCallOverAnImageNamesWhatHelps) {
+TEST(NativeBrgemmRefusal, ATerminalBatchedCallOverAnImageNamesWhatHelps) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     nt::expect_in_child({{"ZENDNNL_API_LOG_LEVEL", nullptr},
@@ -1738,7 +1730,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallOverAnImageNamesWhatHelps) {
                 || tomb.find("clear the weight caches") != std::string::npos)
             ++bad;
         return bad;
-    }, "the error line of a handed-back call over an image");
+    }, "the error line of a terminal batched call over an image");
 }
 
 // A batched call that ZENDNNL_MATMUL_ALGO=3 hands to the default route
@@ -2152,12 +2144,23 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
                 c.src, c.lda_or_tight(), c.wei, c.ldb_or_tight(), c.bias,
                 c.beta, c.dst, c.ldc_or_tight(), c.is_weights_const, batch,
                 c.params);
-        if (std::string(r.reason) == "K exceeds the int32 accumulation bound")
-            EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(native_refusal_verified()),
-                    "refused a call these tests expect it to serve");
-        else
-            EXPECT_TRUE(native_refusal_verified());
+        EXPECT_TRUE(native_refusal_verified());
     }
+    // A refusal their calls do not explain fails them: an ldb below the
+    // weight row.
+    auto rp = make_case("bf16 ldb below N", "ldb below the weight row length",
+            bf16, bf16, bf16, 4, 64, 64, 7950);
+    refused_t &r = *rp;
+    SCOPED_TRACE(r.name);
+    r.c.ldb = 48;
+    r.c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    const nt::call_t &c = r.c;
+    mm::matmul_batch_params_t batch;
+    run_matmul_direct('r', c.transA, c.transB, c.M, c.N, c.K, c.alpha, c.src,
+            c.lda_or_tight(), c.wei, c.ldb_or_tight(), c.bias, c.beta, c.dst,
+            c.ldc_or_tight(), c.is_weights_const, batch, c.params);
+    EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(native_refusal_verified()),
+            "refused a call these tests expect it to serve");
 }
 
 // The same calls with the algorithm unset are not the native BRGEMM's:
@@ -2531,9 +2534,7 @@ TEST(NativeBrgemmRefusal, FloatOperandsOfAnyTypesMeetTheModelOrKeepTheError) {
 // under ZENDNNL_MATMUL_ALGO=3 (native_brgemm_refusal gives success, and
 // matmul_direct returns the status and dst of the same call with the
 // algorithm unset): a column-major bf16 call on a weight that changes (in a
-// build with AOCL-DLP: AColumnMajorCallIsHandedBackOnlyWhereItIsComputed),
-// and a source quantized per token with matched f32 scales and K past the
-// int32 bound.
+// build with AOCL-DLP: AColumnMajorCallIsHandedBackOnlyWhereItIsComputed).
 TEST(NativeBrgemmRefusal, TheFormsNextToThemStillTakeTheDefaultRoute) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -2547,17 +2548,6 @@ TEST(NativeBrgemmRefusal, TheFormsNextToThemStillTakeTheDefaultRoute) {
         r.c.ldb = r.c.K;
         r.c.ldc = r.c.M;
         r.c.is_weights_const = false;
-    }
-    v.push_back(make_case("DA8W8 with f32 scales and K past the int32 bound",
-            "K exceeds the int32 accumulation bound", bf16, s8, f32, 2, 32,
-            nat::kMaxSafeInt8AccumK + 4, 7904));
-    {
-        refused_t &r = *v.back();
-        r.c.params.dynamic_quant = true;
-        r.c.params.dtypes.compute = s8;
-        auto &q = r.c.params.quant_params;
-        q.src_scale.buff = nullptr;
-        q.src_scale.dims = {2, 1};
     }
     for (const auto &rp : v) {
         refused_t &r = *rp;

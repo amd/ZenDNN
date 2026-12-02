@@ -254,7 +254,8 @@ const char *kept_from_default_route(char layout, int M, int N, float alpha,
             return "the default route does not compute a source quantized to "
                    "s8 with a source zero point correctly";
         if (quantizes && compute == data_type_t::u8
-                && quant_param_tensor_or_row_values(qp.src_zp.dims, M) > 1)
+                && quant_param_tensor_or_batched_row_values(qp.src_zp.dims, M)
+                        > 1)
             return "the default route does not compute a source quantized to "
                    "u8 with a zero point per row correctly";
         if (wei == data_type_t::s8 && qp.wei_zp.buff != nullptr
@@ -321,8 +322,7 @@ const char *kept_in_this_build(char layout, int M, int N, float alpha,
     }
     for (const matmul_post_op &po : params.postop_)
         if (po.po_type == post_op_type_t::pooling
-                || ((po.po_type == post_op_type_t::binary_add
-                            || po.po_type == post_op_type_t::binary_mul)
+                || (zendnnl::common::is_binary_post_op(po.po_type)
                         && !(po.dims.size() == 2 && po.dims[0] == 1)
                         && po.leading_dim != N))
             return "the default route of a build without AOCL-DLP does not "
@@ -616,7 +616,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         int ldc, bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, const matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const char *&reason, const matmul_batch_params_t *batch) {
+        const char *&reason, const matmul_batch_params_t *batch, bool quiet) {
     const matmul_algo_t requested_algo
             = native_brgemm_requested_algo(params, batch_count);
     // A native prepack is checked by this route whatever else the call carries
@@ -684,10 +684,12 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                     requested, process_blocked, ref.weight_cache_mode, owned,
                     reads, pack_nr, reason, status, ref.image);
     if (source == native_source_t::none) {
-        // A process-wide native matmul algorithm does not select BMM.
+        // A batched call is not this route's: where the native BRGEMM is the
+        // kernel of its tiles (native_bmm_selected), matmul_direct runs them
+        // on it, and says so itself when it does not.
         if (!CheckOnly && process_native
-                && params.lowoha_algo == matmul_algo_t::none
-                && batch_count != 1)
+                && params.lowoha_algo == matmul_algo_t::none && batch_count != 1
+                && !native_bmm_selected(params))
             note_default_route("a batched call");
         return false;
     }
@@ -747,15 +749,23 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                 lda, ldb, ldc, is_weights_const, num_threads, params);
         desc.bias = bias;
         desc.gated_act = gated_act;
-        const thread_guard tg(num_threads, thread_guard::max_threads());
         const char *why = nullptr;
         // Nothing may throw out of matmul_direct (allocations of the call's
         // buffers, an executor).
         try {
-            status = CheckOnly ? native_brgemm_check(desc, ref, src, dst, bias,
-                                         params, &why)
-                               : native_brgemm_execute(desc, ref, src, dst,
-                                         bias, params, &why);
+            if constexpr (CheckOnly) {
+                // A check runs nothing on threads, and sets no thread count:
+                // one set below the team's on the thread that starts the
+                // regions makes an OpenMP runtime that keeps its team
+                // (libiomp5) drop the team's other threads at once and
+                // gather them again for the next region.
+                status = native_brgemm_check(
+                        desc, ref, src, dst, bias, params, &why);
+            } else {
+                const thread_guard tg(num_threads, thread_guard::max_threads());
+                status = native_brgemm_execute(
+                        desc, ref, src, dst, bias, params, &why, quiet);
+            }
         } catch (const std::exception &e) {
             // The text of the exception lives until the line names it.
             if (!CheckOnly) error_text = e.what();
@@ -783,8 +793,8 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     if (CheckOnly) return true;
 
     // The line matmul_direct logs for every other route, with the fields of
-    // this one.
-    if (apilog_info_enabled() || profiler != nullptr) {
+    // this one.  A tile of a batched call logs none: its call logs one.
+    if (!quiet && (apilog_info_enabled() || profiler != nullptr)) {
         const std::string po_dtypes = post_op_dtypes_text(params);
         std::ostringstream ss;
         ss << "LOWOHA matmul_direct: M=" << M << ", N=" << N << ", K=" << K
@@ -867,11 +877,16 @@ bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const matmul_batch_params_t *batch) {
+        const matmul_batch_params_t *batch, bool quiet) {
     const char *reason = nullptr;
     return take_call<false>(layout, transA, transB, M, N, K, alpha, src, lda,
             weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
-            num_threads, gated_act, params, profiler, status, reason, batch);
+            num_threads, gated_act, params, profiler, status, reason, batch,
+            quiet);
+}
+
+void native_note_default_route(const char *reason) {
+    note_default_route(reason);
 }
 
 bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
@@ -882,7 +897,8 @@ bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
         status_t &status, const char *&reason) {
     return take_call<true>(layout, transA, transB, M, N, K, alpha, src, lda,
             weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
-            num_threads, gated_act, params, nullptr, status, reason, nullptr);
+            num_threads, gated_act, params, nullptr, status, reason, nullptr,
+            false);
 }
 
 status_t native_hold_handed_back_weight(native_weight_raw_hold_t &hold,

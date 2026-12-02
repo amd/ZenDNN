@@ -34,6 +34,7 @@
 
 #include "common/bfloat16.hpp"
 #include "common/float16.hpp"
+#include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
 
@@ -133,6 +134,7 @@ operands_t make_operands(const scales_case_t &c) {
 /// src_dt, in scale (given) or allocated by the quantization (scale empty).
 nt::buffer_t run(const scales_case_t &c, const operands_t &o,
         data_type_t wei_dt, data_type_t src_dt, const nt::buffer_t &scale) {
+    const WeightCacheGuard cache(1);
     nt::call_t call;
     call.M = c.M;
     call.N = c.N;

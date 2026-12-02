@@ -411,6 +411,10 @@ void grp_u8_at(const ncase_t &c, const operands_t &o, int m, int n,
 /// reference_matmul_execute itself over per-channel ones, which
 /// matmul_direct's checks refuse on every route.
 status_t reference_into(const ncase_t &c, const nt::call_t &rc, void *dst) {
+    // A process-wide native mode inspects even explicitly referenced calls
+    // for stale in-place images. Keep the independent oracle off that route;
+    // shuffled tests may reuse an address whose earlier image is a tombstone.
+    const nt::algo_pin_t off(matmul_algo_t::reference);
     if (c.q != q_t::after && c.q != q_t::grp_s8)
         return nt::run_reference(rc, rc.wei, dst);
     nt::call_t r = rc;

@@ -63,7 +63,9 @@ inline bool is_foreign_prepacked_weight(const matmul_params &params) noexcept {
     return params.mem_format_b == 'r'
             && params.lowoha_algo != matmul_algo_t::none
             && params.lowoha_algo != matmul_algo_t::aocl_dlp_blocked
-            && params.lowoha_algo != matmul_algo_t::moe_custom_kernel;
+            && params.lowoha_algo != matmul_algo_t::moe_custom_kernel
+            && params.lowoha_algo != matmul_algo_t::native_brgemm
+            && params.lowoha_algo != matmul_algo_t::native_brgemm_blocked;
 }
 
 inline int64_t divup(int64_t x, int64_t y) {
@@ -214,10 +216,23 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         const bool is_weights_const);
 
 /**
+* @brief Whether matmul_direct checks a call with the rules of the native
+*        BRGEMM: a call that asks for it (native_brgemm_requested), and a
+*        batched call the tiles of which the native BRGEMM is selected to
+*        run, on native prepacks (native_bmm_prepacks_selected) or on raw
+*        weights of a type the tiles pack (native_bmm_selected).  A batched
+*        call is then a loop of single calls on the native BRGEMM, and takes
+*        what a single call takes. Native BMM selection is terminal: a call
+*        the tiles do not run returns their status.
+*/
+bool native_rules_apply(
+        const matmul_params &params, const int Batch_A, const int Batch_B);
+
+/**
 * @brief validate_matmul_direct_inputs with the rules of the native BRGEMM
 *        (native), or with those of the other routes, whatever the call asks
-*        for; the overload above takes the native BRGEMM's for a call that
-*        asks for it (native_brgemm_requested).
+*        for; the overload above takes the native BRGEMM's for a call
+*        native_rules_apply names.
 */
 status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         const void *dst, const int M, const int N, const int K,

@@ -745,6 +745,46 @@ void pack_layout(const native_block_desc_t &b, const native_geometry_t &g,
 }
 
 template <bool TransB>
+int pack_part_count(const native_block_desc_t &b, const native_geometry_t &g,
+        int K, int N, int pack_nr) {
+    const int n_blocks = N / pack_nr;
+    const bool tail = n_blocks * pack_nr < N;
+    const int tiles = !TransB && g.planes == 1 && g.elem_bits >= 16
+                    && native_block_tail_col_bytes(b, K) == 0 && K >= kTileMinK
+            ? native_pack_tiles(n_blocks, native_k_groups(g, K))
+            : 0;
+    return (tiles > 0 ? tiles : n_blocks) + static_cast<int>(tail);
+}
+
+template <bool TransB>
+void pack_layout_part(const native_block_desc_t &b, const native_geometry_t &g,
+        const void *weight, int K, int N, size_t ldb, int pack_nr,
+        const native_pack_sides_t &sides, void *dst, int part) {
+    const size_t block_bytes = native_block_bytes(b, g, K, pack_nr);
+    const uint8_t *w = static_cast<const uint8_t *>(weight);
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    const int n_blocks = N / pack_nr;
+    const bool tail = n_blocks * pack_nr < N;
+    const int tiles = !TransB && g.planes == 1 && g.elem_bits >= 16
+                    && native_block_tail_col_bytes(b, K) == 0 && K >= kTileMinK
+            ? native_pack_tiles(n_blocks, native_k_groups(g, K))
+            : 0;
+    if (tiles > 0 && part < tiles) {
+        pack_tile(g, w, K, ldb, part, n_blocks, block_bytes, out);
+        return;
+    }
+    const int block = tiles > 0 ? n_blocks : part;
+    if (block < n_blocks) {
+        pack_block<TransB, false>(
+                b, g, w, K, N, ldb, block, sides, out + block * block_bytes);
+        return;
+    }
+    if (tail)
+        pack_block<TransB, true>(b, g, w, K, N, ldb, n_blocks, sides,
+                out + static_cast<size_t>(n_blocks) * block_bytes);
+}
+
+template <bool TransB>
 void unpack_layout(const native_block_desc_t &b, const native_geometry_t &g,
         const void *packed, int K, int N, size_t ldb, int pack_nr, void *weight,
         int num_threads) {
@@ -784,6 +824,43 @@ size_t native_packed_bytes(data_type_t wei_dt, int K, int N, int pack_nr) {
             / kNativeLayoutPackNr;
     const size_t bytes = native_block_bytes(wei_dt, K, pack_nr) * blocks;
     return (bytes + 63) & ~size_t {63};
+}
+
+int native_pack_part_count(
+        data_type_t wei_dt, int K, int N, int pack_nr, bool transB) {
+    if (!native_layout_fits(wei_dt, K, N, pack_nr)) return 0;
+    const native_format_desc_t &f = native_format(wei_dt);
+    const native_block_desc_t &b = native_block(f.id);
+    return transB ? pack_part_count<true>(b, f.geometry, K, N, pack_nr)
+                  : pack_part_count<false>(b, f.geometry, K, N, pack_nr);
+}
+
+status_t native_pack_weight_part(data_type_t wei_dt, const void *weight, int K,
+        int N, int ldb, int pack_nr, bool transB,
+        const native_pack_sides_t &sides, void *dst, int part) {
+    const int parts = native_pack_part_count(wei_dt, K, N, pack_nr, transB);
+    if (parts == 0 || part < 0 || part >= parts) return status_t::failure;
+    const native_format_desc_t &f = native_format(wei_dt);
+    const native_block_desc_t &b = native_block(f.id);
+    bool sides_given = true;
+    if constexpr (native_blocks_have_other_tail_sides()) {
+        for (int i = 0; i < b.side_count; ++i)
+            if (b.sides[i].at == native_place_t::block_tail
+                    && b.sides[i].kind != native_side_kind_t::col_sums
+                    && sides.src[static_cast<int>(b.sides[i].kind)] == nullptr)
+                sides_given = false;
+    }
+    if (weight == nullptr || dst == nullptr || ldb < (transB ? K : N)
+            || !sides_given)
+        return status_t::failure;
+    const size_t ld = static_cast<size_t>(ldb);
+    if (transB)
+        pack_layout_part<true>(
+                b, f.geometry, weight, K, N, ld, pack_nr, sides, dst, part);
+    else
+        pack_layout_part<false>(
+                b, f.geometry, weight, K, N, ld, pack_nr, sides, dst, part);
+    return status_t::success;
 }
 
 status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,

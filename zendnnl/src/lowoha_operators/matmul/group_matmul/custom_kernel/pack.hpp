@@ -291,6 +291,9 @@ status_t get_or_pack_weight_bf16(const bfloat16_t *weight, int K, int N,
 /// caught.
 bool weight_packed_in_place(const void *weight);
 
+/// Whether any custom-kernel in-place image exists. One atomic load.
+bool any_weight_packed_in_place();
+
 /// `weight_packed_in_place` over the experts with `M[i] > 0`, under one lock.
 bool any_weight_packed_in_place(
         const std::vector<const void *> &weight, const std::vector<int> &M);

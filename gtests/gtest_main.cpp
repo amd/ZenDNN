@@ -35,7 +35,8 @@
 
 using namespace std;
 
-const uint32_t po_size = 11; //Supported postops
+const uint32_t po_size = static_cast<uint32_t>(
+        sizeof(post_op_arr) / sizeof(post_op_arr[0]) - 1); // no none
 
 const uint32_t dtype_size = 5; //Supported dtypes
 vector<data_type_t> dtype_arr(dtype_size);
@@ -253,8 +254,7 @@ int main(int argc, char **argv) {
             for (const auto &input : matmul_inputs) {
                 try {
                     for (uint32_t i = 0; i < test_num; ++i) {
-                        batchmatmul_test.push_back(
-                                BatchMatmulType(input, i));
+                        batchmatmul_test.push_back(BatchMatmulType(input, i));
                     }
                 } catch (const std::exception &e) { commonlog_error(e.what()); }
             }

@@ -103,10 +103,36 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  * @note native_brgemm_blocked uses the native kernels with persistent weight
  *       packing; process-wide selection may use weight cache mode 2 in place.
  *       native_brgemm uses the same kernels but always packs transiently.
- *       Both native algorithms support only a single matrix. An explicit
- *       per-call native algorithm returns an error when unsupported; a
- *       process-wide native selection may hand unsupported calls to the
- *       normal fallback route.
+ *       As the algorithm a call names, both serve only a single matrix: a
+ *       batched call that names one takes its kernel from the batched
+ *       route. A safe refusal of a single call may go to the normal fallback
+ *       route; native BMM selection is terminal and never falls back.
+ *
+ * @note The tiles of a batched call without @c lowoha_algo run on the
+ *       native BRGEMM under ZENDNNL_BMM_ALGO=3 or 6, and with no batched
+ *       algorithm set under ZENDNNL_MATMUL_ALGO=3 or 6: the batched layer
+ *       partitions the call as for any kernel, and each of its Batch_B
+ *       weights is packed into the native layout once for the call
+ *       (nothing is cached, no buffer of the caller is written, under
+ *       either ID).  The result has the bits of one native BRGEMM call per
+ *       matrix, and the tiles take every form a single call on the native
+ *       BRGEMM takes (an f16 destination or bias on a CPU without
+ *       AVX512-FP16 included). A call that quantizes the bf16 / f32
+ *       source of an s8 weight has the source of its batch quantized once,
+ *       as for any kernel, and its tiles run on the quantized rows, over raw
+ *       or native-prepacked weights. A call whose tiles the native BRGEMM
+ *       do not run returns their status with dst untouched. A batched call on native
+ *       prepacks
+ *       (@c mem_format_b 'r' with a native @c lowoha_algo, or without
+ *       @c lowoha_algo under ZENDNNL_MATMUL_ALGO=3: a reorder_direct
+ *       prepack of the native layout for each weight of the batch,
+ *       batch_stride_wei elements apart, or one the batch shares) runs its
+ *       tiles over them where they lie in a process that names a native
+ *       algorithm for its single or its batched calls
+ *       (ZENDNNL_MATMUL_ALGO or ZENDNNL_BMM_ALGO of 3 or 6), whatever the
+ *       other names.  In a process that names none, such a call keeps the
+ *       route it had: a prepack the batch shares is converted for AOCL-DLP
+ *       and several prepacks are refused.
  *
  * @warning A weight buffer rewritten in place by process-wide
  *       native_brgemm_blocked may thereafter be read only by matmul_direct

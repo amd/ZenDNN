@@ -1387,6 +1387,7 @@ status_t get_or_pack_weight_bf16(const bfloat16_t *weight, int K, int N,
                 // UB).  This mirrors the established AOCL in-place reorder path
                 // (aocl_kernel.cpp), which const_casts the same caller weight
                 // pointer under the identical WC=2 contract.
+                weight_rewrite_guard rewrite_guard;
                 std::memcpy(const_cast<bfloat16_t *>(weight), tmp, bytes);
                 zendnnl_aligned_free(tmp);
                 pack_cache.add(key,
@@ -1470,6 +1471,10 @@ status_t get_or_pack_weight_bf16(const bfloat16_t *weight, int K, int N,
 bool weight_packed_in_place(const void *weight) {
     InPlaceImage unused;
     return weight != nullptr && find_in_place_image(weight, unused);
+}
+
+bool any_weight_packed_in_place() {
+    return g_in_place_image_count.load(std::memory_order_acquire) != 0;
 }
 
 bool any_weight_packed_in_place(
@@ -1669,6 +1674,7 @@ status_t get_or_pack_weight_f16(const float16_t *weight, int K, int N, int ldb,
             if (tmp != nullptr) {
                 pack_f16_simple(weight, K, N, ldb, pack_nr, transB,
                         interleave_split_halves, static_cast<float16_t *>(tmp));
+                weight_rewrite_guard rewrite_guard;
                 std::memcpy(const_cast<float16_t *>(weight), tmp, bytes);
                 zendnnl_aligned_free(tmp);
                 pack_cache.add(key,

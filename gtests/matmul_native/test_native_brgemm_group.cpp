@@ -944,11 +944,14 @@ TEST(NativeBrgemmPaddedRoute, CallsRunOnTheNativeBrgemm) {
     mm::clear_matmul_weight_caches();
 }
 
-// A batched call: the native BRGEMM serves only single calls. A process-wide
-// ALGO 3 selection does not select it, and an explicit native lowoha_algo
-// safely falls back. All three modes run on ZENDNNL_BMM_ALGO with the same
-// bits, and the weight stays raw.
-TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
+// A batched call takes its kernel from the batched route.  With no batched
+// algorithm set, process-wide ZENDNNL_MATMUL_ALGO=3 runs its tiles on the
+// native BRGEMM (NativeBatched): the values of the unset run, within the band
+// of the type.  A call that names the native BRGEMM (lowoha_algo) with the
+// algorithm unset falls back to that route: the bits of the unset run.  In
+// all three the weight stays raw and no layout is cached.
+TEST(NativeBrgemmDeclinedRoute,
+        BatchedCallsTakeTheirKernelFromTheBatchedRoute) {
     SKIP_WITHOUT_NATIVE_ISA();
     mm::clear_matmul_weight_caches();
     const int batch = 3, M = 6, N = 64, K = 96;
@@ -987,10 +990,12 @@ TEST(NativeBrgemmDeclinedRoute, BatchedCallsAskForTheNativeBrgemmOnlyByName) {
             EXPECT_EQ(std::memcmp(wei.back().get(), raw.get(), raw.bytes), 0)
                     << "the weight was rewritten";
         }
-        for (size_t i = 1; i < dst.size(); ++i)
-            EXPECT_EQ(std::memcmp(dst[0].get(), dst[i].get(), dst_bytes), 0)
-                    << mode_name(kModes[i])
-                    << " changed the batched call's bits";
+        EXPECT_TRUE(nbt::within_band(dst[1].get(), N, dst[0].get(), N, dt,
+                batch * M, N, dt == bf16 ? 1e-2f : 2e-4f,
+                dt == bf16 ? 4e-2f : 2e-3f))
+                << "ZENDNNL_MATMUL_ALGO=3 changed the batched call's values";
+        EXPECT_EQ(std::memcmp(dst[0].get(), dst[2].get(), dst_bytes), 0)
+                << mode_name(kModes[2]) << " changed the batched call's bits";
     }
     mm::clear_matmul_weight_caches();
 }

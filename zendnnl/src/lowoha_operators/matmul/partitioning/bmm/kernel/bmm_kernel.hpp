@@ -66,11 +66,43 @@ struct BmmKernelContext {
     /// clearing the capacity still allows WC=2 when the blocked image
     /// equals k*n. False on the single-thread path.
     bool force_shared_wei_out_of_place = false;
+    /// Not null for the tiles of bmm_native_execute: the weight matrices of
+    /// the batch in the native BRGEMM layout (native_pack_weight),
+    /// native_packed_stride bytes apart, or one that every batch shares when
+    /// the stride is 0.
+    const uint8_t *native_packed = nullptr;
+    size_t native_packed_stride = 0;
+    /// Plain row-major raw-weight execution used by narrow/decode BMM.
+    data_type_t native_raw_dt = data_type_t::none;
+    data_type_t native_raw_dst_dt = data_type_t::none;
+    /// Where a tile the native BRGEMM does not run leaves its status, as an
+    /// int: the first such status stays.
+    std::atomic<int> *native_status = nullptr;
 };
+
+/// Whether the tiles of a batched call of M rows on the native BRGEMM read
+/// the binary post-op operands of params: each a scalar, a row of N values,
+/// or a matrix of M rows of N values for the call or for each batch (dims
+/// {M, N}, {1, M, N} or {batch, M, N}), the rows leading_dim values apart
+/// (N when not set).
+bool bmm_native_reads_operands(
+        const matmul_params &params, int batch_count, int M, int N);
+
+/// Makes params, those of a batched call of M rows, the params of its tile
+/// (batch_idx, m_start, m_len) as a call of the native BRGEMM on a weight in
+/// the native layout (a native prepack: mem_format_b 'r' with lowoha_algo
+/// native_brgemm), on the calling thread.  A matrix operand of a binary
+/// post-op becomes the m_len rows of the tile in its batch, and a source
+/// scale of a value per row (or per row and group) those of the tile's
+/// rows, in two dimensions (that of a batched source the call quantized has
+/// three, {1, M, G}).
+/// For params bmm_native_reads_operands takes.
+void bmm_native_tile_params(matmul_params &params, int batch_idx, int m_start,
+        int m_len, int M, int N);
 
 /// Execute a single BMM tile: compute A/C sub-matrix pointers, apply
 /// per-batch and per-row post-op offsets, then dispatch to the selected
-/// backend (oneDNN, AOCL DLP, or reference).
+/// backend (the native BRGEMM, oneDNN, AOCL DLP, or reference).
 ///
 /// This is the BMM equivalent of a GEMM microkernel call: it processes
 /// one (batch_idx, m_start, m_len) work item with no threading or

@@ -149,6 +149,15 @@ status_t matmul_context_t::validate() {
             apilog_error("No matmul kernel applies a sum post-op");
             return status_t::failure;
         }
+        if (po.type == post_op_type_t::hardswish
+                || po.type == post_op_type_t::hardsigmoid
+                || po.type == post_op_type_t::binary_sub
+                || po.type == post_op_type_t::binary_div) {
+            apilog_error(
+                    "The matmul operator applies no hardswish, hardsigmoid, "
+                    "binary_sub or binary_div post-op; matmul_direct does");
+            return status_t::failure;
+        }
     }
     return status_t::success;
 }

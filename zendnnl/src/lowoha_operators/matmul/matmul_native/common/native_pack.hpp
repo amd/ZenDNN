@@ -118,6 +118,23 @@ status_t native_pack_weight(data_type_t wei_dt, const void *weight, int K,
         int N, int ldb, int pack_nr, bool transB,
         const native_pack_sides_t &sides, void *dst, int num_threads);
 
+/// Number of independently writable parts of native_pack_weight. 0 when the
+/// request cannot be represented. Parts cover every output byte exactly once.
+int native_pack_part_count(
+        data_type_t wei_dt, int K, int N, int pack_nr, bool transB);
+
+/// Writes one part in [0, native_pack_part_count). The caller may run distinct
+/// parts concurrently; weight, sides and dst must outlive all of them.
+status_t native_pack_weight_part(data_type_t wei_dt, const void *weight, int K,
+        int N, int ldb, int pack_nr, bool transB,
+        const native_pack_sides_t &sides, void *dst, int part);
+
+inline status_t native_pack_weight_part(data_type_t wei_dt, const void *weight,
+        int K, int N, int ldb, int pack_nr, bool transB, void *dst, int part) {
+    return native_pack_weight_part(wei_dt, weight, K, N, ldb, pack_nr, transB,
+            native_pack_sides_t {}, dst, part);
+}
+
 /// The tiles native_pack_weight splits a bf16, f32 or f16 weight stored
 /// [K, N] into, for n_blocks whole blocks over k_groups K groups (K pairs for
 /// bf16, K rows for f32 and f16): 0 when their count passes the int range

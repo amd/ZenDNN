@@ -55,8 +55,23 @@ enum class post_op_type_t {
     binary_add, /*!< eltwise add with another tensor */
     binary_mul, /*!< eltwise mul with another tensor */
     mish, /*!< eltwise mish */
-    sum /*!< add the destination as it was before the operator ran */
+    sum, /*!< add the destination as it was before the operator ran */
+    hardswish, /*!< eltwise hardswish: x * max(0, min(1, alpha * x + beta)) */
+    hardsigmoid, /*!< eltwise hardsigmoid: max(0, min(1, alpha * x + beta)) */
+    binary_sub, /*!< eltwise subtract another tensor */
+    binary_div /*!< eltwise divide by another tensor */
 };
+
+/** @fn is_binary_post_op
+ *  @brief Whether a post-op combines the result with another tensor element
+ *         by element: binary_add, binary_mul, binary_sub or binary_div.
+ */
+inline bool is_binary_post_op(post_op_type_t type) noexcept {
+    return type == post_op_type_t::binary_add
+            || type == post_op_type_t::binary_mul
+            || type == post_op_type_t::binary_sub
+            || type == post_op_type_t::binary_div;
+}
 
 /** @struct elu_params_t
  *  @brief elu parameters.

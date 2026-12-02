@@ -498,8 +498,10 @@ const post_op_type_t post_op_arr[] = {post_op_type_t::relu,
         post_op_type_t::gelu_tanh, post_op_type_t::gelu_erf,
         post_op_type_t::sigmoid, post_op_type_t::swish, post_op_type_t::tanh,
         post_op_type_t::clip, post_op_type_t::binary_add,
-        post_op_type_t::binary_mul, post_op_type_t::mish, post_op_type_t::sum,
-        post_op_type_t::none};
+        post_op_type_t::binary_mul, post_op_type_t::binary_sub,
+        post_op_type_t::binary_div, post_op_type_t::mish,
+        post_op_type_t::hardswish, post_op_type_t::hardsigmoid,
+        post_op_type_t::sum, post_op_type_t::none};
 
 //Supported Dtype declaration
 extern std::vector<data_type_t> dtype_arr;

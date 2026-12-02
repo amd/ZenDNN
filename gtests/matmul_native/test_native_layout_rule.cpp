@@ -215,7 +215,10 @@ TEST(NativeLayoutRule, AnyPositiveN) {
     }
 }
 
-TEST(NativeLayoutRule, KIsPositiveAndS8KIsBounded) {
+// K is positive.  An s8 weight takes a K past the K whose int32 sums no
+// byte values overflow (kMaxSafeInt8AccumK), up to the K whose whole quads
+// an int holds.
+TEST(NativeLayoutRule, KIsPositiveAndAnS8KPastTheInt32BoundIsTaken) {
     for (data_type_t wei :
             {data_type_t::bf16, data_type_t::s8, data_type_t::f32}) {
         const data_type_t src = source_for(wei, data_type_t::s8);
@@ -226,9 +229,13 @@ TEST(NativeLayoutRule, KIsPositiveAndS8KIsBounded) {
     }
     constexpr int kBound = native::kMaxSafeInt8AccumK;
     expect_native(query(data_type_t::s8, data_type_t::u8, kBound, 64));
-    expect_aocl(query(data_type_t::s8, data_type_t::u8, kBound + 1, 64));
+    expect_native(query(data_type_t::s8, data_type_t::u8, kBound + 1, 64));
+    expect_native(query(data_type_t::s8, data_type_t::s8, 4 * kBound, 64));
     expect_native(query(data_type_t::bf16, data_type_t::bf16, kBound + 1, 64));
     expect_native(query(data_type_t::f32, data_type_t::f32, kBound + 1, 64));
+    constexpr int kQuads = std::numeric_limits<int32_t>::max() / 4 * 4;
+    expect_native(query(data_type_t::s8, data_type_t::u8, kQuads, 64));
+    expect_aocl(query(data_type_t::s8, data_type_t::u8, kQuads + 1, 64));
 }
 
 // N up to 2147483616, the largest multiple of 32 an int holds: the layout
@@ -1517,8 +1524,8 @@ TEST_F(NativeLayoutRuleRoute, RefusedCallOnAnInPlaceImageFails) {
 // algorithm unset, the weight raw; the column-major call on its constant
 // weight, the reordered source and the f32 source over the bf16 weight,
 // which the default route does not compute correctly, keep unimplemented
-// with dst untouched.  A batched call asks for it only by
-// naming it (NativeBrgemmDeclinedRoute.BatchedCallsAskForTheNativeBrgemmOnlyByName).
+// with dst untouched.  A batched call takes its kernel from the batched route
+// (NativeBrgemmDeclinedRoute.BatchedCallsTakeTheirKernelFromTheBatchedRoute).
 TEST_F(NativeLayoutRuleRoute, RefusedCallOnARawWeightReturnsAnError) {
     if (!has_bf16()) GTEST_SKIP() << "needs AVX512-BF16";
     for (bool per_call : {true, false})

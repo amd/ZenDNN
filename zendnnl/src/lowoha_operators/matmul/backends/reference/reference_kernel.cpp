@@ -162,6 +162,18 @@ float mish_fwd(float x) {
     return x * std::tanh(softplus);
 }
 
+// x * max(0, min(1, alpha * x + beta)), as oneDNN's eltwise_hardswish.
+float hardswish_fwd(float x, float alpha, float beta) {
+    const float v = alpha * x + beta;
+    return v <= 0.0f ? 0.0f : v >= 1.0f ? x : x * v;
+}
+
+// max(0, min(1, alpha * x + beta)), as oneDNN's eltwise_hardsigmoid.
+float hardsigmoid_fwd(float x, float alpha, float beta) {
+    const float v = alpha * x + beta;
+    return v <= 0.0f ? 0.0f : v >= 1.0f ? 1.0f : v;
+}
+
 float binary_add_fwd(float x, float y, float scale) {
     return x + (y * scale);
 }
@@ -218,16 +230,50 @@ void apply_softmax(int batch_size, int M, int N, float *output) {
 }
 
 status_t apply_binary_post_op(
-        const matmul_post_op &po, size_t size, float *output) {
+        const matmul_post_op &po, int batch_size, int M, int N, float *output) {
     if (po.buff == nullptr) {
         log_error("Binary post-op buffer is null");
         return status_t::failure;
     }
 
+    const size_t size = static_cast<size_t>(batch_size) * M * N;
     const size_t buf_size = po.dims.empty()
             ? 1
             : static_cast<size_t>(compute_product(po.dims));
     const float po_scale = 1.0f;
+    const bool matrix
+            = (po.dims.size() == 2 && po.dims[0] == M && po.dims[1] == N)
+            || (po.dims.size() == 3 && po.dims[1] == M && po.dims[2] == N);
+    if (matrix && po.leading_dim > N) {
+        if (po.dims.size() == 3 && po.dims[0] != 1 && po.dims[0] < batch_size) {
+            log_error("Binary post-op batch dimension is smaller than output");
+            return status_t::failure;
+        }
+        const size_t ld = static_cast<size_t>(po.leading_dim);
+        for (int b = 0; b < batch_size; ++b) {
+            const size_t ob = po.dims.size() == 3 && po.dims[0] != 1
+                    ? static_cast<size_t>(b)
+                    : 0;
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    const size_t out = (static_cast<size_t>(b) * M + m) * N + n;
+                    const size_t in = (ob * M + m) * ld + n;
+                    const float value
+                            = read_and_cast<float>(po.buff, po.dtype, in);
+                    if (po.po_type == post_op_type_t::binary_add)
+                        output[out]
+                                = binary_add_fwd(output[out], value, po_scale);
+                    else if (po.po_type == post_op_type_t::binary_mul)
+                        output[out]
+                                = binary_mul_fwd(output[out], value, po_scale);
+                    else if (po.po_type == post_op_type_t::binary_sub)
+                        output[out] -= value;
+                    else if (po.po_type == post_op_type_t::binary_div)
+                        output[out] /= value;
+                }
+        }
+        return status_t::success;
+    }
 
     if (po.po_type == post_op_type_t::binary_add) {
         for (size_t i = 0; i < size; ++i) {
@@ -238,6 +284,16 @@ status_t apply_binary_post_op(
         for (size_t i = 0; i < size; ++i) {
             float temp = read_and_cast<float>(po.buff, po.dtype, i % buf_size);
             output[i] = binary_mul_fwd(output[i], temp, po_scale);
+        }
+    } else if (po.po_type == post_op_type_t::binary_sub) {
+        for (size_t i = 0; i < size; ++i) {
+            float temp = read_and_cast<float>(po.buff, po.dtype, i % buf_size);
+            output[i] = output[i] - temp;
+        }
+    } else if (po.po_type == post_op_type_t::binary_div) {
+        for (size_t i = 0; i < size; ++i) {
+            float temp = read_and_cast<float>(po.buff, po.dtype, i % buf_size);
+            output[i] = output[i] / temp;
         }
     }
 
@@ -297,6 +353,14 @@ status_t apply_eltwise_post_op(
         case post_op_type_t::mish:
             apply_eltwise_post_op(mish_fwd, size, output);
             break;
+        case post_op_type_t::hardswish:
+            apply_eltwise_post_op(hardswish_fwd, size, output,
+                    po.alpha_or_default(), po.beta_or_default());
+            break;
+        case post_op_type_t::hardsigmoid:
+            apply_eltwise_post_op(hardsigmoid_fwd, size, output,
+                    po.alpha_or_default(), po.beta_or_default());
+            break;
         default:
             log_error("This post-op is not supported in ref kernel");
             return status_t::unimplemented;
@@ -331,15 +395,13 @@ status_t apply_post_ops(int batch_size, int M, int N, int ldc,
         unsigned int offset_out, const std::vector<matmul_post_op> &postops,
         const void *output, data_type_t output_dtype, float *accum_buff_f32) {
     LOG_DEBUG_INFO("Apply post ops in matmul_ref kernel");
-    const size_t size = static_cast<size_t>(batch_size) * M * N;
 
     for (const auto &po : postops) {
         if (po.po_type == post_op_type_t::none) { continue; }
 
         status_t status = status_t::success;
-        if (po.po_type == post_op_type_t::binary_add
-                || po.po_type == post_op_type_t::binary_mul) {
-            status = apply_binary_post_op(po, size, accum_buff_f32);
+        if (zendnnl::common::is_binary_post_op(po.po_type)) {
+            status = apply_binary_post_op(po, batch_size, M, N, accum_buff_f32);
         } else if (po.po_type == post_op_type_t::sum) {
             apply_sum_post_op(po, batch_size, M, N, ldc, offset_out, output,
                     output_dtype, accum_buff_f32);

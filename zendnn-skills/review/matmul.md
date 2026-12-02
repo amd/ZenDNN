@@ -57,7 +57,8 @@ Current pairing:
   allocated). A kernel that does not apply sum (the batched SGEMM,
   the auto tuner) hands a sum call to AOCL-DLP in `kernel_select`, at weight
   cache mode 1 at most. A call with elu, square, abs, sqrt, exp,
-  log, or softmax that would run on AOCL-DLP runs on the reference kernel;
+  log, hardswish, hardsigmoid, binary sub, binary div, or softmax that would
+  run on AOCL-DLP runs on the reference kernel;
   what that kernel does not serve (`reference_declines`: column-major,
   AOCL-prepacked or GGML packed weights, per-group weight scales without a
   source scale of the same groups, a bf16 or f32 source with s8 weights and
@@ -72,8 +73,9 @@ Current pairing:
   s8, WOQ bf16 times s4 or u4, W4A8, and f16. WOQ, W4A8, symmetric quant, and
   a non-f32 int8 source scale are forced here by `kernel_select`.
 - **oneDNN.** Post-ops: elu, relu, leaky relu, gelu tanh, gelu erf, tanh,
-  square, abs, sqrt, exp, log, sigmoid, swish, mish, clip, binary add,
-  binary mul, and sum as `onednn_takes_sum` allows (a zero point only over
+  square, abs, sqrt, exp, log, sigmoid, swish, mish, hardswish, hardsigmoid,
+  clip, binary add, binary mul, binary sub, binary div, and sum as
+  `onednn_takes_sum` allows (a zero point only over
   an s8 / u8 source; beside a nonzero beta only a leading sum without a
   zero point, which joins beta's sum when beta plus its scale is finite and
   the call is not an s8 / u8 source into an s32 / s8 / u8 dst). Not softmax
@@ -81,10 +83,21 @@ Current pairing:
   M=1 with an f32 source leaves oneDNN. Unequal batch counts leave oneDNN.
 - **BMM.** Batch count greater than 1. `batched_sgemm` is the f16 batch path
   only with no bias and no post-op. Other batches use the selected BMM
-  algorithm and must apply that algorithm's post-op and dtype limits.
+  algorithm and must apply that algorithm's post-op and dtype limits. Under
+  `ZENDNNL_BMM_ALGO=3` or `6`, or with none set under
+  `ZENDNNL_MATMUL_ALGO=3` or `6`, the tiles run on the native BRGEMM
+  (`bmm_native_execute`): each weight of the batch is packed once for the
+  call, nothing is cached, and a call whose tiles it does not run returns
+  their status without falling back. A batched call on native prepacks runs its tiles over them
+  where the process names a native algorithm for its single or its batched
+  calls (`native_bmm_prepacks_selected`); elsewhere it keeps the route it had.
+  A call that quantizes the source of an s8 weight runs its tiles after the
+  quantization of the batch, on the quantized rows (`tiles_after_quant`);
+  a tile takes the source scales of its rows in two dimensions.
 - **Reference.** Elu, relu, leaky relu, gelu tanh, gelu erf, swish, sigmoid,
-  tanh, softmax, square, abs, sqrt, exp, log, clip, mish, binary add,
-  binary mul, and sum. It is the fallback when a requested backend is not built, and
+  tanh, softmax, square, abs, sqrt, exp, log, clip, mish, hardswish,
+  hardsigmoid, binary add, binary mul, binary sub, binary div, and sum. It is
+  the fallback when a requested backend is not built, and
   it still rejects an AOCL-reordered weight.
 - **Native BRGEMM.** The calls it serves, with their data types, scales,
   zero points, weight layouts, and post-ops, are the list in the Native
@@ -94,9 +107,11 @@ Current pairing:
   included), s8 times symmetric s4, f32 times f32, and f16 times f16;
   per-tensor, per-row, or `{M, G}` source scales and per-tensor,
   per-column, or per-group weight scales; and every
-  post-op and gated activation of `matmul_direct` except a sum and a softmax
-  with a gated activation. Its epilogue (`native_epilogue.cpp`) applies them,
-  mish included. A call outside that list returns an error status, or under
+  post-op and gated activation of `matmul_direct` except pooling, and a sum
+  or a softmax with a gated activation. Its epilogue (`native_epilogue.cpp`)
+  applies them, mish, sum, hardswish, hardsigmoid and the four binary ones
+  included, and clips at an infinite bound as given (validation takes one only
+  where the native BRGEMM is selected, for the process or by the call). A call outside that list returns an error status, or under
   `ZENDNNL_MATMUL_ALGO=3` without `lowoha_algo` goes back to the default
   route (see Native matmul below). Every call reads the weight's one
   layout: M = 1 on the GEMV kernels of `brgemm/kernel/gemv/`, whose
@@ -185,7 +200,12 @@ or native change. Highlight any edit that moves them.
   M=1 F32 fallback, and the unequal-batch rejection.
 - Batch count greater than 1 selects the BMM algorithm (`get_bmm_algo`,
   default AOCL-DLP) and `bmm::bmm_execute` under `matmul/partitioning/bmm/`.
-  It does not use the single-matmul kernel or `group_matmul_direct`.
+  It does not use the single-matmul kernel or `group_matmul_direct`. Where
+  `native_bmm_selected` holds (a native `ZENDNNL_BMM_ALGO`, or none under a
+  native `ZENDNNL_MATMUL_ALGO`), `bmm::bmm_native_execute` runs the tiles
+  first, each as one native BRGEMM call on a weight packed for the batched
+  call; a call it turns away returns its status with dst untouched. Flag a
+  change that lets a default process (no native algorithm named) reach it.
 - `batched_sgemm` stays the F16 batch path only when bias and post-ops are
   absent.
 - The reference kernel remains the fallback when a requested backend is not
@@ -206,6 +226,10 @@ it. The cached route is `lowoha_algo == native_brgemm_blocked` or
 - Dynamic dispatch and the auto-tuner never return a native algorithm: the
   native BRGEMM runs only the calls that ask for it. Flag a PR that makes
   them pick it.
+- The INT8 kernels take any K whose whole quads an int holds: their int32
+  sums are exact for every dot product that fits int32 and wrap for one
+  that does not, and a source zero point past `kMaxSafeInt8AccumK` is taken
+  in int64. The s4 group bound and the custom kernel's own bound stand.
 - The native BRGEMM serves any N: its layout pads a weight to whole
   32-column blocks with zero columns, and the last column tile reads and
   writes only the columns below N. Flag a change that reads or writes an
@@ -229,8 +253,8 @@ it. The cached route is `lowoha_algo == native_brgemm_blocked` or
   what `kept_in_this_build` adds for the reference kernel). Flag a hand-back of a form without a test that
   compares its dst with an independent model, and a kept form whose error
   line does not say why it is not handed back.
-- Do not call native code from the `aocl_dlp_blocked`, oneDNN, BMM,
-  or reference paths.
+- Do not call native code from the `aocl_dlp_blocked`, oneDNN or reference
+  paths. The batched layer reaches it only through `bmm_native_execute`.
 - The offline tuner (`tools/native_brgemm_tuning`) follows the native
   planner: its schema fixture holds the planner's keys, match keys, rule
   features, kernels and plan-line fields, and its plan mirror

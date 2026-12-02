@@ -35,7 +35,13 @@ using zendnnl::common::data_type_t;
 /// Largest K for which the int32 accumulation of a u8 x s8 dot product
 /// cannot overflow for any byte values; the zero-point term stays exact up
 /// to it for a zero point within the source type's range, and in int64
-/// (wide_zp) for any other.
+/// (wide_zp) for any other.  The INT8 kernels take a larger K too, as
+/// oneDNN's do: the int32 sum of the source as they read it (u8, or an s8
+/// source plus 128) with the weight is exact for every such dot product
+/// that fits int32, and wraps for one that does not.  Beyond this K its
+/// column sums and zero-point correction use the same modulo-2^32 arithmetic,
+/// so wrapped terms can still cancel.  An s4 weight group stays within its
+/// own bound (kMaxSafeInt4GroupK).
 inline constexpr int kMaxSafeInt8AccumK
         = std::numeric_limits<int32_t>::max() / (255 * 128);
 

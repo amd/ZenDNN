@@ -48,8 +48,7 @@ size_t get_postop_batch_stride(const matmul_post_op &po) {
 void apply_bmm_postop_offsets(
         matmul_params &params, int batch_idx, int m_start, int N) {
     for (auto &po : params.postop_) {
-        if ((po.po_type == post_op_type_t::binary_add
-                    || po.po_type == post_op_type_t::binary_mul)
+        if (zendnnl::common::is_binary_post_op(po.po_type)
                 && po.buff != nullptr) {
 
             size_t element_size = zendnnl::common::size_of(po.dtype);
@@ -282,14 +281,28 @@ status_t validate_mxfp4_inputs(const matmul_params &params, int M, int N, int K,
     return status_t::success;
 }
 
+bool native_rules_apply(
+        const matmul_params &params, const int Batch_A, const int Batch_B) {
+    const int batch_count = std::max(Batch_A, Batch_B);
+    if (native::native_brgemm_requested(params, batch_count)) return true;
+    if (batch_count <= 1) return false;
+    if (is_native_prepacked_weight(params))
+        return native::native_bmm_prepacks_selected();
+    // The tiles pack raw bf16, f32, f16 and s8 weights (bmm_native_execute).
+    const data_type_t wei = params.dtypes.wei;
+    return native::native_bmm_selected(params) && params.mem_format_b == 'n'
+            && params.packing.pack_format_b == 0
+            && (wei == data_type_t::bf16 || wei == data_type_t::f32
+                    || wei == data_type_t::f16 || wei == data_type_t::s8);
+}
+
 status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         const void *dst, const int M, const int N, const int K,
         const int Batch_A, const int Batch_B, const matmul_params &params,
         const bool is_weights_const) {
     return validate_matmul_direct_inputs(src, weight, dst, M, N, K, Batch_A,
             Batch_B, params, is_weights_const,
-            native::native_brgemm_requested(
-                    params, std::max(Batch_A, Batch_B)));
+            native_rules_apply(params, Batch_A, Batch_B));
 }
 
 status_t validate_matmul_direct_inputs(const void *src, const void *weight,
@@ -443,6 +456,14 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         return true;
     };
 
+    const bool native_per_row_zp = native
+            && params.quant_params.src_zp.buff != nullptr
+            && quant_param_tensor_or_batched_row_values(
+                       params.quant_params.src_zp.dims, M)
+                    == M
+            && (params.dtypes.src == data_type_t::u8
+                    || (params.dynamic_quant
+                            && params.dtypes.compute == data_type_t::u8));
     if (!is_w4a8 && params.quant_params.src_scale.buff) {
         const int64_t nelems = checked_quant_param_num_elements(
                 params.quant_params.src_scale.dims);
@@ -453,8 +474,9 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         if (nelems != 1) {
             bool is_supported_src = (params.dtypes.src == data_type_t::s8
                     || params.dtypes.src == data_type_t::bf16
-                    || params.dtypes.src == data_type_t::f32);
-            bool is_symmetric = (!params.quant_params.src_zp.buff);
+                    || params.dtypes.src == data_type_t::f32
+                    || (native && params.dtypes.src == data_type_t::u8));
+            const bool is_symmetric = !params.quant_params.src_zp.buff;
             // The native BRGEMM also stores u8 / s8 / s32, which are not GGML
             // packed.
             const bool native_int_dst
@@ -468,7 +490,8 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
             const int64_t src_groups = quant_count_src_groups(nelems, M, K);
             bool is_per_token = (src_groups == 1);
             bool is_per_group = (src_groups > 1);
-            if (!(is_supported_src && is_symmetric && is_supported_dst
+            if (!(is_supported_src && (is_symmetric || native_per_row_zp)
+                        && is_supported_dst
                         && (is_per_token || is_per_group))) {
                 log_error(
                         "Source quant scale: per-token/per-group requires "
@@ -528,8 +551,14 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
             }
         }
     }
-    if (!validate_per_tensor(params.quant_params.src_zp.buff,
-                params.quant_params.src_zp.dims, "Source quant zero")
+    const bool valid_src_zp = params.quant_params.src_zp.buff == nullptr
+            || quant_param_dims_are_per_tensor(params.quant_params.src_zp.dims)
+            || native_per_row_zp;
+    if (!valid_src_zp)
+        log_error(
+                "Source quant zero supports only per-tensor, or native "
+                "per-row {M,1}/{1,M,1}");
+    if (!valid_src_zp
             || !validate_per_tensor(params.quant_params.dst_scale.buff,
                     params.quant_params.dst_scale.dims,
                     "Destination quant scale")
@@ -644,12 +673,35 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
     for (size_t i = 0; i < params.postop_.size(); ++i) {
         auto &po = params.postop_[i];
         if (po.po_type == post_op_type_t::clip) {
+            // Where the native BRGEMM is selected, for the process or by the
+            // call, an infinite bound leaves that side open (oneDNN's clip
+            // of a one-sided clamp) and only a NaN names no bound.  Every
+            // other call is held to finite bounds, as before.
             const float lower = po.alpha_or_default();
-            if (!std::isfinite(lower) || !std::isfinite(po.beta)) {
+            const bool open_side = native::native_brgemm_selected(params)
+                    || (std::max(Batch_A, Batch_B) > 1
+                            && native::native_bmm_selected(params));
+            const bool no_bound = open_side
+                    ? std::isnan(lower) || std::isnan(po.beta)
+                    : !std::isfinite(lower) || !std::isfinite(po.beta);
+            if (no_bound) {
                 log_error("Clip post-op[", i,
-                        "]: alpha (lower) and beta (upper) "
-                        "must be finite, got alpha=",
-                        lower, ", beta=", po.beta);
+                        "]: alpha (lower) and beta (upper) ",
+                        open_side ? "must not be NaN" : "must be finite",
+                        ", got alpha=", lower, ", beta=", po.beta);
+                return status_t::failure;
+            }
+        } else if (po.po_type == post_op_type_t::hardswish
+                || po.po_type == post_op_type_t::hardsigmoid) {
+            const float a = po.alpha_or_default();
+            const float b = po.beta_or_default();
+            if (!std::isfinite(a) || !std::isfinite(b)) {
+                log_error(po.po_type == post_op_type_t::hardswish
+                                ? "Hardswish"
+                                : "Hardsigmoid",
+                        " post-op[", i,
+                        "]: alpha and beta must be finite, got alpha=", a,
+                        ", beta=", b);
                 return status_t::failure;
             }
         }
@@ -808,6 +860,10 @@ inline const char *post_op_type_to_string(post_op_type_t type) {
         case post_op_type_t::binary_mul: return "binary_mul";
         case post_op_type_t::mish: return "mish";
         case post_op_type_t::sum: return "sum";
+        case post_op_type_t::hardswish: return "hardswish";
+        case post_op_type_t::hardsigmoid: return "hardsigmoid";
+        case post_op_type_t::binary_sub: return "binary_sub";
+        case post_op_type_t::binary_div: return "binary_div";
         default: return "unknown";
     }
 }
@@ -847,8 +903,7 @@ std::string post_op_data_types_to_string(const matmul_params &params) {
     std::ostringstream post_op_dtypes;
     bool first = true;
     for (const auto &po : params.postop_) {
-        if (po.po_type == post_op_type_t::binary_add
-                || po.po_type == post_op_type_t::binary_mul) {
+        if (zendnnl::common::is_binary_post_op(po.po_type)) {
             if (!first) { post_op_dtypes << ","; }
             post_op_dtypes << dtype_info(po.dtype);
             first = false;
@@ -1048,15 +1103,19 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
             ? matmul_algo_t::aocl_dlp_blocked
             : static_cast<matmul_algo_t>(algo);
 
-    // Native BRGEMM supports one matrix only. A native ID supplied through
-    // the BMM configuration follows the normal BMM fallback backend.
+    // The native BRGEMM runs the tiles of a batched call before kernel
+    // selection (bmm_native_execute). A batched call it does not run, under
+    // a native ID of the BMM configuration, follows the normal BMM fallback
+    // backend.
     if (batch_count > 1 && native::is_native_brgemm_algo(kernel)) {
 #if ZENDNNL_DEPENDS_AOCLDLP
         kernel = matmul_algo_t::aocl_dlp;
 #else
         kernel = matmul_algo_t::reference;
 #endif
-        log_info("Native BRGEMM does not support BMM; switching to ",
+        log_info(
+                "Native BRGEMM does not run this batched call; switching "
+                "to ",
                 kernel_to_string(kernel));
     }
 

@@ -179,7 +179,7 @@ struct native_int8_call_t {
 /// The INT8 tile serves the call's weight, source and quantization params
 /// with decision, decide_int8_call's for them (unimplemented otherwise, with
 /// *why, when why is not null, naming the reason).  Does no work and reads
-/// no buffer.  Weight zero points, K above kMaxSafeInt8AccumK, a gated
+/// no buffer.  Weight zero points, a gated
 /// activation with beta over a dst of fewer than N columns, and a source
 /// the call quantizes to s8 with a source zero point buffer are not served.
 /// Per-group weight scales

@@ -191,6 +191,11 @@ post_op_type_t strToPostOps(const std::string &str) {
     if (str == "binary_add") { return post_op_type_t::binary_add; }
     if (str == "binary_mul") { return post_op_type_t::binary_mul; }
     if (str == "mish") { return post_op_type_t::mish; }
+    if (str == "hardswish") { return post_op_type_t::hardswish; }
+    if (str == "hardsigmoid") { return post_op_type_t::hardsigmoid; }
+    if (str == "binary_sub") { return post_op_type_t::binary_sub; }
+    if (str == "binary_div") { return post_op_type_t::binary_div; }
+    if (str == "sum") { return post_op_type_t::sum; }
     throw std::invalid_argument("Unknown post-op string '" + str + "'");
 }
 
@@ -215,6 +220,11 @@ std::string postOpsToStr(post_op_type_t post_op) {
         case post_op_type_t::binary_add: return "binary_add";
         case post_op_type_t::binary_mul: return "binary_mul";
         case post_op_type_t::mish: return "mish";
+        case post_op_type_t::hardswish: return "hardswish";
+        case post_op_type_t::hardsigmoid: return "hardsigmoid";
+        case post_op_type_t::binary_sub: return "binary_sub";
+        case post_op_type_t::binary_div: return "binary_div";
+        case post_op_type_t::sum: return "sum";
         default: return "relu";
     }
 }

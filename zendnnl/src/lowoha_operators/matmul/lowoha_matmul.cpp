@@ -41,6 +41,7 @@
 #include "lowoha_operators/matmul/group_matmul/prepack/prepack.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_route.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
 #include "matmul_native/native_matmul.hpp"
@@ -332,8 +333,7 @@ static const char *reference_declines(char layout, int M, int N,
         }
     }
     for (const auto &po : params.postop_) {
-        if ((po.po_type == post_op_type_t::binary_add
-                    || po.po_type == post_op_type_t::binary_mul)
+        if (zendnnl::common::is_binary_post_op(po.po_type)
                 && !(po.dims.size() == 2 && po.dims[0] == 1)
                 && po.leading_dim != N) {
             return "a binary operand whose rows are not N values apart";
@@ -351,7 +351,8 @@ static bool aocl_dlp_refuses_gated_post_ops(bool unmapped_post_op) {
     log_error(
             "matmul_direct: a gated activation takes only post-ops the "
             "AOCL-DLP chain applies, not elu, square, abs, sqrt, exp, log, "
-            "softmax or pooling");
+            "hardswish, hardsigmoid, binary_sub, binary_div, softmax or "
+            "pooling");
     return true;
 #else
     (void)unmapped_post_op;
@@ -481,12 +482,14 @@ struct direct_call_t {
 };
 
 /// For a call with an f16 operand on a CPU without AVX512-FP16: whether the
-/// call asks for the native BRGEMM, which widens and rounds f16 values with
-/// AVX-512 F and checks that ISA itself; call notes it.
+/// call is the native BRGEMM's to check (native_rules_apply: it asks for it,
+/// or it is a batched call whose tiles the native BRGEMM is selected to
+/// run), which widens and rounds f16 values with AVX-512 F and checks that
+/// ISA itself; call notes it.
 ZENDNNL_ALWAYS_INLINE inline bool native_takes_f16(const matmul_params &params,
         const matmul_batch_params_t &batch_params, direct_call_t &call) {
-    call.f16_isa_deferred = native::native_brgemm_requested(
-            params, std::max(batch_params.Batch_A, batch_params.Batch_B));
+    call.f16_isa_deferred = native_rules_apply(
+            params, batch_params.Batch_A, batch_params.Batch_B);
     return call.f16_isa_deferred;
 }
 
@@ -597,8 +600,7 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
         // In particular, an omitted Swish/ELU alpha or sum scale becomes 1
         // while an explicitly supplied zero remains zero.
         po.apply_alpha_default();
-        if (po.po_type == post_op_type_t::binary_add
-                || po.po_type == post_op_type_t::binary_mul) {
+        if (zendnnl::common::is_binary_post_op(po.po_type)) {
             if (po.leading_dim == -1) { po.leading_dim = N; }
             if (po.dtype == data_type_t::f16
                     && !zendnnl_platform_info().get_avx512_f16_status()
@@ -645,6 +647,29 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
     return status_t::success;
 }
 
+/// For a call that runs on a route other than the native BRGEMM: an
+/// infinite bound of a clip post-op becomes the largest finite value on its
+/// side, of f32, or of int32 for an integer destination, whose kernels read
+/// the bounds as int32 values.  The clip then keeps every f32 result, and
+/// every integer result but one: the upper bound of an integer destination
+/// is 2147483520, the largest float below 2^31, so an s32 result above it
+/// (one of the 127 values below INT32_MAX) is clipped to it.
+inline void bound_infinite_clips(matmul_params &params) {
+    const data_type_t dst = params.dtypes.dst;
+    const bool int_dst = dst == data_type_t::s32 || dst == data_type_t::s8
+            || dst == data_type_t::u8;
+    // 2147483520 is the largest float below 2^31.
+    const float top
+            = int_dst ? 2147483520.0f : std::numeric_limits<float>::max();
+    const float bottom
+            = int_dst ? -2147483648.0f : std::numeric_limits<float>::lowest();
+    for (matmul_post_op &po : params.postop_) {
+        if (po.po_type != post_op_type_t::clip) continue;
+        if (std::isinf(po.alpha)) po.alpha = po.alpha > 0 ? top : bottom;
+        if (std::isinf(po.beta)) po.beta = po.beta > 0 ? top : bottom;
+    }
+}
+
 /// Points q at held, a copy of the elements its dims name; a null buffer,
 /// or dims that name no element, stay as they are.
 void point_at_copy(matmul_quantization_params_t::matmul_quant_t &q,
@@ -655,6 +680,173 @@ void point_at_copy(matmul_quantization_params_t::matmul_quant_t &q,
     const uint8_t *from = static_cast<const uint8_t *>(q.buff);
     held.assign(from, from + bytes);
     q.buff = held.data();
+}
+
+/// The fields of the line a call logs at the info level of the API log, up
+/// to its kernel.
+std::string direct_call_text(int M, int N, int K, float alpha, float beta,
+        int lda, int ldb, int ldc, bool transA, bool transB, const void *bias,
+        bool is_weights_const, const matmul_batch_params_t &batch_params,
+        const matmul_params &params) {
+    std::ostringstream ss;
+    const std::string dtypes = post_op_data_types_to_string(params);
+    ss << "LOWOHA matmul_direct: M=" << M << ", N=" << N << ", K=" << K
+       << ", alpha=" << alpha << ", beta=" << beta << ", lda=" << lda
+       << ", ldb=" << ldb << ", ldc=" << ldc
+       << ", transA=" << (transA ? "true" : "false")
+       << ", transB=" << (transB ? "true" : "false")
+       << ", input_dtype=" << dtype_info(params.dtypes.src)
+       << ", weight_dtype=" << dtype_info(params.dtypes.wei)
+       << ", output_dtype=" << dtype_info(params.dtypes.dst)
+       << ", bias_dtype=" << dtype_info(params.dtypes.bias)
+       << ", bias=" << (bias != nullptr ? "true" : "false")
+       << ", is_weights_const=" << (is_weights_const ? "true" : "false")
+       << ", post_op=[" << post_op_names_to_string(params) << "]"
+       << ", post_op_dtype=[" << (dtypes.empty() ? "none" : dtypes) << "]"
+       << ", Batch_A=" << batch_params.Batch_A
+       << ", Batch_B=" << batch_params.Batch_B
+       << ", plugin_op=" << params.plugin_op
+       << ", dynamic_quant=" << (params.dynamic_quant ? "true" : "false");
+    return ss.str();
+}
+
+/// The line of a batched call whose tiles ran on the native BRGEMM, with the
+/// fields of a single call's (native_layout_matmul): weight_cache is 0 for
+/// weights packed for the call, prepacked for native prepacks read where
+/// they lie.
+void log_native_batched(int M, int N, int K, float alpha, float beta, int lda,
+        int ldb, int ldc, bool transA, bool transB, const void *bias,
+        const void *weight, bool is_weights_const,
+        const matmul_batch_params_t &batch_params, const matmul_params &params,
+        const char *weight_cache, bool raw_layout,
+        zendnnl::profile::profiler_t *profiler) {
+    if (!apilog_info_enabled() && profiler == nullptr) return;
+    std::ostringstream ss;
+    ss << direct_call_text(M, N, K, alpha, beta, lda, ldb, ldc, transA, transB,
+            bias, is_weights_const, batch_params, params)
+       << ", kernel=" << kernel_to_string(native::native_bmm_algo())
+       << ", layout=";
+    if (raw_layout)
+        ss << "raw";
+    else
+        ss << "native_nr" << native::kNativeLayoutPackNr;
+    ss << ", weight_cache=" << weight_cache << ", gated_act=none";
+    const std::string line = ss.str();
+    if (apilog_info_enabled()) apilog_info(line);
+    if (profiler != nullptr) {
+        profilelog_verbose(line, ", weight_address=", weight,
+                ", time=", profiler->tbp_elapsedtime(),
+                profiler->get_res_str());
+    }
+}
+
+/// One terminal native-BMM error. An empty reason means the preflight already
+/// logged a record-specific diagnostic; nullptr is an unclassified tile error.
+void log_native_bmm_failure(const char *what, const char *reason) {
+    if (reason != nullptr && reason[0] == '\0') return;
+    log_error("matmul_direct: ", what, " (",
+            reason != nullptr ? reason : "tile execution failed",
+            "); ALGO 3/6 takes no fallback route");
+}
+
+/// A batched call on native prepacks (is_native_prepacked_weight): the
+/// tiles of the batched layer run on the native BRGEMM over the prepack of
+/// each matrix where it lies (bmm_native_execute), as a single call on such
+/// a prepack does.  The matrices of the batch are each a native prepack of
+/// the call's K x N weight, batch_stride_wei elements apart (one shared
+/// prepack for Batch_B of 1 or a stride of 0).  True when the call ends
+/// here, with status its status: the tiles ran, or the batch names several
+/// prepacks without a valid stride/capacity (failure, with nothing read or
+/// written).  False when the tiles do not run the call.
+ZENDNNL_NOINLINE bool batched_on_native_prepacks(const char layout,
+        const bool transA, const bool transB, const int M, const int N,
+        const int K, const float alpha, const void *src, const int lda,
+        const void *weight, const int ldb, const void *bias, const float beta,
+        void *dst, const int ldc, const bool is_weights_const,
+        const matmul_batch_params_t &batch_params,
+        const matmul_batch_params_t &log_batch_params,
+        const matmul_params &exec_params, const matmul_params &params,
+        const int num_threads, const int32_t omp_mt,
+        zendnnl::profile::profiler_t *profiler, status_t &status) {
+    status = status_t::unimplemented;
+    size_t stride = 0;
+    const size_t one = native::native_packed_bytes(
+            exec_params.dtypes.wei, K, N, native::kNativeLayoutPackNr);
+    if (one == 0) {
+        log_error("matmul_direct: native-prepacked BMM layout size overflow");
+        status = status_t::failure;
+        return true;
+    }
+    if (batch_params.Batch_B > 1) {
+        if (batch_params.batch_stride_wei == static_cast<size_t>(-1)) {
+            log_error(
+                    "matmul_direct: a batch of native prepacks needs "
+                    "batch_stride_wei, the elements from one prepack to the "
+                    "next");
+            status = status_t::failure;
+            return true;
+        }
+        const size_t elem = size_of(exec_params.dtypes.wei);
+        if (elem == 0
+                || batch_params.batch_stride_wei
+                        > std::numeric_limits<size_t>::max() / elem) {
+            log_error(
+                    "matmul_direct: native-prepacked BMM weight stride "
+                    "overflows bytes");
+            status = status_t::failure;
+            return true;
+        }
+        stride = batch_params.batch_stride_wei * elem;
+        if (stride != 0 && stride < one) {
+            log_error(
+                    "matmul_direct: native-prepacked BMM weight stride is "
+                    "smaller than one native layout");
+            status = status_t::failure;
+            return true;
+        }
+    }
+    size_t required = one;
+    if (batch_params.Batch_B > 1 && stride != 0) {
+        const size_t gaps = static_cast<size_t>(batch_params.Batch_B - 1);
+        if (gaps > (std::numeric_limits<size_t>::max() - one) / stride) {
+            log_error(
+                    "matmul_direct: native-prepacked BMM weight span "
+                    "overflows bytes");
+            status = status_t::failure;
+            return true;
+        }
+        required += gaps * stride;
+    }
+    if (exec_params.wei_buffer_capacity_bytes != 0
+            && exec_params.wei_buffer_capacity_bytes < required) {
+        log_error(
+                "matmul_direct: native-prepacked BMM weight buffer is smaller "
+                "than the batch span");
+        status = status_t::failure;
+        return true;
+    }
+    const char *why = nullptr;
+    bool ran = false;
+    bool raw_execution = false;
+    {
+        const thread_guard tg(num_threads, omp_mt);
+        // The native layout is the weight's own: no ldb, no transB.
+        ran = bmm::bmm_native_execute(layout, transA, false, M, N, K, alpha,
+                src, lda, weight, N, bias, beta, dst, ldc, batch_params,
+                num_threads, exec_params, weight, stride, status, why,
+                raw_execution);
+    }
+    if (!ran) { return false; }
+    if (status != status_t::success) {
+        log_native_bmm_failure(
+                "native BMM did not serve a native-prepacked call", why);
+        return true;
+    }
+    if (profiler != nullptr) { profiler->tbp_stop(); }
+    log_native_batched(M, N, K, alpha, beta, lda, ldb, ldc, transA, transB,
+            bias, weight, is_weights_const, log_batch_params, params,
+            "prepacked", raw_execution, profiler);
+    return true;
 }
 
 } // namespace
@@ -763,12 +955,49 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     const int32_t omp_mt = thread_guard::max_threads();
     const int32_t num_threads
             = resolve_num_threads(exec_params.num_threads, omp_mt);
-    // The native BRGEMM takes the calls that ask for it: it serves them or
-    // hands safe refusals back for AOCL-DLP fallback (native_layout_matmul).
-    // Those and the calls it only inspects continue below as without it.
+    const bool native_prepacked_bmm = batch_count > 1 && !mxfp4
+            && !run_gated_act && is_native_prepacked_weight(exec_params)
+            && native::native_bmm_prepacks_selected();
+    const bool named_native_raw_bmm = batch_count > 1
+            && native::is_native_brgemm_algo(exec_params.lowoha_algo)
+            && exec_params.mem_format_b == 'n'
+            && exec_params.packing.pack_format_b == 0
+            && native::native_bmm_environment_selected();
+    const bool native_raw_bmm = batch_count > 1 && !mxfp4 && !run_gated_act
+            && !is_native_prepacked_weight(exec_params)
+            && (native::native_bmm_selected(exec_params)
+                    || named_native_raw_bmm);
+    const bool native_bmm_terminal = native_prepacked_bmm || native_raw_bmm;
+    const bool native_bmm_after_quant = native_bmm_terminal
+            && exec_params.dtypes.wei == data_type_t::s8
+            && exec_params.packing.pack_format_b == 0
+            && is_dynamic_quant_config(exec_params);
+    // A single native call may hand a safe refusal to its default route.
+    // Native BMM selection is terminal below: it never falls back to AOCL.
     // MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
-    if (!mxfp4 && native::native_brgemm_selected(exec_params)) {
+    // A batched call on native prepacks runs its tiles on the native BRGEMM
+    // over them in a process that names a native algorithm for its single or
+    // its batched calls (native_bmm_prepacks_selected), whatever the other
+    // names.  Dynamic source quantization delays this call until the batch
+    // has been quantized once.
+    if (native_prepacked_bmm && !native_bmm_after_quant) {
+        status_t tiles_status = status_t::success;
+        if (batched_on_native_prepacks(layout, transA, transB, M, N, K, alpha,
+                    src, lda, weight, ldb, bias, beta, dst, ldc,
+                    is_weights_const, exec_batch_params, batch_params,
+                    exec_params, params, num_threads, omp_mt,
+                    is_profile ? &profiler : nullptr, tiles_status)) {
+            return tiles_status;
+        }
+        log_error(
+                "matmul_direct: native BMM did not serve a native-prepacked "
+                "call; ALGO 3/6 takes no fallback route");
+        return tiles_status == status_t::success ? status_t::unimplemented
+                                                 : tiles_status;
+    }
+    if (!mxfp4 && native::native_brgemm_selected(exec_params)
+            && !native_bmm_terminal) {
         const bool native_requested
                 = native::native_brgemm_requested(exec_params, batch_count);
         const bool native_prepacked = is_native_prepacked_weight(exec_params);
@@ -784,8 +1013,13 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                     native_status, &exec_batch_params)) {
             return native_status;
         }
-        // The other routes read f16 operands only with AVX512-FP16.
-        if (call.f16_isa_deferred) {
+        // The other routes read f16 operands only with AVX512-FP16.  The
+        // tiles of a batched call on raw weights run below, on the native
+        // BRGEMM (native_tiles): the check waits for them.
+        const bool raw_tiles_pending = batch_count > 1 && !run_gated_act
+                && !native_prepacked
+                && native::native_bmm_selected(exec_params);
+        if (call.f16_isa_deferred && !raw_tiles_pending) {
             apilog_warning(
                     "F16 data type is not supported on this platform "
                     "(requires AVX512-FP16).");
@@ -825,6 +1059,10 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                         = batch_count > 1 && exec_params.mem_format_b == 'n'
                         ? matmul_algo_t::none
                         : matmul_algo_t::aocl_dlp_blocked;
+            // Native accepts an infinite side as an open clip bound.  The
+            // fallback backends take the existing finite representation, so
+            // normalize their copy before applying their validation rules.
+            bound_infinite_clips(exec_params);
             // A call without lowoha_algo runs on the default route, through its
             // checks: those of a single call took what only the native BRGEMM
             // serves.  Its weight stays raw (weight cache mode 1 at most), as a
@@ -864,12 +1102,50 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                     = std::min<int32_t>(exec_params.weight_cache_type, 1);
         }
     }
+    // Native BMM selection is terminal: a supported call runs on the native
+    // tiles, and any refusal is returned with dst untouched.  AOCL-DLP is a
+    // BMM backend only when it was selected, never a fallback from ALGO 3/6.
+    if (native_raw_bmm && !native_bmm_after_quant) {
+        status_t tiles_status = status_t::success;
+        const char *why = nullptr;
+        bool ran = false;
+        bool raw_execution = false;
+        {
+            const thread_guard tg(num_threads, omp_mt);
+            ran = bmm::bmm_native_execute(layout, transA, transB, M, N, K,
+                    alpha, src, lda, weight, ldb, bias, beta, dst, ldc,
+                    exec_batch_params, num_threads, exec_params, nullptr, 0,
+                    tiles_status, why, raw_execution);
+        }
+        if (ran) {
+            if (tiles_status != status_t::success) {
+                log_native_bmm_failure(
+                        "native BMM did not serve the call", why);
+                return tiles_status;
+            }
+            if (is_profile) { profiler.tbp_stop(); }
+            log_native_batched(M, N, K, alpha, beta, lda, ldb, ldc, transA,
+                    transB, bias, weight, is_weights_const, batch_params,
+                    params, "0", raw_execution,
+                    is_profile ? &profiler : nullptr);
+            return tiles_status;
+        }
+        log_error("matmul_direct: native BMM did not serve the call (",
+                why != nullptr ? why : "unimplemented",
+                "); ALGO 3/6 takes no fallback route");
+        return tiles_status == status_t::success ? status_t::unimplemented
+                                                 : tiles_status;
+    }
     if (call.native_only_act) {
         log_error(
                 "matmul_direct: gelu_tanh_and_mul runs only on the native "
                 "BRGEMM (native_brgemm_blocked or native_brgemm)");
         return status_t::unimplemented;
     }
+    // A delayed dynamic native BMM keeps infinite clip bounds for the native
+    // epilogue.  Calls that can continue to another route take that route's
+    // finite representation now.
+    if (!native_bmm_after_quant) bound_infinite_clips(exec_params);
 
     // Unpack GGML before the group route. The route rejects pack_format_b==1,
     // so a still-packed weight can never enter group_matmul_direct. After
@@ -1068,6 +1344,64 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             && exec_params.dtypes.src == data_type_t::s8;
     if (w4a8_source_reordered) { exec_params.dynamic_quant = false; }
 
+    // The tiles of a batched call that quantized its source: the batch is
+    // quantized once, as for any kernel, and each tile is a call of the
+    // native BRGEMM on its quantized rows, with the scales and zero points
+    // the quantization made.
+    if (native_bmm_after_quant) {
+        if (exec_src == src) {
+            log_error(
+                    "matmul_direct: native dynamic BMM source was not "
+                    "quantized; ALGO 3/6 takes no fallback route");
+            return status_t::unimplemented;
+        }
+        matmul_params tile_params = exec_params;
+        tile_params.dynamic_quant = false;
+        status_t tiles_status = status_t::success;
+        if (native_prepacked_bmm) {
+            if (batched_on_native_prepacks(layout, transA, transB, M, N, K,
+                        alpha, exec_src, reordered_lda, weight, ldb, bias, beta,
+                        dst, ldc, is_weights_const, exec_batch_params,
+                        batch_params, tile_params, params, num_threads, omp_mt,
+                        is_profile ? &profiler : nullptr, tiles_status)) {
+                return tiles_status;
+            }
+            log_error(
+                    "matmul_direct: native dynamic BMM did not serve its "
+                    "native prepacks; ALGO 3/6 takes no fallback route");
+            return tiles_status == status_t::success ? status_t::unimplemented
+                                                     : tiles_status;
+        }
+        const char *why = nullptr;
+        bool ran = false;
+        bool raw_execution = false;
+        {
+            const thread_guard tg(num_threads, omp_mt);
+            ran = bmm::bmm_native_execute(layout, transA, transB, M, N, K,
+                    alpha, exec_src, reordered_lda, weight, ldb, bias, beta,
+                    dst, ldc, exec_batch_params, num_threads, tile_params,
+                    nullptr, 0, tiles_status, why, raw_execution);
+        }
+        if (ran) {
+            if (tiles_status != status_t::success) {
+                log_native_bmm_failure(
+                        "native dynamic BMM did not serve the call", why);
+                return tiles_status;
+            }
+            if (is_profile) { profiler.tbp_stop(); }
+            log_native_batched(M, N, K, alpha, beta, lda, ldb, ldc, transA,
+                    transB, bias, weight, is_weights_const, batch_params,
+                    params, "0", raw_execution,
+                    is_profile ? &profiler : nullptr);
+            return tiles_status;
+        }
+        log_error("matmul_direct: native dynamic BMM did not serve the call (",
+                why != nullptr ? why : "unimplemented",
+                "); ALGO 3/6 takes no fallback route");
+        return tiles_status == status_t::success ? status_t::unimplemented
+                                                 : tiles_status;
+    }
+
     matmul_algo_t kernel = kernel_select(exec_params, exec_batch_params.Batch_A,
             exec_batch_params.Batch_B, batch_count, M, N, K, num_threads, bias,
             is_weights_const, beta);
@@ -1111,15 +1445,17 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         if (declined != nullptr) {
             log_error(
                     "matmul_direct: the AOCL-DLP chain does not apply elu, "
-                    "square, abs, sqrt, exp, log or softmax, and the "
-                    "reference kernel does not serve ",
+                    "square, abs, sqrt, exp, log, hardswish, hardsigmoid, "
+                    "binary_sub, binary_div or softmax, and "
+                    "the reference kernel does not serve ",
                     declined);
             return status_t::unimplemented;
         }
         log_info(
                 "matmul_direct: the AOCL-DLP chain does not apply elu, "
-                "square, abs, sqrt, exp, log or softmax; the call runs on the "
-                "reference kernel");
+                "square, abs, sqrt, exp, log, hardswish, hardsigmoid, "
+                "binary_sub, binary_div or softmax; the call "
+                "runs on the reference kernel");
         kernel = matmul_algo_t::reference;
         on_aocl_dlp = false;
     }
@@ -1206,38 +1542,17 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     if (is_profile) { profiler.tbp_stop(); }
 
     if (apilog_info_enabled() || is_profile) {
-        [[maybe_unused]] std::ostringstream ss;
-        ss << "LOWOHA matmul_direct: M=" << M << ", N=" << N << ", K=" << K
-           << ", alpha=" << alpha << ", beta=" << beta << ", lda=" << lda
-           << ", ldb=" << ldb << ", ldc=" << ldc
-           << ", transA=" << (transA ? "true" : "false")
-           << ", transB=" << (transB ? "true" : "false")
-           << ", input_dtype=" << dtype_info(params.dtypes.src)
-           << ", weight_dtype=" << dtype_info(params.dtypes.wei)
-           << ", output_dtype=" << dtype_info(params.dtypes.dst)
-           << ", bias_dtype=" << dtype_info(params.dtypes.bias)
-           << ", bias=" << (bias != nullptr ? "true" : "false")
-           << ", is_weights_const=" << (is_weights_const ? "true" : "false")
-           << ", post_op=[" << post_op_names_to_string(params) << "]"
-           << ", post_op_dtype=[" << ([&]() {
-            std::string dtypes = post_op_data_types_to_string(params);
-            return dtypes.empty() ? "none" : dtypes;
-        })()
-           << "]"
-           << ", Batch_A=" << batch_params.Batch_A
-           << ", Batch_B=" << batch_params.Batch_B
-           << ", plugin_op=" << params.plugin_op
-           << ", dynamic_quant=" << (params.dynamic_quant ? "true" : "false");
-
+        const std::string text
+                = direct_call_text(M, N, K, alpha, beta, lda, ldb, ldc, transA,
+                        transB, bias, is_weights_const, batch_params, params);
         if (api_log_kernel == matmul_algo_t::auto_tuner) {
-            apilog_info(ss.str(), ", kernel=", kernel_to_string(api_log_kernel),
+            apilog_info(text, ", kernel=", kernel_to_string(api_log_kernel),
                     ", auto_tuner version=", auto_version);
         } else {
-            apilog_info(
-                    ss.str(), ", kernel=", kernel_to_string(api_log_kernel));
+            apilog_info(text, ", kernel=", kernel_to_string(api_log_kernel));
         }
         if (is_profile) {
-            profilelog_verbose(ss.str(), ", kernel=", kernel_to_string(kernel),
+            profilelog_verbose(text, ", kernel=", kernel_to_string(kernel),
                     ", weight_address=", static_cast<const void *>(weight),
                     ", time=", profiler.tbp_elapsedtime(),
                     profiler.get_res_str());

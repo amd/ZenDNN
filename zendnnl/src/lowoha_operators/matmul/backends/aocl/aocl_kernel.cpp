@@ -731,6 +731,7 @@ bool reorderAndCacheWeights(Key_matmul key, const void *weights,
             }
             reorder_func(order, trans, 'B', (T *)weights, interim, k, n, ldb,
                     reorder_meta);
+            weight_rewrite_guard rewrite_guard;
             std::memcpy(const_cast<void *>(weights), interim,
                     b_reorder_buf_siz_req);
             zendnnl_aligned_free(interim);
@@ -936,6 +937,7 @@ bool reorderAndCacheWeightsSymQuant(Key_matmul key, const void *weights,
             }
             reorder_func(order, trans, 'B', (T *)weights, interim, k, n, ldb,
                     symq_meta);
+            weight_rewrite_guard rewrite_guard;
             std::memcpy(const_cast<void *>(weights), interim,
                     b_reorder_buf_siz_req);
             zendnnl_aligned_free(interim);

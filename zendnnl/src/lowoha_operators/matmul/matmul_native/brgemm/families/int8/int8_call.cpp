@@ -66,8 +66,10 @@ bool zero_points_fit(const int32_t *zp, int64_t n, bool src_signed, int K) {
         const int64_t z = zp[i];
         dev = std::max(dev, std::max(z - lo, hi - z));
     }
-    return static_cast<int64_t>(K) * dev * 128
-            <= std::numeric_limits<int32_t>::max();
+    // K is positive here.  Compare by division: K and a legal s32 zero point
+    // can make K * dev * 128 overflow int64 before the int32 bound is tested.
+    return dev <= std::numeric_limits<int32_t>::max()
+            / (static_cast<int64_t>(K) * 128);
 }
 
 /// The buffer itself when it is f32, else its n values converted into buf.
@@ -166,7 +168,13 @@ void row_group_shifts(const uint8_t *row, int groups, int group_bytes, int bits,
                     _mm512_maskz_loadu_epi8(
                             _cvtu64_mask64(~0ull >> (64 - (group_bytes - k))),
                             p + k));
-        shift[g] = _mm512_reduce_add_epi32(acc) * -(1 << bits);
+        // The correction and the VNNI dot use the same modulo-2^32
+        // arithmetic when a large group does not fit int32.  Spell that
+        // arithmetic unsigned so the scalar multiply is defined.
+        const uint32_t sum
+                = static_cast<uint32_t>(_mm512_reduce_add_epi32(acc));
+        shift[g] = static_cast<int32_t>(
+                uint32_t {0} - (sum << static_cast<unsigned>(bits)));
     }
 }
 
@@ -696,16 +704,23 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
         // An asymmetric quantization puts the zero point of a row whose
         // values exclude 0 outside the byte range, and so can a caller.  The
         // group kernel takes one zero point.  The int32 sums over K, or over
-        // a group, are exact only within the int32 range: past it the
-        // kernels take the zero-point term in int64.
+        // a group, are exact only within the int32 range.  Past the universal
+        // safe K, dot, column sum and zero-point correction all use the same
+        // modulo-2^32 arithmetic.
         const bool per_group
                 = decision.scheme == native_int8_scheme_t::per_group;
         if (per_group && n != 1)
             return turned_away(status_t::unimplemented,
                     "a per-group call whose source zero point is not one value",
                     why);
-        call.wide_zp = !zero_points_fit(
-                call.src_zp, n, call.src_signed, per_group ? K / groups : K);
+        const int correction_k = per_group ? K / groups : K;
+        // At a larger K the VNNI dot and packed column sums have modulo-2^32
+        // semantics, so their zero-point correction must use the same narrow
+        // arithmetic.  At a safe K, the wide form preserves exact correction
+        // for an extreme caller-provided zero point.
+        call.wide_zp = correction_k <= kMaxSafeInt8AccumK
+                && !zero_points_fit(
+                        call.src_zp, n, call.src_signed, correction_k);
     }
 
     const auto &wei_scale = qp.wei_scale;

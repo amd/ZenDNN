@@ -864,8 +864,7 @@ bool try_fused_m_tile_core(const std::vector<char> &layout,
             // 1D broadcast and {1,N} row-broadcast are unchanged; 2D/3D
             // row-varying tensors offset by row_start × effective_ld.
             for (auto &po : w13_local.postop_) {
-                if ((po.po_type == post_op_type_t::binary_add
-                            || po.po_type == post_op_type_t::binary_mul)
+                if (zendnnl::common::is_binary_post_op(po.po_type)
                         && po.buff != nullptr) {
                     const bool is_broadcast_1d = (po.dims.size() <= 1)
                             || (po.dims.size() == 2 && po.dims[0] == 1);
@@ -876,6 +875,7 @@ bool try_fused_m_tile_core(const std::vector<char> &layout,
                         po.buff = static_cast<uint8_t *>(po.buff)
                                 + static_cast<size_t>(row_start) * eff_ld
                                         * po_elem;
+                        if (po.dims.size() == 2) po.dims[0] = slice_M;
                     }
                 }
             }
@@ -1053,8 +1053,7 @@ bool try_fused_m_tile_core(const std::vector<char> &layout,
             // empty, but kept here so user-fed Op2 postops slice cleanly
             // — same loop as for Op1 above).
             for (auto &po : w2_local.postop_) {
-                if ((po.po_type == post_op_type_t::binary_add
-                            || po.po_type == post_op_type_t::binary_mul)
+                if (zendnnl::common::is_binary_post_op(po.po_type)
                         && po.buff != nullptr) {
                     const bool is_broadcast_1d = (po.dims.size() <= 1)
                             || (po.dims.size() == 2 && po.dims[0] == 1);
@@ -1065,6 +1064,7 @@ bool try_fused_m_tile_core(const std::vector<char> &layout,
                         po.buff = static_cast<uint8_t *>(po.buff)
                                 + static_cast<size_t>(row_start) * eff_ld
                                         * po_elem;
+                        if (po.dims.size() == 2) po.dims[0] = slice_M;
                     }
                 }
             }

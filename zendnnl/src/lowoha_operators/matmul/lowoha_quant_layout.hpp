@@ -99,6 +99,22 @@ inline int64_t quant_param_tensor_or_row_values(
     return n == rows && row_shape ? n : 0;
 }
 
+/** @brief Dims {1, M, 1}: one value per row of a batched source. */
+inline bool quant_param_dims_are_batched_per_row(
+        const std::vector<int64_t> &dims, int64_t rows) noexcept {
+    return rows > 0 && dims.size() == 3 && dims[0] == 1 && dims[1] == rows
+            && dims[2] == 1;
+}
+
+/** Per-tensor/per-row values, also accepting batched {1, M, 1}. */
+inline int64_t quant_param_tensor_or_batched_row_values(
+        const std::vector<int64_t> &dims, int64_t rows) noexcept {
+    const int64_t ordinary = quant_param_tensor_or_row_values(dims, rows);
+    return ordinary != 0                                       ? ordinary
+            : quant_param_dims_are_batched_per_row(dims, rows) ? rows
+                                                               : 0;
+}
+
 // ── Groups along K, by dims ─────────────────────────────────────────────
 
 /** @brief Dims {G > 1, N}: G groups along K of one value per column. */

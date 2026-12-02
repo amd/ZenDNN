@@ -292,7 +292,9 @@ TEST(QuantDefaults, RejectedCallBuildsNoSourceScale) {
     mm::matmul_post_op clip;
     clip.po_type = zendnnl::common::post_op_type_t::clip;
     clip.alpha = 0.0f;
-    clip.beta = std::numeric_limits<float>::infinity();
+    // A NaN bound is refused under every selection (an infinite one is
+    // taken where the native BRGEMM is selected).
+    clip.beta = std::numeric_limits<float>::quiet_NaN();
     p.postop_.push_back(clip);
     mm::matmul_batch_params_t batch;
     batch.Batch_A = 1;

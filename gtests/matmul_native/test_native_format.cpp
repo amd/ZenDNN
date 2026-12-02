@@ -19,6 +19,7 @@
 // the layout rule, the names of the tuning file and the plan line, and the
 // kernels the registry holds.
 
+#include <cstring>
 #include <iterator>
 #include <set>
 #include <string>
@@ -90,6 +91,40 @@ TEST(NativeFormat, GeometryIsTheLayouts) {
         EXPECT_EQ(nat::native_format_of(dt), nullptr);
         EXPECT_FALSE(nat::native_layout_fits(dt, K, 1, kNr));
     }
+}
+
+TEST(NativeFormat, PackPartsEqualTheWholePack) {
+    if (!nat::native_base_isa()) GTEST_SKIP() << "no AVX-512 base ISA";
+    uint32_t seed = 1800;
+    for (const data_type_t dt : {data_type_t::bf16, data_type_t::f32,
+                 data_type_t::f16, data_type_t::s8})
+        for (const bool transB : {false, true})
+            for (const int N : {31, 64, 70}) {
+                const int K = 513;
+                SCOPED_TRACE(std::string(nat::native_format(dt).name)
+                        + (transB ? " transB" : "") + " N "
+                        + std::to_string(N));
+                const int ldb = transB ? K : N;
+                nt::buffer_t raw
+                        = nt::random_buffer(dt, static_cast<size_t>(K) * N,
+                                seed++, dt == data_type_t::s8 ? -127.0f : -1.0f,
+                                dt == data_type_t::s8 ? 127.0f : 1.0f);
+                const size_t bytes = nat::native_packed_bytes(dt, K, N, kNr);
+                nt::buffer_t whole = nt::make_buffer(bytes);
+                nt::buffer_t parts = nt::make_buffer(bytes);
+                std::memset(parts.get(), 0xA5, bytes);
+                ASSERT_EQ(nat::native_pack_weight(dt, raw.get(), K, N, ldb, kNr,
+                                  transB, whole.get(), 1),
+                        status_t::success);
+                const int count
+                        = nat::native_pack_part_count(dt, K, N, kNr, transB);
+                ASSERT_GT(count, 0);
+                for (int part = count - 1; part >= 0; --part)
+                    ASSERT_EQ(nat::native_pack_weight_part(dt, raw.get(), K, N,
+                                      ldb, kNr, transB, parts.get(), part),
+                            status_t::success);
+                EXPECT_EQ(std::memcmp(whole.get(), parts.get(), bytes), 0);
+            }
 }
 
 /// The CPU runs kernels of isa.
@@ -174,9 +209,13 @@ TEST(NativeFormat, LayoutRuleReadsTheContract) {
             EXPECT_STREQ(nat::decide_native_layout(g).reason, c.group.why);
         }
         if (c.layout_k_refusal != nullptr) {
-            g.K = nat::native_max_layout_k(f) + 4;
+            // A K past the bound that an int holds: in groups of whole K
+            // quads, or for a format with a scale per column (whose bound
+            // leaves an int no whole quads above it) the next K, in one
+            // group over K.
+            g.K = nat::native_max_layout_k(f) + (per_channel ? 1 : 4);
             g.ldb = g.K;
-            g.wei_group_size = 4;
+            g.wei_group_size = per_channel ? 0 : 4;
             EXPECT_STREQ(
                     nat::decide_native_layout(g).reason, c.layout_k_refusal);
         }

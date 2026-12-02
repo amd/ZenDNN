@@ -223,13 +223,13 @@ inline constexpr native_format_desc_t kNativeFormats[] = {
                         native_grain_bit(native_grain_t::tensor)
                                 | native_grain_bit(native_grain_t::channel)
                                 | native_grain_bit(native_grain_t::group),
-                        {kMaxSafeInt8AccumK,
-                                "K exceeds the int32 accumulation bound"},
+                        kNativeNoLimit,
                         "per-group weight scales over groups of other than "
                         "whole K quads",
-                        kNativeNoLimit, nullptr, native_place_t::caller,
-                        "weight zero points", nullptr, nullptr,
-                        kNativeFloatScales, false},
+                        kNativeNoLimit,
+                        "an s8 weight of K whose whole quads exceed int",
+                        native_place_t::caller, "weight zero points", nullptr,
+                        nullptr, kNativeFloatScales, false},
                 {false, false, native_prepack_t::u8s8}},
         {native_format_t::s4, "s4", data_type_t::s4,
                 {4, INT8_VNNI_GRP, 8, 2, native_encode_t::nibble_offset, false},

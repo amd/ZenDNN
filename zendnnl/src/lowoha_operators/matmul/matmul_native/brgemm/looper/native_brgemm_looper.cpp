@@ -940,7 +940,7 @@ template <bool CheckOnly>
 status_t run_tiles(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
         const void *bias, const matmul_params &params, const char **why,
-        const run_options_t *opt) {
+        const run_options_t *opt, bool quiet) {
     const bool tiles_only = opt != nullptr && opt->tiles_only;
     native_int8_shift_store_t *const shift_store
             = opt != nullptr ? opt->shift_store : nullptr;
@@ -1059,7 +1059,7 @@ status_t run_tiles(const GemmDescriptor &desc,
     }
     if (st != status_t::success) return st;
 
-    if (s_log)
+    if (s_log && !quiet)
         log_plan_line(c, p, decision, bias_in_dequant,
                 int8_op && int8_op->direct, view.pack_nr, team, paired,
                 gemv ? &sched : nullptr);
@@ -1072,11 +1072,12 @@ status_t run_tiles(const GemmDescriptor &desc,
 template <bool CheckOnly>
 ZENDNNL_NOINLINE status_t run_tiles_per_group(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
-        const void *bias, const matmul_params &params, const char **why) {
+        const void *bias, const matmul_params &params, const char **why,
+        bool quiet) {
     native_int8_shift_store_t shift_store;
     const run_options_t opt {false, &shift_store};
     return run_tiles<CheckOnly>(
-            desc, weight, src, dst, bias, params, why, &opt);
+            desc, weight, src, dst, bias, params, why, &opt, quiet);
 }
 
 /// run_tiles, with the storage of the group shifts of a per-group INT8 call
@@ -1086,33 +1087,35 @@ ZENDNNL_NOINLINE status_t run_tiles_per_group(const GemmDescriptor &desc,
 template <bool CheckOnly>
 ZENDNNL_ALWAYS_INLINE inline status_t run_call(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
-        const void *bias, const matmul_params &params, const char **why) {
+        const void *bias, const matmul_params &params, const char **why,
+        bool quiet) {
     if (int8_may_need_group_shifts(desc, params))
         return run_tiles_per_group<CheckOnly>(
-                desc, weight, src, dst, bias, params, why);
+                desc, weight, src, dst, bias, params, why, quiet);
     return run_tiles<CheckOnly>(
-            desc, weight, src, dst, bias, params, why, nullptr);
+            desc, weight, src, dst, bias, params, why, nullptr, quiet);
 }
 
 } // namespace
 
 status_t native_brgemm_execute(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
-        const void *bias, const matmul_params &params, const char **why) {
-    return run_call<false>(desc, weight, src, dst, bias, params, why);
+        const void *bias, const matmul_params &params, const char **why,
+        bool quiet) {
+    return run_call<false>(desc, weight, src, dst, bias, params, why, quiet);
 }
 
 status_t native_brgemm_check(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
         const void *bias, const matmul_params &params, const char **why) {
-    return run_call<true>(desc, weight, src, dst, bias, params, why);
+    return run_call<true>(desc, weight, src, dst, bias, params, why, false);
 }
 
 status_t native_brgemm_execute_on_tiles(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,
         const void *bias, const matmul_params &params, const char **why) {
     return run_tiles<false>(
-            desc, weight, src, dst, bias, params, why, &kTilesOnly);
+            desc, weight, src, dst, bias, params, why, &kTilesOnly, false);
 }
 
 } // namespace native

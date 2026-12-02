@@ -69,6 +69,16 @@ std::string post_op_t::post_op_info(post_op_t post_op) {
             break;
         case post_op_type_t::mish: return std::string("mish"); break;
         case post_op_type_t::sum: return std::string("sum"); break;
+        case post_op_type_t::hardswish: return std::string("hardswish"); break;
+        case post_op_type_t::hardsigmoid:
+            return std::string("hardsigmoid");
+            break;
+        case post_op_type_t::binary_sub:
+            return std::string("binary_sub");
+            break;
+        case post_op_type_t::binary_div:
+            return std::string("binary_div");
+            break;
         default: return std::string("");
     }
 }

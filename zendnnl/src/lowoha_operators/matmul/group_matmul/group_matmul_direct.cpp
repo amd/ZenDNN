@@ -1217,7 +1217,8 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                     && grp_operation_skips_post_op(params[e])) {
                 log_error("group_matmul_direct: operation ", e,
                         " runs on AOCL-DLP, whose chain does not apply elu, "
-                        "square, abs, sqrt, exp, log, softmax or pooling");
+                        "square, abs, sqrt, exp, log, hardswish, hardsigmoid, "
+                        "binary_sub, binary_div, softmax or pooling");
                 return status_t::unimplemented;
             }
         }
@@ -1478,8 +1479,7 @@ status_t group_matmul_direct(const std::vector<char> &layout,
         auto &matmul_param = exec_params[e];
         for (auto &po : matmul_param.postop_) {
             po.apply_alpha_default();
-            if ((po.po_type == post_op_type_t::binary_add
-                        || po.po_type == post_op_type_t::binary_mul)
+            if (zendnnl::common::is_binary_post_op(po.po_type)
                     && po.leading_dim == -1) {
                 po.leading_dim = N[e];
             }

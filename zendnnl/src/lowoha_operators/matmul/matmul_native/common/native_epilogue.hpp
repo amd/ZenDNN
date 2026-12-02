@@ -52,12 +52,13 @@ struct native_operand_t {
     float value = 0.0f; ///< the scalar
 };
 
-/// One post-op of the call, resolved once.
+/// One post-op of the call, resolved once.  A sum (alpha its scale, beta its
+/// zero point) reads the values of dst its tile then stores over.
 struct native_postop_t {
     post_op_type_t type = post_op_type_t::none;
     float alpha = 0.0f;
     float beta = 0.0f;
-    native_operand_t operand; ///< binary_add / binary_mul
+    native_operand_t operand; ///< of a binary post-op (add, mul, sub, div)
 };
 
 /// Whether a gated activation takes its gate and up columns as the [gate |
@@ -189,7 +190,9 @@ void release_native_staged_rows();
 /// columns n0 .. n0 + nr, or with paired tiles the columns the tile at n0
 /// holds) and stores them to dst.  A gated activation needs n0 and nr even.
 /// C may be overwritten.  Tiles of a call are disjoint and cover the output
-/// once; with beta they read beta_src while other tiles store.  No column
+/// once; with beta they read beta_src while other tiles store, and a sum
+/// post-op reads from dst only the values its own tile (the row it finishes,
+/// after a softmax) stores over.  No column
 /// past n0 + nr of any operand or of dst is read or written: the last tile
 /// of a weight of padded columns passes only its columns below N.
 void apply_epilogue_tile(const native_epilogue_t &ep, float *C, int ldc_acc,

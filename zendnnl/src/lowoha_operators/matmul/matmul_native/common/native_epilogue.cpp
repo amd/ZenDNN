@@ -243,6 +243,31 @@ inline __m512 exp_op(__m512 x) {
     return avx512_scalar_lanes(y, x, tail, [](float v) { return std::exp(v); });
 }
 
+/// x * max(0, min(1, alpha * x + beta)) in the order of the post-op
+/// reference: v = alpha * x + beta, each operation rounded on its own, then
+/// 0 where v <= 0, x where v >= 1 and x * v between them.  A NaN stays one.
+ZENDNNL_TARGET("avx512f,fma")
+inline __m512 hardswish_op(__m512 x, float alpha, float beta) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 v = _mm512_add_ps(
+            avx512_mul_unfused(_mm512_set1_ps(alpha), x), _mm512_set1_ps(beta));
+    const __m512 t
+            = _mm512_min_ps(_mm512_max_ps(v, zero), _mm512_set1_ps(1.0f));
+    return _mm512_maskz_mul_ps(_mm512_cmp_ps_mask(v, zero, _CMP_NLE_UQ), x, t);
+}
+
+/// max(0, min(1, alpha * x + beta)) in the order of the post-op reference:
+/// v = alpha * x + beta, each operation rounded on its own, then 0 where
+/// v <= 0, 1 where v >= 1 and v between them.  A NaN stays one.
+ZENDNNL_TARGET("avx512f,fma")
+inline __m512 hardsigmoid_op(__m512 x, float alpha, float beta) {
+    const __m512 v = _mm512_add_ps(
+            avx512_mul_unfused(_mm512_set1_ps(alpha), x), _mm512_set1_ps(beta));
+    const __m512 t = _mm512_min_ps(
+            _mm512_max_ps(v, _mm512_setzero_ps()), _mm512_set1_ps(1.0f));
+    return _mm512_mask_mov_ps(t, nan_lanes(v), v);
+}
+
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
 inline __m512 eltwise(const native_postop_t &op, __m512 x, int lanes) {
     const __m512 zero = _mm512_setzero_ps();
@@ -273,8 +298,24 @@ inline __m512 eltwise(const native_postop_t &op, __m512 x, int lanes) {
             return _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(op.alpha)),
                     _mm512_set1_ps(op.beta));
         case post_op_type_t::mish: return avx512_mish(x);
+        case post_op_type_t::hardswish:
+            return hardswish_op(x, op.alpha, op.beta);
+        case post_op_type_t::hardsigmoid:
+            return hardsigmoid_op(x, op.alpha, op.beta);
         default: return x;
     }
+}
+
+/// What a sum post-op adds at dst columns oc .. oc + lanes of row m: alpha
+/// * (dst - beta) of the values dst holds there, read in dst's type before
+/// the tile stores over them, each operation rounded on its own, as in the
+/// copy the AOCL-DLP route takes of them.
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,fma")
+inline __m512 sum_addend(const native_epilogue_t &ep, const native_postop_t &op,
+        int m, int oc, __mmask16 k) {
+    const __m512 d = load_f32(dst_at(ep, m, oc), ep.dst_dt, k);
+    return avx512_mul_unfused(_mm512_set1_ps(op.alpha),
+            _mm512_sub_ps(d, _mm512_set1_ps(op.beta)));
 }
 
 /// Post-ops [from, to) at columns oc .. oc + lanes of row m of the output
@@ -290,6 +331,16 @@ inline __m512 run_ops(const native_epilogue_t &ep, size_t from, size_t to,
         else if (op.type == post_op_type_t::binary_mul)
             v = _mm512_mul_ps(
                     v, load_operand(op.operand, m, oc, cols, k, lanes));
+        else if (op.type == post_op_type_t::binary_sub)
+            v = _mm512_sub_ps(
+                    v, load_operand(op.operand, m, oc, cols, k, lanes));
+        else if (op.type == post_op_type_t::binary_div)
+            // The lanes past the row hold no operand: they divide by one.
+            v = _mm512_div_ps(v,
+                    _mm512_mask_mov_ps(_mm512_set1_ps(1.0f), k,
+                            load_operand(op.operand, m, oc, cols, k, lanes)));
+        else if (op.type == post_op_type_t::sum)
+            v = _mm512_add_ps(v, sum_addend(ep, op, m, oc, k));
         else
             v = eltwise(op, v, lanes);
     }
@@ -613,6 +664,24 @@ void fast_tile(const native_epilogue_t &ep, const float *C, int ldc_acc, int m0,
                 else if (op.type == post_op_type_t::binary_mul)
                     v = _mm512_mul_ps(
                             v, load_operand(op.operand, m, p, n_out, k, lanes));
+                else if (op.type == post_op_type_t::binary_sub)
+                    v = _mm512_sub_ps(
+                            v, load_operand(op.operand, m, p, n_out, k, lanes));
+                else if (op.type == post_op_type_t::binary_div)
+                    // The lanes past the row hold no operand: they divide
+                    // by one.
+                    v = _mm512_div_ps(v,
+                            _mm512_mask_mov_ps(_mm512_set1_ps(1.0f), k,
+                                    load_operand(op.operand, m, p, n_out, k,
+                                            lanes)));
+                else if (op.type == post_op_type_t::sum)
+                    // What dst holds there, before the store over it
+                    // (sum_addend).
+                    v = _mm512_add_ps(v,
+                            avx512_mul_unfused(_mm512_set1_ps(op.alpha),
+                                    _mm512_sub_ps(load_f32(row + p * dst_esz,
+                                                          dst_dt, k),
+                                            _mm512_set1_ps(op.beta))));
                 else
                     v = eltwise(op, v, lanes);
             }
@@ -855,7 +924,9 @@ status_t prepare_epilogue(const GemmDescriptor &desc,
         switch (po.po_type) {
             case post_op_type_t::none: continue;
             case post_op_type_t::binary_add:
-            case post_op_type_t::binary_mul: {
+            case post_op_type_t::binary_mul:
+            case post_op_type_t::binary_sub:
+            case post_op_type_t::binary_div: {
                 const int64_t count = checked_quant_param_num_elements(po.dims);
                 const status_t st = make_operand(po.buff, po.dtype, count,
                         po.leading_dim, desc.M, op_cols, false, op.operand);
@@ -888,6 +959,21 @@ status_t prepare_epilogue(const GemmDescriptor &desc,
             case post_op_type_t::log:
             case post_op_type_t::clip:
             case post_op_type_t::mish:
+                op.alpha = po.alpha_or_default();
+                op.beta = po.beta;
+                break;
+            case post_op_type_t::hardswish:
+            case post_op_type_t::hardsigmoid:
+                op.alpha = po.alpha_or_default();
+                op.beta = po.beta_or_default();
+                break;
+            case post_op_type_t::sum:
+                // The sum reads dst at the columns the chain's value is
+                // stored to; a gated call's chain runs over its N
+                // pre-activation columns, which dst does not hold.
+                if (is_gated)
+                    return turned_away(status_t::unimplemented,
+                            "a sum post-op with a gated activation", why);
                 op.alpha = po.alpha_or_default();
                 op.beta = po.beta;
                 break;

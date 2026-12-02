@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/op_config.hpp"
+#include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
@@ -599,8 +600,8 @@ TEST(NativePrepack, ModeTwoNeverRewritesTheCallerPrepack) {
 }
 
 TEST(NativePrepack, UnsupportedNativePrepackCallFallsBackToAocl) {
-    const kind_t kind {"bf16", kBf16, kBf16};
-    if (!served_here(kind)) GTEST_SKIP() << "needs AVX512-BF16";
+    const kind_t kind {"s8 x u8", kS8, kU8};
+    if (!served_here(kind)) GTEST_SKIP() << "needs AVX512-VNNI";
     constexpr int M = 7, N = 64, K = 200;
     const nt::buffer_t raw = raw_weight(kind, K, N, false, 42600);
     reorder::reorder_params_t rp = prepack_of(kind, K, N, false);
@@ -611,6 +612,7 @@ TEST(NativePrepack, UnsupportedNativePrepackCallFallsBackToAocl) {
             status_t::success);
     std::vector<uint8_t> packed_before(bytes);
     std::memcpy(packed_before.data(), packed.get(), bytes);
+    int32_t wei_zp = 2;
 
     for (const bool process_selection : {false, true})
         for (const int32_t wc : {1, 2}) {
@@ -621,10 +623,11 @@ TEST(NativePrepack, UnsupportedNativePrepackCallFallsBackToAocl) {
                             : matmul_algo_t::none);
             op_t want(kind, raw.get(), M, N, K, false, 42604);
             op_t got(kind, packed.get(), M, N, K, false, 42604);
-            mm::matmul_post_op sum;
-            sum.po_type = zendnnl::common::post_op_type_t::sum;
-            want.c.params.postop_.push_back(sum);
-            got.c.params.postop_.push_back(sum);
+            want.c.params.quant_params.wei_zp.buff = &wei_zp;
+            want.c.params.quant_params.wei_zp.dt = kS32;
+            want.c.params.quant_params.wei_zp.dims = {1};
+            got.c.params.quant_params.wei_zp
+                    = want.c.params.quant_params.wei_zp;
             want.c.params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
             want.c.params.weight_cache_type = 1;
             got.c.params.mem_format_b = 'r';
@@ -650,6 +653,7 @@ TEST(NativePrepack, NativeFallbackAoclCacheHitsAndClears) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
     GTEST_SKIP() << "fallback cache needs AOCL-DLP";
 #else
+    const WeightCacheGuard cache(1);
     const kind_t kind {"bf16", kBf16, kBf16};
     if (!served_here(kind)) GTEST_SKIP() << "needs AVX512-BF16";
     constexpr int K = 64, N = 64;
@@ -759,7 +763,16 @@ TEST(NativePrepack, BatchedNativePrepackFallsBackToAocl) {
                           K, packed.get(), N, nullptr, 0.0f, got.get(), N, true,
                           batch, params),
                 status_t::success);
-        EXPECT_EQ(std::memcmp(got.get(), expected.get(), got.bytes), 0);
+        // Under process-wide ALGO 3 the tiles of the batched call run on the
+        // native BRGEMM over the prepack (NativeBatched): the values of the
+        // AOCL-DLP call, within the band of the type.  A call that only
+        // names the native BRGEMM itself falls back to AOCL-DLP: its bits.
+        if (selection.process == matmul_algo_t::native_brgemm_blocked) {
+            EXPECT_TRUE(nt::within_band(got.get(), N, expected.get(), N, kF32,
+                    B * M, N, 1e-2f, 4e-2f));
+        } else {
+            EXPECT_EQ(std::memcmp(got.get(), expected.get(), got.bytes), 0);
+        }
         EXPECT_EQ(std::memcmp(packed.get(), packed_before.data(), bytes), 0);
         mm::clear_matmul_weight_caches();
     }
@@ -776,10 +789,14 @@ TEST(NativePrepack, BatchedNativePrepackFallsBackToAocl) {
         mm::matmul_params params = baseline;
         params.mem_format_b = 'r';
         params.lowoha_algo = selection.per_call;
+        const status_t expected
+                = selection.process == matmul_algo_t::native_brgemm_blocked
+                ? status_t::failure
+                : status_t::unimplemented;
         EXPECT_EQ(mm::matmul_direct('r', false, false, M, N, K, 1.0f, src.get(),
                           K, packed.get(), N, nullptr, 0.0f, got.get(), N, true,
                           batch, params),
-                status_t::unimplemented);
+                expected);
         EXPECT_EQ(std::memcmp(got.get(), before.data(), got.bytes), 0);
         EXPECT_EQ(std::memcmp(packed.get(), packed_before.data(), bytes), 0);
         mm::clear_matmul_weight_caches();

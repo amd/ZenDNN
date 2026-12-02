@@ -159,8 +159,7 @@ inline void execute_m_tile(int e, int local_tid, int team_size,
     // 1D broadcast includes: rank-0/1 tensors AND rank-2 {1,N} tensors.
     // Row-varying 2D/3D tensors: offset by row_start × effective_ld.
     for (auto &po : slice_params.postop_) {
-        if ((po.po_type == post_op_type_t::binary_add
-                    || po.po_type == post_op_type_t::binary_mul)
+        if (zendnnl::common::is_binary_post_op(po.po_type)
                 && po.buff != nullptr) {
             const bool is_broadcast_1d = (po.dims.size() <= 1)
                     || (po.dims.size() == 2 && po.dims[0] == 1);
@@ -169,6 +168,7 @@ inline void execute_m_tile(int e, int local_tid, int team_size,
                 const size_t po_elem = size_of(po.dtype);
                 po.buff = static_cast<uint8_t *>(po.buff)
                         + static_cast<size_t>(row_start) * eff_ld * po_elem;
+                if (po.dims.size() == 2) po.dims[0] = slice_M;
             }
         }
     }

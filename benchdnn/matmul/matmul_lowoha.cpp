@@ -218,7 +218,19 @@ void set_lowoha_matmul_params(matmul_params &params, int &lda, int &ldb,
     // the requested kernel is ignored. While it stays none, library selection
     // uses AOCL-DLP for batched matmul and aocl_dlp_blocked for non-batched
     // matmul. An unrecognized name, and "none", map back to none.
-    params.lowoha_algo = strToAlgo(cfg.kernel_name);
+    // Process-wide native BMM is selected only while lowoha_algo stays unset;
+    // cfg.kernel_name still names it in BenchDNN output and deduplication.
+    auto &config = zendnnl::common::matmul_config_t::instance();
+    const matmul_algo_t bmm_algo
+            = static_cast<matmul_algo_t>(config.get_bmm_algo());
+    const bool native_bmm = input_dim > 2
+            && (bmm_algo == matmul_algo_t::native_brgemm_blocked
+                    || bmm_algo == matmul_algo_t::native_brgemm
+                    || (bmm_algo == matmul_algo_t::none
+                            && zendnnl::common::matmul_config_t::
+                                    is_native_brgemm_algo()));
+    params.lowoha_algo
+            = native_bmm ? matmul_algo_t::none : strToAlgo(cfg.kernel_name);
 
     // Check if this is INT8 quantization
     bool is_int8 = (input_tensor.get_data_type() == data_type_t::u8

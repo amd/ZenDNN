@@ -46,7 +46,8 @@ zendnnl::error_handling::status_t run_matmul_direct(const char layout,
  *         kernel for, a source of another type than the weight's, GGML
  *         packs, batched calls that name it, column-major calls, reordered
  *         sources, weight zero points, an f32 call into another dst, a
- *         softmax after a gated activation).  Clears the record.
+ *         softmax or a sum post-op with a gated activation, a pooling
+ *         post-op).  Clears the record.
  */
 bool native_refusal_verified();
 

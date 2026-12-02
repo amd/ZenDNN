@@ -28,17 +28,6 @@ namespace zendnnl {
 namespace benchdnn {
 namespace matmul {
 
-static void fallback_native_bmm_kernel(MatmulConfig &cfg, int ndims) {
-    if (ndims > 2
-            && (cfg.kernel_name == "native_brgemm_blocked"
-                    || cfg.kernel_name == "native_brgemm")) {
-        commonlog_warning(
-                "Native matmul kernels are not valid for BMM. Using "
-                "'aocl_dlp'.");
-        cfg.kernel_name = "aocl_dlp";
-    }
-}
-
 static bool is_w4a8_benchdnn_config(const MatmulConfig &cfg) {
     return cfg.src_dynamic_quant && cfg.dt.size() >= 3
             && cfg.dt[0] == data_type_t::bf16 && cfg.dt[1] == data_type_t::s4
@@ -565,8 +554,8 @@ void inputFileParser(std::ifstream &infile, std::vector<MatmulConfig> &configs,
             if (algo == matmul_algo_t::none) {
                 // Parse kernel name
                 if (fields[id].empty()) {
-                    auto kernel_name = options.ndims > 2 ? "aocl_dlp"
-                                                         : "aocl_dlp_blocked";
+                    auto kernel_name
+                            = options.ndims > 2 ? "none" : "aocl_dlp_blocked";
                     commonlog_warning(
                             "No kernel name specified. Defaulting to '",
                             kernel_name, "'.");
@@ -592,7 +581,6 @@ void inputFileParser(std::ifstream &infile, std::vector<MatmulConfig> &configs,
             } else {
                 cfg.kernel_name = algoToStr(algo);
             }
-            fallback_native_bmm_kernel(cfg, options.ndims);
             // A forced algo or a non-empty kernel field both count as user-provided.
             cfg.provided.kernel
                     = (algo != matmul_algo_t::none) || !fields[id].empty();
@@ -955,9 +943,8 @@ void inputModelFileParser(std::ifstream &infile,
                 auto binary_post_op_pos = 0;
                 for (auto i = 0; i < options.post_ops.size(); i++) {
                     cfg.post_ops.push_back(options.post_ops[i]);
-                    if (options.post_ops[i] == post_op_type_t::binary_add
-                            || options.post_ops[i]
-                                    == post_op_type_t::binary_mul) {
+                    if (zendnnl::common::is_binary_post_op(
+                                options.post_ops[i])) {
                         cfg.binary_post_ops_pos.push_back(binary_post_op_pos);
                     }
                     binary_post_op_pos++;
@@ -995,8 +982,12 @@ void inputModelFileParser(std::ifstream &infile,
                                               : matmul_config.get_algo();
             matmul_algo_t algo = static_cast<matmul_algo_t>(algo_);
             if (algo == matmul_algo_t::none) {
-                cfg.kernel_name = options.kernel_name;
-                if (!validateMatmulKernelName(cfg.kernel_name)) {
+                cfg.kernel_name
+                        = options.ndims > 2 && options.kernel_name.empty()
+                        ? "none"
+                        : options.kernel_name;
+                if (cfg.kernel_name != "none"
+                        && !validateMatmulKernelName(cfg.kernel_name)) {
                     auto kernel_name = options.ndims > 2 ? "aocl_dlp"
                                                          : "aocl_dlp_blocked";
                     commonlog_warning("Unknown kernel name '", cfg.kernel_name,
@@ -1011,7 +1002,6 @@ void inputModelFileParser(std::ifstream &infile,
             } else {
                 cfg.kernel_name = algoToStr(algo);
             }
-            fallback_native_bmm_kernel(cfg, options.ndims);
             if (cfg.binary_post_ops_pos.size() > 0) {
                 cfg.post_op_dt = options.post_op_dt;
             }
@@ -1074,8 +1064,11 @@ void inputCommandLineParser(std::vector<MatmulConfig> &configs,
                                           : matmul_config.get_algo();
         matmul_algo_t algo = static_cast<matmul_algo_t>(algo_);
         if (algo == matmul_algo_t::none) {
-            cfg.kernel_name = options.kernel_name;
-            if (!validateMatmulKernelName(cfg.kernel_name)) {
+            cfg.kernel_name = options.ndims > 2 && options.kernel_name.empty()
+                    ? "none"
+                    : options.kernel_name;
+            if (cfg.kernel_name != "none"
+                    && !validateMatmulKernelName(cfg.kernel_name)) {
                 auto kernel_name
                         = options.ndims > 2 ? "aocl_dlp" : "aocl_dlp_blocked";
                 commonlog_warning("Unknown kernel name '", cfg.kernel_name,
@@ -1090,7 +1083,6 @@ void inputCommandLineParser(std::vector<MatmulConfig> &configs,
         } else {
             cfg.kernel_name = algoToStr(algo);
         }
-        fallback_native_bmm_kernel(cfg, options.ndims);
 
         cfg.is_weights_const = options.is_weights_const >= 0
                 ? options.is_weights_const
@@ -1101,8 +1093,7 @@ void inputCommandLineParser(std::vector<MatmulConfig> &configs,
             for (auto i = 0; i < options.post_ops.size(); i++) {
                 cfg.post_ops.push_back(options.post_ops[i]);
                 // Track positions of binary post-operations
-                if (options.post_ops[i] == post_op_type_t::binary_add
-                        || options.post_ops[i] == post_op_type_t::binary_mul) {
+                if (zendnnl::common::is_binary_post_op(options.post_ops[i])) {
                     cfg.binary_post_ops_pos.push_back(binary_post_op_pos);
                 }
                 binary_post_op_pos++;

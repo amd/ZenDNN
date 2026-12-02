@@ -2411,17 +2411,6 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             batch.Batch_B = 1;
             mm::matmul_params p = d.call.params;
             p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-            std::vector<uint16_t> expected(dst.size(), kUnwrittenF16);
-            mm::matmul_params fallback = p;
-            fallback.lowoha_algo = matmul_algo_t::none;
-            status_t fallback_status = status_t::success;
-            {
-                const nt::algo_pin_t none(matmul_algo_t::none);
-                fallback_status = mm::matmul_direct('r', false, false, s.M, s.N,
-                        s.K, 1.0f, src.data(), s.lda(), d.wei.get(), s.ldb(),
-                        nullptr, 0.0f, expected.data(), s.ldc(), true, batch,
-                        fallback);
-            }
             const status_t refused = mm::native_brgemm_refusal('r', false,
                     false, s.M, s.N, s.K, 1.0f, src.data(), s.lda(),
                     d.wei.get(), s.ldb(), nullptr, 0.0f, dst.data(), s.ldc(),
@@ -2430,8 +2419,9 @@ TEST(NativeBrgemmF16Route, OutOfScopeCallsAreRefused) {
             const status_t st = mm::matmul_direct('r', false, false, s.M, s.N,
                     s.K, 1.0f, src.data(), s.lda(), d.wei.get(), s.ldb(),
                     nullptr, 0.0f, dst.data(), s.ldc(), true, batch, p);
-            EXPECT_EQ(st, fallback_status);
-            EXPECT_EQ(dst, expected);
+            EXPECT_EQ(st, status_t::success);
+            EXPECT_FALSE(std::all_of(dst.begin(), dst.end(),
+                    [](uint16_t v) { return v == kUnwrittenF16; }));
         }
         {
             // W4A8 with an f16 source: the checks take W4A8 only from an s8

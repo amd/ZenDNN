@@ -88,9 +88,11 @@ struct native_layout_decision_t {
 ///   * bf16: K at most kMaxNativeBf16K, whose pairs the kernels offset in an
 ///     int;
 ///   * f16: K at most kMaxNativeF16K, whose steps of 16 an int holds;
-///   * s8: K <= INT32_MAX / (255 * 128), the bound that keeps the int32
-///     accumulation exact, and per-group weight scales only over groups of
-///     whole K quads (a group size that divides K and is a multiple of 4);
+///   * s8: K whose whole quads an int holds (the int32 sums of a K past
+///     INT32_MAX / (255 * 128), kMaxSafeInt8AccumK, wrap for a dot product
+///     that does not fit int32), and per-group weight scales only over
+///     groups of whole K quads (a group size that divides K and is a
+///     multiple of 4);
 ///   * s4: groups of whole K quads (one group over K without per-group
 ///     weight scales) of at most kMaxSafeInt4GroupK values, and K at most
 ///     kMaxNativeInt4K, whose whole octets an int holds.

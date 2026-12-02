@@ -9414,7 +9414,7 @@ TEST(TestGroupMatmulMTileBranches, ForcedAlgo2OnShallowMRunsSingleTier) {
             /*Ms=*/ {8, 8, 8, 8, 8, 8, 8, 8});
 
     reset_grp_matmul_caches();
-    AlgoEnvGuard algo_guard(2);
+    moe_test_utils::AlgoEnvGuard algo_guard(2);
     MTileHybridOverride hybrid_auto(0);
     MTilePathCaptureGuard cap;
     ExecutionPathCaptureGuard mode_cap;
@@ -10567,7 +10567,7 @@ TEST(TestGroupMatmulMTileQuantGate, RejectsPerTensorAndMismatched) {
 //      dispatcher falls back to ALGO 1 where the postop sees the full
 //      block.
 //
-//      Binary `add` / `mul` postops are ACCEPTED — `execute_m_tile`
+//      All binary postops are ACCEPTED — `execute_m_tile`
 //      handles their row offset inside `executors/m_tile/group_matmul_m_tile.cpp`
 //      (offsets `po.buff` by `row_start × eff_ld × po_elem` for 2D /
 //      3D row-varying tensors, leaves broadcast {1, N} / rank-≤1
@@ -10591,7 +10591,7 @@ TEST(TestGroupMatmulMTileQuantGate, RejectsPerTensorAndMismatched) {
 //      safety predicate's reject/accept contract directly.
 // ============================================================================
 
-TEST(TestGroupMatmulMTilePostopGate, AcceptsBinaryAddAndMul) {
+TEST(TestGroupMatmulMTilePostopGate, AcceptsAllBinaryOperations) {
     using namespace zendnnl::lowoha::matmul;
     using zendnnl::common::data_type_t;
     using zendnnl::common::post_op_type_t;
@@ -10622,11 +10622,100 @@ TEST(TestGroupMatmulMTilePostopGate, AcceptsBinaryAddAndMul) {
         mul_po.dims = {1, 64};
         mul_po.leading_dim = 64;
         params[i].postop_.push_back(mul_po);
+        for (const post_op_type_t op :
+                {post_op_type_t::binary_sub, post_op_type_t::binary_div}) {
+            matmul_post_op po;
+            po.po_type = op;
+            po.dtype = data_type_t::bf16;
+            po.dims = {16, 64};
+            po.leading_dim = 64;
+            params[i].postop_.push_back(po);
+        }
     }
     EXPECT_TRUE(m_tile_supported(layout, M, params, num_ops))
-            << "binary_add (2D row-varying) and binary_mul (1D broadcast) "
-               "post-ops must be accepted by the M-tile safety gate "
+            << "all four binary post-ops must be accepted by the M-tile gate "
                "(row-offset handled in execute_m_tile lines 165-182)";
+}
+
+TEST(TestGroupMatmulMTilePostopGate, SubAndDivUseTheRowsOfEveryMTile) {
+    using namespace zendnnl::lowoha::matmul;
+    using zendnnl::common::data_type_t;
+    using zendnnl::common::post_op_type_t;
+    using zendnnl::error_handling::status_t;
+    if (!ZENDNNL_DEPENDS_ONEDNN) GTEST_SKIP() << "oneDNN is not built";
+    if (resolve_matmul_backend() != matmul_algo_t::onednn
+            && resolve_matmul_backend() != matmul_algo_t::onednn_blocked)
+        GTEST_SKIP() << "run with ZENDNNL_MATMUL_ALGO=5";
+    struct ThreadGuard {
+        int previous = omp_get_max_threads();
+        ~ThreadGuard() { omp_set_num_threads(previous); }
+    } threads;
+    omp_set_num_threads(8);
+    moe_test_utils::AlgoEnvGuard algo_guard(2);
+
+    constexpr int num_ops = 4;
+    constexpr int M = 257, N = 32, K = 64, operand_ld = N + 5;
+    std::vector<float> src(static_cast<size_t>(M) * K);
+    std::vector<float> wei(static_cast<size_t>(K) * N);
+    std::vector<float> operand(static_cast<size_t>(M) * operand_ld);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 16.0f;
+    for (size_t i = 0; i < wei.size(); ++i)
+        wei[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 16.0f;
+    for (int m = 0; m < M; ++m)
+        for (int n = 0; n < operand_ld; ++n)
+            operand[static_cast<size_t>(m) * operand_ld + n]
+                    = 1.0f + static_cast<float>(m * operand_ld + n) / 8192.0f;
+
+    for (const post_op_type_t op :
+            {post_op_type_t::binary_sub, post_op_type_t::binary_div}) {
+        SCOPED_TRACE(static_cast<int>(op));
+        matmul_params p;
+        p.dtypes.src = data_type_t::f32;
+        p.dtypes.wei = data_type_t::f32;
+        p.dtypes.dst = data_type_t::f32;
+        p.lowoha_algo = matmul_algo_t::onednn;
+        p.num_threads = 8;
+        matmul_post_op po;
+        po.po_type = op;
+        po.buff = operand.data();
+        po.dtype = data_type_t::f32;
+        po.dims = {M, N};
+        po.leading_dim = operand_ld;
+        p.postop_.push_back(po);
+
+        std::vector<float> got(static_cast<size_t>(num_ops) * M * N);
+        std::vector<float> want(static_cast<size_t>(M) * N);
+        std::vector<char> layout(num_ops, 'r');
+        std::vector<bool> transA(num_ops, false), transB(num_ops, false),
+                constant(num_ops, true);
+        std::vector<int> ms(num_ops, M), ns(num_ops, N), ks(num_ops, K),
+                lda(num_ops, K), ldb(num_ops, N), ldc(num_ops, N);
+        std::vector<float> alpha(num_ops, 1.0f), beta(num_ops, 0.0f);
+        std::vector<const void *> sources(num_ops, src.data()),
+                weights(num_ops, wei.data()), biases(num_ops, nullptr);
+        std::vector<void *> outputs(num_ops);
+        for (int e = 0; e < num_ops; ++e)
+            outputs[e] = got.data() + static_cast<size_t>(e) * M * N;
+        std::vector<matmul_params> params(num_ops, p);
+        const char *path = nullptr;
+        m_tile_execute(layout, transA, transB, ms, ns, ks, alpha, sources, lda,
+                weights, ldb, biases, beta, outputs, ldc,
+                grp_matmul_gated_act_t::none, data_type_t::none, constant,
+                params, 8, &path);
+        ASSERT_NE(path, nullptr);
+
+        matmul_batch_params_t batch;
+        ASSERT_EQ(matmul_direct('r', false, false, M, N, K, 1.0f, src.data(), K,
+                          wei.data(), N, nullptr, 0.0f, want.data(), N, true,
+                          batch, p),
+                status_t::success);
+        for (int e = 0; e < num_ops; ++e)
+            for (size_t i = 0; i < want.size(); ++i)
+                ASSERT_FLOAT_EQ(
+                        got[static_cast<size_t>(e) * M * N + i], want[i])
+                        << "expert " << e << " element " << i;
+    }
 }
 
 TEST(TestGroupMatmulMTilePostopGate, RejectsSoftmaxAndPooling) {

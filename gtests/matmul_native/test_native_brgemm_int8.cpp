@@ -2698,12 +2698,17 @@ TEST(NativeBrgemmInt8Status, UnservedCallsReportUnimplemented) {
     EXPECT_EQ(prepare(desc, p, src.data(), call), status_t::unimplemented)
             << "a bf16 source without dynamic quantization";
 
+    // A K past the K whose int32 sums no byte values overflow is taken:
+    // those sums wrap only for a dot product that does not fit int32.  The
+    // check reads no buffer.
     auto deep = desc;
     deep.K = nat::kMaxSafeInt8AccumK + 1;
     static_assert(nat::kMaxSafeInt8AccumK == ck::kMaxSafeInt8AccumK,
             "native and custom-kernel INT8 K bounds differ");
     deep.lda = deep.K;
-    EXPECT_EQ(prepare(deep, good(), src.data(), call), status_t::unimplemented);
+    EXPECT_EQ(nat::check_int8_call(deep, good(),
+                      nat::decide_int8_call(deep, good(), nullptr)),
+            status_t::success);
 
     auto gated = desc;
     gated.gated_act = mm::matmul_gated_act_t::silu_and_mul;

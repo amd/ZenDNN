@@ -248,14 +248,15 @@ void matmul_config_t::set_env_config() {
         } else {
             try {
                 int32_t algo = std::stoi(bmm_algoStr);
-                if (is_valid_matmul_algo(algo)) {
+                if (algo == static_cast<int32_t>(matmul_algo_t::none)) {
+                    bmm_algo = algo;
+                } else if (is_valid_matmul_algo(algo)) {
                     bmm_algo = static_cast<int32_t>(matmul_algo_t(algo));
                 } else {
                     if (algo == 10) {
                         std::fprintf(stderr,
                                 "ZenDNN warning: ZENDNNL_BMM_ALGO=10 is "
-                                "retired; native BRGEMM is not supported "
-                                "for BMM.\n");
+                                "retired; use 3 (native_brgemm_blocked).\n");
                     }
                     bmm_algo = static_cast<int32_t>(matmul_algo_t::algo_count);
                 }

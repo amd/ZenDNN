@@ -262,17 +262,24 @@ MatmulType::MatmulType(const MatmulInput &matmul_input, bool is_bmm) {
     int32_t algo_
             = is_bmm ? matmul_config.get_bmm_algo() : matmul_config.get_algo();
     algo = static_cast<matmul_algo_t>(algo_);
+    const matmul_algo_t matmul_env
+            = static_cast<matmul_algo_t>(matmul_config.get_algo());
+    const bool native_bmm_env = is_bmm
+            && (algo == matmul_algo_t::native_brgemm
+                    || algo == matmul_algo_t::native_brgemm_blocked
+                    || (algo == matmul_algo_t::none && !matmul_input.algo
+                            && (matmul_env == matmul_algo_t::native_brgemm
+                                    || matmul_env
+                                            == matmul_algo_t::
+                                                    native_brgemm_blocked)));
 
     // Command-line specified algo if no env-var is set
     if (algo == matmul_algo_t::none && matmul_input.algo) {
         algo = *matmul_input.algo;
     }
-    if (is_bmm
-            && (algo == matmul_algo_t::native_brgemm
-                    || algo == matmul_algo_t::native_brgemm_blocked)) {
-        algo = ZENDNNL_DEPENDS_AOCLDLP ? matmul_algo_t::aocl_dlp
-                                       : matmul_algo_t::reference;
-    }
+    // Environment-selected native BMM is reached only with per-call
+    // lowoha_algo unset. Keep the effective choice in the process config.
+    if (native_bmm_env) algo = matmul_algo_t::none;
     // Fail if onednn/onednn_blocked was chosen (env or --backend) but the build has no OneDNN
     if (!ZENDNNL_DEPENDS_ONEDNN
             && (algo == matmul_algo_t::onednn
@@ -283,7 +290,7 @@ MatmulType::MatmulType(const MatmulInput &matmul_input, bool is_bmm) {
                 "ZenDNN with OneDNN support.");
     }
     // If no algo specified through env-var or command-line, select a random algo
-    if (algo == matmul_algo_t::none) {
+    if (algo == matmul_algo_t::none && !native_bmm_env) {
         std::vector<int> algo_list;
         if (is_bmm) {
             algo_list = ZENDNNL_DEPENDS_ONEDNN ? std::vector<int> {4, 5}
@@ -752,8 +759,7 @@ SdpaType::SdpaType() {
 // `ReorderType::ReorderType(...)` was moved to `reorder/reorder_test_helpers.cpp`.
 
 bool is_binary_postop(post_op_type_t post_op) {
-    return post_op == post_op_type_t::binary_add
-            || post_op == post_op_type_t::binary_mul;
+    return zendnnl::common::is_binary_post_op(post_op);
 }
 
 std::vector<tensor_t> make_binary_postop_tensors(
@@ -1915,6 +1921,10 @@ post_op_type_t strToPostOps(const std::string &str) {
     if (str == "binary_mul") { return post_op_type_t::binary_mul; }
     if (str == "mish") { return post_op_type_t::mish; }
     if (str == "sum") { return post_op_type_t::sum; }
+    if (str == "hardswish") { return post_op_type_t::hardswish; }
+    if (str == "hardsigmoid") { return post_op_type_t::hardsigmoid; }
+    if (str == "binary_sub") { return post_op_type_t::binary_sub; }
+    if (str == "binary_div") { return post_op_type_t::binary_div; }
     if (str == "none") { return post_op_type_t::none; }
     EXCEPTION("Unknown post-op name \"" + str + "\".");
 }
@@ -1932,6 +1942,10 @@ std::string postOpsToStr(post_op_type_t post_op) {
         case post_op_type_t::binary_mul: return "binary_mul";
         case post_op_type_t::mish: return "mish";
         case post_op_type_t::sum: return "sum";
+        case post_op_type_t::hardswish: return "hardswish";
+        case post_op_type_t::hardsigmoid: return "hardsigmoid";
+        case post_op_type_t::binary_sub: return "binary_sub";
+        case post_op_type_t::binary_div: return "binary_div";
         default: return "none";
     }
 }
@@ -2942,11 +2956,17 @@ bool refusal_explained(const std::string &reason, char layout,
                         [](const matmul_post_op &po) {
             return po.po_type == post_op_type_t::softmax;
         });
+    if (reason == "a sum post-op with a gated activation")
+        return gated_act != nullptr
+                && gated_act->act != matmul_gated_act_t::none
+                && std::any_of(params.postop_.begin(), params.postop_.end(),
+                        [](const matmul_post_op &po) {
+            return po.po_type == post_op_type_t::sum;
+        });
     if (reason == "a post-op the epilogue does not apply")
         return std::any_of(params.postop_.begin(), params.postop_.end(),
                 [](const matmul_post_op &po) {
-            return po.po_type == post_op_type_t::sum
-                    || po.po_type == post_op_type_t::pooling;
+            return po.po_type == post_op_type_t::pooling;
         });
     return false;
 }
@@ -3457,8 +3477,7 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weight_tensor,
                     matmul_post_op postop_item;
                     postop_item.po_type = po;
                     // For binary operations, set the buffer to binary_tensor
-                    if (po == post_op_type_t::binary_add
-                            || po == post_op_type_t::binary_mul) {
+                    if (is_binary_postop(po)) {
                         postop_item.buff = binary_tensors[binary_index]
                                                    .get_raw_handle_unsafe();
                         postop_item.dtype
@@ -3512,8 +3531,18 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weight_tensor,
                 bool is_weights_const = is_woq || is_wei_s8 || is_w4a8
                         || pack_format_b == 1 || (rand() % 2 == 0);
                 // params.lowoha_algo is already reference on this call, so the
-                // warmup would be a second full reference gemm.
-                if (!use_reference
+                // warmup would be a second full reference gemm.  A call the
+                // native BRGEMM refuses has none either: run_matmul_direct
+                // checks its refusal below.
+                const bool native_refuses
+                        = algo == matmul_algo_t::native_brgemm_blocked
+                        && native_brgemm_refusal('r', transA, transB,
+                                   static_cast<int>(M), static_cast<int>(N),
+                                   static_cast<int>(K), alpha, A_data, lda,
+                                   B_data, ldb, bias_data, beta, C_data, ldc,
+                                   is_weights_const, batch_params, params)
+                                != status_t::success;
+                if (!use_reference && !native_refuses
                         && matmul_config_t::instance().get_weight_cache() != 0
                         && is_weights_const
                         && (algo == matmul_algo_t::aocl_dlp_blocked
