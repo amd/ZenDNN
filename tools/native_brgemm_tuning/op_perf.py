@@ -32,7 +32,7 @@ from op_perf_utility.common.ceilings import Ceilings, CeilingsError
 from op_perf_utility.matmul.bounds import MatmulBound, matmul_bound
 from op_perf_utility.matmul.work import from_problem, work
 
-from .cost_model import UNPRICED_IPC
+from .cost import UNPRICED_IPC
 from .problems import Problem
 from .results import ProblemSummary
 

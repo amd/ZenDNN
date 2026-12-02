@@ -20,19 +20,10 @@
 #include <cmath>
 #include <cstdint>
 
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
-// Each product of the cost arithmetic is rounded on its own (never fused
-// into a multiply-add), so a plan does not depend on the compiler and
-// matches the tuner's plan mirror.
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#elif defined(_MSC_VER)
-#pragma fp_contract(off)
-#elif defined(__GNUC__)
-#pragma GCC optimize("fp-contract=off")
-#endif
+#include "lowoha_operators/matmul/matmul_native/common/native_numerics.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -40,9 +31,6 @@ namespace matmul {
 namespace native {
 
 namespace {
-
-/// Columns of one vector of an INT8 call (native_int8_call_rows' nv).
-constexpr int kVectorCols = 16;
 
 /// The least dot products a cycle the model takes.
 constexpr double kMinIpc = 1e-3;
@@ -72,6 +60,21 @@ int row_group_rows(int M, int unit, int rg, int row_groups) {
     return static_cast<int>(r1 - r0);
 }
 
+/// What the core of the model gives a family's tile terms for plan q.
+native_tile_inputs_t tile_inputs(const native_plan_t &q,
+        const native_problem_t &p, const UarchParams &uarch,
+        const heuristic_params_t &hp) {
+    native_tile_inputs_t in;
+    in.elem = native_format(p.wei_dt).geometry.elem_bits / 8.0;
+    in.src_bytes = native_family(q.kind).operand_bits / 8.0;
+    in.wei_bytes = native_plan_weight_bytes(p);
+    // At l1_pct -1 (the planner's rule) or 0 a pass is weighed against all
+    // of L1.
+    in.l1_pct = hp.l1_pct > 0 ? hp.l1_pct : 100;
+    in.l1_pct_bytes = static_cast<int64_t>(uarch.l1d_bytes) * in.l1_pct;
+    return in;
+}
+
 /// L3 domains the model counts the memory time of; the workers past the
 /// last share its stream.
 constexpr int kMaxDomains = 64;
@@ -90,58 +93,34 @@ constexpr int kMaxDomains = 64;
 class tile_model_t {
 public:
     tile_model_t(const native_plan_t &q, const native_problem_t &p,
-            const UarchParams &uarch, const heuristic_params_t &hp)
-        : q_(q), p_(p), hp_(hp) {
-        const native_route_desc_t &route = native_route(p.route());
+            const UarchParams &uarch, const heuristic_params_t &hp,
+            const native_tile_inputs_t &in, const native_tile_terms_t &t)
+        : q_(q), p_(p), hp_(hp), terms_(t) {
         const native_format_desc_t &format = native_format(p.wei_dt);
         const native_family_desc_t &family = native_family(q.kind);
-        int8_ = route.cls != native_route_class_t::rows;
-        group_ = route.cls == native_route_class_t::group;
         step_k_ = family.k_step / format.geometry.planes;
-        const double elem = format.geometry.elem_bits / 8.0;
         k_steps_ = static_cast<double>(ceil_div(p.K, step_k_));
-        wei_bytes_ = native_plan_weight_bytes(p);
-        step_bytes_ = step_k_ * elem;
-        src_bytes_ = family.operand_bits / 8.0;
+        wei_bytes_ = in.wei_bytes;
+        step_bytes_ = step_k_ * in.elem;
+        src_bytes_ = in.src_bytes;
         const native_dot_t &dot = uarch.dot[static_cast<int>(family.path)];
         const native_dot_t &fp32
                 = uarch.dot[static_cast<int>(native_dot_path_t::fp32)];
-        priced_ = native_dot_prices(uarch);
+        const bool priced = native_dot_prices(uarch);
         ipc_ = hp.cm_fma_pipes > 0 ? hp.cm_fma_pipes
-                : priced_          ? std::max(kMinIpc, dot.ipc)
+                : priced           ? std::max(kMinIpc, dot.ipc)
                                    : kUnpricedIpc;
         epilogue_ipc_ = hp.cm_fma_pipes > 0 ? hp.cm_fma_pipes
-                : priced_                   ? std::max(kMinIpc, fp32.ipc)
+                : priced                    ? std::max(kMinIpc, fp32.ipc)
                                             : kUnpricedIpc;
         latency_ = std::max(1, dot.latency);
-        // At l1_pct -1 (the planner's rule) a pass is weighed against all
-        // of L1.
-        const int l1_pct = hp.l1_pct > 0 ? hp.l1_pct : 100;
-        l1_bytes_ = static_cast<int64_t>(uarch.l1d_bytes) * l1_pct;
-        if (int8_) {
-            slab_cols_ = native_int8_col_width(q, q.nr);
-            pass_cols_ = native_int8_pass_cols(q);
-            mr_ = native_int8_call_rows(q, slab_cols_ / kVectorCols);
-            l2_share_ = static_cast<double>(uarch.l2_bytes) * hp.int8_l2_pct
-                    / 100.0;
-            if (group_) {
-                const int gs = p.wei_group_size > 0 ? p.wei_group_size : p.K;
-                groups_ = ceil_div(p.K, std::max(1, gs));
-                l1_fit_ = (pass_cols_ * wei_bytes_ + mr_ * src_bytes_) * p.K
-                                * 100
-                        <= static_cast<double>(l1_bytes_);
-            }
-        } else {
-            // An F16_PH call covers up to 64 columns, two blocks.
-            slab_cols_ = native_tile_slab_cols(q.kind, q.nr);
-            mr_ = q.mr;
-            kc_ = std::min(std::max(1, q.kc), p.K);
-            passes_ = ceil_div(p.K, kc_);
-            l1_fit_ = (q.nr * elem + q.mr * src_bytes_) * kc_ * 100
-                    <= static_cast<double>(uarch.l1d_bytes) * l1_pct;
-            l2_share_ = static_cast<double>(uarch.l2_bytes) * hp.bf16_l2_pct
-                    / 100.0;
-        }
+        l1_pct_bytes_ = in.l1_pct_bytes;
+        slab_cols_ = t.slab_cols;
+        mr_ = t.mr;
+        passes_ = t.passes;
+        groups_ = t.groups;
+        l1_fit_ = t.l1_fit;
+        l2_share_ = t.l2_share;
         slabs_ = std::max(1, q.nr / std::max(1, slab_cols_));
         vectors_ = static_cast<double>(slab_cols_) / family.vector_cols;
         nv_ = std::max(1, slab_cols_ / family.vector_cols);
@@ -184,25 +163,21 @@ public:
     /// the path's latency over the accumulator sets of the call's kernel.
     double step_floor(int rows) const {
         if (hp_.cm_fma_lat > 0) return hp_.cm_fma_lat;
-        const int sets = int8_ ? native_int8_kernel_sets(rows, nv_) : 1;
+        const int sets = terms_.kernel_sets != nullptr
+                ? terms_.kernel_sets(rows, nv_)
+                : 1;
         return static_cast<double>(latency_) / sets;
     }
 
     tile_cost_t tile(int rows) const {
         tile_cost_t t;
         if (rows <= 0) return t;
-        // An INT8 tile's K pass follows its rows (native_int8_pass_quads).
+        // A tile's K passes may follow its rows (native_tile_terms_t).
         int passes = passes_;
         bool l1_fit = l1_fit_;
-        if (int8_ && !group_) {
-            const int k_quads = ceil_div(p_.K, step_k_);
-            const int pass = std::max(1,
-                    native_int8_pass_quads(q_, k_quads, pass_cols_, rows, mr_));
-            passes = ceil_div(k_quads, pass);
-            l1_fit = static_cast<int64_t>(pass_cols_ + mr_) * pass * step_k_
-                            * 100
-                    <= l1_bytes_;
-        }
+        if (terms_.row_passes != nullptr)
+            terms_.row_passes(q_, p_, terms_, step_k_, l1_pct_bytes_, rows,
+                    passes, l1_fit);
         const int full = rows / mr_, rest = rows % mr_;
         const int calls = full + (rest > 0 ? 1 : 0);
         // The first call of a pass streams the slab; the later ones re-read
@@ -239,20 +214,16 @@ private:
     const native_plan_t &q_;
     const native_problem_t &p_;
     const heuristic_params_t &hp_;
-    bool int8_ = false;
-    bool group_ = false;
+    const native_tile_terms_t &terms_;
     int step_k_ = 1;
     int slab_cols_ = 32;
-    int pass_cols_ = 32;
     int slabs_ = 1;
     int mr_ = 1;
     double vectors_ = 2;
     int nv_ = 2;
-    bool priced_ = false;
     double ipc_ = 2;
     double epilogue_ipc_ = 2;
     int latency_ = 4;
-    int kc_ = 1;
     int passes_ = 1;
     int groups_ = 0;
     double k_steps_ = 1;
@@ -260,7 +231,7 @@ private:
     double step_bytes_ = 4;
     double src_bytes_ = 2;
     bool l1_fit_ = false;
-    int64_t l1_bytes_ = 0;
+    int64_t l1_pct_bytes_ = 0;
     double l2_share_ = 0;
     double mem_cycles_ = 1;
     double tall_ = 1;
@@ -274,6 +245,20 @@ double native_plan_weight_bytes(const native_problem_t &p) {
     if ((native_type_bit(p.wei_dt) & kNativeGroupedTypes) == 0) return elem;
     const int gs = p.wei_group_size > 0 ? p.wei_group_size : p.K;
     return elem + static_cast<double>(p.wei_scale_bytes) / std::max(1, gs);
+}
+
+bool native_rows_tile_terms(const native_plan_t &q, const native_problem_t &p,
+        const UarchParams &uarch, const heuristic_params_t &hp,
+        const native_tile_inputs_t &in, native_tile_terms_t &t) {
+    // An F16_PH call covers up to 64 columns, two blocks.
+    t.slab_cols = native_tile_slab_cols(q.kind, q.nr);
+    t.mr = q.mr;
+    t.kc = std::min(std::max(1, q.kc), p.K);
+    t.passes = ceil_div(p.K, t.kc);
+    t.l1_fit = (q.nr * in.elem + q.mr * in.src_bytes) * t.kc * 100
+            <= static_cast<double>(uarch.l1d_bytes) * in.l1_pct;
+    t.l2_share = static_cast<double>(uarch.l2_bytes) * hp.bf16_l2_pct / 100.0;
+    return true;
 }
 
 int native_plan_domain_cores(const UarchParams &uarch) {
@@ -344,16 +329,17 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
         const heuristic_params_t &hp) {
     native_plan_cost_t out;
     const native_route_desc_t &route = native_route(p.route());
-    const bool int8 = route.cls != native_route_class_t::rows;
     if (!route.priced || q.nr < 1 || q.mr < 1 || q.mb < 1 || q.threads < 1
             || q.n_tiles < 1 || q.m_blocks < 1)
         return out;
-    if (int8
-            && native_int8_call_rows(
-                       q, native_int8_col_width(q, q.nr) / kVectorCols)
-                    < 1)
+    const native_tile_inputs_t in = tile_inputs(q, p, uarch, hp);
+    const native_family_plan_t &fam = native_family_plan(route.family);
+    native_tile_terms_t terms;
+    if (!(fam.tile_terms != nullptr
+                        ? fam.tile_terms(q, p, uarch, hp, in, terms)
+                        : native_rows_tile_terms(q, p, uarch, hp, in, terms)))
         return out;
-    const tile_model_t model(q, p, uarch, hp);
+    const tile_model_t model(q, p, uarch, hp, in, terms);
     const int M = p.M;
     const double tile_kib
             = static_cast<double>(q.nr) * p.K * model.weight_bytes() / 1024.0;

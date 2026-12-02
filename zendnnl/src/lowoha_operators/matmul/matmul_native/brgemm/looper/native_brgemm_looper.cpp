@@ -17,30 +17,21 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cassert>
 #include <cstring>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
-#include <thread>
-#include <utility>
-#include <vector>
 
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/f16/native_f16_ph_ukernel.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/f16/native_f16_ukernel.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/fp32/native_fp32_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/gemv/native_gemv_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_tile.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_exec.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_exec.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_partition.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_plan_line.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_epilogue.hpp"
@@ -63,12 +54,10 @@ using zendnnl::error_handling::log_info;
 
 namespace {
 
-/// dst[m][k] = src[k * lda + m] for a transposed bf16 or f32 source, in
-/// side x side blocks, on threads threads when M * K >= par_min.  Out of
-/// line: its loop would otherwise sit in run_tiles, which every call enters.
+/// native_copy_transposed of a source of T.
 template <typename T>
-ZENDNNL_NOINLINE void copy_transposed(const T *src, int lda, int M, int K,
-        T *dst, int side, int threads, int64_t par_min) {
+void copy_transposed(const T *src, int lda, int M, int K, T *dst, int side,
+        int threads, int64_t par_min) {
     const int m_blocks = ceil_div(M, side);
     const bool parallel = static_cast<int64_t>(M) * K >= par_min;
     native_for(m_blocks, threads, parallel, [=](int mbk) {
@@ -87,172 +76,19 @@ ZENDNNL_NOINLINE void copy_transposed(const T *src, int lda, int M, int K,
     });
 }
 
-/// The lanes below lanes (0 .. 16) of a 16-lane mask.
-inline __mmask16 f16_lanes(int lanes) {
-    return lanes >= 16 ? static_cast<__mmask16>(0xFFFF)
-                       : static_cast<__mmask16>((1u << lanes) - 1u);
-}
-
-/// Elements below which the calling thread widens an f16 source alone: it
-/// takes less time than opening the team.
-constexpr int64_t kF16WidenParMin = int64_t {1} << 18;
-
 } // namespace
 
-ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
-void native_widen_f16_block(const uint16_t *src, int lda, bool trans, int M,
-        int K, float *dst, int ld, int rows, int side, int b) {
-    // The block, and a transposed source's step of 16 lanes, end at their
-    // start plus what is left: the start plus rows or 16 may pass the int
-    // bound.
-    const int m0 = b * rows;
-    const int m_end = m0 + std::min(rows, M - m0);
-    if (!trans) {
-        for (int m = m0; m < m_end; ++m) {
-            const uint16_t *s = src + static_cast<size_t>(m) * lda;
-            float *d = dst + static_cast<size_t>(m) * ld;
-            for (int k = 0; k < K; k += 16) {
-                const __mmask16 lanes = f16_lanes(K - k);
-                _mm512_mask_storeu_ps(d + k, lanes,
-                        _mm512_cvtph_ps(
-                                _mm256_maskz_loadu_epi16(lanes, s + k)));
-            }
-        }
-        return;
-    }
-    alignas(64) float v[16];
-    for (int k0 = 0, k_end = 0; k0 < K; k0 = k_end) {
-        k_end = k0 + std::min(side, K - k0);
-        for (int k = k0; k < k_end; ++k) {
-            const uint16_t *s = src + static_cast<size_t>(k) * lda;
-            for (int m = m0, lanes = 0; m < m_end; m += lanes) {
-                lanes = std::min(16, m_end - m);
-                _mm512_store_ps(v,
-                        _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(
-                                f16_lanes(lanes), s + m)));
-                for (int i = 0; i < lanes; ++i)
-                    dst[static_cast<size_t>(m + i) * ld + k] = v[i];
-            }
-        }
-    }
+ZENDNNL_NOINLINE void native_copy_transposed(const uint16_t *src, int lda,
+        int M, int K, uint16_t *dst, int side, int threads, int64_t par_min) {
+    copy_transposed(src, lda, M, K, dst, side, threads, par_min);
+}
+
+ZENDNNL_NOINLINE void native_copy_transposed(const float *src, int lda, int M,
+        int K, float *dst, int side, int threads, int64_t par_min) {
+    copy_transposed(src, lda, M, K, dst, side, threads, par_min);
 }
 
 namespace {
-
-/// dst[m][k], rows ld apart, = element (m, k) of the f16 source widened to
-/// f32 (native_widen_f16_block): in blocks of at most side rows, one block
-/// per thread, on threads threads when M * K is at least par_min and
-/// kF16WidenParMin.
-ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
-void widen_f16_rows(const uint16_t *src, int lda, bool trans, int M, int K,
-        float *dst, int ld, int side, int threads, int64_t par_min) {
-    const int64_t elems = static_cast<int64_t>(M) * K;
-    const bool parallel = threads > 1 && M > 1
-            && elems >= std::max(par_min, kF16WidenParMin);
-    const int rows = parallel ? std::min(side, ceil_div(M, threads)) : side;
-    const int m_blocks = ceil_div(M, rows);
-    native_for(m_blocks, threads, parallel, [=](int mbk) {
-        native_widen_f16_block(src, lda, trans, M, K, dst, ld, rows, side, mbk);
-    });
-}
-
-/// The source rows of a float call, elements of T, and the kernels of its
-/// plan; with dst set (an epilogue left with only the store to an f32 dst),
-/// the kernels accumulate into the destination itself, rows ldc apart.
-template <typename T, typename Kernel>
-struct row_operands_t {
-    const T *A = nullptr;
-    int lda = 0;
-    /// Kernels by row count, 1 .. the plan's mr.
-    const Kernel *kern = nullptr;
-    /// The copy of a transposed source, when A points to it.
-    std::unique_ptr<T, native_aligned_free_t> rows;
-    float *dst = nullptr;
-    int ldc = 0;
-};
-
-/// The BF16 operands; paired, for a call whose tiles pair gated halves, the
-/// kernels of a slab whose second 16 columns lie in the up run.
-struct bf16_operands_t : row_operands_t<uint16_t, bf16_brgemm_fn_t> {
-    const bf16_brgemm_paired_fn_t *paired = nullptr;
-    /// One-pass tiles of full columns stored by the kernels
-    /// (native_epilogue_t::direct), with the bias as f32: the call's f32
-    /// bias, its bf16 bias widened into bias_f32, or null for none.
-    bool direct = false;
-    const float *direct_bias = nullptr;
-    std::unique_ptr<float[]> bias_f32;
-    /// With direct, the masked kernels of the plan's tile width (16 or 32
-    /// columns, else null): a tile of fewer columns than nr is stored by them
-    /// too.
-    const bf16_brgemm_masked_fn_t *masked = nullptr;
-};
-
-/// The operands of an FP32, F16 or F16_PH call: runs, for a call whose tiles
-/// pair gated halves, the kernels of 16 columns by row count, which take the
-/// runs of a slab whose runs lie apart one by one.
-template <typename T, typename Kernel>
-struct block_operands_t : row_operands_t<T, Kernel> {
-    const Kernel *runs = nullptr;
-};
-
-using f32_operands_t = block_operands_t<float, native_fp32_ukernel_fn_t>;
-
-/// Bytes of the buffers of widened F16 sources that no call holds which the
-/// process keeps for later calls, over all its threads.
-constexpr size_t kF16KeptSourceBytes = size_t {512} << 20;
-
-/// The buffers of widened F16 sources that no call holds, kept so that a
-/// call does not map, fault in and unmap the pages of a large source; a
-/// release drops them, and a buffer a call held across a release.  They
-/// fill the first used slots: a buffer goes back without allocating.
-struct f16_source_pool_t {
-    std::mutex mutex;
-    /// the buffers of the first used slots, and their bytes
-    std::array<std::pair<float *, size_t>, kNativeF16KeptSourceSlots> free {};
-    int used = 0;
-    size_t kept = 0; ///< bytes in free
-    uint64_t generation = 0; ///< releases so far
-};
-
-f16_source_pool_t &f16_source_pool() {
-    // Never destroyed: a thread may still return a buffer after main.
-    static f16_source_pool_t *pool = new f16_source_pool_t;
-    return *pool;
-}
-
-/// The slot of the smallest kept buffer; the pool holds one.  Under the
-/// pool's mutex.
-int smallest_kept(const f16_source_pool_t &pool) {
-    int s = 0;
-    for (int i = 1; i < pool.used; ++i)
-        if (pool.free[i].second < pool.free[s].second) s = i;
-    return s;
-}
-
-/// Takes the buffer of slot i out of the pool.  Under the pool's mutex.
-std::pair<float *, size_t> take_slot(f16_source_pool_t &pool, int i) {
-    const std::pair<float *, size_t> b = pool.free[i];
-    pool.kept -= b.second;
-    pool.free[i] = pool.free[--pool.used];
-    return b;
-}
-
-/// The F16 operands: A the call's source rows widened to f32 into widened.
-struct f16_operands_t : block_operands_t<float, native_f16_ukernel_fn_t> {
-    native_f16_source_lease_t widened;
-};
-
-/// The F16_PH operands: A the call's f16 source rows.
-using f16_ph_operands_t
-        = block_operands_t<uint16_t, native_f16_ph_ukernel_fn_t>;
-
-/// The INT8 call's operands; with direct, the INT8 kernel stores the
-/// destination itself (store).
-struct int8_operands_t {
-    native_int8_call_t call;
-    native_int8_out_t store;
-    bool direct = false;
-};
 
 /// Slabs of the widest tile of kind's kernels (native_slab_cols).
 constexpr int max_slabs(native_kernel_kind_t kind) {
@@ -264,147 +100,26 @@ constexpr int slab_runs(native_kernel_kind_t kind) {
     return native_slab_cols(kind) / 16;
 }
 
-/// The tiles of float route R: its operands, the element of its layout's
-/// words (b_t), column(w, c), weight column c at K group 0, and calls(op, w,
-/// b_stride), its kernel calls: call(mr, a, b, c, ldc, kl, beta) runs the
-/// kernel of mr rows over the slab whose K pass starts at b, and
-/// call.paired(mr, a, run, runs, whole, c, ldc, kl, beta) the slab of a
-/// paired tile whose runs of 16 columns start at run[0 .. runs), on the
-/// slab's kernel when whole (each two runs from the first are one block's 32
-/// columns).
-template <native_route_t R>
-struct route_tiles;
-
-template <>
-struct route_tiles<native_route_t::bf16> {
-    using operands_t = bf16_operands_t;
-    using b_t = uint16_t;
-    static const uint16_t *column(const native_weight_view_t &w, int c) {
-        return reinterpret_cast<const uint16_t *>(w.layout_column(c));
-    }
-    struct calls_t {
-        const operands_t &op;
-        int b_stride;
-        void operator()(int mr, const uint16_t *a, const uint16_t *b, float *c,
-                int ldc, int kl, float beta) const {
-            op.kern[mr](a, op.lda, b, b_stride, c, ldc, kl, kl, beta, nullptr,
-                    fused_postop_t::none, nullptr, 0);
-        }
-        /// Runs apart: the paired kernel, which reads the second where it
-        /// lies.
-        void paired(int mr, const uint16_t *a, const uint16_t *const *run, int,
-                bool whole, float *c, int ldc, int kl, float beta) const {
-            if (whole) return (*this)(mr, a, run[0], c, ldc, kl, beta);
-            op.paired[mr](a, op.lda, run[0], b_stride,
-                    static_cast<size_t>(run[1] - run[0]), c, ldc, kl, kl, beta,
-                    nullptr, fused_postop_t::none, nullptr, 0);
-        }
-    };
-    static calls_t calls(
-            const operands_t &op, const native_weight_view_t &, int b_stride) {
-        return {op, b_stride};
-    }
-};
-
-/// The tiles of a float route whose slabs lie inside one block, over
-/// operands Op whose source rows hold A and whose kernels take a K pass of
-/// words B as (a, lda, b, b_stride, c, ldc, kl, kl, beta).
-template <typename Op, typename A, typename B>
-struct block_route_tiles {
-    using operands_t = Op;
-    using b_t = B;
-    static const B *column(const native_weight_view_t &w, int c) {
-        return reinterpret_cast<const B *>(w.block(c / w.pack_nr))
-                + c % w.pack_nr;
-    }
-    struct calls_t {
-        const Op &op;
-        int b_stride;
-        void operator()(int mr, const A *a, const B *b, float *c, int ldc,
-                int kl, float beta) const {
-            op.kern[mr](a, op.lda, b, b_stride, c, ldc, kl, kl, beta);
-        }
-        /// Runs apart: the kernels of 16 columns, a run at a time.
-        void paired(int mr, const A *a, const B *const *run, int runs,
-                bool whole, float *c, int ldc, int kl, float beta) const {
-            if (whole) return (*this)(mr, a, run[0], c, ldc, kl, beta);
-            for (int r = 0; r < runs; ++r)
-                op.runs[mr](a, op.lda, run[r], b_stride, c + 16 * r, ldc, kl,
-                        kl, beta);
-        }
-    };
-    static calls_t calls(
-            const Op &op, const native_weight_view_t &, int b_stride) {
-        return {op, b_stride};
-    }
-};
-
-template <>
-struct route_tiles<native_route_t::f32>
-    : block_route_tiles<f32_operands_t, float, float> {};
-
-/// From the widened source rows.
-template <>
-struct route_tiles<native_route_t::f16>
-    : block_route_tiles<f16_operands_t, float, uint16_t> {};
-
-/// From the call's f16 source rows: the plan's K passes are whole blocks of
-/// the kernels' f16 accumulation, so each block covers the same K whatever
-/// the plan.  A call of 64 columns (a tile of 64, or each slab of a tile of
-/// 128) reads its second 32 columns from the next pack block, or in a paired
-/// tile from the block of its third run (the up block).
-template <>
-struct route_tiles<native_route_t::f16_ph>
-    : block_route_tiles<f16_ph_operands_t, uint16_t, uint16_t> {
-    struct calls_t {
-        const operands_t &op;
-        int b_stride;
-        size_t b_next;
-        void operator()(int mr, const uint16_t *a, const uint16_t *b, float *c,
-                int ldc, int kl, float beta) const {
-            op.kern[mr](a, op.lda, b, b_stride, b_next, c, ldc, kl, beta);
-        }
-        /// Runs apart: the kernels of 16 columns, a run at a time.
-        void paired(int mr, const uint16_t *a, const uint16_t *const *run,
-                int runs, bool whole, float *c, int ldc, int kl,
-                float beta) const {
-            if (whole) {
-                op.kern[mr](a, op.lda, run[0], b_stride,
-                        runs == 4 ? static_cast<size_t>(run[2] - run[0])
-                                  : b_next,
-                        c, ldc, kl, beta);
-                return;
-            }
-            for (int r = 0; r < runs; ++r)
-                op.runs[mr](a, op.lda, run[r], b_stride, b_next, c + 16 * r,
-                        ldc, kl, beta);
-        }
-    };
-    static calls_t calls(
-            const operands_t &op, const native_weight_view_t &w, int b_stride) {
-        return {op, b_stride, w.block_bytes / sizeof(uint16_t)};
-    }
-};
-
 /// The kernel calls of tiles column tiles from n0 on the kernels of float
-/// route R (route_tiles<R>, ops its operands): per K pass, per tile, per row
-/// call, the slabs of the tile (one slab, or nr / slab slabs, each inside
-/// one block at the weight columns the tile holds), so a row call's source
-/// rows serve every slab of the tile in turn and a pass's source rows serve
-/// every tile.  A paired tile runs each slab over all its rows instead, as a
-/// tile of one slab, and keeps the mb * nr accumulators of its rows until
-/// the epilogue pairs them; a slab of a paired tile takes its runs of 16
-/// columns where the pairing puts them (call.paired), so the slab of a tile
-/// of 32 columns reads its second 16 from the up run.  Across K passes each
-/// tile keeps its own mb * nr accumulators, in acc or, with op.dst, in the
-/// destination; a tile of fewer columns than nr accumulates in acc.  Tail (a
-/// weight of padded columns, which never pairs): the epilogue of a tile takes
-/// only its columns below N, and a tile past N is skipped.
+/// route R (native_block_traits<R>, ops its operands): per K pass, per tile,
+/// per row call, the slabs of the tile (one slab, or nr / slab slabs, each
+/// inside one block at the weight columns the tile holds), so a row call's
+/// source rows serve every slab of the tile in turn and a pass's source rows
+/// serve every tile.  A paired tile runs each slab over all its rows
+/// instead, as a tile of one slab, and keeps the mb * nr accumulators of its
+/// rows until the epilogue pairs them; a slab of a paired tile takes its
+/// runs of 16 columns where the pairing puts them (call.paired), so the slab
+/// of a tile of 32 columns reads its second 16 from the up run.  Across K
+/// passes each tile keeps its own mb * nr accumulators, in acc or, with
+/// op.dst, in the destination; a tile of fewer columns than nr accumulates
+/// in acc.  Tail (a weight of padded columns, which never pairs): the
+/// epilogue of a tile takes only its columns below N, and a tile past N is
+/// skipped.
 template <native_route_t R, bool Tail>
 void route_block(const native_plan_t &p, const void *ops,
         const native_weight_view_t &w, const native_epilogue_t &ep, int mb,
         int K, int m0, int n0, int tiles, float *acc) {
-    using tiles_t = route_tiles<R>;
+    using tiles_t = native_block_traits<R>;
     constexpr native_kernel_kind_t kind = native_route(R).family;
     constexpr int k_step = native_family(kind).k_step;
     const typename tiles_t::operands_t &op
@@ -469,7 +184,7 @@ void route_block(const native_plan_t &p, const void *ops,
                         call(mr, a, slab_b[s], d + s * slab, op.ldc, kl, beta);
                     continue;
                 }
-                if constexpr (R == native_route_t::bf16) {
+                if constexpr (tiles_t::direct_store) {
                     if (op.direct && Tail && cols < p.nr
                             && op.masked != nullptr) {
                         const size_t at
@@ -528,14 +243,15 @@ void route_block(const native_plan_t &p, const void *ops,
 
 /// The INT8 tiles of tiles column tiles from n0, each over all of K, stored
 /// by the epilogue unless the call stores them directly (ops: its
-/// int8_operands_t).  Tail as route_block; a tile of fewer columns than nr
-/// computes them into acc (compute_int8_tail_tile) and the epilogue stores
-/// them, whatever direct.
+/// native_int8_operands_t).  Tail as route_block; a tile of fewer columns
+/// than nr computes them into acc (compute_int8_tail_tile) and the epilogue
+/// stores them, whatever direct.
 template <bool Tail>
 void int8_block(const native_plan_t &p, const void *ops,
         const native_weight_view_t &w, const native_epilogue_t &ep, int mb, int,
         int m0, int n0, int tiles, float *acc) {
-    const int8_operands_t &op = *static_cast<const int8_operands_t *>(ops);
+    const native_int8_operands_t &op
+            = *static_cast<const native_int8_operands_t *>(ops);
     const native_int8_call_t &call = op.call;
     const native_int8_out_t *direct = op.direct ? &op.store : nullptr;
     for (int t = 0; t < tiles; ++t) {
@@ -562,27 +278,7 @@ using unit_block_t = void (*)(const native_plan_t &p, const void *ops,
         const native_weight_view_t &w, const native_epilogue_t &ep, int mb,
         int K, int m0, int n0, int tiles, float *acc);
 
-/// The widths of an INT8 width mask, widest first.
-const char *int8_cw_text(uint8_t mask) {
-    static const char *const kText[] = {"-", "16", "32", "32/16"};
-    return kText[mask & kNativeInt8CwAll];
-}
-
-/// A call of native_brgemm_execute and what its stages share.
-struct execute_call_t {
-    const GemmDescriptor &desc;
-    const native_weight_ref_t &weight;
-    const void *src;
-    void *dst;
-    const void *bias;
-    const matmul_params &params;
-    bool bf16;
-    bool int8;
-    bool f32;
-    bool f16;
-};
-
-ZENDNNL_ALWAYS_INLINE inline execute_call_t make_call(
+ZENDNNL_ALWAYS_INLINE inline native_execute_call_t make_call(
         const GemmDescriptor &desc, const native_weight_ref_t &weight,
         const void *src, void *dst, const void *bias,
         const matmul_params &params) {
@@ -604,7 +300,7 @@ ZENDNNL_ALWAYS_INLINE inline execute_call_t make_call(
 
 /// The shape, the leading dimensions and the buffers of the call.
 ZENDNNL_ALWAYS_INLINE inline status_t check_call_operands(
-        const execute_call_t &c, const char **why) {
+        const native_execute_call_t &c, const char **why) {
     const GemmDescriptor &desc = c.desc;
     const int M = desc.M, N = desc.N, K = desc.K;
     const int n_out = desc.gated_act != matmul_gated_act_t::none ? N / 2 : N;
@@ -630,7 +326,7 @@ ZENDNNL_ALWAYS_INLINE inline status_t check_call_operands(
 
 /// The dtypes, the CPU's ISA, the shape and the buffers of the call.
 ZENDNNL_ALWAYS_INLINE inline status_t check_call(
-        const execute_call_t &c, const char **why) {
+        const native_execute_call_t &c, const char **why) {
     const GemmDescriptor &desc = c.desc;
     if (!c.bf16 && !c.int8 && !c.f32 && !c.f16)
         return turned_away(status_t::unimplemented,
@@ -660,26 +356,21 @@ ZENDNNL_ALWAYS_INLINE inline status_t check_call(
 }
 
 /// The INT8 decision of the call, and the check of the call against it.
-status_t decide_int8(const execute_call_t &c, native_int8_decision_t &decision,
-        const char **why) {
+status_t decide_int8(const native_execute_call_t &c,
+        native_int8_decision_t &decision, const char **why) {
     decision = decide_int8_call(c.desc, c.params, c.bias);
     return check_int8_call(c.desc, c.params, decision, why);
 }
 
-/// The epilogue of the call over paired tiles or not; with bias_in_dequant
-/// the INT8 dequantization takes the bias instead; buffers as
-/// prepare_epilogue.
-status_t prepare_call_epilogue(const execute_call_t &c,
+/// The epilogue of the call over paired tiles or not, of alpha 1 and beta 0
+/// where the INT8 tile applies them (native_int8_tile_alpha_beta); with
+/// bias_in_dequant the INT8 dequantization takes the bias instead; buffers
+/// as prepare_epilogue.
+status_t prepare_call_epilogue(const native_execute_call_t &c,
         const native_int8_decision_t &decision, bool bias_in_dequant,
         bool paired, bool buffers, native_epilogue_t &ep, const char **why) {
     GemmDescriptor ep_desc = c.desc;
-    if (c.int8
-            && ((decision.scheme == native_int8_scheme_t::per_channel
-                        && decision.order == native_int8_order_t::reference)
-                    || decision.scales_after_groups)) {
-        // The per-channel INT8 tile applies alpha and beta to the integer
-        // sum, the group tile before the weight scales that apply after the
-        // groups; the epilogue applies those of another per-group call.
+    if (c.int8 && native_int8_tile_alpha_beta(decision)) {
         ep_desc.alpha = 1.0f;
         ep_desc.beta = 0.0f;
     }
@@ -688,197 +379,11 @@ status_t prepare_call_epilogue(const execute_call_t &c,
             buffers);
 }
 
-/// The INT8 call of the plan, of route the plan's route, with its group
-/// shifts and chunk claims each in shift_store when it is given and that
-/// part fits it, and, when the epilogue is left with only the store, the
-/// direct store.
-status_t prepare_int8_operands(const execute_call_t &c,
-        const native_int8_decision_t &decision, const native_plan_t &p,
-        bool bias_in_dequant, const native_epilogue_t &ep,
-        native_int8_shift_store_t *shift_store, int8_operands_t &op,
-        const char **why) {
-    const GemmDescriptor &desc = c.desc;
-    op.call.shift_store = shift_store;
-    const status_t st = prepare_int8_call(desc, c.params, decision, p.route,
-            c.src, p.copy_block, p.copy_par_min, op.call, why);
-    if (st != status_t::success) return st;
-    if (desc.beta != 0.0f) {
-        op.call.dst = c.dst;
-        op.call.dst_dt = desc.dst_dt;
-        op.call.ldc = desc.ldc;
-    }
-    if (bias_in_dequant) {
-        op.call.bias = c.bias;
-        op.call.bias_dt = c.params.dtypes.bias;
-    }
-    // An epilogue left with only the store: the INT8 kernel stores the
-    // bf16 / f32 destination itself.
-    if (p.int8_direct_store && decision.direct_store && ep.store_only) {
-        op.store.dst = c.dst;
-        op.store.bf16 = desc.dst_dt == data_type_t::bf16;
-        op.store.ldc = desc.ldc;
-        op.direct = true;
-    }
-    return status_t::success;
-}
-
-/// The source rows of a BF16, FP32 or F16_PH call, a transposed source
-/// copied once into rows K apart on threads threads.
-template <typename T, typename Kernel>
-status_t prepare_source_rows(const execute_call_t &c, const native_plan_t &p,
-        int threads, row_operands_t<T, Kernel> &op) {
-    const GemmDescriptor &desc = c.desc;
-    const int M = desc.M, K = desc.K;
-    op.A = static_cast<const T *>(c.src);
-    op.lda = desc.lda;
-    if (desc.transA) {
-        const size_t bytes = static_cast<size_t>(M) * K * sizeof(T);
-        op.rows.reset(static_cast<T *>(
-                zendnnl_aligned_alloc(64, (bytes + 63) & ~size_t {63})));
-        if (!op.rows) {
-            log_error(
-                    "native BRGEMM: no buffer for the transposed "
-                    "source (",
-                    bytes, " bytes)");
-            return status_t::failure;
-        }
-        copy_transposed(op.A, desc.lda, M, K, op.rows.get(), p.copy_block,
-                threads, p.copy_par_min);
-        op.A = op.rows.get();
-        op.lda = K;
-    }
-    return status_t::success;
-}
-
-/// When the epilogue is left with only the store to an f32 dst, the
-/// destination the kernels of a float call accumulate into.
-template <typename T, typename Kernel>
-void take_f32_dst(const execute_call_t &c, const native_epilogue_t &ep,
-        row_operands_t<T, Kernel> &op) {
-    if (ep.store_only && c.desc.dst_dt == data_type_t::f32) {
-        op.dst = static_cast<float *>(c.dst);
-        op.ldc = c.desc.ldc;
-    }
-}
-
-/// The BF16 source rows (prepare_source_rows), the kernels of the plan's
-/// rows per call, with paired tiles also the paired kernels, and the
-/// destination (take_f32_dst) unless its rows of one kernel call lie past
-/// the bf16 kernels' int offsets.  A call on the GEMV kernels (gemv), which
-/// apply the epilogue themselves, takes no direct store.
-status_t prepare_bf16_operands(const execute_call_t &c, const native_plan_t &p,
-        int threads, const native_epilogue_t &ep, bool gemv,
-        bf16_operands_t &op) {
-    const status_t st = prepare_source_rows(c, p, threads, op);
-    if (st != status_t::success) return st;
-    const native_kernel_registry_t &kernels = native_kernel_registry();
-    if (!kernels.covers(native_kernel_kind_t::bf16, p.mr, p.nr)) {
-        log_error("native BRGEMM: no bf16 kernels for 1 .. ", p.mr,
-                " rows at nr ", p.nr);
-        return status_t::failure;
-    }
-    op.kern = kernels.table<native_kernel_kind_t::bf16>(p.nr);
-    if (ep.paired) op.paired = bf16_brgemm_paired_table();
-    // The bf16 kernels offset the rows of their calls, up to the plan's mr,
-    // as m * ldc in an int: a dst whose rows lie further apart keeps the
-    // tiles' scratch, whose rows are nr apart.
-    const bool rows_fit = static_cast<int64_t>(p.mr - 1) * c.desc.ldc
-            <= std::numeric_limits<int32_t>::max();
-    if (rows_fit) take_f32_dst(c, ep, op);
-    if (rows_fit && ep.direct && !ep.paired && !gemv && p.kc >= c.desc.K) {
-        op.direct_bias = ep.bias;
-        if (ep.bias_raw != nullptr) {
-            op.bias_f32.reset(new (std::nothrow) float[ep.N]);
-            if (op.bias_f32)
-                avx512_widen_bf16(static_cast<const uint16_t *>(ep.bias_raw),
-                        op.bias_f32.get(), ep.N);
-            op.direct_bias = op.bias_f32.get();
-        }
-        op.direct = ep.bias_raw == nullptr || op.bias_f32 != nullptr;
-        if (op.direct) op.masked = bf16_brgemm_masked_table(p.nr);
-    }
-    return status_t::success;
-}
-
-/// The kernels of an FP32, F16 or F16_PH call (Kind) of the plan's rows per
-/// call, with paired tiles also those of 16 columns (false when the registry
-/// lacks them), and the destination (take_f32_dst).
-template <native_kernel_kind_t Kind, typename T, typename Kernel>
-bool take_block_kernels(const execute_call_t &c, const native_plan_t &p,
-        const native_epilogue_t &ep, block_operands_t<T, Kernel> &op) {
-    const native_kernel_registry_t &kernels = native_kernel_registry();
-    if (!kernels.covers(Kind, p.mr, p.nr)
-            || (ep.paired && !kernels.covers(Kind, p.mr, 16)))
-        return false;
-    op.kern = kernels.table<Kind>(p.nr);
-    if (ep.paired) op.runs = kernels.table<Kind>(16);
-    take_f32_dst(c, ep, op);
-    return true;
-}
-
-/// The FP32 source rows (prepare_source_rows), then the kernels and the
-/// destination (take_block_kernels).
-status_t prepare_f32_operands(const execute_call_t &c, const native_plan_t &p,
-        int threads, const native_epilogue_t &ep, f32_operands_t &op) {
-    const status_t st = prepare_source_rows(c, p, threads, op);
-    if (st != status_t::success) return st;
-    if (!take_block_kernels<native_kernel_kind_t::f32>(c, p, ep, op)) {
-        log_error("native BRGEMM: no f32 kernels for 1 .. ", p.mr,
-                " rows at nr ", p.nr);
-        return status_t::failure;
-    }
-    return status_t::success;
-}
-
-/// The kernels and the destination (take_block_kernels), then the F16
-/// source rows widened to f32 once for the call (transposed for a transposed
-/// source) into a buffer of the call (native_f16_source_lease_t) on threads
-/// threads, rows K apart, or K + 16 when K floats are a multiple of 4 KiB
-/// (rows that far apart map to one L1 set).
-status_t prepare_f16_operands(const execute_call_t &c, const native_plan_t &p,
-        int threads, const native_epilogue_t &ep, f16_operands_t &op) {
-    const GemmDescriptor &desc = c.desc;
-    const int M = desc.M, K = desc.K;
-    if (!take_block_kernels<native_kernel_kind_t::f16>(c, p, ep, op)) {
-        log_error("native BRGEMM: no f16 kernels for 1 .. ", p.mr,
-                " rows at nr ", p.nr);
-        return status_t::failure;
-    }
-    const int ld = K % 1024 == 0 ? K + 16 : K;
-    const size_t bytes = static_cast<size_t>(M) * ld * sizeof(float);
-    float *rows = op.widened.take(bytes);
-    if (rows == nullptr) {
-        log_error("native BRGEMM: no buffer for the widened f16 source (",
-                bytes, " bytes)");
-        return status_t::failure;
-    }
-    widen_f16_rows(static_cast<const uint16_t *>(c.src), desc.lda, desc.transA,
-            M, K, rows, ld, p.copy_block, threads, p.copy_par_min);
-    op.A = rows;
-    op.lda = ld;
-    return status_t::success;
-}
-
-/// The F16 source rows as the call holds them (prepare_source_rows), then
-/// the F16_PH kernels and the destination (take_block_kernels).
-status_t prepare_f16_ph_operands(const execute_call_t &c,
-        const native_plan_t &p, int threads, const native_epilogue_t &ep,
-        f16_ph_operands_t &op) {
-    const status_t st = prepare_source_rows(c, p, threads, op);
-    if (st != status_t::success) return st;
-    if (!take_block_kernels<native_kernel_kind_t::f16_ph>(c, p, ep, op)) {
-        log_error("native BRGEMM: no f16_ph kernels for 1 .. ", p.mr,
-                " rows at nr ", p.nr);
-        return status_t::failure;
-    }
-    return status_t::success;
-}
-
 /// copy = the N pre-activation columns of the call's dst, rows N apart, in
 /// blocks of the plan's copy_block rows, on threads threads when M * N >=
 /// its copy_par_min.  Out of line: its loop would otherwise sit in
 /// run_tiles, which every call enters.
-ZENDNNL_NOINLINE status_t copy_pre_activation(const execute_call_t &c,
+ZENDNNL_NOINLINE status_t copy_pre_activation(const native_execute_call_t &c,
         const native_plan_t &p, int threads, std::unique_ptr<uint8_t[]> &copy) {
     const GemmDescriptor &desc = c.desc;
     const size_t esz = size_of(desc.dst_dt);
@@ -909,9 +414,10 @@ ZENDNNL_NOINLINE status_t copy_pre_activation(const execute_call_t &c,
 /// block over ops; team receives the threads of the region.  Staged gated
 /// rows pair on the same team once every unit is done, or, too few of them
 /// for the barrier that takes to pay, on the calling thread after it.
-status_t run_units(const execute_call_t &c, const native_plan_t &p, int threads,
-        const native_weight_view_t &view, const native_epilogue_t &ep,
-        unit_block_t block, const void *ops, int &team) {
+status_t run_units(const native_execute_call_t &c, const native_plan_t &p,
+        int threads, const native_weight_view_t &view,
+        const native_epilogue_t &ep, unit_block_t block, const void *ops,
+        int &team) {
     const int K = c.desc.K;
     // Every unit covers all of K and tiles column tiles of nr columns.
     auto tile = [&](const native_work_unit_t &u, float *acc) {
@@ -959,17 +465,19 @@ status_t run_units(const execute_call_t &c, const native_plan_t &p, int threads,
 /// run_units on the tiles of float route R over its own operands, of a
 /// weight of padded columns (tail) or not.
 template <native_route_t R>
-status_t run_route(const execute_call_t &c, const native_plan_t &p, int threads,
-        const native_weight_view_t &view, const native_epilogue_t &ep,
-        bool tail, const typename route_tiles<R>::operands_t &op, int &team) {
+status_t run_route(const native_execute_call_t &c, const native_plan_t &p,
+        int threads, const native_weight_view_t &view,
+        const native_epilogue_t &ep, bool tail,
+        const typename native_block_traits<R>::operands_t &op, int &team) {
     return run_units(c, p, threads, view, ep,
             tail ? &route_block<R, true> : &route_block<R, false>, &op, team);
 }
 
 /// run_units on the INT8 tiles over the INT8 call's operands.
-status_t run_int8(const execute_call_t &c, const native_plan_t &p, int threads,
-        const native_weight_view_t &view, const native_epilogue_t &ep,
-        bool tail, const int8_operands_t &op, int &team) {
+status_t run_int8(const native_execute_call_t &c, const native_plan_t &p,
+        int threads, const native_weight_view_t &view,
+        const native_epilogue_t &ep, bool tail,
+        const native_int8_operands_t &op, int &team) {
     return run_units(c, p, threads, view, ep,
             tail ? &int8_block<true> : &int8_block<false>, &op, team);
 }
@@ -978,12 +486,13 @@ status_t run_int8(const execute_call_t &c, const native_plan_t &p, int threads,
 /// of a weight of N not a multiple of its blocks run on its padded width and
 /// store only the columns below N.  int8_op is the INT8 call's operands,
 /// null for any other call.
-status_t run_team(const execute_call_t &c, native_route_t route,
+status_t run_team(const native_execute_call_t &c, native_route_t route,
         const native_plan_t &p, int threads, const native_weight_view_t &view,
-        const native_epilogue_t &ep, const bf16_operands_t &bf16_op,
-        const int8_operands_t *int8_op, const f32_operands_t &f32_op,
-        const f16_operands_t &f16_op, const f16_ph_operands_t &f16_ph_op,
-        int &team) {
+        const native_epilogue_t &ep, const native_bf16_operands_t &bf16_op,
+        const native_int8_operands_t *int8_op,
+        const native_f32_operands_t &f32_op,
+        const native_f16_operands_t &f16_op,
+        const native_f16_ph_operands_t &f16_ph_op, int &team) {
     const bool tail = view.N % kNativeLayoutPackNr != 0;
     switch (route) {
         case native_route_t::bf16:
@@ -1023,15 +532,15 @@ struct gemv_schedule_t {
 /// it, or where the halves are not whole blocks, a run of 16 gate columns
 /// and its up run.
 struct gemv_call_t {
-    const execute_call_t &c;
+    const native_execute_call_t &c;
     const native_plan_t &p;
     const native_weight_view_t &view;
     const native_epilogue_t &ep;
-    const bf16_operands_t &bf16_op;
-    const int8_operands_t *int8_op;
-    const f32_operands_t &f32_op;
-    const f16_operands_t &f16_op;
-    const f16_ph_operands_t &f16_ph_op;
+    const native_bf16_operands_t &bf16_op;
+    const native_int8_operands_t *int8_op;
+    const native_f32_operands_t &f32_op;
+    const native_f16_operands_t &f16_op;
+    const native_f16_ph_operands_t &f16_ph_op;
     /// Units: 32 columns each, plain; paired: 64 (whole blocks) or 32 (runs).
     int units = 0;
     bool runs = false;
@@ -1105,20 +614,19 @@ void gemv_units_call(
     const int K = w.K;
     switch (native_route(g.p.route).family) {
         case native_kernel_kind_t::bf16:
-            select_native_bf16_gemv(cols.nb, cols.runs)(
-                    g.bf16_op.A, K, cols, acc);
+            native_bf16_gemv_kernel(cols)(g.bf16_op.A, K, cols, acc);
             epilogue();
             return;
         case native_kernel_kind_t::f32:
-            select_native_f32_gemv(cols.nb)(g.f32_op.A, K, cols, acc);
+            native_f32_gemv_kernel(cols)(g.f32_op.A, K, cols, acc);
             epilogue();
             return;
         case native_kernel_kind_t::f16:
-            select_native_f16_gemv(cols.nb)(g.f16_op.A, K, cols, acc);
+            native_f16_gemv_kernel(cols)(g.f16_op.A, K, cols, acc);
             epilogue();
             return;
         case native_kernel_kind_t::f16_ph:
-            select_native_f16_ph_gemv(cols.nb)(g.f16_ph_op.A, K, cols, acc);
+            native_f16_ph_gemv_kernel(cols)(g.f16_ph_op.A, K, cols, acc);
             epilogue();
             return;
         case native_kernel_kind_t::int8:
@@ -1321,7 +829,7 @@ native_plan_t native_paired_plan(const native_plan_t &planned,
     native_plan_t p = planned;
     if (width > planned.nr) {
         p.nr = width;
-        p.paired_wider = true;
+        p.int8.paired_wider = true;
         p.n_tiles = problem.N / p.nr;
         if (p.unit_tiles > 0)
             p.unit_tiles = std::max(1, p.unit_tiles * planned.nr / width);
@@ -1349,20 +857,21 @@ namespace {
 /// The [MATMUL.NATIVE_BRGEMM] line of a call that ran; paired: its tiles
 /// paired the halves of a gated call; gemv: the schedule of a call on the
 /// GEMV kernels, null for a call on the tiles.
-void log_plan_line(const execute_call_t &c, const native_plan_t &p,
-        const native_int8_decision_t &decision, bool bias_in_dequant,
-        bool direct, int pack_nr, int team, bool paired,
+ZENDNNL_NOINLINE void log_plan_line(const native_execute_call_t &c,
+        const native_plan_t &p, const native_int8_decision_t &decision,
+        bool bias_in_dequant, bool direct, int pack_nr, int team, bool paired,
         const gemv_schedule_t *gemv) {
     const GemmDescriptor &desc = c.desc;
-    // A BF16, FP32 or F16 call has a K pass; an INT8 call has call shapes
-    // and, unless its weight scales are per group, a K pass, a direct store
-    // and a bias placement; a per-group call has its scheme and its direct
-    // store, and over an s4 weight its group size and order.
-    const std::string kc_field
-            = c.bf16 || c.f32 || c.f16 ? " kc=" + std::to_string(p.kc) : "";
-    // An F16 call names its kernels: the widening F16 ones or F16_PH.
-    const std::string kernels_field = c.f16
-            ? std::string(" kernels=") + native_family(p.kind).name
+    // The fields of the family of the plan's kernels: a BF16, FP32 or F16
+    // call's K pass, an INT8 call's shapes, passes and stores.
+    native_plan_line_t l;
+    l.K = desc.K;
+    l.wei_dt = desc.wei_dt;
+    l.decision = decision;
+    l.direct = direct;
+    l.bias_in_dequant = bias_in_dequant;
+    const std::string pass_fields = c.bf16 || c.f32 || c.f16
+            ? native_plan_line_pass_fields(l, p)
             : std::string();
     // The blocks schedule names the fields its deal reads: the unit width,
     // in tiles and in columns, and the threads of a domain.
@@ -1371,32 +880,8 @@ void log_plan_line(const execute_call_t &c, const native_plan_t &p,
                     + " nb=" + std::to_string(p.nr * p.unit_tiles)
                     + " domain_threads=" + std::to_string(p.domain_threads)
             : "";
-    std::string int8_fields;
-    if (c.int8) {
-        int8_fields = " int8_rows=" + std::to_string(p.int8_rows_nv1) + "/"
-                + std::to_string(p.int8_rows_nv2)
-                + " int8_cw=" + int8_cw_text(p.int8_cw_mask);
-        if (decision.scheme != native_int8_scheme_t::per_channel)
-            int8_fields += std::string(" int8_scheme=")
-                    + native_int8_scheme_name(decision.scheme)
-                    + " direct=" + std::to_string(direct ? 1 : 0);
-        if ((native_type_bit(desc.wei_dt) & kNativeGroupedTypes) != 0)
-            int8_fields += std::string(" wei=")
-                    + native_format(desc.wei_dt).name + " gs="
-                    + std::to_string(desc.K / std::max(1, decision.groups))
-                    + " order="
-                    + (decision.order == native_int8_order_t::fused
-                                    ? "fused"
-                                    : "reference")
-                    + " pass_budget=" + std::to_string(p.int8_pass_budget);
-        else if (decision.scheme == native_int8_scheme_t::per_channel)
-            int8_fields += " int8_pass="
-                    + (p.int8_pass_quads > 0 ? std::to_string(p.int8_pass_quads)
-                                             : std::string("rule"))
-                    + " direct=" + std::to_string(direct ? 1 : 0)
-                    + " dequant_bias="
-                    + std::to_string(bias_in_dequant ? 1 : 0);
-    }
+    const std::string tile_fields
+            = c.int8 ? native_plan_line_tile_fields(l, p) : std::string();
     // A call of padded columns names the width its plan, the tuning file
     // and ZENDNNL_MATMUL_NATIVE_CONFIG match (make_native_problem).
     const std::string padded_field = desc.N % kNativeLayoutPackNr != 0
@@ -1422,15 +907,15 @@ void log_plan_line(const execute_call_t &c, const native_plan_t &p,
     }
     apilog_verbose("[MATMUL.NATIVE_BRGEMM] M=", desc.M, " N=", desc.N,
             " K=", desc.K, " pack_nr=", pack_nr, " nr=", p.nr, " mb=", p.mb,
-            kc_field, kernels_field, " tiles=", p.tiles(),
-            " threads=", p.threads, " col_groups=", p.col_groups, blocks_field,
+            pass_fields, " tiles=", p.tiles(), " threads=", p.threads,
+            " col_groups=", p.col_groups, blocks_field,
             " transA=", desc.transA ? 1 : 0,
             " gemv=", gemv != nullptr ? native_route(p.route).gemv : "none",
             " mr=", p.mr, " row_unit=", p.row_unit, " traversal=",
             p.traversal == native_traversal_t::m_inner ? "m_inner" : "n_inner",
             p.sb_blocks > 0 ? " sb_blocks=" + std::to_string(p.sb_blocks)
                             : std::string(),
-            int8_fields, " copy_block=", p.copy_block,
+            tile_fields, " copy_block=", p.copy_block,
             " source=", native_plan_source_names(p),
             " cfg=", native_plan_config_text(p), " team=", team, padded_field,
             last_fields);
@@ -1460,7 +945,8 @@ status_t run_tiles(const GemmDescriptor &desc,
     native_int8_shift_store_t *const shift_store
             = opt != nullptr ? opt->shift_store : nullptr;
     static const bool s_log = apilog_verbose_enabled();
-    const execute_call_t c = make_call(desc, weight, src, dst, bias, params);
+    const native_execute_call_t c
+            = make_call(desc, weight, src, dst, bias, params);
     status_t st = check_call(c, why);
     if (st != status_t::success) return st;
     if (desc.M == 0) return status_t::success;
@@ -1501,35 +987,35 @@ status_t run_tiles(const GemmDescriptor &desc,
     const bool paired = paired_width > 0;
     if (paired) p = native_paired_plan(p, problem, paired_width);
     const bool bias_in_dequant
-            = c.int8 && p.int8_bias_in_dequant && decision.bias_in_dequant;
+            = c.int8 && native_int8_bias_in_dequant(p, decision);
     native_epilogue_t ep;
     st = prepare_call_epilogue(
             c, decision, bias_in_dequant, paired, !CheckOnly, ep, why);
     if (st != status_t::success) return st;
-    std::optional<int8_operands_t> int8_op;
+    std::optional<native_int8_operands_t> int8_op;
     if (c.int8) {
-        st = prepare_int8_operands(c, decision, p, bias_in_dequant, ep,
+        st = native_int8_prepare(c, decision, p, bias_in_dequant, ep,
                 shift_store, int8_op.emplace(), why);
         if (st != status_t::success) return st;
     }
     if (CheckOnly) return status_t::success;
-    bf16_operands_t bf16_op;
+    native_bf16_operands_t bf16_op;
     if (c.bf16) {
-        st = prepare_bf16_operands(c, p, problem.threads, ep, gemv, bf16_op);
+        st = native_bf16_prepare(c, p, problem.threads, ep, gemv, bf16_op);
         if (st != status_t::success) return st;
     }
-    f32_operands_t f32_op;
+    native_f32_operands_t f32_op;
     if (c.f32) {
-        st = prepare_f32_operands(c, p, problem.threads, ep, f32_op);
+        st = native_f32_prepare(c, p, problem.threads, ep, f32_op);
         if (st != status_t::success) return st;
     }
-    f16_operands_t f16_op;
-    f16_ph_operands_t f16_ph_op;
+    native_f16_operands_t f16_op;
+    native_f16_ph_operands_t f16_ph_op;
     if (c.f16 && p.kind == native_kernel_kind_t::f16_ph) {
-        st = prepare_f16_ph_operands(c, p, problem.threads, ep, f16_ph_op);
+        st = native_f16_ph_prepare(c, p, problem.threads, ep, f16_ph_op);
         if (st != status_t::success) return st;
     } else if (c.f16) {
-        st = prepare_f16_operands(c, p, problem.threads, ep, f16_op);
+        st = native_f16_prepare(c, p, problem.threads, ep, f16_op);
         if (st != status_t::success) return st;
     }
     // A swiglu output column i takes the place of pre-activation column i,
@@ -1558,7 +1044,7 @@ status_t run_tiles(const GemmDescriptor &desc,
     view.paired = paired;
 
     int team = 1;
-    const int8_operands_t *int8_ops = int8_op ? &*int8_op : nullptr;
+    const native_int8_operands_t *int8_ops = int8_op ? &*int8_op : nullptr;
     gemv_schedule_t sched;
     if (gemv) {
         gemv_call_t g {
@@ -1609,80 +1095,6 @@ ZENDNNL_ALWAYS_INLINE inline status_t run_call(const GemmDescriptor &desc,
 }
 
 } // namespace
-
-native_f16_source_lease_t::~native_f16_source_lease_t() {
-    if (buf_ == nullptr) return;
-    // At most every kept buffer, and this one.
-    std::array<float *, kNativeF16KeptSourceSlots + 1> drop;
-    int dropped = 0;
-    f16_source_pool_t &pool = f16_source_pool();
-    {
-        const std::lock_guard<std::mutex> lock(pool.mutex);
-        if (generation_ == pool.generation && bytes_ <= kF16KeptSourceBytes) {
-            if (pool.used == kNativeF16KeptSourceSlots) {
-                const int s = smallest_kept(pool);
-                if (pool.free[s].second < bytes_)
-                    drop[dropped++] = take_slot(pool, s).first;
-            }
-            if (pool.used < kNativeF16KeptSourceSlots) {
-                pool.free[pool.used++] = {buf_, bytes_};
-                pool.kept += bytes_;
-                buf_ = nullptr;
-            }
-            while (pool.kept > kF16KeptSourceBytes)
-                drop[dropped++] = take_slot(pool, smallest_kept(pool)).first;
-        }
-    }
-    if (buf_ != nullptr) drop[dropped++] = buf_;
-    for (int i = 0; i < dropped; ++i)
-        zendnnl_aligned_free(drop[i]);
-}
-
-float *native_f16_source_lease_t::take(size_t bytes) {
-    bytes = (bytes + 63) & ~size_t {63};
-    f16_source_pool_t &pool = f16_source_pool();
-    {
-        const std::lock_guard<std::mutex> lock(pool.mutex);
-        generation_ = pool.generation;
-        int best = -1;
-        for (int i = 0; i < pool.used; ++i)
-            if (pool.free[i].second >= bytes
-                    && (best < 0
-                            || pool.free[i].second < pool.free[best].second))
-                best = i;
-        if (best >= 0) {
-            const std::pair<float *, size_t> b = take_slot(pool, best);
-            buf_ = b.first;
-            bytes_ = b.second;
-            return buf_;
-        }
-    }
-    buf_ = static_cast<float *>(zendnnl_aligned_alloc(64, bytes));
-    bytes_ = buf_ != nullptr ? bytes : 0;
-    return buf_;
-}
-
-void release_native_f16_sources() {
-    std::array<std::pair<float *, size_t>, kNativeF16KeptSourceSlots> drop;
-    int dropped = 0;
-    f16_source_pool_t &pool = f16_source_pool();
-    {
-        const std::lock_guard<std::mutex> lock(pool.mutex);
-        drop = pool.free;
-        dropped = pool.used;
-        pool.used = 0;
-        pool.kept = 0;
-        ++pool.generation;
-    }
-    for (int i = 0; i < dropped; ++i)
-        zendnnl_aligned_free(drop[i].first);
-}
-
-size_t native_f16_kept_source_bytes() {
-    f16_source_pool_t &pool = f16_source_pool();
-    const std::lock_guard<std::mutex> lock(pool.mutex);
-    return pool.kept;
-}
 
 status_t native_brgemm_execute(const GemmDescriptor &desc,
         const native_weight_ref_t &weight, const void *src, void *dst,

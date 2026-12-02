@@ -36,8 +36,8 @@
 
 #include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/gemm_descriptor.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
@@ -204,7 +204,16 @@ std::vector<std::unique_ptr<refused_t>> refused_cases() {
             nat::kMaxSafeInt8AccumK + 4, seed += 4));
     v.push_back(make_case("u8 x s8 in a GGML pack", "a GGML pack format", u8,
             s8, f32, 4, 64, 64, seed += 4));
-    v.back()->c.params.packing.pack_format_b = 1;
+    {
+        // A GGML pack holds 34 bytes per 32 values of K in each of the N
+        // rows, more than the raw s8 weight, and the call is checked over
+        // all of them.
+        refused_t &r = *v.back();
+        r.wei = nt::kept_until_exit(nt::make_buffer(
+                static_cast<size_t>(r.c.N) * ((r.c.K + 31) / 32) * 34));
+        r.c.wei = r.wei.get();
+        r.c.params.packing.pack_format_b = 1;
+    }
     if (!ZENDNNL_DEPENDS_AOCLDLP)
         v.back()->kept = "a call on a reordered or GGML packed weight";
     v.push_back(make_case("bf16 with a reordered source", "a reordered source",

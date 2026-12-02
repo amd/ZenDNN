@@ -72,7 +72,9 @@ public:
     native_partition_t(const native_plan_t &plan, int M, int c0, int c1);
     /// blocks when plan.unit_tiles > 0; else row_groups when
     /// plan.col_groups > 0, workers == plan.threads and col_groups is at most
-    /// workers and c1 - c0 and, outside BF16, divides both; slice otherwise.
+    /// workers and c1 - c0 and, unless the plan's family takes row groups of
+    /// any shape (native_row_groups_any_shape), divides both; slice
+    /// otherwise.
     native_partition_kind_t kind(int workers) const noexcept;
     /// Units of the range: m_blocks times c1 - c0 tiles, or under the blocks
     /// schedule m_blocks times the groups of unit_tiles column tiles (the
@@ -109,7 +111,7 @@ private:
     int domain_threads_;
     int sb_blocks_;
     native_traversal_t traversal_;
-    bool bf16_;
+    bool any_shape_;
 };
 
 /// The calling thread's accumulator scratch of at least floats floats,

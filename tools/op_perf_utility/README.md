@@ -162,7 +162,9 @@ close to 100% when the kernels are good.
 
     python3 -m op_perf_utility calibrate --ceilings C [--threads N] [--format table|csv|json|settings]
 
-The planner's cost model (`native_cost_model.cpp`) prices a plan from hardware inputs it
+The planner's cost model (`brgemm/planner/native_cost_model.cpp` and the families' cost
+hooks: the INT8 and INT4 tile terms in `brgemm/families/int8/int8_cost.cpp`, the
+`model_plan` hooks of bf16, int8 and int4) prices a plan from hardware inputs it
 otherwise assumes. `calibrate` derives them from the ceilings, at the team the tuning
 runs with:
 

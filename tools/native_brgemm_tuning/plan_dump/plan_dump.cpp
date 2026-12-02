@@ -20,22 +20,23 @@
 // Reads one case per line, "cfg l1d l2 l3 family_l3 dom wei scheme N K M
 // threads pack_nr group scale_bytes" (cfg: an override setting list, or -; l3
 // 0: a machine without an L3; wei: a format's name, bf16, s8, s4, f16 or f32;
-// scheme: per_channel or per_group, read for a quantized weight of other
-// than group scales only (s8); group and scale_bytes: the group size along K
-// and the bytes of one weight scale of a weight of group scales only (s4), 0
-// for other weights). make_native_problem builds the planner's problem of a
-// call with a bf16 source and dst (a float call: of the weight's type); a
-// call over a quantized weight quantizes its source. Prints per line the problem's N
-// and every plan field with validate_native_plan's verdict (valid=0|1),
-// "BADCFG <why>" for a config the parser rejects, or "BADLINE". A config that
-// names a key of an M = 1 call adds the GEMV kernels of the call (none on the
-// tiles), whether it runs on the calling thread, and on the GEMV kernels its
-// threads and blocks per kernel call over the 32-column blocks of its N
-// (native_gemv_threads, native_gemv_call_blocks). The kernel registry, and
-// with it the kernels of an f16 call, is this CPU's. The compute model of
-// every case is the class default (UarchParams), with the machine model of
-// the version 3 tuning file ZENDNNL_MATMUL_NATIVE_TUNING_FILE names applied
-// (read by the library's loader, so it must bind to this CPU), then
+// scheme: per_channel or per_group, read for a quantized weight of other than
+// group scales only (s8); group and scale_bytes: the group size along K and the
+// bytes of one weight scale of a weight of group scales only (s4), 0 for other
+// weights). make_native_problem builds the planner's problem of a call with a
+// bf16 source and dst (a float call: of the weight's type); a call over a
+// quantized weight quantizes its source. Prints per line the problem's N and
+// every plan field (the INT8 tile's for a quantized weight only, whose plans
+// are of the INT8 tile) with validate_native_plan's verdict (valid=0|1), "BADCFG
+// <why>" for a config the parser rejects, or "BADLINE". A config that names a
+// key of an M = 1 call adds the GEMV kernels of the call (none on the tiles),
+// whether it runs on the calling thread, and on the GEMV kernels its threads
+// and blocks per kernel call over the 32-column blocks of its N
+// (native_gemv_threads, native_gemv_call_blocks). The kernel registry, and with
+// it the kernels of an f16 call, is this CPU's. The compute model of every case
+// is the class default (UarchParams), with the machine model of the version 3
+// tuning file ZENDNNL_MATMUL_NATIVE_TUNING_FILE names applied (read by the
+// library's loader, so it must bind to this CPU), then
 // ZENDNNL_MATMUL_NATIVE_UARCH's values over it (native_model_uarch).
 #include <cstdio>
 #include <cstdlib>
@@ -183,23 +184,27 @@ int main() {
                                 q, packed, l2, t, 1));
             }
         }
+        char tile[160] = "";
+        if (int8)
+            std::snprintf(tile, sizeof(tile),
+                    " rows=%d/%d cw=%d budget=%lld quads=%d direct=%d "
+                    "dequant_bias=%d scheme=%s",
+                    q.int8.rows_nv1, q.int8.rows_nv2, q.int8.cw_mask,
+                    static_cast<long long>(q.int8.pass_budget),
+                    q.int8.pass_quads, q.int8.direct_store ? 1 : 0,
+                    q.int8.bias_in_dequant ? 1 : 0,
+                    nat::native_int8_scheme_name(q.int8.scheme));
         std::printf(
                 "n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s "
                 "threads=%d col_groups=%d unit_tiles=%d domain_threads=%d "
-                "row_unit=%d traversal=%s sb_blocks=%d scratch=%zu rows=%d/%d "
-                "cw=%d "
-                "budget=%lld quads=%d direct=%d dequant_bias=%d scheme=%s "
+                "row_unit=%d traversal=%s sb_blocks=%d scratch=%zu%s "
                 "copy_block=%d copy_par_min=%lld valid=%d%s\n",
                 p.N, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc,
                 nat::native_family(q.kind).name, q.threads, q.col_groups,
                 q.unit_tiles, q.domain_threads, q.row_unit,
                 q.traversal == nat::native_traversal_t::m_inner ? "m_inner"
                                                                 : "n_inner",
-                q.sb_blocks, q.scratch_floats, q.int8_rows_nv1, q.int8_rows_nv2,
-                q.int8_cw_mask, static_cast<long long>(q.int8_pass_budget),
-                q.int8_pass_quads, q.int8_direct_store ? 1 : 0,
-                q.int8_bias_in_dequant ? 1 : 0,
-                nat::native_int8_scheme_name(q.int8_scheme), q.copy_block,
+                q.sb_blocks, q.scratch_floats, tile, q.copy_block,
                 static_cast<long long>(q.copy_par_min),
                 nat::validate_native_plan(q, p) == nullptr ? 1 : 0, m1.c_str());
     }

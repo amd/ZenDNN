@@ -41,6 +41,7 @@ set(matmul_native_common_headers
   native_encode.hpp
   native_weight_ends.hpp
   native_int8_scheme.hpp
+  native_numerics.hpp
   native_types.hpp
   cost_model.hpp
   kernel_cache.hpp

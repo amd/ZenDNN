@@ -20,9 +20,11 @@
 # INT8 (per-channel
 # and per-group), s4 weights, FP32, F16, epilogue, route parity, refused
 # calls, what matmul_direct's checks take for it, weights of any N, gated
-# calls over the plain layout, planner config and tuning file, plan, cost
-# model, partition and execution, hardening, weight lifetime and
-# group-matmul scope suites. Appended to the parent `gtests` target.
+# calls over the plain layout, planner config and tuning file, the family
+# modules' key tables, plan, cost model, partition and execution, hardening,
+# weight lifetime and group-matmul scope suites; families/ holds a data
+# type's key docs and the tests of its module's rules and cost terms.
+# Appended to the parent `gtests` target.
 target_sources(gtests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/native_brgemm_test_utils.cpp
@@ -44,9 +46,15 @@ target_sources(gtests
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_any_n.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_gated_pack.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_config.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_family_keys.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_tuning_plan.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/families/test_native_tuning_plan_int8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_cost_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/families/test_native_cost_model_bf16.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/families/test_native_cost_model_int8.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/families/test_native_cost_model_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_tuning_rules.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/families/test_native_tuning_rules_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_tuning_partition.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_tuning_exec.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_hardening.cpp

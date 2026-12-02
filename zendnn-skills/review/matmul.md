@@ -233,22 +233,30 @@ it. The cached route is `lowoha_algo == native_brgemm_blocked` or
   or reference paths.
 - The offline tuner (`tools/native_brgemm_tuning`) follows the native
   planner: its schema fixture holds the planner's keys, match keys, rule
-  features, kernels and plan-line fields, and `plan.py` / `cost_model.py`
-  reproduce every rule of the built-in plan and the cost model. A change to
-  `matmul_native/brgemm/planner/`, to a `ZENDNNL_MATMUL_NATIVE_CONFIG` key, a
-  match key or a rule feature, to the kernel registry, or to the
+  features, kernels and plan-line fields, and its plan mirror
+  (`plan/core.py` for the core, `plan/families/<type>.py` for each data-type
+  module) and `cost/` reproduce every rule of the built-in plan and the cost
+  model. A change to `matmul_native/brgemm/planner/` or to the planning code
+  of a data-type module in `matmul_native/brgemm/families/` (its plan rules,
+  keys and cost terms), to a `ZENDNNL_MATMUL_NATIVE_CONFIG` key, a match key
+  or a rule feature, to the kernel registry, or to the
   `[MATMUL.NATIVE_BRGEMM]` line updates the tuner in the same PR: the mirror
-  follows, `refresh_fixtures.sh` rewrites both fixtures, and
+  follows, `refresh_fixtures.sh` rewrites the schema fixture and the plan
+  fixture of each family (`fixtures/plan_check_<type>.json`), and
   `NativeConfigSchema.TheTunerFollowsThePlanner`,
-  `NativeConfigSchema.PlanLineFields`,
+  `NativeConfigSchema.PlanLineFields`, `NativeConfigSchema.FamilyKeys*`,
   `NativeConfigText.KeyDocsMatchTheKeyTable`, the plan comparison (the
-  build's plan dump of the `tests/plan_cases.py` cases against `plan.py`:
-  `plan_cases.py compare --schema <the SchemaDump log>`, 0 mismatches; the
-  schema checks do not see a rule, cost-model term or default) and the
-  tuner's tests
+  build's plan dump of the `tests/plan_cases.py` cases against the plan
+  mirror: `plan_cases.py compare --schema <the SchemaDump log>`, 0
+  mismatches; the schema checks do not see a rule, cost-model term or
+  default) and the tuner's tests
   (`python3 -m unittest discover -s tools/native_brgemm_tuning/tests -t tools`)
-  pass. Flag a planner change that leaves the tuner behind, and a fixture
-  refreshed without the mirror following it.
+  pass. For a change of one data-type module, `plan_cases.py isolation
+  --base <base>` holds (no other family's plan fixture changes), and
+  `NativeConfigSchema.FamilyKeys*` and `tests/test_source_rules.py` pass.
+  Flag a planner change that leaves the tuner behind, a fixture refreshed
+  without the mirror following it, and a data-type change that rewrites
+  another family's fixture.
 - The op performance utility (`tools/op_perf_utility`) follows the native
   kernels, the cost model and BenchDNN: its probe times the kernels'
   dot-product instructions, its bounds take each weight type's compute path,
@@ -257,7 +265,15 @@ it. The cached route is `lowoha_algo == native_brgemm_blocked` or
   instruction or kind, a matmul data type, scale granularity or post-op, a
   `cm_*` input, its units or the calls the cost model prices, the fields of
   `native_hw()` or `native_plan_uarch()`, or BenchDNN's matmul CSV or result
-  line updates the utility in the same PR, and
+  line updates the utility in the same PR, and so does a data-type module
+  that changes, in its own files, which of its calls the cost model prices
+  and their terms (the `tile_terms` and `model_plan` hooks of its row,
+  `brgemm/families/int8/int8_cost.cpp`, the route table's `priced`), its
+  tile widths (its `tile_cols` hook or width keys such as `int8_cw`), its
+  M = 1 kernel choice (`native_<type>_gemv_kernel`) or its compute path
+  (`kNativeFamilies[].path`): `DTYPE_PATHS` and `override()` in
+  `matmul/calibrate.py`, `UNIT_COLS` in `matmul/bounds.py` and the tuner's
+  `calibration.PRICED` follow; and
   `python3 -m unittest discover -s tools/op_perf_utility/tests -t tools`
   and the tuner's tests pass. Flag a change that leaves the utility behind.
   Also flag committed machine data: a ceilings file, numbers measured on a
@@ -297,7 +313,7 @@ What a matmul call keeps across calls (extend this list when a PR adds state):
   A dropped layout is freed once no call can read it, by the next call that
   drops a layout or caches one it packed (or finds the cache full), or by a
   clear; calls served a cached layout or an image free none.
-- The widened f16 sources (`matmul_native/brgemm/looper/`), at most 32
+- The widened f16 sources (`matmul_native/brgemm/families/f16/f16_exec.cpp`), at most 32
   buffers and 512 MiB, and the per-thread staged rows of gated calls
   (`matmul_native/common/native_epilogue.cpp`), kept up to 4 MiB a thread;
   the clears release the widened sources, and the staged rows of the

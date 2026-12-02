@@ -364,6 +364,9 @@ class Family:
     def __init__(self, d: Dict[str, Any]):
         self.name = str(d["name"])
         self.k_step = int(d["k_step"])
+        # The K steps its kernels accumulate in a block before they add it at full precision, 0 for kernels that do
+        # not (a dump before the field: 0).
+        self.k_block = int(d.get("k_block", 0))
         self.slab_cols = int(d["slab_cols"])
         self.operand_bits = int(d["operand_bits"])
         self.vector_cols = int(d["vector_cols"])

@@ -51,7 +51,13 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
+#include "matmul_native/families/native_bf16_key_docs.hpp"
+#include "matmul_native/families/native_f16_key_docs.hpp"
+#include "matmul_native/families/native_int4_key_docs.hpp"
+#include "matmul_native/families/native_int8_fields.hpp"
+#include "matmul_native/families/native_int8_key_docs.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
+#include "matmul_native/native_key_docs.hpp"
 #include "nlohmann/json.hpp"
 
 #if !defined(_WIN32)
@@ -61,6 +67,7 @@
 namespace {
 
 using namespace zendnnl::lowoha::matmul::native;
+using namespace native_brgemm_test::key_docs;
 using json = nlohmann::json;
 using source_kind = native_plan_source_t;
 namespace mm = zendnnl::lowoha::matmul;
@@ -175,13 +182,7 @@ bool same_grid(const native_plan_t &a, const native_plan_t &b) {
             && a.domain_threads == b.domain_threads && a.row_unit == b.row_unit
             && a.traversal == b.traversal
             && a.scratch_floats == b.scratch_floats
-            && a.int8_rows_nv1 == b.int8_rows_nv1
-            && a.int8_rows_nv2 == b.int8_rows_nv2
-            && a.int8_cw_mask == b.int8_cw_mask
-            && a.int8_pass_budget == b.int8_pass_budget
-            && a.int8_pass_quads == b.int8_pass_quads
-            && a.int8_direct_store == b.int8_direct_store
-            && a.int8_bias_in_dequant == b.int8_bias_in_dequant
+            && native_brgemm_test::same_int8_fields(a.int8, b.int8)
             && a.copy_block == b.copy_block && a.copy_par_min == b.copy_par_min;
 }
 
@@ -218,44 +219,9 @@ source_kind top_source(const native_plan_t &q) {
     return native_brgemm_test::top_source(q);
 }
 
-/// heuristic_params_t's value of field, as an integer.
-template <typename T, T heuristic_params_t::*field>
-int64_t field_value(const heuristic_params_t &p) {
-    return static_cast<int64_t>(p.*field);
-}
-
-/// The families of the routes of the float formats (the rules of BF16) or of
-/// the quantized ones (the INT8 tile), a mask of bits 1 << family.
-constexpr uint32_t route_families(bool quantized) {
-    uint32_t families = 0;
-    for (const native_route_desc_t &r : kNativeRoutes)
-        if (native_format(r.format).quantized() == quantized)
-            families |= 1u << static_cast<int>(r.family);
-    return families;
-}
-
-constexpr uint32_t kFloatFamilies = route_families(false);
-constexpr uint32_t kInt8Families = route_families(true);
-constexpr uint32_t kAllFamilies = kFloatFamilies | kInt8Families;
-
-/// What the schema dump says of a key besides its type and range: the
-/// families of the problems it applies to, whether every value keeps the
-/// output bits of the built-in plan, whether it pins a decision (else it is
-/// a constant of a rule), and its built-in value as text and in
-/// heuristic_params_t.
-struct key_doc_t {
-    const char *name;
-    uint32_t families;
-    bool same_bits;
-    bool pin;
-    const char *builtin;
-    int64_t (*value)(const heuristic_params_t &);
-};
-
-using hp_t = heuristic_params_t;
-
-/// In the order of native_config_keys().
-const key_doc_t kKeyDocs[] = {
+/// The docs of the generic keys (kGenericKeys of native_config.cpp), in their
+/// order; each family's are kNative<Type>KeyDocs (families/).
+const key_doc_t kGenericKeyDocs[] = {
         {"nr", kAllFamilies, true, true, "auto", &field_value<int, &hp_t::nr>},
         {"mr", kAllFamilies, true, true, "auto", &field_value<int, &hp_t::mr>},
         {"mb", kAllFamilies, true, true, "auto", &field_value<int, &hp_t::mb>},
@@ -296,28 +262,10 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::l3_pct>},
         {"domain_threads", kAllFamilies, true, false, "l3_domain_cores",
                 &field_value<int, &hp_t::domain_threads>},
-        {"int8_mr", kInt8Families, true, false, "12",
-                &field_value<int, &hp_t::int8_mr>},
-        {"int8_cw", kInt8Families, true, false, "32/16",
-                &field_value<uint8_t, &hp_t::int8_cw_mask>},
-        {"int8_l2_pct", kInt8Families, true, false, "50",
-                &field_value<int, &hp_t::int8_l2_pct>},
-        {"int8_kc", kInt8Families, true, true, "auto",
-                &field_value<int, &hp_t::int8_kc>},
-        {"int4_l1_pct", kInt8Families, true, false, "thread_l2",
-                &field_value<int, &hp_t::int4_l1_pct>},
-        {"direct_store", kInt8Families, true, false, "1",
-                &field_value<bool, &hp_t::direct_store>},
-        // The bias then follows the dequantization instead of fusing with
-        // it in one FMA.
-        {"bias_in_dequant", kInt8Families, false, false, "1",
-                &field_value<bool, &hp_t::bias_in_dequant>},
         {"copy_block", kAllFamilies, true, false, "64",
                 &field_value<int, &hp_t::copy_block>},
         {"bf16_copy_par_min", kFloatFamilies, true, false, "0",
                 &field_value<int64_t, &hp_t::bf16_copy_par_min>},
-        {"int8_copy_par_min", kInt8Families, true, false, "65536",
-                &field_value<int64_t, &hp_t::int8_copy_par_min>},
         {"makespan", kAllFamilies, true, false, "1",
                 &field_value<int, &hp_t::makespan>},
         {"min_gain_pct", kAllFamilies, true, false, "5",
@@ -338,24 +286,10 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::bf16_alias>},
         {"bf16_alias_mr", kFloatFamilies, true, false, "8",
                 &field_value<int, &hp_t::bf16_alias_mr>},
-        {"bf16_narrow_n", kFloatFamilies, true, false, "1",
-                &field_value<int, &hp_t::bf16_narrow_n>},
-        {"bf16_narrow_n_min_m", kFloatFamilies, true, false, "1024",
-                &field_value<int, &hp_t::bf16_narrow_n_min_m>},
-        {"bf16_traversal", kFloatFamilies, true, false, "1",
-                &field_value<int, &hp_t::bf16_traversal>},
-        {"bf16_superblock", kFloatFamilies, true, false, "1",
-                &field_value<int, &hp_t::bf16_superblock>},
-        {"sb_kib", kFloatFamilies, true, false, "16384",
-                &field_value<int, &hp_t::sb_kib>},
-        {"f16_wide_min_m", kFloatFamilies, true, false, "192",
-                &field_value<int, &hp_t::f16_wide_min_m>},
         {"blocks", kAllFamilies, true, false, "1",
                 &field_value<int, &hp_t::blocks>},
         {"bf16_blocks_min_m", kFloatFamilies, true, false, "1024",
                 &field_value<int, &hp_t::bf16_blocks_min_m>},
-        {"int8_blocks_min_m", kInt8Families, true, false, "slab_l1",
-                &field_value<int, &hp_t::int8_blocks_min_m>},
         {"cost_model", kAllFamilies, true, false, "1",
                 &field_value<int, &hp_t::cost_model>},
         {"cm_gain_pct", kAllFamilies, true, false, "5",
@@ -404,10 +338,6 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::cm_block_kib>},
         {"cm_block_k", kFloatFamilies, true, false, "2048",
                 &field_value<int, &hp_t::cm_block_k>},
-        {"cm_int8_l1_pct", kInt8Families, true, false, "0",
-                &field_value<int, &hp_t::cm_int8_l1_pct>},
-        {"cm_int4_min_m", kInt8Families, true, false, "48",
-                &field_value<int, &hp_t::cm_int4_min_m>},
         {"gemv", kAllFamilies, true, false, "1",
                 &field_value<bool, &hp_t::gemv>},
         {"gemv_blocks", kAllFamilies, true, true, "auto",
@@ -416,10 +346,55 @@ const key_doc_t kKeyDocs[] = {
                 &field_value<int, &hp_t::gemv_one_thread_pct>},
 };
 
+/// The doc tables: the generic keys' and each family's.
+/// A table of key docs: the generic keys' (keys null), or a family
+/// module's, with its key table (in whose order its docs are) and the
+/// families its module plans.
+struct key_doc_table_t {
+    const key_doc_t *docs;
+    size_t count;
+    const native_key_entry_t *keys = nullptr;
+    size_t key_count = 0;
+    uint32_t module = 0;
+};
+const key_doc_table_t kKeyDocTables[] = {
+        {kGenericKeyDocs, std::size(kGenericKeyDocs)},
+        {kNativeBf16KeyDocs, std::size(kNativeBf16KeyDocs), kNativeBf16Keys,
+                std::size(kNativeBf16Keys),
+                family_bit(native_kernel_kind_t::bf16)},
+        {kNativeF16KeyDocs, std::size(kNativeF16KeyDocs), kNativeF16Keys,
+                std::size(kNativeF16Keys),
+                family_bit(native_kernel_kind_t::f16)
+                        | family_bit(native_kernel_kind_t::f16_ph)},
+        {kNativeInt8KeyDocs, std::size(kNativeInt8KeyDocs), kNativeInt8Keys,
+                std::size(kNativeInt8Keys), kInt8Families},
+        {kNativeInt4KeyDocs, std::size(kNativeInt4KeyDocs), kNativeInt4Keys,
+                std::size(kNativeInt4Keys),
+                family_bit(native_kernel_kind_t::int4)},
+};
+
+/// The docs of every table.
+size_t key_doc_count() {
+    size_t n = 0;
+    for (const key_doc_table_t &t : kKeyDocTables)
+        n += t.count;
+    return n;
+}
+
+/// The docs named name.
+size_t key_docs_named(const std::string &name) {
+    size_t n = 0;
+    for (const key_doc_table_t &t : kKeyDocTables)
+        for (size_t i = 0; i < t.count; ++i)
+            n += name == t.docs[i].name;
+    return n;
+}
+
 /// The doc of key, nullptr for a key it does not list.
 const key_doc_t *key_doc(const native_config_key_t &k) {
-    for (const key_doc_t &d : kKeyDocs)
-        if (std::string(d.name) == k.name) return &d;
+    for (const key_doc_table_t &t : kKeyDocTables)
+        for (size_t i = 0; i < t.count; ++i)
+            if (std::string(t.docs[i].name) == k.name) return &t.docs[i];
     return nullptr;
 }
 
@@ -478,12 +453,13 @@ TEST(NativeConfigText, RoundTripsEveryKey) {
 TEST(NativeConfigText, EveryKeyAppliesToTheFamiliesOfItsDoc) {
     size_t count = 0;
     const native_config_key_t *keys = native_config_keys(count);
-    ASSERT_EQ(count, std::size(kKeyDocs));
+    ASSERT_EQ(count, key_doc_count());
     for (size_t i = 0; i < count; ++i) {
         EXPECT_EQ(keys[i].families, kNativeKeyEveryFamily) << keys[i].name;
+        const key_doc_t *doc = key_doc(keys[i]);
+        ASSERT_NE(doc, nullptr) << keys[i].name;
         for (const native_family_desc_t &f : kNativeFamilies) {
-            if (((kKeyDocs[i].families >> static_cast<int>(f.id)) & 1u) == 0)
-                continue;
+            if (((doc->families >> static_cast<int>(f.id)) & 1u) == 0) continue;
             EXPECT_TRUE(keys[i].applies_to(f.id))
                     << keys[i].name << " " << f.name;
         }
@@ -494,17 +470,29 @@ TEST(NativeConfigText, EveryKeyAppliesToTheFamiliesOfItsDoc) {
     EXPECT_FALSE(k.applies_to(native_kernel_kind_t::bf16));
 }
 
-// The key docs of the schema dump list every key, in order; each built-in
-// value is heuristic_params_t's, and each key moves the field its doc reads.
+// The key docs of the schema dump list every key once, each family's table
+// its key table's keys in order; each built-in value is heuristic_params_t's,
+// and each key moves the field its doc reads.
 TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
     size_t count = 0;
     const native_config_key_t *keys = native_config_keys(count);
-    ASSERT_EQ(count, std::size(kKeyDocs));
+    ASSERT_EQ(count, key_doc_count());
+    // A module's docs follow its key table, and name only the families its
+    // module plans (the INT8 tile's keys those of INT4 too).
+    for (const key_doc_table_t &t : kKeyDocTables) {
+        if (t.keys == nullptr) continue;
+        ASSERT_EQ(t.key_count, t.count);
+        for (size_t i = 0; i < t.count; ++i) {
+            EXPECT_EQ(std::string(t.keys[i].key.name), t.docs[i].name) << i;
+            EXPECT_NE(t.docs[i].families, 0u) << t.docs[i].name;
+            EXPECT_EQ(t.docs[i].families & ~t.module, 0u) << t.docs[i].name;
+        }
+    }
     const heuristic_params_t defaults;
     for (size_t i = 0; i < count; ++i) {
         const native_config_key_t &k = keys[i];
-        const key_doc_t &d = kKeyDocs[i];
-        ASSERT_EQ(std::string(k.name), d.name) << i;
+        ASSERT_EQ(key_docs_named(k.name), 1u) << k.name;
+        const key_doc_t &d = *key_doc(k);
         const int64_t v = d.value(defaults);
         int64_t text_value = 0;
         const bool integer = k.type == native_key_type_t::int32
@@ -673,9 +661,9 @@ TEST(NativeConfigText, RuleSwitchesSetOff) {
     EXPECT_EQ(off.l1_pass, 0);
     EXPECT_EQ(off.traffic_groups, 0);
     EXPECT_EQ(off.bf16_alias, 0);
-    EXPECT_EQ(off.bf16_narrow_n, 0);
-    EXPECT_EQ(off.bf16_traversal, 0);
-    EXPECT_EQ(off.bf16_superblock, 0);
+    EXPECT_EQ(off.bf16.narrow_n, 0);
+    EXPECT_EQ(off.bf16.traversal, 0);
+    EXPECT_EQ(off.bf16.superblock, 0);
     EXPECT_EQ(off.blocks, 0);
     // The rule constants take any legal value; the switches stay as they
     // are.
@@ -691,10 +679,10 @@ TEST(NativeConfigText, RuleSwitchesSetOff) {
     EXPECT_EQ(tuned.l1_pct, 1000);
     EXPECT_EQ(tuned.l1_pass_max_mb, 8192);
     EXPECT_EQ(tuned.bf16_alias_mr, 12);
-    EXPECT_EQ(tuned.bf16_narrow_n_min_m, 1);
-    EXPECT_EQ(tuned.f16_wide_min_m, 1);
+    EXPECT_EQ(tuned.bf16.narrow_n_min_m, 1);
+    EXPECT_EQ(tuned.f16.wide_min_m, 1);
     EXPECT_EQ(tuned.bf16_blocks_min_m, 1);
-    EXPECT_EQ(tuned.int8_blocks_min_m, 1073741824);
+    EXPECT_EQ(tuned.int8.blocks_min_m, 1073741824);
 }
 
 TEST(NativeConfigText, MergeAndApply) {
@@ -719,8 +707,8 @@ TEST(NativeConfigText, MergeAndApply) {
     const heuristic_params_t same
             = apply_native_config(heuristic_params_t {}, native_config_t {});
     EXPECT_EQ(same.nr, 0);
-    EXPECT_EQ(same.int8_copy_par_min, 65536);
-    EXPECT_EQ(same.int8_cw_mask, kNativeInt8CwAll);
+    EXPECT_EQ(same.int8.copy_par_min, 65536);
+    EXPECT_EQ(same.int8.cw_mask, kNativeInt8CwAll);
 }
 
 TEST(NativeConfigValidate, BuiltInPlansAreLegal) {
@@ -943,27 +931,27 @@ TEST(NativeConfigValidate, RejectsEachRule) {
             EXPECT_EQ(validate_native_plan(wide, ip), nullptr) << nr;
     }
     EXPECT_TRUE(rejects(
-            ip, i, [](native_plan_t &q) { q.int8_cw_mask = kNativeInt8Cw32; }));
+            ip, i, [](native_plan_t &q) { q.int8.cw_mask = kNativeInt8Cw32; }));
     // Outside BF16, column groups divide the team and the column tiles.
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 5; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 3; }));
-    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv1 = 13; }));
-    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv1 = 0; }));
-    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8_rows_nv2 = 13; }));
+    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv1 = 13; }));
+    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv1 = 0; }));
+    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv2 = 13; }));
     EXPECT_TRUE(
-            rejects(ip, i, [](native_plan_t &q) { q.int8_pass_quads = -1; }));
+            rejects(ip, i, [](native_plan_t &q) { q.int8.pass_quads = -1; }));
     EXPECT_TRUE(
-            rejects(ip, i, [](native_plan_t &q) { q.int8_pass_budget = -1; }));
+            rejects(ip, i, [](native_plan_t &q) { q.int8.pass_budget = -1; }));
     // A per-group problem takes the group kernel's rows per call, 12 at 16
     // columns and 6 at 32; more rows at 32 columns are illegal for it, and
     // the per-channel plan with them too.
     native_problem_t gp = ip;
     gp.int8_scheme = native_int8_scheme_t::per_group;
     const native_plan_t g = heuristic_plan(gp, u, heuristic_params_t {});
-    EXPECT_EQ(g.int8_rows_nv1, 12);
-    EXPECT_EQ(g.int8_rows_nv2, 6);
+    EXPECT_EQ(g.int8.rows_nv1, 12);
+    EXPECT_EQ(g.int8.rows_nv2, 6);
     ASSERT_EQ(validate_native_plan(g, gp), nullptr);
-    EXPECT_TRUE(rejects(gp, g, [](native_plan_t &q) { q.int8_rows_nv2 = 7; }));
+    EXPECT_TRUE(rejects(gp, g, [](native_plan_t &q) { q.int8.rows_nv2 = 7; }));
     EXPECT_NE(validate_native_plan(i, gp), nullptr);
     // An s4 weight of several groups takes the INT4 group kernel's rows, 12
     // and 6; one of one group over K the kernels of one group, 12 at both
@@ -974,19 +962,19 @@ TEST(NativeConfigValidate, RejectsEachRule) {
     s4.wei_scale_bytes = 2;
     const native_plan_t q4 = heuristic_plan(s4, u, heuristic_params_t {});
     EXPECT_FALSE(s4.int4_one_group());
-    EXPECT_EQ(q4.int8_rows_nv1, 12);
-    EXPECT_EQ(q4.int8_rows_nv2, 6);
+    EXPECT_EQ(q4.int8.rows_nv1, 12);
+    EXPECT_EQ(q4.int8.rows_nv2, 6);
     ASSERT_EQ(validate_native_plan(q4, s4), nullptr);
-    EXPECT_TRUE(rejects(s4, q4, [](native_plan_t &q) { q.int8_rows_nv2 = 7; }));
+    EXPECT_TRUE(rejects(s4, q4, [](native_plan_t &q) { q.int8.rows_nv2 = 7; }));
     native_problem_t whole = s4;
     whole.wei_group_size = whole.K;
     const native_plan_t q1 = heuristic_plan(whole, u, heuristic_params_t {});
     EXPECT_TRUE(whole.int4_one_group());
-    EXPECT_EQ(q1.int8_rows_nv1, 12);
-    EXPECT_EQ(q1.int8_rows_nv2, 12);
+    EXPECT_EQ(q1.int8.rows_nv1, 12);
+    EXPECT_EQ(q1.int8.rows_nv2, 12);
     ASSERT_EQ(validate_native_plan(q1, whole), nullptr);
     EXPECT_TRUE(
-            rejects(whole, q1, [](native_plan_t &q) { q.int8_rows_nv2 = 13; }));
+            rejects(whole, q1, [](native_plan_t &q) { q.int8.rows_nv2 = 13; }));
     const char *why = validate_native_plan(q1, s4);
     ASSERT_NE(why, nullptr);
     EXPECT_EQ(std::string(why).rfind("no INT4 kernel for the rows per call", 0),
@@ -1000,7 +988,7 @@ TEST(NativeConfigValidate, RejectsEachRule) {
     EXPECT_EQ(s4.route(), native_route_t::s4_group);
     EXPECT_EQ(gp.route(), native_route_t::s8_group);
     const native_plan_t q0 = heuristic_plan(zero, u, heuristic_params_t {});
-    EXPECT_EQ(q0.int8_rows_nv2, 12);
+    EXPECT_EQ(q0.int8.rows_nv2, 12);
     EXPECT_EQ(validate_native_plan(q0, zero), nullptr);
 }
 
@@ -2638,19 +2626,19 @@ TEST(NativeConfigPlanner, PerChannelKeysSkipPerGroupProblems) {
         EXPECT_EQ(warnings_of([&] { q = planner.plan(group); }), 0);
         EXPECT_TRUE(entry.scope_noted.load());
         heuristic_params_t hp;
-        hp.int8_mr = 4;
-        hp.direct_store = false;
+        hp.int8.mr = 4;
+        hp.int8.direct_store = false;
         EXPECT_TRUE(same_grid(q, heuristic_plan(group, u, hp)));
-        EXPECT_FALSE(q.int8_direct_store);
-        EXPECT_EQ(q.int8_scheme, native_int8_scheme_t::per_group);
+        EXPECT_FALSE(q.int8.direct_store);
+        EXPECT_EQ(q.int8.scheme, native_int8_scheme_t::per_group);
         EXPECT_EQ(top_source(q), source_kind::override);
         EXPECT_EQ(native_plan_config_text(q), "int8_mr=4,direct_store=0");
         EXPECT_EQ(validate_native_plan(q, group), nullptr);
         const native_plan_t c = planner.plan(channel);
-        hp.int8_kc = 64;
+        hp.int8.kc = 64;
         EXPECT_TRUE(same_grid(c, heuristic_plan(channel, u, hp)));
-        EXPECT_EQ(c.int8_pass_quads, 16);
-        EXPECT_FALSE(c.int8_direct_store);
+        EXPECT_EQ(c.int8.pass_quads, 16);
+        EXPECT_FALSE(c.int8.direct_store);
         EXPECT_EQ(native_plan_config_text(c),
                 "int8_mr=4,int8_kc=64,direct_store=0");
     }
@@ -3350,7 +3338,8 @@ nlohmann::ordered_json schema_json() {
             if ((e.accel_ops & (1u << i)) != 0)
                 ops.push_back(kNativeAccelOpNames[i]);
         families.push_back({{"name", f.name}, {"isa", isa_name(f.isa)},
-                {"k_step", f.k_step}, {"slab_cols", native_slab_cols(f.id)},
+                {"k_step", f.k_step}, {"k_block", f.k_block},
+                {"slab_cols", native_slab_cols(f.id)},
                 {"operand_bits", f.operand_bits},
                 {"vector_cols", f.vector_cols},
                 {"path", kNativeDotPathNames[static_cast<int>(f.path)]},
@@ -3563,7 +3552,11 @@ TEST(NativeConfigSchema, SchemaDump) {
             json::array({"bf16", "f32", "f16", "f16_ph"}));
     EXPECT_EQ(key("kc").value("int8_schemes", json()), json::array());
     EXPECT_EQ(key("int4_l1_pct").value("families", json()),
-            json::array({"int8", "int4"}));
+            json::array({"int4"}));
+    EXPECT_EQ(key("bf16_traversal").value("families", json()),
+            json::array({"bf16"}));
+    EXPECT_EQ(key("f16_wide_min_m").value("families", json()),
+            json::array({"f16", "f16_ph"}));
     EXPECT_EQ(key("int4_l1_pct").value("int8_schemes", json()),
             json::array({"per_group"}));
     EXPECT_EQ(key("int8_cw").value("default", json()), json::array({32, 16}));
@@ -3821,9 +3814,10 @@ TEST(NativeConfigSchema, SchemaDump) {
     ASSERT_EQ(doc.at("families").size(), std::size(kNativeFamilies));
     EXPECT_EQ(doc.at("families")[5],
             json::parse(R"({"name": "f16_ph", "isa": "avx512fp16",
-                    "k_step": 1, "slab_cols": 64, "operand_bits": 16,
-                    "vector_cols": 32, "path": "fp16", "engine": "vec",
-                    "acc": "regs", "a_layout": "rows", "accel_ops": []})"));
+                    "k_step": 1, "k_block": 256, "slab_cols": 64,
+                    "operand_bits": 16, "vector_cols": 32, "path": "fp16",
+                    "engine": "vec", "acc": "regs", "a_layout": "rows",
+                    "accel_ops": []})"));
     for (const json &c : doc.at("kernels"))
         EXPECT_EQ(std::make_tuple(
                           c.at("engine"), c.at("tile_mt"), c.at("tile_nt")),
@@ -4009,13 +4003,13 @@ TEST(NativeConfigSchema, PlanLineFields) {
     }, "the fields of the plan line");
 }
 
-// The offline tuner (tools/native_brgemm_tuning) knows the planner through
-// its schema fixture, the dump above: this build's config keys, match keys,
-// rule features and comparisons, tuning-file names, plan-line fields and
-// gemv values, the kernels of every kind this CPU has, and the fields of
-// the hw and uarch blocks.  A change to any of them fails here until the tuner follows
-// it and its fixtures are refreshed (refresh_fixtures.sh), and its own
-// tests pass on the new fixture.
+// The offline tuner (tools/native_brgemm_tuning) knows the planner through its
+// schema fixture, the dump above: this build's config keys, match keys, rule
+// features and comparisons, tuning-file names, plan-line fields and gemv
+// values, the kernels of every kind this CPU has, and the fields of the hw and
+// uarch blocks.  A change to any of them fails here until the tuner follows it
+// and its fixtures are refreshed (refresh_fixtures.sh), and its own tests pass
+// on the new fixture.
 TEST(NativeConfigSchema, TheTunerFollowsThePlanner) {
 #ifndef ZENDNNL_TUNER_SCHEMA
     GTEST_SKIP() << "built without the path of the tuner's schema";

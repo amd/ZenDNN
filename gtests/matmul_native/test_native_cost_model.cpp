@@ -47,151 +47,79 @@
 
 #include <gtest/gtest.h>
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_passes.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
+#include "matmul_native/native_cost_model_test_utils.hpp"
 
 namespace {
 
-namespace nat = zendnnl::lowoha::matmul::native;
-using zendnnl::memory::data_type_t;
+using namespace native_brgemm_test::cost_model;
 
-/// 48 KiB of L1d, 1 MiB of L2 and l3_mib MiB of L3 per domain of domain
-/// cores, and the class default's model, which does not price kernels by
-/// path (native_dot_prices) and has no memory terms of its own.
-nat::UarchParams caches(int l3_mib, int domain) {
-    nat::UarchParams u = nat::detect_uarch();
-    u.l1d_bytes = 48 << 10;
-    u.l2_bytes = 1 << 20;
-    u.l3_domain_bytes = l3_mib << 20;
-    u.family_l3_cores = 1;
-    u.l3_domain_cores = domain;
-    const nat::UarchParams class_default;
-    std::copy(
-            std::begin(class_default.dot), std::end(class_default.dot), u.dot);
-    u.dot_source = nat::native_dot_source_t::class_default;
-    u.mem_cycles = u.stream_cycles = 0;
-    u.fma_ports = 2;
-    return u;
+// The options a family sets on the core's steps of rows calls, which no row
+// of today sets (each default is the core's step): native_rows_passes_t's
+// l1_always takes the L1 pass whatever the switch, a call of more than
+// l1_max_m rows keeps the passes of the L2 rule, and l1_pct gives the pass
+// its share of L1 where the l1_pct key is at its rule; native_rows_model_t's
+// short_rows false weighs no variant of cm_short_rows rows per call.
+TEST(NativeCostModel, OptionsOfTheRowsSteps) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs the BF16 kernels";
+    const nat::UarchParams &u = domains8();
+    const nat::native_problem_t p = problem(64, 4096, 4096, 8, true);
+    const auto passes = [&](const nat::heuristic_params_t &hp,
+                                const nat::native_rows_passes_t &o) {
+        const nat::native_plan_ctx_t c = nat::native_plan_ctx(p, u, hp);
+        nat::native_plan_t q = nat::native_rules_plan(p, u, hp);
+        q.kc = p.K;
+        nat::native_rows_k_passes(c, q, o);
+        return q.kc;
+    };
+    const nat::heuristic_params_t on = params(""), off = params("l1_pass=0");
+    const int l1 = passes(on, {}), l2 = passes(off, {});
+    ASSERT_NE(l1, l2) << "the block takes the L1 pass";
+    nat::native_rows_passes_t always;
+    always.l1_always = true;
+    EXPECT_EQ(passes(off, always), l1);
+    nat::native_rows_passes_t fewer;
+    fewer.l1_max_m = p.M - 1;
+    EXPECT_EQ(passes(on, fewer), l2);
+    nat::native_rows_passes_t share;
+    share.l1_pct = 40;
+    EXPECT_EQ(passes(on, share), passes(params("l1_pct=40"), {}));
+    EXPECT_NE(passes(on, share), l1);
+    EXPECT_EQ(
+            passes(params("l1_pct=60"), share), passes(params("l1_pct=60"), {}))
+            << "the key's share wins over the family's";
+
+    const nat::native_problem_t s = problem(1024, 4096, 4096, 32, true);
+    const nat::heuristic_params_t hp;
+    const nat::native_plan_ctx_t c = nat::native_plan_ctx(s, domains32(), hp);
+    const nat::native_plan_t r = nat::native_rules_plan(s, domains32(), hp);
+    ASSERT_EQ(nat::native_rows_model_plan(c, r, {}).mr, 8) << text(r);
+    nat::native_rows_model_t no_short;
+    no_short.short_rows = false;
+    EXPECT_EQ(nat::native_rows_model_plan(c, r, no_short).mr, r.mr);
 }
 
-const nat::UarchParams &domains8() {
-    static const nat::UarchParams u = caches(32, 8);
-    return u;
+// The default machine model prices every compute path: UarchParams'
+// constructor spells out one dot entry a path, and a path without its
+// entry would take zero dot products a cycle.
+TEST(NativeCostModel, EveryDotPathHasItsDefault) {
+    const nat::UarchParams u;
+    for (int i = 0; i < nat::kNativeDotPaths; ++i) {
+        EXPECT_GT(u.dot[i].ipc, 0.0) << nat::kNativeDotPathNames[i];
+        EXPECT_GT(u.dot[i].latency, 0) << nat::kNativeDotPathNames[i];
+    }
 }
-
-const nat::UarchParams &domains32() {
-    static const nat::UarchParams u = caches(128, 32);
-    return u;
-}
-
-const nat::UarchParams &domains16() {
-    static const nat::UarchParams u = caches(32, 16);
-    return u;
-}
-
-/// The model takes a variant only as a legal plan, and a plan is legal only
-/// with this CPU's kernels for it: the tests of BF16 choices need
-/// AVX512-BF16 and those of INT8 and s4 choices AVX512-VNNI.  The prices
-/// themselves need neither.
-bool bf16_kernels() {
-    return nat::detect_uarch().avx512bf16;
-}
-
-bool int8_kernels() {
-    return nat::detect_uarch().avx512vnni;
-}
-
-/// A dense call of the framework's linear layers: a bf16 source, bf16
-/// destination, no bias; INT8: per-channel weights, a bf16 source quantized
-/// in the call.
-nat::native_problem_t problem(int M, int N, int K, int threads, bool bf16) {
-    nat::native_problem_t p;
-    p.M = M;
-    p.N = N;
-    p.K = K;
-    p.pack_nr = nat::kNativeLayoutPackNr;
-    p.threads = threads;
-    p.src_dt = data_type_t::bf16;
-    p.wei_dt = bf16 ? data_type_t::bf16 : data_type_t::s8;
-    p.dst_dt = data_type_t::bf16;
-    p.dynamic_quant = !bf16;
-    return p;
-}
-
-/// The problem of an s4 weight in groups of gs with scales of scale_bytes
-/// over a bf16 source quantized in the call.
-nat::native_problem_t int4_problem(
-        int M, int N, int K, int threads, int gs, int scale_bytes = 2) {
-    nat::native_problem_t p = problem(M, N, K, threads, false);
-    p.wei_dt = data_type_t::s4;
-    p.int8_scheme = nat::native_int8_scheme_t::per_group;
-    p.wei_group_size = gs;
-    p.wei_scale_bytes = scale_bytes;
-    return p;
-}
-
-nat::heuristic_params_t params(const std::string &text) {
-    nat::native_config_t cfg;
-    std::string why;
-    EXPECT_TRUE(nat::parse_native_config(text, cfg, why))
-            << text << ": " << why;
-    return nat::apply_native_config(nat::heuristic_params_t {}, cfg);
-}
-
-/// The built-in plan, and the rules' plan without the cost model.
-nat::native_plan_t plan(
-        const nat::UarchParams &u, int M, int N, int K, int threads) {
-    return nat::heuristic_plan(
-            problem(M, N, K, threads, true), u, nat::heuristic_params_t {});
-}
-
-nat::native_plan_t rules(
-        const nat::UarchParams &u, int M, int N, int K, int threads) {
-    return nat::heuristic_plan(
-            problem(M, N, K, threads, true), u, params("cost_model=0"));
-}
-
-/// The same for a per-channel INT8 call.
-nat::native_plan_t plan8(
-        const nat::UarchParams &u, int M, int N, int K, int threads) {
-    return nat::heuristic_plan(
-            problem(M, N, K, threads, false), u, nat::heuristic_params_t {});
-}
-
-nat::native_plan_t rules8(
-        const nat::UarchParams &u, int M, int N, int K, int threads) {
-    return nat::heuristic_plan(
-            problem(M, N, K, threads, false), u, params("cost_model=0"));
-}
-
-bool same(const nat::native_plan_t &a, const nat::native_plan_t &b) {
-    return a.nr == b.nr && a.mr == b.mr && a.mb == b.mb && a.kc == b.kc
-            && a.threads == b.threads && a.col_groups == b.col_groups
-            && a.unit_tiles == b.unit_tiles && a.row_unit == b.row_unit
-            && a.traversal == b.traversal
-            && a.scratch_floats == b.scratch_floats
-            && a.int8_rows_nv1 == b.int8_rows_nv1
-            && a.int8_rows_nv2 == b.int8_rows_nv2
-            && a.int8_pass_quads == b.int8_pass_quads;
-}
-
-std::string text(const nat::native_plan_t &q) {
-    return "nr=" + std::to_string(q.nr) + " mr=" + std::to_string(q.mr)
-            + " mb=" + std::to_string(q.mb) + " kc=" + std::to_string(q.kc)
-            + " threads=" + std::to_string(q.threads)
-            + " col_groups=" + std::to_string(q.col_groups)
-            + " int8_rows=" + std::to_string(q.int8_rows_nv2)
-            + " int8_pass=" + std::to_string(q.int8_pass_quads);
-}
-
-const nat::UarchParams *const kBoth[] = {&domains8(), &domains32()};
 
 // A tile of 16 rows takes two calls of 8 rows and the L1 pass of two full
 // calls instead of a call of 12 rows and one of 4, on both hierarchies and on
@@ -638,76 +566,6 @@ TEST(NativeCostModel, ShortBlocksForLongMemoryBoundStreams) {
             32);
 }
 
-// Where one core streams slower than its share of the link, the M blocks
-// of a BF16 team that fills each L3 domain it spans take only a K above
-// cm_block_k: on the 32-thread domains the M 32 lm_heads of N 262144,
-// K 1536 and of N 151936, K 2048 keep their K passes at 32 threads, which
-// the 8- and 16-thread domains replace by the blocks, and K 2560 takes
-// them.  cm_block_k=0 and a slower core's limit lifted give the blocks
-// back.  Teams of 8 to 28 and of 48 threads, and f16 plans, take the plan
-// of no bound: the blocks at 16 threads for N 128256, K 2048.
-TEST(NativeCostModel, ShortBlocksNeedALongerKWhereOneCoreStreamsSlower) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const nat::heuristic_params_t unbounded = params("cm_block_k=0");
-    const int heads[][2] = {{262144, 1536}, {151936, 2048}, {128256, 2048}};
-    for (const auto &s : heads)
-        for (const int threads : {8, 16, 24, 28, 48}) {
-            SCOPED_TRACE("N " + std::to_string(s[0]) + " K "
-                    + std::to_string(s[1]) + " threads "
-                    + std::to_string(threads));
-            const nat::native_problem_t p
-                    = problem(32, s[0], s[1], threads, true);
-            EXPECT_TRUE(same(nat::heuristic_plan(p, domains32(),
-                                     nat::heuristic_params_t {}),
-                    nat::heuristic_plan(p, domains32(), unbounded)));
-        }
-    const nat::native_plan_t t16 = plan(domains32(), 32, 128256, 2048, 16);
-    EXPECT_EQ(t16.mb, 6) << text(t16);
-    EXPECT_EQ(t16.kc, 2048);
-    for (const auto &s : heads) {
-        SCOPED_TRACE(
-                "f16 N " + std::to_string(s[0]) + " K " + std::to_string(s[1]));
-        nat::native_problem_t p = problem(32, s[0], s[1], 32, true);
-        p.src_dt = p.wei_dt = p.dst_dt = data_type_t::f16;
-        const nat::native_plan_t f = nat::heuristic_plan(
-                p, domains32(), nat::heuristic_params_t {});
-        EXPECT_TRUE(same(f, nat::heuristic_plan(p, domains32(), unbounded)));
-        if (f.kind == nat::native_kernel_kind_t::f16_ph && s[0] != 128256) {
-            EXPECT_EQ(f.mb, 6) << text(f);
-            EXPECT_EQ(f.kc, s[1]);
-        }
-    }
-    const int shapes[][2] = {{262144, 1536}, {151936, 2048}};
-    for (const auto &s : shapes) {
-        SCOPED_TRACE(
-                "N " + std::to_string(s[0]) + " K " + std::to_string(s[1]));
-        const nat::native_problem_t p = problem(32, s[0], s[1], 32, true);
-        const nat::native_plan_t q = plan(domains32(), 32, s[0], s[1], 32);
-        EXPECT_EQ(q.mb, 32) << text(q);
-        EXPECT_LT(q.kc, s[1]);
-        for (const nat::UarchParams *u : {&domains8(), &domains16()}) {
-            const nat::native_plan_t b = plan(*u, 32, s[0], s[1], 32);
-            EXPECT_EQ(b.mb, 6) << text(b);
-            EXPECT_EQ(b.kc, s[1]);
-        }
-        for (const std::string lift :
-                {"cm_block_k=0", "cm_stream_cycles=424"}) {
-            const nat::native_plan_t b
-                    = nat::heuristic_plan(p, domains32(), params(lift));
-            EXPECT_EQ(b.mb, 6) << lift << " " << text(b);
-            EXPECT_EQ(b.kc, s[1]) << lift;
-            EXPECT_EQ(nat::validate_native_plan(b, p), nullptr) << lift;
-        }
-    }
-    const nat::native_plan_t r = plan(domains32(), 32, 262144, 2560, 32);
-    EXPECT_EQ(r.mb, 6) << text(r);
-    EXPECT_EQ(r.kc, 2560);
-    EXPECT_EQ(nat::heuristic_plan(problem(32, 262144, 2560, 32, true),
-                      domains32(), params("cm_block_k=2560"))
-                      .mb,
-            32);
-}
-
 // The rules for long weight streams keep a blocks schedule and its unit
 // tiles: under schedule=blocks,mr=12 the M 55 block of N 65536, K 5120 on
 // the 32-thread domain takes the long K pass (2048) in the blocks of the
@@ -741,216 +599,6 @@ TEST(NativeCostModel, LongStreamRulesKeepTheBlocksSchedule) {
     EXPECT_GT(q.unit_tiles, 0);
 }
 
-// A BF16 slice of 2048 to 8191 rows and N of 384 to 3072 takes the blocks
-// schedule on 31 threads of the 8-core domains: M 2048 of N 768, K 3072 and
-// of N 576, K 2048, and M 4096 and 8191 of N 3072, K 768; M 1024, M 8192,
-// N 288, N 4096, a bf16_blocks_min_m above M and blocks=0 keep the slice,
-// and the row groups an earlier rule gives (the traffic rule's at M 6144 of
-// N 768, K 3072, and those of 32 threads without the makespan and traffic
-// rules) stay.  On 63 threads of 32-core domains N starts at 768: M 2048 of
-// N 576 keeps the slice, of N 768, K 3072 takes the blocks schedule.
-TEST(NativeCostModel, MidRowsNarrowBf16TakesTheBlocksSchedule) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const auto at = [](int M, int N, int K, const std::string &pin) {
-        return nat::heuristic_plan(problem(M, N, K, 31, true), domains8(),
-                pin.empty() ? nat::heuristic_params_t {} : params(pin));
-    };
-    for (const auto &s : {std::array<int, 3> {2048, 768, 3072},
-                 std::array<int, 3> {8191, 3072, 768},
-                 std::array<int, 3> {4096, 3072, 768}}) {
-        const nat::native_plan_t q = at(s[0], s[1], s[2], "");
-        EXPECT_GT(q.unit_tiles, 0) << s[0] << " " << text(q);
-        EXPECT_EQ(q.col_groups, 0) << s[0];
-        EXPECT_EQ(nat::validate_native_plan(
-                          q, problem(s[0], s[1], s[2], 31, true)),
-                nullptr)
-                << s[0];
-        EXPECT_EQ(at(s[0], s[1], s[2], "blocks=0").unit_tiles, 0) << s[0];
-    }
-    EXPECT_EQ(at(1024, 768, 3072, "").unit_tiles, 0);
-    EXPECT_EQ(at(8192, 768, 3072, "").unit_tiles, 0);
-    EXPECT_EQ(at(4096, 288, 1536, "").unit_tiles, 0);
-    EXPECT_EQ(at(2048, 4096, 1024, "").unit_tiles, 0);
-    EXPECT_EQ(at(2048, 768, 3072, "bf16_blocks_min_m=4096").unit_tiles, 0);
-    EXPECT_GT(at(4096, 3072, 768, "bf16_blocks_min_m=4096").unit_tiles, 0);
-    const nat::native_plan_t traffic = at(6144, 768, 3072, "");
-    EXPECT_GT(traffic.col_groups, 0) << text(traffic);
-    EXPECT_EQ(traffic.unit_tiles, 0) << text(traffic);
-    const nat::native_plan_t groups
-            = nat::heuristic_plan(problem(4096, 768, 4096, 32, true),
-                    domains8(), params("makespan=0,traffic_groups=0"));
-    EXPECT_GT(groups.col_groups, 0) << text(groups);
-    EXPECT_EQ(groups.unit_tiles, 0) << text(groups);
-    EXPECT_GT(at(2048, 576, 2048, "").unit_tiles, 0);
-    const auto wide = [](int M, int N, int K) {
-        return nat::heuristic_plan(problem(M, N, K, 63, true), domains32(),
-                nat::heuristic_params_t {});
-    };
-    EXPECT_EQ(wide(2048, 576, 2048).unit_tiles, 0);
-    EXPECT_GT(wide(2048, 768, 3072).unit_tiles, 0);
-}
-
-// The traversal rule of a BF16 slice, case by case on the 8-core domains:
-// each trigger at its bound and just past it, on a slice (31 threads where
-// no rule takes row groups, the slice schedule, or 32 threads without the
-// makespan, traffic and blocks rules), the ViT FFN down projection, K at
-// 8192 and above it, and the plans it leaves at m_inner: decode rows, N
-// above M (on the slice schedule), row groups, the blocks schedule and its
-// narrow-N case, no L3, the switch off.  m_inner pinned is the default the rule
-// reads; n_inner pinned stays.
-TEST(NativeCostModel, TraversalRuleCases) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    using tr = nat::native_traversal_t;
-    enum schedule_t { slice, row_groups, blocks };
-    const std::string iso = "makespan=0,traffic_groups=0,blocks=0";
-    const std::string sliced = "schedule=slice";
-    const struct {
-        const char *what;
-        int M, N, K, threads;
-        std::string pin;
-        bool l3;
-        schedule_t schedule;
-        tr want;
-    } cases[] = {
-            {"K up to 1024, 4 sources fill a domain", 4096, 4096, 1024, 31, "",
-                    true, slice, tr::n_inner},
-            {"4 sources just short of a domain", 4096, 4096, 1022, 31, "", true,
-                    slice, tr::m_inner},
-            {"source of 2 domains", 16384, 4096, 2048, 32, iso, true, slice,
-                    tr::n_inner},
-            {"source just short of 2 domains", 16368, 4096, 2048, 32, iso, true,
-                    slice, tr::m_inner},
-            {"N 2048 from 4096 rows", 4096, 2048, 2048, 32, iso, true, slice,
-                    tr::n_inner},
-            {"N 2048 below 4096 rows", 4064, 2048, 2048, 32, iso, true, slice,
-                    tr::m_inner},
-            {"N above 2048 at 4096 rows", 4096, 2080, 2048, 32, iso, true,
-                    slice, tr::m_inner},
-            {"ViT FFN down projection", 25088, 768, 3072, 31, sliced, true,
-                    slice, tr::n_inner},
-            {"K 8192", 16384, 4096, 8192, 31, sliced, true, slice, tr::n_inner},
-            {"K above 8192", 16384, 4096, 8224, 31, sliced, true, slice,
-                    tr::m_inner},
-            {"an LLM FFN down projection of K 18944", 16384, 3584, 18944, 31,
-                    sliced, true, slice, tr::m_inner},
-            {"decode rows", 128, 128, 16384, 31, "", true, slice, tr::m_inner},
-            {"N above M", 4096, 8192, 1024, 31, sliced, true, slice,
-                    tr::m_inner},
-            {"row groups of the traffic rule", 8192, 768, 3072, 31, "", true,
-                    row_groups, tr::m_inner},
-            {"blocks schedule", 2048, 768, 3072, 31, "", true, blocks,
-                    tr::m_inner},
-            {"narrow-N blocks schedule", 4096, 96, 1536, 16, "unit_tiles=1",
-                    true, blocks, tr::m_inner},
-            {"no L3", 4096, 4096, 1024, 31, "", false, slice, tr::m_inner},
-            {"switch off", 4096, 4096, 1024, 31, "bf16_traversal=0", true,
-                    slice, tr::m_inner},
-            {"m_inner pinned", 4096, 4096, 1024, 31, "traversal=m_inner", true,
-                    slice, tr::n_inner},
-            {"n_inner pinned, switch off", 4096, 4096, 1024, 31,
-                    "bf16_traversal=0,traversal=n_inner", true, slice,
-                    tr::n_inner},
-    };
-    const nat::UarchParams no_l3 = caches(0, 8);
-    for (const auto &c : cases) {
-        const nat::native_plan_t q = nat::heuristic_plan(
-                problem(c.M, c.N, c.K, c.threads, true),
-                c.l3 ? domains8() : no_l3,
-                c.pin.empty() ? nat::heuristic_params_t {} : params(c.pin));
-        const schedule_t got = q.unit_tiles > 0 ? blocks
-                : q.col_groups > 0              ? row_groups
-                                                : slice;
-        EXPECT_EQ(got, c.schedule) << c.what << " " << text(q);
-        EXPECT_EQ(q.traversal, c.want) << c.what << " " << text(q);
-    }
-}
-
-// The superblock rule of a BF16 m_inner slice, case by case on the 8-core
-// domains: a superblock of sb_kib KiB of source rows, at least one row block,
-// at K 11008 and 4096 over a source larger than an L3 domain, on the slice
-// schedule (the traffic rule takes row groups there), and with a smaller
-// sb_kib;
-// over a source that fits a domain, where a domain's share of
-// the weight and one superblock fit half of its L3, at the bound where one
-// superblock takes every row block and just past it, and where they do not
-// fit; and the plans it leaves without, each of which takes superblocks
-// without its condition: decode rows (two), n_inner (21, at 32 threads
-// below), the blocks schedule (ten); and row groups, one column tile and the
-// switch off.
-TEST(NativeCostModel, SuperblockRuleCases) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const struct {
-        const char *what;
-        int M, N, K, threads;
-        const char *pin;
-        int want;
-    } cases[] = {
-            {"K 11008: three row blocks", 16384, 4096, 11008, 31,
-                    "schedule=slice", 3},
-            {"K 4096: ten row blocks", 16384, 32000, 4096, 31, "schedule=slice",
-                    10},
-            {"sb_kib 3072: two row blocks", 16384, 32000, 4096, 31,
-                    "schedule=slice,sb_kib=3072", 2},
-            {"sb_kib 1: one row block", 16384, 32000, 4096, 31,
-                    "schedule=slice,sb_kib=1", 1},
-            {"a weight that stays: five of six row blocks", 1152, 2048, 4096,
-                    31, "sb_kib=7680,mb=192", 5},
-            {"a weight that stays: five row blocks in all", 960, 2048, 4096, 31,
-                    "sb_kib=7680,mb=192", 0},
-            {"a weight that stays: one superblock at the default", 1152, 2048,
-                    4096, 31, "", 0},
-            {"a weight over half of L3", 1152, 32000, 4096, 31, "sb_kib=7680",
-                    0},
-            {"decode rows", 128, 2048, 4096, 31, "mb=16,sb_kib=256", 0},
-            {"row groups of the traffic rule", 8192, 768, 3072, 31, "", 0},
-            {"blocks schedule", 16384, 32000, 4096, 31, "schedule=blocks", 0},
-            {"one column tile", 16384, 32, 4096, 31, "", 0},
-            {"switch off", 16384, 32000, 4096, 31,
-                    "schedule=slice,bf16_superblock=0", 0},
-    };
-    for (const auto &c : cases) {
-        const nat::native_plan_t q = nat::heuristic_plan(
-                problem(c.M, c.N, c.K, c.threads, true), domains8(),
-                *c.pin == '\0' ? nat::heuristic_params_t {} : params(c.pin));
-        EXPECT_EQ(q.sb_blocks, c.want)
-                << c.what << " " << text(q) << " m_blocks=" << q.m_blocks
-                << " unit_tiles=" << q.unit_tiles << " traversal="
-                << (q.traversal == nat::native_traversal_t::m_inner
-                                   ? "m_inner"
-                                   : "n_inner");
-    }
-    const nat::native_plan_t n_inner
-            = nat::heuristic_plan(problem(16384, 4096, 2048, 32, true),
-                    domains8(), params("makespan=0,traffic_groups=0,blocks=0"));
-    EXPECT_EQ(n_inner.traversal, nat::native_traversal_t::n_inner)
-            << text(n_inner);
-    EXPECT_EQ(n_inner.sb_blocks, 0) << text(n_inner);
-    // The narrow-N blocks schedule, which a slice the rule gave superblocks
-    // turns into, keeps none.
-    const nat::native_plan_t blocks = plan(domains8(), 2048, 256, 4096, 32);
-    EXPECT_EQ(blocks.unit_tiles, 1) << text(blocks);
-    EXPECT_EQ(blocks.sb_blocks, 0) << text(blocks);
-}
-
-// The traffic rule on the 8-core domains over a weight larger than the L3
-// share: row groups of a domain's 8 threads at 32 threads, at 31 (the last
-// group of 7) and over an odd count of column tiles (511 of N 16352), none
-// of them sliced into superblocks.
-TEST(NativeCostModel, TrafficRuleKeepsDomainRowGroupsForAnyTeam) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const struct {
-        int N, threads;
-    } cases[] = {{16384, 32}, {16384, 31}, {16352, 32}, {16352, 31}};
-    for (const auto &c : cases) {
-        const nat::native_plan_t q
-                = nat::heuristic_plan(problem(4096, c.N, 4096, c.threads, true),
-                        domains8(), nat::heuristic_params_t {});
-        EXPECT_EQ(q.col_groups, 8)
-                << "N " << c.N << " threads " << c.threads << ": " << text(q);
-        EXPECT_EQ(q.sb_blocks, 0) << text(q);
-    }
-}
-
 // Outside BF16 the traffic rule keeps the column groups that divide the
 // team, the column tiles and the domain: the INT8 plan of M 8192 takes row
 // groups of the domain's 8 threads at 32 threads, and at 31 one group per
@@ -963,134 +611,6 @@ TEST(NativeCostModel, TrafficRuleKeepsTheDividingGridOutsideBf16) {
     };
     EXPECT_EQ(at(32).col_groups, 8) << text(at(32));
     EXPECT_EQ(at(31).col_groups, 1) << text(at(31));
-}
-
-// The row groups of a team over several domains that is not a multiple of
-// the domain, case by case on the 8-core domains (an L3 share of 32 MiB): a
-// BF16 weight of half the share and just above a third of it at 31 threads
-// (the last group of 7) and at 12 (groups of 8 and 4), bands of rows of two
-// and a half blocks a group, of block_rows and of a pinned mb; bands just
-// short of them, a weight of a third of the share, 32 threads (a multiple of
-// the domain), 7 (within a domain) and the switch off keep the slice.
-TEST(NativeCostModel, UnevenTeamRowGroupRuleCases) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const struct {
-        const char *what;
-        int M, N, K, threads;
-        const char *pin;
-        int want;
-    } cases[] = {
-            {"weight of half the share", 4096, 8192, 1024, 31, "", 8},
-            {"weight just above a third of the share", 4096, 4096, 1376, 31, "",
-                    8},
-            {"12 threads", 4096, 8192, 1024, 12, "", 8},
-            {"bands of two and a half blocks", 1860, 8192, 1024, 31, "", 8},
-            {"bands of two and a half pinned blocks", 3720, 8192, 1024, 31,
-                    "mb=384", 8},
-            {"bands just short of two and a half blocks", 1856, 8192, 1024, 31,
-                    "", 0},
-            {"bands just short of two and a half pinned blocks", 3712, 8192,
-                    1024, 31, "mb=384", 0},
-            {"weight of a third of the share", 4096, 4096, 1360, 31, "", 0},
-            {"32 threads", 4096, 8192, 1024, 32, "", 0},
-            {"7 threads", 4096, 8192, 1024, 7, "", 0},
-            {"switch off", 4096, 8192, 1024, 31, "traffic_groups=0", 0},
-            {"column tiles that split evenly over the team", 16384, 3584, 3584,
-                    28, "", 0},
-            {"column tiles that split evenly at 12 threads", 8192, 3072, 3072,
-                    12, "", 0},
-            {"weight of an L3 domain", 4096, 8192, 2048, 31, "", 8},
-            {"weight just above an L3 domain", 4096, 8192, 2080, 31, "", 0},
-            {"weight above the share of l3_pct 50, within the domain", 4096,
-                    8192, 1536, 31, "l3_pct=50", 8},
-    };
-    for (const auto &c : cases) {
-        const nat::native_plan_t q = nat::heuristic_plan(
-                problem(c.M, c.N, c.K, c.threads, true), domains8(),
-                *c.pin == '\0' ? nat::heuristic_params_t {} : params(c.pin));
-        EXPECT_EQ(q.col_groups, c.want) << c.what << " " << text(q);
-        EXPECT_EQ(q.unit_tiles, 0) << c.what << " " << text(q);
-    }
-}
-
-// The blocks schedule of a BF16 output of a padded N (valid_n), case by case
-// on the 8-core domains: the vocabulary head of N 30522 at 31 and 32
-// threads, from 8192 rows, and an output just above twice the 32 MiB share;
-// rows just below 8192, an output of twice the share, one column tile, N a
-// multiple of 32, a team of one domain and the switch off keep the slice.
-TEST(NativeCostModel, PaddedNBlocksRuleCases) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const struct {
-        const char *what;
-        int M, N, valid_n, K, threads;
-        const char *pin;
-        bool blocks;
-    } cases[] = {
-            {"vocabulary head", 16384, 30528, 30522, 128, 31, "", true},
-            {"vocabulary head at 32 threads", 16384, 30528, 30522, 128, 32, "",
-                    true},
-            {"8192 rows", 8192, 30528, 30522, 768, 31, "", true},
-            {"output just above twice the share", 8192, 4128, 4097, 768, 31, "",
-                    true},
-            {"rows just below 8192", 8191, 30528, 30522, 768, 31, "", false},
-            {"output of twice the share", 8192, 4096, 4065, 768, 31, "", false},
-            {"one column tile", 1327104, 32, 16, 16, 31, "", false},
-            {"a small weight", 1327104, 64, 40, 144, 32, "", false},
-            {"output of twice the share at the call's N, above it at the "
-             "padded N",
-                    8200, 4096, 4091, 768, 31, "", false},
-            {"N a multiple of 32", 16384, 30528, 0, 128, 31, "", false},
-            {"a team of one domain", 16384, 30528, 30522, 128, 8, "", false},
-            {"switch off", 16384, 30528, 30522, 128, 31, "blocks=0", false},
-    };
-    for (const auto &c : cases) {
-        nat::native_problem_t p = problem(c.M, c.N, c.K, c.threads, true);
-        p.valid_n = c.valid_n;
-        const nat::native_plan_t q = nat::heuristic_plan(p, domains8(),
-                *c.pin == '\0' ? nat::heuristic_params_t {} : params(c.pin));
-        EXPECT_EQ(q.unit_tiles > 0, c.blocks) << c.what << " " << text(q);
-    }
-    // N 30512 into bf16 rows of half lines, into f32 rows of whole lines.
-    for (const data_type_t dst : {data_type_t::bf16, data_type_t::f32}) {
-        nat::native_problem_t p = problem(16384, 30528, 128, 31, true);
-        p.valid_n = 30512;
-        p.dst_dt = dst;
-        const nat::native_plan_t q = nat::heuristic_plan(
-                p, domains8(), nat::heuristic_params_t {});
-        EXPECT_EQ(q.unit_tiles > 0, dst == data_type_t::bf16) << text(q);
-    }
-}
-
-// BF16 L1 passes up to decode_m rows only (M 256: one pass of all of K
-// 4864 at 8 threads); the slice of a weight of twice L2 (N 512, K 2048 at M
-// 8192 and 32 threads) and the traffic rule's row groups just past it (N 544),
-// and past K 2048 (N 256, K 2080).
-TEST(NativeCostModel, SmallWeightAndL1PassBounds) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    EXPECT_EQ(plan(domains8(), 256, 896, 4864, 8).kc, 4864);
-    const int cases[][3]
-            = {{512, 2048, 0}, {544, 2048, 8}, {256, 2048, 0}, {256, 2080, 8}};
-    for (const auto &c : cases) {
-        const nat::native_plan_t q = plan(domains8(), 8192, c[0], c[1], 32);
-        EXPECT_EQ(q.col_groups, c[2]) << c[0] << " " << c[1] << " " << text(q);
-        EXPECT_EQ(q.unit_tiles, 0) << text(q);
-    }
-}
-
-// A pinned col_groups that does not divide the team takes the grid of the
-// built-in plan that has it: M 4096, N 512 at 31 threads on the 8-core
-// domains, groups of 8 and 132-row blocks.
-TEST(NativeCostModel, PinnedRowGroupsOfAnyTeamKeepTheGrid) {
-    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
-    const nat::native_plan_t q = plan(domains8(), 4096, 512, 4096, 31);
-    const nat::native_plan_t r
-            = nat::heuristic_plan(problem(4096, 512, 4096, 31, true),
-                    domains8(), params("col_groups=8"));
-    EXPECT_EQ(q.col_groups, 8) << text(q);
-    EXPECT_EQ(q.mb, 132) << text(q);
-    EXPECT_TRUE(r.col_groups == q.col_groups && r.mb == q.mb && r.nr == q.nr
-            && r.mr == q.mr)
-            << text(q) << " / " << text(r);
 }
 
 // The long K pass needs one core to stream slower than its share of the
@@ -1172,322 +692,6 @@ TEST(NativeCostModel, RowGroupsNeedTheWeightsInL3) {
                       beyond, domains32(), params("cm_group_l3_pct=200"))
                       .col_groups,
             16);
-}
-
-// The model prices per-channel INT8 tiles: K in quads at the plan's call
-// width and rows per call, one byte per weight, the K pass the INT8 tile
-// takes for the tile's rows; it prices no per-group INT8 tile.
-TEST(NativeCostModel, PricesPerChannelInt8Tiles) {
-    const nat::heuristic_params_t hp;
-    const nat::native_problem_t p = problem(16, 4096, 4096, 32, false);
-    const nat::native_plan_t q = rules8(domains32(), 16, 4096, 4096, 32);
-    const nat::native_plan_cost_t c
-            = nat::native_plan_cost(q, p, domains32(), hp);
-    EXPECT_GT(c.core, 0);
-    EXPECT_GT(c.stream, 0);
-    // The weight stream of a worker: its 4 column tiles of 32 x 4096 bytes.
-    EXPECT_DOUBLE_EQ(c.stream_kib, 4 * 32 * 4096 / 1024.0);
-    nat::native_problem_t g = p;
-    g.int8_scheme = nat::native_int8_scheme_t::per_group;
-    EXPECT_FALSE(nat::native_plan_cost_int8(g));
-    EXPECT_DOUBLE_EQ(nat::native_plan_cost(q, g, domains32(), hp).cycles, 0.0);
-    // Half the bytes of a BF16 weight: half the stream.
-    const nat::native_problem_t b = problem(16, 4096, 4096, 32, true);
-    EXPECT_DOUBLE_EQ(
-            nat::native_plan_cost(
-                    rules(domains32(), 16, 4096, 4096, 32), b, domains32(), hp)
-                    .stream_kib,
-            2 * c.stream_kib);
-}
-
-// A single per-channel INT8 row block takes two row groups where they
-// balance the slice on the 32-thread domain (M 55, N 2560: 2.5 column tiles
-// a thread), not a balanced slice (N 65536) nor with a higher
-// cm_group_skew_pct, and not 12 + 20 rows (M 32); M 16 keeps 12 + 4 rows,
-// and the 8-thread domains and pins keep the rules' plan.
-TEST(NativeCostModel, Int8RowGroups) {
-    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
-    EXPECT_TRUE(same(plan8(domains32(), 16, 4096, 4096, 32),
-            rules8(domains32(), 16, 4096, 4096, 32)));
-    EXPECT_EQ(plan8(domains32(), 55, 2560, 4096, 32).col_groups, 16);
-    EXPECT_EQ(plan8(domains32(), 55, 65536, 5120, 32).col_groups, 0);
-    EXPECT_EQ(plan8(domains32(), 32, 2560, 4096, 32).col_groups, 0);
-    EXPECT_EQ(nat::heuristic_plan(problem(55, 2560, 4096, 32, false),
-                      domains32(), params("cm_group_skew_pct=200"))
-                      .col_groups,
-            0);
-    for (const int M : {16, 32, 55})
-        for (const int N : {2560, 24576})
-            EXPECT_TRUE(same(plan8(domains8(), M, N, 4096, 32),
-                    rules8(domains8(), M, N, 4096, 32)))
-                    << "M " << M << " N " << N;
-    for (const char *pin : {"int8_mr=10", "col_groups=0", "schedule=slice"}) {
-        const nat::native_problem_t p = problem(55, 2560, 4096, 32, false);
-        EXPECT_TRUE(same(nat::heuristic_plan(p, domains32(), params(pin)),
-                nat::heuristic_plan(p, domains32(),
-                        params(std::string(pin) + ",cost_model=0"))))
-                << pin;
-    }
-}
-
-// With cm_int8_l1_pct (off by default), where one core streams no faster
-// than its share of the domain's link, a single INT8 row block of three
-// calls (M 32) takes 6 rows per call and the L1 pass at that percent of L1
-// (40: 128 quads at K 4096) while its slab and rows over K fit the
-// int8_l2_pct share of L2.  Long K, K of fewer quads than the pass, the
-// 8-thread domains and pins keep the rules' plan.
-TEST(NativeCostModel, Int8BlocksOfThreeCallsTakeTileRows) {
-    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
-    const nat::heuristic_params_t on = params("cm_int8_l1_pct=40");
-    const auto with = [&](const nat::UarchParams &u, int M, int N, int K) {
-        return nat::heuristic_plan(problem(M, N, K, 32, false), u, on);
-    };
-    EXPECT_TRUE(same(plan8(domains32(), 32, 24576, 4096, 32),
-            rules8(domains32(), 32, 24576, 4096, 32)));
-    const nat::native_plan_t q32 = with(domains32(), 32, 24576, 4096);
-    EXPECT_EQ(q32.int8_rows_nv2, 6) << text(q32);
-    EXPECT_EQ(q32.int8_pass_quads, 128);
-    EXPECT_EQ(q32.col_groups, 0);
-    EXPECT_TRUE(same(with(domains32(), 32, 5120, 17920),
-            rules8(domains32(), 32, 5120, 17920, 32)));
-    EXPECT_TRUE(same(with(domains32(), 32, 4096, 122),
-            rules8(domains32(), 32, 4096, 122, 32)));
-    EXPECT_TRUE(same(with(domains8(), 32, 24576, 4096),
-            rules8(domains8(), 32, 24576, 4096, 32)));
-    const nat::native_problem_t p32 = problem(32, 24576, 4096, 32, false);
-    for (const char *pin : {"int8_mr=10", "int8_kc=1024", "mb=16"})
-        EXPECT_TRUE(
-                same(nat::heuristic_plan(p32, domains32(),
-                             params(std::string(pin) + ",cm_int8_l1_pct=40")),
-                        nat::heuristic_plan(p32, domains32(),
-                                params(std::string(pin) + ",cost_model=0"))))
-                << pin;
-    EXPECT_EQ(
-            nat::heuristic_plan(p32, domains32(), params("cm_int8_l1_pct=100"))
-                    .int8_pass_quads,
-            256);
-}
-
-// An s4 plan is priced on its per-group tile: weights of half a byte an
-// element plus the group's scale (bf16 scales at groups of 128: 0.515625
-// bytes), so, with the stream idle and the L3 reads priced out, its memory
-// term over the same grid is that of a BF16 weight times 0.515625 / 2; each
-// group adds one FMA per row and output vector to the core term; below
-// cm_int4_min_m rows the model leaves the s4 plan to the rules.
-TEST(NativeCostModel, PricesInt4Tiles) {
-    const nat::native_problem_t g128 = int4_problem(6, 4096, 4096, 32, 128);
-    EXPECT_DOUBLE_EQ(nat::native_plan_weight_bytes(g128), 0.515625);
-    EXPECT_DOUBLE_EQ(nat::native_plan_weight_bytes(
-                             int4_problem(6, 4096, 4096, 32, 128, 4)),
-            0.53125);
-    EXPECT_DOUBLE_EQ(nat::native_plan_weight_bytes(
-                             int4_problem(6, 4096, 4096, 32, 4096)),
-            0.5 + 2.0 / 4096);
-    const nat::heuristic_params_t hp
-            = params("cm_prefetch_kib=1048576,cm_l3_cycles=0,cm_call_cycles=0");
-    for (const nat::UarchParams *u : kBoth) {
-        SCOPED_TRACE("domain " + std::to_string(u->l3_domain_cores));
-        const nat::native_plan_t q = nat::heuristic_plan(g128, *u, hp);
-        ASSERT_EQ(q.nr, 32);
-        ASSERT_EQ(q.mb, 6);
-        ASSERT_EQ(q.col_groups, 0);
-        ASSERT_EQ(q.int8_rows_nv2, 6);
-        const nat::native_plan_cost_t c
-                = nat::native_plan_cost(q, g128, *u, hp);
-        const nat::native_plan_cost_t b = nat::native_plan_cost(
-                q, problem(6, 4096, 4096, 32, true), *u, hp);
-        ASSERT_GT(c.memory, 0.0);
-        EXPECT_NEAR(c.memory / b.memory, 0.515625 / 2, 1e-12);
-        // 4 tiles per worker, one call of 6 rows over 2 output vectors and 2
-        // pipes: a step per K quad (a word of 8 K values over its 2 nibble
-        // planes), K / 4 steps of max(6 x 2 / 2, cm_fma_lat) = 6 cycles, and
-        // 6 cycles per group.
-        EXPECT_DOUBLE_EQ(c.core, 4 * (6.0 * 4096 / 4 + 32 * 6));
-        // 6 cycles more per group.
-        const nat::native_plan_cost_t c32 = nat::native_plan_cost(
-                q, int4_problem(6, 4096, 4096, 32, 32), *u, hp);
-        EXPECT_DOUBLE_EQ(c32.core - c.core, 4 * (128 - 32) * 6.0);
-        EXPECT_GT(nat::native_plan_cost(
-                          q, int4_problem(6, 4096, 4096, 32, 128, 4), *u, hp)
-                          .memory,
-                c.memory);
-        // A per-group s8 weight is not priced.
-        nat::native_problem_t g8 = problem(6, 4096, 4096, 32, false);
-        g8.int8_scheme = nat::native_int8_scheme_t::per_group;
-        EXPECT_EQ(nat::native_plan_cost(q, g8, *u, hp).cycles, 0.0);
-    }
-}
-
-// At the largest K an s4 weight takes, groups of 4 (536870910 of them) price
-// their epilogue as many groups: 6 cycles more per group for each of the
-// worker's 4 tiles of one 6-row call than groups of 8, whose count times
-// the rows fits an int.
-TEST(NativeCostModel, Int4GroupsOfTheLargestK) {
-    const int K = nat::kMaxNativeInt4K;
-    const nat::heuristic_params_t hp
-            = params("cm_prefetch_kib=1048576,cm_l3_cycles=0,cm_call_cycles=0");
-    for (const nat::UarchParams *u : kBoth) {
-        SCOPED_TRACE("domain " + std::to_string(u->l3_domain_cores));
-        const nat::native_plan_t q = nat::heuristic_plan(
-                int4_problem(6, 4096, 4096, 32, 128), *u, hp);
-        ASSERT_EQ(q.nr, 32);
-        ASSERT_EQ(q.mb, 6);
-        ASSERT_EQ(q.int8_rows_nv2, 6);
-        const nat::native_plan_cost_t g4 = nat::native_plan_cost(
-                q, int4_problem(6, 4096, K, 32, 4), *u, hp);
-        const nat::native_plan_cost_t g8 = nat::native_plan_cost(
-                q, int4_problem(6, 4096, K, 32, 8), *u, hp);
-        ASSERT_GT(g8.core, 0.0);
-        EXPECT_DOUBLE_EQ(g4.core - g8.core, 4 * (536870910.0 - 268435455) * 6);
-        EXPECT_GT(g4.cycles, g8.cycles);
-    }
-}
-
-// A single s4 row block of cm_int4_min_m rows or more whose slice does not
-// divide its column tiles over the threads takes the M blocks the model
-// rates fastest, on both hierarchies: at M 128 and 32 threads, N 6656 (208
-// tiles, 6.5 a thread) two blocks of 64 rows (13 tiles a thread), N 3840
-// (120 tiles) four blocks of 32 rows (15 a thread).  Slices that divide (N
-// 4096 and 5120), fewer rows than cm_int4_min_m, pins and the switches
-// keep the rules' plan; the row blocks keep the plan legal.
-TEST(NativeCostModel, Int4RowBlocks) {
-    const nat::heuristic_params_t built_in;
-    const nat::heuristic_params_t off = params("cost_model=0");
-    ASSERT_EQ(built_in.cm_int4_min_m, 48);
-    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
-    for (const nat::UarchParams *u : kBoth) {
-        SCOPED_TRACE("domain " + std::to_string(u->l3_domain_cores));
-        const struct {
-            int N, K, mb;
-        } taken[] = {{6656, 19968, 64}, {3840, 15360, 32}};
-        for (const auto &t : taken) {
-            const nat::native_problem_t p
-                    = int4_problem(128, t.N, t.K, 32, 128);
-            const nat::native_plan_t r = nat::heuristic_plan(p, *u, off);
-            ASSERT_EQ(r.m_blocks, 1) << t.N;
-            ASSERT_NE(r.n_tiles % r.threads, 0) << t.N;
-            const nat::native_plan_t q = nat::heuristic_plan(p, *u, built_in);
-            EXPECT_EQ(q.mb, t.mb) << t.N << " " << text(q);
-            EXPECT_EQ(q.nr, r.nr) << t.N;
-            EXPECT_EQ(q.threads, r.threads) << t.N;
-            EXPECT_EQ(q.col_groups, 0) << t.N;
-            EXPECT_EQ(nat::validate_native_plan(q, p), nullptr) << t.N;
-            EXPECT_LT(nat::native_plan_cost(q, p, *u, built_in).cycles,
-                    0.95 * nat::native_plan_cost(r, p, *u, built_in).cycles)
-                    << t.N;
-            for (const char *pin : {"mb=128", "col_groups=0", "schedule=slice",
-                         "cm_int4_min_m=0", "cm_int4_min_m=129",
-                         "cm_gain_pct=100"})
-                EXPECT_TRUE(same(nat::heuristic_plan(p, *u, params(pin)),
-                        nat::heuristic_plan(p, *u,
-                                params(std::string(pin) + ",cost_model=0"))))
-                        << t.N << " " << pin;
-        }
-        for (const int N : {4096, 5120}) {
-            const nat::native_problem_t p
-                    = int4_problem(128, N, 14336, 32, 128);
-            EXPECT_TRUE(same(nat::heuristic_plan(p, *u, built_in),
-                    nat::heuristic_plan(p, *u, off)))
-                    << N;
-        }
-        const nat::native_problem_t below = int4_problem(
-                built_in.cm_int4_min_m - 1, 6656, 19968, 32, 128);
-        EXPECT_TRUE(same(nat::heuristic_plan(below, *u, built_in),
-                nat::heuristic_plan(below, *u, off)));
-        EXPECT_GT(nat::heuristic_plan(below, *u,
-                          params("cm_int4_min_m=" + std::to_string(below.M)))
-                          .m_blocks,
-                1);
-    }
-}
-
-// The s4 row blocks of a weight of one group over K are the ones the model
-// rates at the INT4 group kernel's rows per call (the plan at int8_mr=6),
-// on both hierarchies, and the plan keeps the 12 rows per call of the
-// kernels of one group inside them: among them the slices that 12-row
-// prices would block otherwise (M 55 of N 7680, K 5120 and of N 6656, K
-// 4096; M 64-128 of N 4608, K 6656), and blocks every price takes.
-TEST(NativeCostModel, Int4OneGroupRowBlocksAtTheGroupKernelRows) {
-    const nat::heuristic_params_t built_in;
-    const nat::heuristic_params_t six = params("int8_mr=6");
-    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
-    size_t blocked = 0;
-    for (const nat::UarchParams *u : kBoth) {
-        SCOPED_TRACE("domain " + std::to_string(u->l3_domain_cores));
-        const struct {
-            int N, K;
-        } shapes[] = {{7680, 5120}, {6656, 4096}, {4608, 6656}, {3840, 15360},
-                {6656, 19968}, {128256, 4096}};
-        for (const auto &s : shapes)
-            for (const int M : {48, 55, 64, 80, 96, 112, 128}) {
-                const nat::native_problem_t p
-                        = int4_problem(M, s.N, s.K, 32, s.K);
-                const nat::native_plan_t q
-                        = nat::heuristic_plan(p, *u, built_in);
-                const nat::native_plan_t g = nat::heuristic_plan(p, *u, six);
-                const std::string at = std::to_string(M) + " "
-                        + std::to_string(s.N) + " " + std::to_string(s.K);
-                EXPECT_EQ(q.int8_rows_nv2, 12) << at;
-                EXPECT_EQ(g.int8_rows_nv2, 6) << at;
-                EXPECT_EQ(q.mb, g.mb) << at << " " << text(q);
-                EXPECT_EQ(q.m_blocks, g.m_blocks) << at;
-                EXPECT_EQ(nat::validate_native_plan(q, p), nullptr) << at;
-                blocked += q.m_blocks > 1;
-            }
-    }
-    EXPECT_GT(blocked, 0u);
-}
-
-// Under the cost model one group over K takes the int8_l2_pct share of L2,
-// on both hierarchies, whatever cm_pass_calls: one pass where the group's
-// slab fits it (M 32 of N 4096, K 14336, which the rules' plan splits into
-// passes of the int4_l1_pct share of L1; an lm_head of N 128256, K 4096 at
-// M 128; M 16), passes of that share for K 32768, whose slab exceeds it.
-// Groups of 128 keep the L1 share.
-TEST(NativeCostModel, Int4OneGroupTakesTheL2Share) {
-    const nat::heuristic_params_t built_in;
-    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
-    const auto passes = [](const nat::native_plan_t &q, int K) {
-        const int quads = K / 4;
-        return quads
-                / nat::native_int4_pass_quads(
-                        q, quads, 32, std::min(q.mb, 32), q.int8_rows_nv2);
-    };
-    for (const nat::UarchParams *u : kBoth) {
-        SCOPED_TRACE("domain " + std::to_string(u->l3_domain_cores));
-        const int64_t l2 = static_cast<int64_t>(u->l2_bytes)
-                * built_in.int8_l2_pct / 100;
-        const nat::native_problem_t dn
-                = int4_problem(32, 4096, 14336, 32, 14336);
-        const nat::native_plan_t r
-                = nat::heuristic_plan(dn, *u, params("cost_model=0"));
-        ASSERT_LT(r.int8_pass_budget, l2);
-        EXPECT_GT(passes(r, 14336), 1);
-        for (const char *input : {"", "cm_pass_calls=1", "cm_pass_calls=3"}) {
-            SCOPED_TRACE(input);
-            const nat::native_plan_t q = nat::heuristic_plan(
-                    dn, *u, *input ? params(input) : built_in);
-            EXPECT_EQ(q.int8_pass_budget, l2) << text(q);
-            EXPECT_EQ(passes(q, 14336), 1);
-        }
-        const nat::native_problem_t lm
-                = int4_problem(128, 128256, 4096, 32, 4096);
-        const nat::native_plan_t l = nat::heuristic_plan(lm, *u, built_in);
-        EXPECT_EQ(l.int8_pass_budget, l2) << text(l);
-        EXPECT_EQ(passes(l, 4096), 1);
-        const nat::native_problem_t dn16
-                = int4_problem(16, 4096, 14336, 32, 14336);
-        EXPECT_EQ(nat::heuristic_plan(dn16, *u, built_in).int8_pass_budget, l2);
-        const nat::native_problem_t wide
-                = int4_problem(32, 5120, 32768, 32, 32768);
-        const nat::native_plan_t w = nat::heuristic_plan(wide, *u, built_in);
-        EXPECT_EQ(w.int8_pass_budget, l2) << text(w);
-        EXPECT_GT(passes(w, 32768), 1);
-        EXPECT_LT(nat::heuristic_plan(int4_problem(128, 128256, 4096, 32, 128),
-                          *u, built_in)
-                          .int8_pass_budget,
-                l2);
-    }
 }
 
 // FP32 plans, per-group INT8 plans, INT4 plans below cm_int4_min_m rows or
@@ -1641,22 +845,6 @@ TEST(NativeCostModel, PlansAreLegalOverTheInputs) {
     EXPECT_EQ(failed, 0u) << "of " << checked;
 }
 
-double dot_ipc(const nat::UarchParams &u, nat::native_dot_path_t p) {
-    return u.dot[static_cast<int>(p)].ipc;
-}
-
-nat::native_dot_t &dot_of(nat::UarchParams &u, nat::native_dot_path_t p) {
-    return u.dot[static_cast<int>(p)];
-}
-
-/// domains8 with its class default model set, so that the cost model prices
-/// kernels by path.
-nat::UarchParams priced8() {
-    nat::UarchParams u = domains8();
-    u.dot_source = nat::native_dot_source_t::set;
-    return u;
-}
-
 // Every CPU takes the class default, whatever its CPUID: today's prices (2
 // dot products a cycle and 6 cycles on every path, no memory terms), which
 // do not price kernels by path; only ZENDNNL_MATMUL_NATIVE_UARCH sets a
@@ -1769,33 +957,6 @@ TEST(NativeCostModel, PricesEachFamilyByItsPath) {
             "cm_call_cycles=0,cm_tall_pct=0,cm_l2_bytes=4096,cm_fma_pipes=2");
     EXPECT_DOUBLE_EQ(nat::native_plan_cost(qs, s, fast, pinned).core,
             nat::native_plan_cost(qs, s, priced, pinned).core);
-}
-
-// The model's step floor (cm_fma_lat 0) counts the accumulator sets of the
-// call's kernel: a call of two rows keeps more than one set and waits its
-// path's latency over them a step, while a set cm_fma_lat pins the floor
-// whatever the sets; calls of five accumulators or more keep one set.
-TEST(NativeCostModel, StepFloorCountsTheKernelsSets) {
-    const char *const only
-            = "cm_call_cycles=0,cm_tall_pct=0,cm_l2_bytes=4096,cm_l3_cycles=0";
-    nat::UarchParams slow = priced8();
-    dot_of(slow, nat::native_dot_path_t::int8).latency = 64;
-    const nat::heuristic_params_t model
-            = params(std::string(only) + ",cm_fma_lat=0");
-    const nat::heuristic_params_t pin
-            = params(std::string(only) + ",cm_fma_lat=64");
-    for (const int M : {2, 12}) {
-        SCOPED_TRACE("M " + std::to_string(M));
-        const nat::native_problem_t s = problem(M, 4096, 4096, 32, false);
-        const nat::native_plan_t q = nat::heuristic_plan(s, slow, model);
-        const int nv = nat::native_int8_col_width(q, q.nr) / 16;
-        const int rows = std::min({M, q.mb, nat::native_int8_call_rows(q, nv)});
-        ASSERT_EQ(M % rows, 0);
-        const int sets = nat::native_int8_kernel_sets(rows, nv);
-        if (M == 2) { EXPECT_GT(sets, 1); }
-        EXPECT_DOUBLE_EQ(nat::native_plan_cost(q, s, slow, pin).core,
-                sets * nat::native_plan_cost(q, s, slow, model).core);
-    }
 }
 
 // A model that does not price kernels by path, whatever its paths, prices

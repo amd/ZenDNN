@@ -95,8 +95,10 @@
 #include <vector>
 #include <type_traits>
 
-#include "native_algo_compat.hpp"
 #include "zendnnl.hpp"
+
+// After zendnnl.hpp, whose matmul_algo_t it names.
+#include "native_algo_compat.hpp"
 
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"

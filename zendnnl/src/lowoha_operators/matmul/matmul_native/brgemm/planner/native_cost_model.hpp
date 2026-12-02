@@ -18,6 +18,7 @@
 #define MATMUL_NATIVE_BRGEMM_PLANNER_NATIVE_COST_MODEL_HPP
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_machine.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 
@@ -25,11 +26,6 @@ namespace zendnnl {
 namespace lowoha {
 namespace matmul {
 namespace native {
-
-/// Physical cores of one L3 domain of the machine: UarchParams::
-/// l3_domain_cores, else family_l3_cores; at least 1.  The rules bounded by
-/// the cores of an L3 domain read it, whatever domain_threads sets.
-int native_plan_domain_cores(const UarchParams &uarch);
 
 /// Threads of one L3 domain the plan of p takes: domain_threads, else
 /// native_plan_domain_cores.
@@ -74,6 +70,50 @@ struct native_plan_cost_t {
     /// KiB of that share.
     double stream_kib = 0;
 };
+
+/// What the core of the cost model gives a family's tile terms.
+struct native_tile_inputs_t {
+    double elem = 0; ///< bytes of a weight element of the format
+    /// Bytes of a source element as the family multiplies it.
+    double src_bytes = 0;
+    double wei_bytes = 0; ///< native_plan_weight_bytes
+    /// Percent of L1 a pass is weighed against: l1_pct, at -1 or 0 all of L1.
+    int l1_pct = 100;
+    /// l1d_bytes times l1_pct: compared with 100 times a byte count.
+    int64_t l1_pct_bytes = 0;
+};
+
+/// What a family gives the cost model of its tile.
+struct native_tile_terms_t {
+    int slab_cols = 32; ///< columns of one call
+    int pass_cols = 32; ///< columns of one K pass of the INT8 tile
+    int mr = 1; ///< rows of one call
+    int kc = 1; ///< K of one pass of rows calls
+    int passes = 1; ///< K passes of rows calls
+    /// Groups over K; each call adds per group one f32 multiply-add per row
+    /// and output vector.
+    int groups = 0;
+    bool l1_fit = false; ///< a later call of a pass reads the slab from L1
+    /// The L2 share a tile's source rows and slab over all of K must fit for
+    /// the source rows to come back from L2.
+    double l2_share = 0;
+    /// The accumulator sets of a call of rows rows at nv vectors, over which
+    /// a step takes the path's latency; null: one.
+    int (*kernel_sets)(int rows, int nv) = nullptr;
+    /// The K passes and their L1 fit of a tile of rows rows, which follow
+    /// its rows; null: passes and l1_fit.
+    void (*row_passes)(const native_plan_t &q, const native_problem_t &p,
+            const native_tile_terms_t &t, int step_k, int64_t l1_pct_bytes,
+            int rows, int &passes, bool &l1_fit)
+            = nullptr;
+};
+
+/// The tile terms of a plan of rows calls (BF16, FP32, F16, F16_PH): its
+/// slab, rows per call and K passes of kc, the fit of a pass's slab and
+/// call rows in L1 and the bf16_l2_pct share of L2; true.
+bool native_rows_tile_terms(const native_plan_t &q, const native_problem_t &p,
+        const UarchParams &uarch, const heuristic_params_t &hp,
+        const native_tile_inputs_t &in, native_tile_terms_t &t);
 
 /// True where one core streams weights slower than its share of its L3
 /// domain's link: native_plan_mem_cycles below native_plan_stream_cycles.

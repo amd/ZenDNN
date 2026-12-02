@@ -101,7 +101,7 @@ class TestTuningFiles(unittest.TestCase):
                 self.assertNotIn("configs", meta.get("op_perf", {}).get("calibration", {}), path)
 
     def test_every_entry_names_the_plan_of_the_planner(self):
-        # The CI holds plan.py to the library's planner: a planner change that moves an entry's plan
+        # The CI holds the plan mirror to the library's planner: a planner change that moves an entry's plan
         # fails here until the file is tuned again.
         for path in tuning_files():
             with open(path, encoding="utf-8") as f:

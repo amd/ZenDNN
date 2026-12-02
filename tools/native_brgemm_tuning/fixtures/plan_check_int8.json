@@ -1,0 +1,65 @@
+{
+ "origin": "plans of the library's planner for the int8 cases of plan_cases.py (main) and of its N block's cases (nb)",
+ "family": "int8",
+ "main": {
+  "seed": 20261023,
+  "count": 50000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 2017,
+   "rules_off": 2111,
+   "cost_inputs": 4371,
+   "s8": 13036
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f16_ph",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "d8fda02d70816061a0c36bc5cbebc51de26c3ecd9dc914c4f6e56ab705f22201",
+   "6ac05f108c5a8de03efc6b308023c2e7e2d83670225dba8f0b794740394d5106",
+   "78298391db8a821b304fbbea9ba53699adfeba41b8e2996df77c6e5be7423e8c",
+   "e8019ffb35bcee3fd8dd3627cdebaac6eeb74fc53967fabb2a66d96105bfc9c9",
+   "8169cd6d289c2efcdaf8e93f383652942cbcaa682102d6b873945547f838a0df",
+   "01d1f50f7460aac0734fb8e7171c3a4c5cdef90e12f5cf5bc800ff8a2b0eea55",
+   "f751e24ea23244d878113520e54c0b763151fb6c6fcefea8fbf0fe2e1ef1f41b",
+   "8f0e21e4c27fbf26e2cd1f50a238fc080e75c9a05e312ac5cedbed8b3f0c7ef8",
+   "2e669933a857121ab08010a8ac396f83b48d1611c9ea28e6cf1bf135d8c8d2fa",
+   "5469427bae2f489dd2d347b7975154d10a8d833464559f5292a8747a0ab51ead",
+   "d77abfbb28df0ead7b93b44ca34562cd867ef7563292e0a1371ec393c8a97602",
+   "5229c6a1e0f25657ede223ed462cd037ef2f106ec626aa1dd06ad38930422066",
+   "9442d8b3fd8e3a6a28828a531cd3e858bb750dbe4c463e89d1528d09ea6ee1e8",
+   "52c0c8662c91071cc206b43031988de1c975abf5b871ed4bba140b95d4b1499c"
+  ]
+ },
+ "nb": {
+  "seed": 20261121,
+  "count": 20000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 0,
+   "rules_off": 1267,
+   "cost_inputs": 2098,
+   "s8": 5145
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "b29ec4ae8fc99bd984da46f63763e172df75cf0f661272e1e9492cd641d6d183",
+   "20d5fda09d5fc85583c0f25677d1075081f1917d9cccf1ae5e001da782a3a0f8",
+   "892930c821af404acae1579a0702e5564bc6c95f43d8ce0e03e5b0cd2fcdd9b0",
+   "e89ef77aa0292acb6141937bc805c23b64f5a812330d699d7043e958a9764da3",
+   "7c0008212ff7c0ce1f512e8ceb0a63f5877754f7a1664c26ed09fb2209b7434c",
+   "b6ae7d58b866fb83f44666fea7dd44c94b6f9d8af4c3f2669211f05e31e42327"
+  ]
+ }
+}

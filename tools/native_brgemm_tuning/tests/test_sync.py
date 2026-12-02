@@ -30,7 +30,7 @@ import unittest
 from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import SCHEMA  # noqa: E402
+from helpers import SCHEMA, UARCH  # noqa: E402
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import export as E  # noqa: E402
@@ -66,6 +66,14 @@ class TestKeys(unittest.TestCase):
                 self.assertEqual(PL.BUILTIN_PARAMS[k.name], builtin, (s.source, k.name))
                 if k.default is None:
                     self.assertIn(k.name, PL.AUTO_KEYS, (s.source, k.name))
+
+    def test_every_key_is_in_one_table(self):
+        # The mirror reads each key of the schema from one table: the core's or one family module's.
+        tables = [("core", PL.KEYS)] + [(m.__name__.rsplit(".", 1)[1], m.KEYS) for m in PL.FAMILY_MODULES]
+        for s in schemas():
+            for k in s.keys:
+                self.assertEqual(len([t for t, keys in tables if k.name in keys]), 1, (s.source, k.name))
+        self.assertEqual(sorted(k for _, keys in tables for k in keys), sorted(k.name for k in SCHEMA.keys))
 
     def test_every_key_can_be_searched_where_it_applies(self):
         for s in schemas():
@@ -196,6 +204,28 @@ class TestNamesAndFeatures(unittest.TestCase):
             line = s.doc.get("plan_line", [])
             self.assertEqual(sorted(line), sorted(PL.LOG_LINE_FIELDS), s.source)
             self.assertTrue(set(PL.LOG_PLAN_FIELDS) <= set(line), s.source)
+
+    def test_the_compared_fields_hold_what_the_hooks_write(self):
+        # The fields compared with the line (LOG_PLAN_FIELDS) are the core's and the family modules' (LOG_FIELDS)
+        # in the line's order; every field plan_log_fields writes is compared, and a module's hooks write the
+        # core's fields, its own and those of the modules it builds on.
+        own = {kind: m for m in PL.FAMILY_MODULES for kind in m.PLANS}
+        self.assertEqual(PL.LOG_PLAN_FIELDS, tuple(f for f in PL.LOG_LINE_FIELDS if f in PL.CORE_LOG_FIELDS
+                                                   or any(f in m.LOG_FIELDS for m in PL.FAMILY_MODULES)))
+        for p in PROBLEMS + [P.Problem("s8", 8, 4096, 4096, int8_scheme="per_group"), P.Problem("f16", 1, 4096, 4096),
+                             P.Problem("s4", 1, 4096, 4096, group=128)]:
+            for kind in ("f16", "f16_ph") if p.f16 else (SCHEMA.kind_of(p.dtype),):
+                q = replace(PL.builtin_plan(p, UARCH, SCHEMA), kind=kind)
+                self.assertLessEqual(set(PL.plan_log_fields(q, p)), set(PL.LOG_PLAN_FIELDS), (p.dtype, p.m, kind))
+                module = own[p.families[0]]
+                allowed = set(PL.CORE_LOG_FIELDS).union(module.LOG_FIELDS,
+                                                        *(own[b].LOG_FIELDS for b in module.BUILDS_ON))
+                row = PL.FAMILY[p.families[0]]
+                for hook in (row.plan_line_pass, row.plan_line_tile):
+                    if hook is not None:
+                        out = {}
+                        hook(q, p, out)
+                        self.assertLessEqual(set(out), allowed, (p.dtype, kind, hook.__name__))
 
     def test_plan_line_gemv_values(self):
         # The GEMV kernels the line names, and the ones the model gives the problems of

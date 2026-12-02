@@ -22,6 +22,10 @@
 #include <string>
 #include <string_view>
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/bf16/bf16_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
 
 namespace zendnnl {
@@ -34,11 +38,6 @@ namespace native {
 enum class native_schedule_t : uint8_t { automatic, slice, row_groups, blocks };
 enum class native_traversal_t : uint8_t { m_inner, n_inner };
 enum class native_kc_split_t : uint8_t { budget, equal };
-
-/// INT8 call widths as a mask.
-inline constexpr uint8_t kNativeInt8Cw16 = 1;
-inline constexpr uint8_t kNativeInt8Cw32 = 2;
-inline constexpr uint8_t kNativeInt8CwAll = 3;
 
 /// Every knob of the native BRGEMM plan at its built-in value.  A pin left at
 /// its auto value (0, or -1 for col_groups) leaves the decision to the rule
@@ -94,28 +93,10 @@ struct heuristic_params_t {
     /// l1_pct, l1_pass_max_mb and int8_blocks_min_m) read the machine's
     /// domain, whatever this sets.
     int domain_threads = 0;
-    // INT8 tile.
-    int int8_mr = 12; ///< rows per call, at most
-    uint8_t int8_cw_mask = kNativeInt8CwAll;
-    int int8_l2_pct = 50; ///< L2 share of one pass's B slab and A rows
-    int int8_kc = 0; ///< pin; 0: the L2 rule
-    /// Percent of L1 one batch of an s4 tile's groups (its B slab and one
-    /// call's source rows) takes in a plan of at most decode_m rows, where
-    /// the tile's later row calls read each batch again; 0: batches of the
-    /// int8_l2_pct share of L2; -1: 50 where the weight fits the L2 of the
-    /// plan's threads (one L2 a physical core) and the source rows of its
-    /// row block fit one L2, else 125.  One group over K takes K passes of
-    /// that share without the cost model; with it, of the int8_l2_pct share
-    /// of L2 (one pass where the group's slab fits it).
-    int int4_l1_pct = -1;
-    bool direct_store = true;
-    bool bias_in_dequant = true;
     // Source preparation.
     int copy_block = 64;
     /// BF16 transpose goes parallel at M * K >= this.
     int64_t bf16_copy_par_min = 0;
-    /// INT8 copy goes parallel at M * K >= this.
-    int64_t int8_copy_par_min = 65536;
     // Rule switches: 1 applies the rule, 0 leaves it out (traffic_groups=0
     // runs the L3 row-group test in its place).
     /// nr, mb and the row split by the smallest makespan, and row groups
@@ -175,40 +156,6 @@ struct heuristic_params_t {
     /// row-major source as rows K apart.
     int bf16_alias = 1;
     int bf16_alias_mr = 8;
-    /// BF16 tiles of 64 or 128 columns from bf16_narrow_n_min_m rows when
-    /// the plan of 32-column tiles is the slice with fewer than two column
-    /// tiles per L3 domain of the team, and the wider tiles are fewer than
-    /// the domains: fewer domains then read each source row from memory.
-    /// The busiest worker of the wider tiles has at most min_gain_pct
-    /// percent more work; the wider plan, planned by every rule at its
-    /// width, may take the blocks schedule and is weighed as the slice of
-    /// its grid.
-    int bf16_narrow_n = 1;
-    int bf16_narrow_n_min_m = 1024;
-    /// A BF16 slice above decode_m of no more columns than rows, of several
-    /// row blocks and column tiles and K at most 8192, walks the columns of
-    /// each row block (n_inner) where an L3 domain does not keep its source
-    /// (a quarter of one at K up to 1024, two at any K) or where N is at
-    /// most 2048 from 4096 rows.  The rule reads traversal at m_inner, its
-    /// default: such a call keeps m_inner only with bf16_traversal=0.
-    int bf16_traversal = 1;
-    /// A BF16 slice above decode_m that walks the rows of each column tile
-    /// (m_inner) takes its row blocks in superblocks of sb_kib KiB of
-    /// source rows, at least one row block, where those are fewer than its
-    /// row blocks and the source and a domain's B slabs exceed the l3_pct
-    /// share of a domain's L3, or a domain's share of the weight and one
-    /// superblock fit half of its L3: the team splits each superblock's tiles
-    /// evenly (the tiles left over in turn) and walks the superblocks in turn,
-    /// so every thread reads the rows of the one superblock its L3 domain
-    /// holds, where each thread would otherwise start at a row of its own and
-    /// read all the source's rows again for each of its column tiles.  Each
-    /// superblock reads the domain's share of the weight again.
-    int bf16_superblock = 1;
-    int sb_kib = 16384;
-    /// F16_PH tiles of 64 columns, two pack blocks of 32 under one source
-    /// broadcast, from f16_wide_min_m rows where N is whole tiles of 64;
-    /// tiles of 32 below.  Narrowing for the threads applies to both.
-    int f16_wide_min_m = 192;
     /// The blocks schedule, on a team of more than one L3 domain, from
     /// bf16_blocks_min_m rows (BF16) or int8_blocks_min_m rows (INT8; at -1,
     /// or 0, 2048 rows where the tile's B slab over all of K fills L1 and an
@@ -228,7 +175,6 @@ struct heuristic_params_t {
     /// a weight that fits twice the L2, up to K 2048).
     int blocks = 1;
     int bf16_blocks_min_m = 1024;
-    int int8_blocks_min_m = -1;
     /// 1: a BF16 plan of tiles of 32 columns or more and at least as many
     /// column tiles as threads gives way to the variant of the rules
     /// (cm_short_rows rows per call, two row groups for a single row block)
@@ -338,16 +284,6 @@ struct heuristic_params_t {
     /// apply; a K of at most this keeps the block's K passes.  0: no such
     /// bound.
     int cm_block_k = 2048;
-    /// Percent of L1 the INT8 L1 pass of tile_rows rows per call takes
-    /// where the cost model gives a single INT8 row block of three calls
-    /// those rows; 0: no such rule.
-    int cm_int8_l1_pct = 0;
-    /// Rows from which a single s4 row block whose slice does not divide
-    /// its column tiles over the threads takes M blocks of ceil(M / b) rows,
-    /// b 2 to 4 (at least tile_rows each), where the cost model rates them
-    /// more than cm_gain_pct percent faster: the row blocks divide the
-    /// slice more evenly.  0: no such rule.
-    int cm_int4_min_m = 48;
     // M = 1 calls.
     /// An M = 1 call runs on the GEMV kernels of its route where the build
     /// has them; 0: on the tiles, which give the same bits.
@@ -361,6 +297,12 @@ struct heuristic_params_t {
     /// An M = 1 call whose layout is at most this percent of L2 runs on the
     /// calling thread; 0: none.
     int gemv_one_thread_pct = 25;
+    // The keys of a data type's rules: a part per module, in the order of the
+    // key tables.
+    native_bf16_params_t bf16;
+    native_f16_params_t f16;
+    native_int8_params_t int8;
+    native_int4_params_t int4;
 };
 
 /// A partial heuristic_params_t: what one source sets.  Fields mirror
@@ -376,20 +318,13 @@ struct native_config_t {
     std::optional<int> min_pass_k, bf16_l2_pct;
     std::optional<native_kc_split_t> kc_split;
     std::optional<int> l3_pct, domain_threads;
-    std::optional<int> int8_mr;
-    std::optional<uint8_t> int8_cw_mask;
-    std::optional<int> int8_l2_pct, int8_kc, int4_l1_pct;
-    std::optional<bool> direct_store, bias_in_dequant;
     std::optional<int> copy_block;
-    std::optional<int64_t> bf16_copy_par_min, int8_copy_par_min;
+    std::optional<int64_t> bf16_copy_par_min;
     std::optional<int> makespan, min_gain_pct, idle_pct, decode_m;
     std::optional<int> l1_pass, l1_pct, l1_pass_max_mb;
     std::optional<int> traffic_groups;
     std::optional<int> bf16_alias, bf16_alias_mr;
-    std::optional<int> bf16_narrow_n, bf16_narrow_n_min_m, bf16_traversal;
-    std::optional<int> bf16_superblock, sb_kib;
-    std::optional<int> f16_wide_min_m;
-    std::optional<int> blocks, bf16_blocks_min_m, int8_blocks_min_m;
+    std::optional<int> blocks, bf16_blocks_min_m;
     std::optional<int> cost_model, cm_gain_pct, cm_short_rows, cm_fma_pipes;
     std::optional<int> cm_fma_lat, cm_call_cycles, cm_tall_pct;
     std::optional<int> cm_l2_bytes, cm_l3_cycles, cm_mem_cycles;
@@ -398,9 +333,12 @@ struct native_config_t {
     std::optional<int> cm_group_slab_pct, cm_group_l3_pct, cm_group_skew_pct;
     std::optional<int> cm_group_rows_pct, cm_drift_kib, cm_pass_kib;
     std::optional<int> cm_pass_calls, cm_block_kib, cm_block_k;
-    std::optional<int> cm_int8_l1_pct, cm_int4_min_m;
     std::optional<bool> gemv;
     std::optional<int> gemv_blocks, gemv_one_thread_pct;
+    native_bf16_config_t bf16;
+    native_f16_config_t f16;
+    native_int8_config_t int8;
+    native_int4_config_t int4;
 
     bool empty() const;
     bool operator==(const native_config_t &o) const;

@@ -78,6 +78,21 @@ struct native_config_key_t {
     }
 };
 
+/// A key of a key table and its place in the visible order of the keys
+/// (format_native_config, the schema dump, the cfg= of a plan line).
+struct native_key_entry_t {
+    /// Its index in that order, whatever its table (the generic keys, those
+    /// of bf16, f16, int8 or int4): a key keeps its index, a new key takes
+    /// the next free one, and each index holds one key.
+    int order;
+    native_config_key_t key;
+};
+
+/// Bounds of the key tables.
+inline constexpr int64_t kNativeKeyBig20 = int64_t {1} << 20;
+inline constexpr int64_t kNativeKeyBig30 = int64_t {1} << 30;
+inline constexpr int64_t kNativeKeyBig40 = int64_t {1} << 40;
+
 /// Every key, in the order format_native_config writes.
 const native_config_key_t *native_config_keys(size_t &count);
 

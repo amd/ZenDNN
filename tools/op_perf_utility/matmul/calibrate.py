@@ -15,8 +15,10 @@
 # ******************************************************************************
 """The native BRGEMM planner's cost-model inputs (the cm_* keys) from measured ceilings.
 
-The cost model (native_cost_model.cpp, mirrored by tools/native_brgemm_tuning/cost_model.py)
-prices a plan in cycles of its busiest worker from hardware inputs it otherwise assumes:
+The cost model (brgemm/planner/native_cost_model.cpp and the families' cost hooks: the INT8 and INT4
+tile terms in brgemm/families/int8/int8_cost.cpp and the model_plan hooks of bf16, int8 and int4;
+mirrored by tools/native_brgemm_tuning/cost/core.py and plan/families/<type>.py) prices a plan in
+cycles of its busiest worker from hardware inputs it otherwise assumes:
 
   cm_fma_pipes      dot-product instructions a core issues per cycle: a K step of a call
                     takes rows x vectors / pipes cycles (0: the library's model of the

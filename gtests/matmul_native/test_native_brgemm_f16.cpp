@@ -54,6 +54,7 @@
 #include "common/float16.hpp"
 #include "common/platform_info.hpp"
 #include "gtest_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_sources.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/f16/native_f16_ph_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/f16/native_f16_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
@@ -907,7 +908,7 @@ TEST(NativeBrgemmF16Plan, F16PhPassesAreWholeBlocks) {
 TEST(NativeBrgemmF16Plan, F16PhPlansTakeTilesOfTwoBlocks) {
     SKIP_WITHOUT_NATIVE_ISA();
     const nat::UarchParams &u = nat::native_plan_uarch();
-    const int min_m = nat::heuristic_params_t {}.f16_wide_min_m;
+    const int min_m = nat::heuristic_params_t {}.f16.wide_min_m;
     ASSERT_GT(min_m, 1);
     ASSERT_LE(min_m, 1024);
     const nat::native_problem_t wide = problem(1024, 4096, 4096, 32, kF16);

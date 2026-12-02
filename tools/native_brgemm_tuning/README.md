@@ -23,20 +23,83 @@ run time, gradient-boosted trees when present, numpy models otherwise).
 |---|---|
 | `schema.py` | Loads the planner's schema: config keys (type, range, default or auto value, dtype, INT8 schemes, bits), match keys, rule features and comparisons, kernel registry (BF16, FP32, an INT8 kernel family per scheme it serves, the INT4 group kernels and the INT4 kernels of one group over K, F16 and F16_PH, each with its tile widths and rows per call), hardware, uarch, the machine's value of every version 2 hardware key (`hw_match`), the fields of the `[MATMUL.NATIVE_BRGEMM]` line (`plan_line`) and the values of its `gemv` field (`plan_line_gemv`). Reads the JSON the `SchemaDump` gtest prints between `BEGIN NATIVE TUNING SCHEMA` and `END NATIVE TUNING SCHEMA` (raw or inside a gtest log), else `fixtures/schema_dump.json`, that gtest's output. `fixtures/schema_design.json`, written from the design, is the schema of an older build, without the rule keys, the blocks schedule and `hw_match`. |
 | `problems.py` | Problems (the planner's problem, `native_problem_t`: the weight type bf16, s8, f32, s4 or f16, a weight of N not a multiple of 32 planned and matched at N rounded up to whole 32-column blocks, `plan_n`, an s8 problem's INT8 scheme, an s4 problem's group size and scale bytes, the epilogue class), shape lists (TSV), M classes, the rule features as the loader computes them. |
-| `plan.py` | The built-in planner (`native_planner.cpp`) line for line: the rules' plan (the tile grid, the rules behind the switches `makespan`, `l1_pass`, `traffic_groups`, `bf16_alias`, `bf16_narrow_n`, `bf16_traversal` and `blocks`, the L3 rules only with an L3, BF16 tiles of 64 and 128 columns and every type's when pinned (slabs of each kernel kind's widest call, the INT8 K pass at the tile's width), the blocks schedule, the tiles of per-group INT8 and of s4 calls with their pass budget (12 rows per call at both widths for an s4 weight of one group over K), the F16_PH tiles of two blocks and K passes of whole blocks), then with `cost_model` the model's choice among the rules' variants (rows per call and row groups for BF16 and F16, the long K pass and short M blocks of long weight streams (where one core streams slower than its share of the link, the M blocks of a BF16 team that fills its L3 domains only over a K above `cm_block_k`), INT8 row groups and blocks of three calls, s4 M blocks (weighed at the group kernel's rows per call) and the K passes of one group); plan validation, single-override resolution, plan signature (the K passes the calls of each INT8 tile take, in turn or one at a time, the tail tile's among them), the plan fields of the log line (a gated call's of the tiles it runs: the width they pair its halves at, `native_paired_width`, and their plan), and an M = 1 call's fields: the GEMV kernels or the tiles (`gemv`), whether it runs on the calling thread (`gemv_one_thread_pct`), and on the GEMV kernels its threads and blocks per kernel call over the units of its columns (`gemv_blocks`, the rules of `native_gemv_threads` and `native_gemv_call_blocks`). The built-in plan has each key at the schema's default; a rule whose switch or bound the schema lacks is one its build does not have, and a schema whose `l1_pct` has no auto value is a build whose single row block of more than `l1_pass_max_mb` rows keeps all of K. |
-| `cost_model.py` | The planner's cost model (`native_cost_model.cpp`) line for line: the modeled cycles of a plan's busiest worker, with every floating-point expression in the library's order. |
+| `plan/` | The built-in planner (`native_planner.cpp` and the family modules of `matmul_native/brgemm/families`) line for line: the rules' plan (the tile grid, the rules behind the switches `makespan`, `l1_pass`, `traffic_groups`, `bf16_alias`, `bf16_narrow_n`, `bf16_traversal` and `blocks`, the L3 rules only with an L3, BF16 tiles of 64 and 128 columns and every type's when pinned (slabs of each kernel kind's widest call, the INT8 K pass at the tile's width), the blocks schedule, the tiles of per-group INT8 and of s4 calls with their pass budget (12 rows per call at both widths for an s4 weight of one group over K), the F16_PH tiles of two blocks and K passes of whole blocks), then with `cost_model` the model's choice among the rules' variants (rows per call and row groups for BF16 and F16, the long K pass and short M blocks of long weight streams (where one core streams slower than its share of the link, the M blocks of a BF16 team that fills its L3 domains only over a K above `cm_block_k`), INT8 row groups and blocks of three calls, s4 M blocks (weighed at the group kernel's rows per call) and the K passes of one group); plan validation, single-override resolution, plan signature (the K passes the calls of each INT8 tile take, in turn or one at a time, the tail tile's among them), the plan fields of the log line (a gated call's of the tiles it runs: the width they pair its halves at, `native_paired_width`, and their plan), and an M = 1 call's fields: the GEMV kernels or the tiles (`gemv`), whether it runs on the calling thread (`gemv_one_thread_pct`), and on the GEMV kernels its threads and blocks per kernel call over the units of its columns (`gemv_blocks`, the rules of `native_gemv_threads` and `native_gemv_call_blocks`). The built-in plan has each key at the schema's default; a rule whose switch or bound the schema lacks is one its build does not have, and a schema whose `l1_pct` has no auto value is a build whose single row block of more than `l1_pass_max_mb` rows keeps all of K. `core.py` holds the core: the pipeline of the rules' plan (`rules_plan`, the library's steps in its order), the grid, the K passes, the schedule, the cost-model search of the rows routes, validation, resolution, the M = 1 fields, the pairing, signatures and the line's fields, and `FAMILY`, the table of the family plans (`kNativeFamilyPlans`: a family's data members and the functions it adds at the hook points, each the C++ name without `native_`), merged from the family modules' rows. `families/` holds one module per data type: `bf16.py` (its K passes, schedule terms and rules, traversal and superblocks, narrow-N tiles, model plan), `f32.py` (its row only), `f16.py` (the F16 and F16_PH kernels: the F16_PH wide tile, its GEMV kernels, the line's kernels), `int8.py` (the INT8 tile's fields, schedule terms, L1 pass, model plan, checks, cost terms, line fields and signature, per-channel and per-group) and `int4.py` (its batch budget, row blocks and K passes of one group, on the INT8 tile). Each also holds its keys (`KEYS`), the values the search tries for them (`SEARCH_VALUES`) and those the cases of `tests/plan_cases.py` draw (`CASE_KEYS`); `BUILTIN_PARAMS` holds every key at the schema's default (`fixtures/schema_dump.json`). |
+| `cost/` | The planner's cost model (`native_cost_model.cpp` and the families' cost hooks: the INT8 and INT4 tile terms of `families/int8/int8_cost.cpp`, the `model_plan` hooks) line for line: the modeled cycles of a plan's busiest worker, with every floating-point expression in the library's order; `core.py` holds the framework and the rows routes' tile terms, gives a family's terms the core's inputs of the tile (`TileInputs`, as `native_tile_inputs_t`) and takes the family's accumulator sets and K passes by rows through the terms it gives (`TileTerms.kernel_sets` and `row_passes`, as `native_tile_terms_t`); the INT8 tile's terms, its kernels' accumulator sets and its pass quads are the int8 family's (`tile_terms`, `int8_kernel_sets`, `int8_pass_quads`), the s4 tile's pass quads the int4 family's (`int4_pass_quads`). |
 | `candidates.py` | Override text (format, parse, clauses), static checks, the default search space, per-problem candidate spaces, de-duplication. |
 | `results.py` | Results store (JSONL) and the statistics: per-session ratios, noise, significance. |
 | `backends/` | `jobs.py` (pod sessions), `benchdnn.py`, `replay.py`, `synthetic.py`, `common.py` (API-log line). |
 | `replay/` | The cold-weight replay driver (`replay.cpp`), its build script and a pod-side A/B runner. |
 | `ab/` | The A/B gate of a library change: a corpus of calls, layouts and layout rule verdicts (`ab_corpus.cpp`, its build script) and `ab.py`, which compares two builds on it, their code size, their objects and their pack and unpack time (see Comparing two builds). |
-| `plan_dump/`, `refresh_fixtures.sh` | The library's plans for the cases of `tests/plan_cases.py` (`plan_dump.cpp` and its build script), and the refresh of both fixtures from a build (see Tests). |
+| `plan_dump/`, `refresh_fixtures.sh` | The library's plans for the cases of `tests/plan_cases.py` (`plan_dump.cpp` and its build script), and the refresh of the fixtures from a build (see Tests). |
 | `search.py`, `surrogate.py` | Grid, random and model-guided search; surrogate models. |
 | `export.py`, `rules.py` | Class winners, confirmation, the tuning file and its validation; the learned rules. |
 | `op_perf.py`, `calibration.py` | The machine's ceilings in a campaign (`tools/op_perf_utility`): the machine check, each problem's bound and efficiency, `meta.op_perf`; the probe's machine model and the cost model's other inputs from the ceilings, their A/B and their rules (see Machine ceilings, headroom and calibration). |
 | `tune.py` | Command line. |
 | `tunings/` | The tuning files of the CI shapes, one per machine type, and those of single models in `models/` (see Tuning files). |
-| `tests/` | Host unit tests, the sync with the planner's schema among them (`test_sync.py`). |
+| `tests/` | Host unit tests, the sync with the planner's schema among them (`test_sync.py`), the isolation of the families (`test_isolation.py`) and the rules of the library's sources (`test_source_rules.py`), and in `families/` the tests of each family module (`test_<type>.py`), its cases against its plan fixture among them. |
+
+## Families
+
+The planner's data-type modules (`matmul_native/brgemm/families/<type>/`,
+see `matmul_native/README.md`) each have a module here, a plan fixture and
+tests, so a change of one family's rules rewrites its own files only:
+
+| Family | Weights | Library module | Tuner module | Fixture | Tests |
+|---|---|---|---|---|---|
+| bf16 | bf16 | `families/bf16/` | `plan/families/bf16.py` | `fixtures/plan_check_bf16.json` | `tests/families/test_bf16.py` |
+| f32 | f32 | `families/f32/` | `plan/families/f32.py` | `fixtures/plan_check_f32.json` | `tests/families/test_f32.py` |
+| f16 | f16, on the F16 or the F16_PH kernels | `families/f16/` | `plan/families/f16.py` | `fixtures/plan_check_f16.json` | `tests/families/test_f16.py` |
+| int8 | s8, per channel and per group | `families/int8/` | `plan/families/int8.py` | `fixtures/plan_check_int8.json` | `tests/families/test_int8.py` |
+| int4 | s4, in groups along K or of one group; on the INT8 tile (`BUILDS_ON` int8) | `families/int4/` | `plan/families/int4.py` | `fixtures/plan_check_int4.json` | `tests/families/test_int4.py` |
+
+A family module holds its rows of `FAMILY` (`PLANS`: the data members and
+the hooks of its rows of the library's `kNativeFamilyPlans`, each hook a
+function named as the library's without `native_` and the family:
+`bf16.k_passes` is `native_bf16_k_passes`, and the F16 module's hooks of
+its F16_PH row keep the row's kind, `f16_ph_tile_cols`; its other functions
+keep the family, as the library's names do: `int8.int8_col_width` is
+`native_int8_col_width`, `int8.int8_plan_line_head` is
+`native_int8_plan_line_head`; and the tuner's own members `signature` and
+`features`, its part of a plan's signature and of the surrogate's features;
+the INT8 and INT4 rows start from the INT8 tile's
+`int8.int8_tile_family_plan()`), `BUILDS_ON` (the families whose
+keys and tile it reads), the keys of its table in the library's order
+(`KEYS`), its auto keys, rule switches and their off values (`AUTO`,
+`SWITCHES`, `RULE_OFF`), the values the search tries for its keys
+(`SEARCH_VALUES`), those its cases draw (`CASE_KEYS`: each entry with its
+place in the draw, or `None` for an entry that draws from the family's own
+stream) and the plan-line fields its hooks write (`LOG_FIELDS`, compared
+with the line). `tests/plan_cases.py` holds `FAMILIES` and `FAMILY_FILES`, the
+files of each family in the repository (its library module, its kernels and
+its module here), which the fixture isolation reads. The commands are
+`tune.py` and its subcommands, `export.py`, `op_perf.py`,
+`refresh_fixtures.sh` (which writes every family's fixture) and
+`plan_cases.py cases | compare | fixture | isolation` (see Tests).
+
+The checks that hold the families apart:
+
+- `tests/test_isolation.py` on the mirror: a family's keys change no plan
+  of another family (key isolation), a key a family adds to the cases
+  changes no case of another (case isolation), and the rule of the fixture
+  isolation.
+- `NativeConfigSchema.FamilyKeys*`
+  (`gtests/matmul_native/test_native_family_keys.cpp`, in the CI's tuner
+  step and the native gtests) on the library: the keys of each family's
+  table at their extreme legal values change no plan of another family, and
+  change plans of their own.
+- `tests/test_source_rules.py` on the library's sources: a family's keys
+  carry its prefix (`<type>_`, or `cm_<type>_` for an input of the cost
+  model; older names listed), the numerics header is the last include of
+  every planning and cost TU and of no other file, only planning code
+  reaches the family table, no code reads the CPU identity outside its
+  detection and tuning-file matching, no object a
+  header declares `extern const` is defined `constexpr`, the `KEYS` of each
+  module here are its library table's and the family key tests take every
+  table; each check also runs on a planted violation.
+- `plan_cases.py isolation [--base REF]` on a change: no family's fixture
+  changed unless a file of that family, of a family it builds on or of the
+  core did. The PR CI's tuner step runs it against the base it tests the
+  change on.
 
 ## How a table is produced
 
@@ -94,7 +157,7 @@ run time, gradient-boosted trees when present, numpy models otherwise).
    the same as left unset, so a candidate never sets it so. The tuner's
    built-in plan has every key at the default of the schema it is given; a
    rule whose switch the schema lacks (an older build) is off.
-   A key of the schema that `plan.py` does not read (a newer build's) is not
+   A key of the schema that the plan mirror does not read (a newer build's) is not
    searched, and a candidate that sets it is dropped: the tuner cannot vouch
    for its plans.
 2. **Problems.** A shapes TSV (`model name N K wei calls m_lo m_hi [group]`,
@@ -683,7 +746,8 @@ also checks that dump, which must agree with the fixture. The planner's side is
 `fixtures/schema_dump.json`) and `NativeConfigSchema.PlanLineFields` (the
 plan line's fields and `gemv` values against real lines, M = 1 calls of each
 weight type among them). The schema shows no rule, cost-model term or
-default of the planner, so the CI runs both with
+default of the planner, so the CI runs their suite (`NativeConfigSchema.*`,
+with the dump and the family key tests) and
 `NativeConfigText.KeyDocsMatchTheKeyTable` (the key table the dump takes
 enum defaults from, against the planner's defaults), then the plan
 comparison below on the build (`plan_cases.py compare` of the build's plan
@@ -695,29 +759,97 @@ library's NativeCostModel cases. `test_ab.py` checks the A/B gate's comparison
 on corpus outputs (equal runs pass; a changed byte, line, layout or verdict and
 a missing case are named), the size report on scratch build trees and the
 prepack timing on stand-in binaries. `test_tunings.py` checks the files of
-`tunings/` and `tunings/models/`: each is valid, and the plans `plan.py`
+`tunings/` and `tunings/models/`: each is valid, and the plans the plan mirror
 gives its entries on its machine (the hardware block's caches and L3 domain)
 are its `meta.plans`, so a planner change that moves an entry's plan fails it.
 
-`test_plan.py` checks `plan.py` against the library's plans:
-`fixtures/plan_check.json` holds the SHA-256 of the library's plan lines for
-the cases `tests/plan_cases.py` draws (random problems of every weight type,
-machines and configs, with pins, tiles of 16 to 128 columns of every type
-among them, the rule switches, constants, the cost model's inputs and the
-blocks schedule, s4 group sizes and one group over K, widths that are not
-whole 32-column blocks, per-group INT8 calls and machines without an L3; a
-case without a config plans with the build's defaults, a fraction sets every
-rule switch to 0 and another sets cost-model inputs; the fixture records
-those counts, the cases of each weight type and the kernel kinds of the
-machine its plans came from, which the test plans with). Every field of the
-plan is compared, its kernels and the problem's padded width.
+`test_plan.py` and the tests of each family (`tests/families/test_<type>.py`)
+check the plan mirror against the library's plans, family by family: each
+family of weight types (`bf16`, `f32`, `f16`, `int8` of s8 weights and
+`int4` of s4 weights) has a fixture,
+`fixtures/plan_check_<family>.json`, which holds the SHA-256 of the library's
+plan lines for its cases among those `tests/plan_cases.py` draws (random
+problems of every weight type, machines and configs, with pins, tiles of 16
+to 128 columns of every type among them, the rule switches, constants, the
+cost model's inputs and the blocks schedule, s4 group sizes and one group over
+K, widths that are not whole 32-column blocks, per-group INT8 calls and
+machines without an L3; a case without a config plans with the build's
+defaults, a fraction sets every rule switch to 0 and another sets cost-model
+inputs), in the order of the draw. Each fixture records those counts of its
+cases and the kernel kinds of the machine its plans came from, which the test
+plans with. Every field of the plan is compared, its kernels and the problem's
+padded width; the INT8 tile's fields are on the lines of s8 and s4 plans only,
+so a change of them rewrites the INT8 and INT4 fixtures only. Every case of a draw is in the fixture of its weight type's
+family, so a change of one family's plans rewrites that family's fixture
+only.
 
-When the planner, its keys or its defaults change, refresh both fixtures
+`test_isolation.py` holds the families apart. The keys of a family's table
+at their extreme legal values (each alone and all at once) change no plan of
+another family's cases, but the INT8 tile's fields every plan carries (a
+float plan does not read them) and the plans of a family that builds on it
+(`BUILDS_ON`: the INT4 tile on the INT8 tile's keys); they do change plans
+of their own family. A key a family adds to the cases later (its
+`CASE_KEYS` entry without a place in the draw) draws from the family's own
+stream, for the cases of the family and of the families that build on it, so
+that the cases of the other families, and their fixtures, stay as they are.
+`plan_cases.py isolation [--base REF]` lists what a change made of the
+fixtures (against the commit where `HEAD` left `REF`, `origin/main` by
+default, with the uncommitted and untracked files of the whole repository,
+from any directory of it, and a moved file by both its paths): it fails when
+a family's fixture changed although no file of that family (`FAMILY_FILES`:
+its planning module, kernels and module of the tuner), of a family it builds
+on or of the core changed. The core is what plans read (`CORE_FILES`): the
+planner, the kernels and their registry, the shared code, the headers the
+planning code includes and the build files of the library, and the tuner's
+modules the cases and the plan mirror load, the plan dump and the refresh; a
+change to any other file (the execution, the tuner's commands, backends, A/B
+gate, tests and tuning files) changes no plan. A change of
+`fixtures/schema_dump.json` counts for the families whose keys it adds,
+removes or changes alone, any other change of it for the core. A failure of
+git ends the command with git's message and exit code 2. The tests check
+its rule, and that the core holds every file the planning code includes and
+every module the cases and the mirror load. The PR CI's tuner step runs the
+command against the base it tests the change on (`origin/<base branch>`).
+The library's side of the
+key isolation is `NativeConfigSchema.FamilyKeys*` (the CI's tuner step and
+the native gtests), on the library's plans of every weight type on three
+machines (the example caches with L3 domains of 8 cores, a wide domain, no
+L3).
+
+`test_source_rules.py` reads the library's sources (`matmul_native`) and
+checks the rules its family modules keep: the keys of a family's table
+(`families/<type>/<type>_keys.hpp`) carry its prefix and the generic keys
+(`kGenericKeys`) none, but the older names it lists; the tables hold every
+key of the schema, the `KEYS` of each family module here are its table's,
+in its order, and the family key tests take every table;
+`native_numerics.hpp` is the last include of each planning and cost TU (the
+planner's but the config, the tuning file and the family table, each
+module's `*_plan.cpp` and `*_cost.cpp`, `common/cost_model.cpp`) and no
+other file includes it; no file but the planner's and the modules' plan and
+cost files includes `native_family_plan.hpp`, itself or through a header
+(the family table is of the cold path); only the looper's TU compiles the
+families' per-call code (a family's `<type>_exec.hpp` is included by
+`looper/native_family_exec.hpp` alone, and that header by the looper's TU)
+and the core's (`looper/native_exec.hpp`, included by the families' exec
+headers, `native_family_exec.hpp` and the looper's TU only); each test of
+`gtests/matmul_native/test_native_family_keys.cpp` is one the gtest filter
+of the PR CI's tuner step takes, and every test file under
+`gtests/matmul_native` is listed in its `CMakeLists.txt`;
+no code reads the CPU identity (vendor, family, model, stepping, the
+identification instruction) but the functions that detect it, the files
+that detect the machine (its caches, topology and instruction sets) and
+the tuning file's matching; no object a header declares `extern const` is
+defined `constexpr`. Each check also runs on the
+sources with a planted violation, which it must find.
+
+When the planner, its keys or its defaults change, refresh the fixtures
 from the new build, with the plans of a machine of the ISA of its
 `SchemaDump` (the kernel registry follows the ISA: an f16 call takes the
 F16_PH kernels only with AVX512-FP16). Take both from a machine with every
 kernel kind, so that `NativeConfigSchema.TheTunerFollowsThePlanner` passes on
-every machine (it accepts a kind the running CPU lacks). The schema fixture
+every machine (it accepts a kind the running CPU lacks): the refresh refuses
+a `SchemaDump` that lacks a kernel kind the schema fixture lists, whose plans
+would rewrite every family's fixture, unless `FORCE=1`. The schema fixture
 describes an example machine, not the one the dump was made on: vendor
 `ExampleVendor`, L3 domains of 8 cores and 32 MiB, L2 1 MiB, L1d 48 KiB,
 AVX512-FP16. The planner's test compares only the field names of its `hw`,
@@ -736,12 +868,13 @@ schema --extract`, and prints `heuristic_plan` of every line of
 `plan_cases.py cases` (the problem through `make_native_problem`, the
 machine, and the config through `parse_native_config` and
 `apply_native_config`) with the verdict of `validate_native_plan`, as
-`plan_line()` writes them. Both fixtures are rewritten only when
-`plan_cases.py compare` finds `plan.py` giving the library's plan in every
-case; otherwise the differences are listed, field by field, and `plan.py` has
-to follow the library first. Run on the build the fixtures came from, it
-reproduces both fixtures byte for byte. A larger check, on one machine
-description (`--machine l1d,l2,l3,family_l3,dom`):
+`plan_line()` writes them. The plan fixtures are rewritten only when
+`plan_cases.py compare` finds the plan mirror giving the library's plan in
+every case; otherwise the differences are listed, field by field, and the
+mirror has to follow the library first. It prints which family fixtures it
+rewrote. Run on the build the fixtures came from, it reproduces every
+fixture byte for byte. A larger check, on one machine description
+(`--machine l1d,l2,l3,family_l3,dom`):
 
     tools/native_brgemm_tuning/plan_dump/build.sh <worktree> /tmp/plan_dump [build dir]
     P=tools/native_brgemm_tuning/tests/plan_cases.py
@@ -751,26 +884,26 @@ description (`--machine l1d,l2,l3,family_l3,dom`):
 
 The N block's cases (`--nb`: every case sets `nb`, half of them the blocks
 schedule, a quarter `unit_tiles` too, and a share the keys of an M = 1 call,
-most of them at M 1, whose GEMV fields the dump then adds) have their own
-fixture, `fixtures/plan_check_nb.json`, which the refresh writes too. Each plan
-fixture names the kernel kinds its plans came from, and the test plans with
-those; each holds one f16 kernel family. `plan_check.json` holds the plans of
-a machine with every kernel kind, its f16 calls on the F16_PH kernels (made
-without AVX512-FP16, it would check no F16_PH plan). `plan_check_nb.json`
-holds those of the F16 kernels, which serve f16 calls without AVX512-FP16
-and, on any machine, under `ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32` (then the
-`SchemaDump` lists no F16_PH); the refresh makes its dump under that setting
-and leaves F16_PH out of its kinds:
+most of them at M 1, whose GEMV fields the dump then adds) are the set `nb`
+of each family's fixture, the cases above its set `main`; the refresh writes
+both. Each set names the kernel kinds its plans came from, and the test plans
+with those; each holds one f16 kernel family. The sets `main` hold the plans
+of a machine with every kernel kind, its f16 calls on the F16_PH kernels
+(made without them, they would check no F16_PH plan). The sets `nb` hold
+those of the F16 kernels, which serve f16 calls on a machine without the
+F16_PH kernels and, on any machine, under `ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32` (then the
+`SchemaDump` lists no F16_PH); the refresh makes their dump under that
+setting and leaves F16_PH out of their kinds. `fixture` writes the set of a
+dump into the fixture of every family (`--out` another directory), keeps the
+fixture's other set, and prints which fixtures it rewrote:
 
     python3 $P cases | /tmp/plan_dump > /tmp/dump.txt
     python3 $P compare /tmp/dump.txt --schema <SchemaDump gtest log>
-    python3 $P fixture /tmp/dump.txt --schema <SchemaDump gtest log> \
-        > tools/native_brgemm_tuning/fixtures/plan_check.json
+    python3 $P fixture /tmp/dump.txt --schema <SchemaDump gtest log>
     # the nb dump and its SchemaDump gtest log under ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32
     python3 $P cases --nb | ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32 /tmp/plan_dump > /tmp/nb_dump.txt
     python3 $P compare /tmp/nb_dump.txt --nb --schema <F16 SchemaDump gtest log>
-    python3 $P fixture /tmp/nb_dump.txt --nb --schema <F16 SchemaDump gtest log> \
-        > tools/native_brgemm_tuning/fixtures/plan_check_nb.json
+    python3 $P fixture /tmp/nb_dump.txt --nb --schema <F16 SchemaDump gtest log>
 
 ## Keeping the tuner in sync with the planner
 
@@ -784,25 +917,47 @@ change:
    schema). `TheTunerFollowsThePlanner` names each key, match key, feature,
    kernel, plan-line field or `gemv` value the tuner does not have yet; it
    does not see a change to a rule, a cost-model term or a default. For
-   those, compare the build's plans with `plan.py` on the build's schema:
+   those, compare the build's plans with the plan mirror on the build's schema:
    `plan_dump/build.sh`, `plan_cases.py cases` through the plan dump, and
    `plan_cases.py compare <its output> --schema <that gtest log>` names
    each case the mirror plans otherwise, field by field (the same with
    `--nb` for the N block's cases). The CI runs both.
-2. Make the tuner follow: a key is mirrored in `plan.py` (`BUILTIN_PARAMS`,
-   and the rule that reads it) and gets search values in `candidates.py`; a
-   rule or a cost-model input is mirrored in `plan.py` / `cost_model.py`; a
-   problem field goes into `problems.py` (key, filters, features), the plan
-   dump and the cases; a match key or name into `export.py` and
-   `problems.py`; a kernel kind into `schema.py`; a plan-line field into
-   `plan.LOG_LINE_FIELDS` (and `plan_log_fields` when it is a plan field);
-   a `gemv` value, or a change to which calls run on the GEMV kernels, into
-   `plan.GEMV_KINDS` and `plan.gemv_kind`; a change to an M = 1 call's
-   fields or the rules of its threads and blocks per call into
-   `plan.gemv_plan`.
-3. Refresh both fixtures (above) and run the tests here; `test_sync.py` and
-   `test_plan.py` fail until the tuner follows the planner, and
-   `test_tunings.py` while a shipped entry's plan has moved (step 4).
+2. Make the tuner follow, in the module of the code that changed: the core
+   (`plan/core.py`, `cost/core.py`) or the family's (`plan/families/<type>.py`,
+   whose functions are the hooks of its row of `FAMILY`). A key is mirrored in
+   its module's table (`KEYS`; `BUILTIN_PARAMS` takes its default from the
+   schema) with the rule that reads it, and gets search values (a core key's
+   in `candidates.py`, a family key's in its module's `SEARCH_VALUES`) and the
+   values the cases draw (a core key's in `tests/plan_cases.py`, a family
+   key's in its module's `CASE_KEYS`); a rule or a cost-model input is
+   mirrored in its module; a problem field goes into `problems.py` (key,
+   filters, features), the plan dump and the cases; a match key or name into
+   `export.py` and `problems.py`; a kernel kind into `schema.py` and the
+   family table (the core reads a kind's K step, slab and K block from the
+   schema fixture's families, `k_step`, `slab_cols` and `k_block`, and a
+   family of rows calls gives the reasons of its checks, `rows_reasons`, as
+   the library's row does); a machine-model item a family's rule reads into
+   `schema.Uarch` and `Machine` / `machine()` of `plan/core.py`, and into
+   the cases by the core commit that adds the item: after the case line's
+   positional columns as `name=value` (absent: the model's default), drawn
+   for the cases of that family from its own stream as its `CASE_KEYS`
+   entries without a place are, and applied by the plan dump, so that no
+   other case or fixture changes; a plan-line field into `LOG_LINE_FIELDS` of
+   `plan/core.py`, and when it is a plan field into `plan_log_fields` and
+   `CORE_LOG_FIELDS` there, or into the family's `plan_line_pass` /
+   `plan_line_tile` and its module's `LOG_FIELDS` (the tuner compares the
+   fields of both, `LOG_PLAN_FIELDS`); a `gemv` value, or a change to which
+   calls run on the GEMV kernels, into `GEMV_KINDS` and `gemv_kind` of
+   `plan/core.py`; a change to an M = 1 call's fields or the rules of its
+   threads and blocks per call into `gemv_plan` there.
+3. Refresh the fixtures (above) and run the tests here; `test_sync.py`,
+   `test_plan.py` and the family tests fail until the tuner follows the
+   planner, and `test_tunings.py` while a shipped entry's plan has moved
+   (step 4). A change of one family rewrites that family's fixture only
+   (and the fixtures of the families that build on it), and the schema
+   fixture where it adds or changes the family's keys: `plan_cases.py
+   isolation` shows it. A new weight type or kernel kind rewrites every
+   fixture once, in a core commit before the family's.
 4. Rerun the campaigns of each machine type and rewrite `tunings/` (below):
    a plan rule change can make an entry's pinned plan worse than the new
    built-in plan, or leave it unchanged. `tune.py verify` checks each file

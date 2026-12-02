@@ -2,3 +2,4 @@
 add_subdirectory(planner)
 add_subdirectory(looper)
 add_subdirectory(kernel)
+add_subdirectory(families)

@@ -30,7 +30,8 @@ import random
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..candidates import Candidate
-from ..plan import Plan, ceil_div, gemv_read_blocks, int8_widths, plan_log_fields
+from ..plan import Plan, ceil_div, gemv_read_blocks, plan_log_fields
+from ..plan.families.int8 import int8_call_rows, int8_widths
 from ..problems import Problem
 from .common import Backend
 
@@ -51,7 +52,7 @@ def model_cost_ms(p: Problem, q: Plan, l2_bytes: int = 1 << 20) -> float:
     if p.bf16:
         call_rows = [min(q.mr, rows)]
     else:
-        call_rows = [min(q.rows(w // 16), rows) for w in int8_widths(q)]
+        call_rows = [min(int8_call_rows(q, w // 16), rows) for w in int8_widths(q)]
     eff = sum(r / (r + 2.5) for r in call_rows) / len(call_rows)
     passes = ceil_div(p.k, max(1, min(q.kc, p.k))) if p.bf16 else 1
     slab = q.nr * p.k * p.esz

@@ -42,10 +42,11 @@
 
 #include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_internal.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_call.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_tile_internal.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
@@ -2559,7 +2560,13 @@ TEST(NativeBrgemmInt4Refusal, UnservedCallsReturnUnimplemented) {
             ? status_t::success
             : status_t::unimplemented;
     {
+        // A GGML pack holds 18 bytes per 32 values of K in each of the N
+        // rows, more than the raw s4 weight, and the call is checked over
+        // all of them.
+        const buffer_t pack = nt::kept_until_exit(nt::make_buffer(
+                static_cast<size_t>(c.N) * ((c.K() + 31) / 32) * 18));
         nt::call_t k = good;
+        k.wei = pack.get();
         k.params.packing.pack_format_b = 1;
         EXPECT_EQ(nt::refusal_of(k), handed_back);
         k.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;

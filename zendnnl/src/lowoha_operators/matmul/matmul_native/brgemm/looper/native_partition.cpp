@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "common/zendnnl_compat.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
 namespace zendnnl {
@@ -41,13 +42,13 @@ native_partition_t::native_partition_t(
     , domain_threads_(std::max(1, plan.domain_threads))
     , sb_blocks_(plan.sb_blocks)
     , traversal_(plan.traversal)
-    , bf16_(plan.kind == native_kernel_kind_t::bf16) {}
+    , any_shape_(native_row_groups_any_shape(plan.kind)) {}
 
 native_partition_kind_t native_partition_t::kind(int workers) const noexcept {
     if (unit_tiles_ > 0) return native_partition_kind_t::blocks;
     return col_groups_ > 0 && col_groups_ <= workers && workers == threads_
                     && c1_ - c0_ >= col_groups_
-                    && (bf16_
+                    && (any_shape_
                             || (workers % col_groups_ == 0
                                     && (c1_ - c0_) % col_groups_ == 0))
             ? native_partition_kind_t::row_groups

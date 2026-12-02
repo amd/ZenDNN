@@ -16,7 +16,7 @@
 
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
 #include "common/op_config.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_sources.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_epilogue.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 

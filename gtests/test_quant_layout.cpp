@@ -28,7 +28,7 @@
 #include "lowoha_operators/matmul/backends/aocl/aocl_postop.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_call.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 

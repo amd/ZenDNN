@@ -318,7 +318,7 @@ def collect(sdir: str, backend: Optional[Backend] = None) -> List[Dict[str, Any]
                     if i.get("inconsistent"):
                         st, why = "mismatch", "the calls of this problem logged different plans"
                 want = s.get("expect_paired", {}).get((logged or {}).get("pairing", ""), s.get("expect", {}))
-                diff = (compare_pairing(s.get("expect_pairing"), logged) + compare_fields(want, logged, p.bf16)
+                diff = (compare_pairing(s.get("expect_pairing"), logged) + compare_fields(want, logged)
                         if logged and st == "applied" else [])
                 hashes[(k, r["group"], r["slot"])] = i.get("hash")
                 records.append(dict(base, kind="probe", pkey=k, problem=p.to_dict(), text=s["text"],

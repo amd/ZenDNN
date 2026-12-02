@@ -73,50 +73,6 @@ status_t native_brgemm_check(const GemmDescriptor &desc,
 native_plan_t native_paired_plan(const native_plan_t &planned,
         const native_problem_t &problem, int width);
 
-/// Block b of the widening of an f16 source of M rows into f32 rows ld
-/// apart in dst: element (m, k), src[m * lda + k] or with trans
-/// src[k * lda + m], for every k below K (side at a time with trans) and
-/// the block's rows m, from b * rows to that plus what is left, at most
-/// rows (b below ceil_div(M, rows)).  No row index passes M, at any M an
-/// int holds.  Needs AVX-512 F, BW and VL.
-void native_widen_f16_block(const uint16_t *src, int lda, bool trans, int M,
-        int K, float *dst, int ld, int rows, int side, int b);
-
-/// Buffers of widened F16 sources the process keeps for later calls at
-/// most.
-constexpr int kNativeF16KeptSourceSlots = 32;
-
-/// The buffer of a call's widened F16 source, 64-byte aligned, of at least
-/// the bytes take asks for: the smallest kept buffer large enough, else a
-/// new one (nullptr when none can be allocated).  At scope exit it goes
-/// back to the kept buffers, the smallest dropped first beyond 512 MiB, or
-/// is freed: when it is larger than that, after a release, or when every
-/// slot holds a buffer at least as large.  Giving it back allocates
-/// nothing.
-class native_f16_source_lease_t {
-public:
-    native_f16_source_lease_t() = default;
-    native_f16_source_lease_t(const native_f16_source_lease_t &) = delete;
-    native_f16_source_lease_t &operator=(const native_f16_source_lease_t &)
-            = delete;
-    ~native_f16_source_lease_t();
-
-    /// The buffer, taken once per lease.
-    float *take(size_t bytes);
-
-private:
-    float *buf_ = nullptr;
-    size_t bytes_ = 0;
-    uint64_t generation_ = 0;
-};
-
-/// Frees the buffers of widened F16 sources kept for later calls, and those
-/// that calls running now hold once they return.
-void release_native_f16_sources();
-
-/// Bytes of the buffers of widened F16 sources kept for later calls.
-size_t native_f16_kept_source_bytes();
-
 } // namespace native
 } // namespace matmul
 } // namespace lowoha

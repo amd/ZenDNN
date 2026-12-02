@@ -31,13 +31,17 @@ import itertools
 import random
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from . import cost_model as cm
+from . import cost as cm
 from .plan import (
-    GEMV_KEYS, Plan, builtin_plan, ceil_div, effective_signature, mirrored, resolve, slab_tile_width, worker_threads)
+    FAMILY_MODULES, GEMV_KEYS, Plan, builtin_plan, ceil_div, effective_signature, mirrored, resolve, slab_tile_width,
+    worker_threads)
 from .problems import Problem
 from .schema import Schema
 
 MAX_CLAUSES = 64
+# The values the search tries for the keys of the family modules (their SEARCH_VALUES): a list, or a rule of
+# the problem and the schema.
+FAMILY_VALUES: Dict[str, Any] = {k: v for m in FAMILY_MODULES for k, v in m.SEARCH_VALUES.items()}
 FILTER_KEYS = ("m", "n", "k", "threads", "pack_nr", "group", "dtype", "src", "dst", "epilogue",
                "trans_a", "dynamic", "has_bias")
 
@@ -174,6 +178,9 @@ def search_keys(schema: Schema, dtype: str, allow_bit_changing: bool = False,
 
 
 def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
+    family = FAMILY_VALUES.get(key)
+    if family is not None:
+        return family(p, schema) if callable(family) else family
     route = schema.route(p)
     kind = route.family
     t = p.threads
@@ -202,8 +209,6 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
         return [v for v in (4, 8, 16, 32) if v <= t]
     if key == "kc_split":
         return ["equal"]
-    if key == "int8_kc":
-        return [v for v in (256, 512, 1024, 2048) if v < p.k]
     if key == "decode_m":
         # Only the side of M it falls on counts: multiply-adds at every M, or bytes up to this one.
         return [0, p.m]
@@ -221,21 +226,13 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
         "min_tiles_per_thread": [2, 4], "row_unit": [6, 24, 48], "tile_rows": [4, 8, 12],
         "tall_rows": [6, 8], "block_rows": [96, 384, 768], "min_tile_cols": [32],
         "row_split": [False], "min_pass_k": [128, 512, 1024], "bf16_l2_pct": [25, 75, 100],
-        "l3_pct": [50, 200, 400], "int8_mr": [4, 6, 8],
-        "int8_cw": [[32, 16], [16]], "int8_l2_pct": [25, 100, 200],
-        "direct_store": [False], "bias_in_dequant": [False], "copy_block": [32, 128, 256],
-        "bf16_copy_par_min": [1 << 16, 1 << 40], "int8_copy_par_min": [0, 1 << 40],
+        "l3_pct": [50, 200, 400], "copy_block": [32, 128, 256], "bf16_copy_par_min": [1 << 16, 1 << 40],
         "makespan": [0, 1], "l1_pass": [0, 1], "traffic_groups": [0, 1],
         "min_gain_pct": [0, 2, 10, 20], "idle_pct": [5, 25, 50],
         "l1_pct": [50, 75, 100, 150, 200], "l1_pass_max_mb": [32, 128, 192],
-        "bf16_alias": [0, 1], "bf16_alias_mr": [4, 6, 12], "bf16_narrow_n": [0, 1], "bf16_traversal": [0, 1],
-        "bf16_superblock": [0, 1], "sb_kib": [2048, 4096, 16384, 65536],
-        # The narrow-N, F16_PH wide-tile and blocks rules take calls from these Ms: 1 turns
-        # them on at every M, 2^30 off.
-        "bf16_narrow_n_min_m": [1], "f16_wide_min_m": [1, 64, 1 << 30], "blocks": [0, 1],
-        # int4_l1_pct: both shares of the built-in rule, so that the one it does not take is searched, the L2
-        # share (0) and a wider one.
-        "bf16_blocks_min_m": [1], "int8_blocks_min_m": [1], "int4_l1_pct": [0, 50, 125, 250],
+        "bf16_alias": [0, 1], "bf16_alias_mr": [4, 6, 12],
+        # The blocks rules take calls from these Ms: 1 turns them on at every M.
+        "blocks": [0, 1], "bf16_blocks_min_m": [1],
         # The cost model: its switch, margin and inputs.
         "cost_model": [0, 1], "cm_gain_pct": [0, 2, 10], "cm_short_rows": [4, 6, 10],
         "cm_call_cycles": [400, 1600],
@@ -245,7 +242,6 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
         "cm_group_slab_pct": [50, 150], "cm_group_l3_pct": [50, 150], "cm_group_skew_pct": [100, 150],
         "cm_group_rows_pct": [100, 150], "cm_drift_kib": [1024, 16384], "cm_pass_kib": [0, 64, 256],
         "cm_pass_calls": [2, 8], "cm_block_kib": [4096, 65536], "cm_block_k": [0, 1024, 4096],
-        "cm_int8_l1_pct": [50, 100], "cm_int4_min_m": [0, 16, 128],
         # An M = 1 call: the tiles, the blocks of a GEMV kernel call (an INT8 or INT4 route takes
         # at most 2), and the layouts that run on the calling thread, from none to 10 times L2.
         "gemv": [False], "gemv_blocks": [1, 2, 3, 4], "gemv_one_thread_pct": [0, 50, 100, 200, 400, 1000],

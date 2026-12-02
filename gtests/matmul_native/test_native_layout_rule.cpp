@@ -1603,7 +1603,11 @@ TEST_F(NativeLayoutRuleRoute, GgmlPackedWeightReturnsAnError) {
     const Int8Case c(4, 64, 64);
     matmul_params p = c.params();
     p.packing.pack_format_b = 1;
+    // A GGML pack holds 34 bytes per 32 values of K in each of the N rows,
+    // more than the raw s8 weight, and the call is checked over all of them.
     std::vector<int8_t> w = c.wei;
+    w.resize(static_cast<size_t>(c.N) * ((c.K + 31) / 32) * 34);
+    const std::vector<int8_t> pack = w;
     std::vector<float> dst(static_cast<size_t>(c.M) * c.N, kCanary);
     status_t st = status_t::success;
     EXPECT_EQ(native::native_layout_matmul('r', false, false, c.M, c.N, c.K,
@@ -1621,7 +1625,7 @@ TEST_F(NativeLayoutRuleRoute, GgmlPackedWeightReturnsAnError) {
     EXPECT_EQ(native::native_weight_layouts(w.data()), 0u);
     EXPECT_TRUE(std::all_of(
             dst.begin(), dst.end(), [](float x) { return x == kCanary; }));
-    EXPECT_EQ(w, c.wei);
+    EXPECT_EQ(w, pack);
 }
 
 // A buffer the custom kernel rewrote in place (a grouped call at weight

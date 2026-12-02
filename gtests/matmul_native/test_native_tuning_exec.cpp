@@ -16,20 +16,19 @@
 
 // Tuning inputs of blocked native BRGEMM (ALGO 3) through matmul_direct. The
 // process planner reads ZENDNNL_MATMUL_NATIVE_CONFIG and
-// ZENDNNL_MATMUL_NATIVE_TUNING_FILE once, so the calls under a setting run
-// in a child process; the outputs under the built-in plan come from the
-// parent.  Every key whose schema bits are "same" must give the output bits
-// of the built-in plan, on BF16, INT8 and FP32 calls that reach the paths the keys
+// ZENDNNL_MATMUL_NATIVE_TUNING_FILE once, so the calls under a setting run in a
+// child process; the outputs under the built-in plan come from the parent.
+// Every key whose schema bits are "same" must give the output bits of the
+// built-in plan, on BF16, INT8 and FP32 calls that reach the paths the keys
 // steer (narrowing, row split, K passes, row groups, the rule switches, INT8
 // call widths, rows and K passes, direct store, bias in the dequantization,
-// source copies, gated and softmax epilogues, alpha / beta);
-// bias_in_dequant=0 must stay in the comparison band.  Tuning files (a table
-// with tree rules, ordered rules, and an override on top of a file) must
-// keep the bits too.  A bad input never fails a call: illegal or malformed
-// overrides, unreadable or mismatching files and bad entries fall back to
-// the next source, with one warning per entry.  Planning from many threads
-// over many problems, and calls from many threads, must give the plans and
-// outputs of one thread.
+// source copies, gated and softmax epilogues, alpha / beta); bias_in_dequant=0
+// must stay in the comparison band.  Tuning files (a table with tree rules,
+// ordered rules, and an override on top of a file) must keep the bits too.  A
+// bad input never fails a call: illegal or malformed overrides, unreadable or
+// mismatching files and bad entries fall back to the next source, with one
+// warning per entry.  Planning from many threads over many problems, and calls
+// from many threads, must give the plans and outputs of one thread.
 
 #include <algorithm>
 #include <atomic>
@@ -52,7 +51,7 @@
 
 #include "common/zendnnl_global.hpp"
 #include "gtest_utils.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_call.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_keys.hpp"
@@ -1058,8 +1057,8 @@ TEST_F(NativeTuningExec, CostModelKeepsTheBits) {
 bool takes_model_tile(
         const nat::native_plan_t &on, const nat::native_plan_t &off) {
     return takes_model_plan(on, off) || on.mb != off.mb
-            || on.int8_rows_nv2 != off.int8_rows_nv2
-            || on.int8_pass_quads != off.int8_pass_quads;
+            || on.int8.rows_nv2 != off.int8.rows_nv2
+            || on.int8.pass_quads != off.int8.pass_quads;
 }
 
 // The cost model's rules for domains where one core streams slower than its
@@ -1249,7 +1248,7 @@ TEST_F(NativeTuningExec, SliceBlocksRuleKeepsTheBits) {
 /// Whether the plan of on takes other K passes than the plan of off.
 bool takes_other_passes(
         const nat::native_plan_t &on, const nat::native_plan_t &off) {
-    return on.kc != off.kc || on.int8_pass_quads != off.int8_pass_quads;
+    return on.kc != off.kc || on.int8.pass_quads != off.int8.pass_quads;
 }
 
 // The K passes of a single row block of more than l1_pass_max_mb rows and of
@@ -1813,13 +1812,13 @@ bool same_plan(const nat::native_plan_t &a, const nat::native_plan_t &b) {
             && a.col_groups == b.col_groups && a.row_unit == b.row_unit
             && a.traversal == b.traversal
             && a.scratch_floats == b.scratch_floats
-            && a.int8_rows_nv1 == b.int8_rows_nv1
-            && a.int8_rows_nv2 == b.int8_rows_nv2
-            && a.int8_cw_mask == b.int8_cw_mask
-            && a.int8_pass_budget == b.int8_pass_budget
-            && a.int8_pass_quads == b.int8_pass_quads
-            && a.int8_direct_store == b.int8_direct_store
-            && a.int8_bias_in_dequant == b.int8_bias_in_dequant
+            && a.int8.rows_nv1 == b.int8.rows_nv1
+            && a.int8.rows_nv2 == b.int8.rows_nv2
+            && a.int8.cw_mask == b.int8.cw_mask
+            && a.int8.pass_budget == b.int8.pass_budget
+            && a.int8.pass_quads == b.int8.pass_quads
+            && a.int8.direct_store == b.int8.direct_store
+            && a.int8.bias_in_dequant == b.int8.bias_in_dequant
             && a.copy_block == b.copy_block && a.copy_par_min == b.copy_par_min
             && a.sources == b.sources
             && label_of(a.rules_entry) == label_of(b.rules_entry)

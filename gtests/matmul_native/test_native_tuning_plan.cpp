@@ -37,6 +37,7 @@
 
 #include <gtest/gtest.h>
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
@@ -45,189 +46,11 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
+#include "matmul_native/native_tuning_plan_test_utils.hpp"
 
 namespace {
 
-namespace nat = zendnnl::lowoha::matmul::native;
-using zendnnl::memory::data_type_t;
-using epilogue_t = nat::native_epilogue_class_t;
-
-constexpr data_type_t kF32 = data_type_t::f32;
-constexpr data_type_t kBf16 = data_type_t::bf16;
-constexpr data_type_t kS8 = data_type_t::s8;
-constexpr data_type_t kU8 = data_type_t::u8;
-constexpr nat::native_int8_scheme_t kPerGroup
-        = nat::native_int8_scheme_t::per_group;
-
-struct shape_t {
-    int N, K;
-};
-
-/// (N, K) of dense transformer linear layers, output projections included.
-const shape_t kModelShapes[] = {{64, 2560}, {64, 4096}, {96, 5120}, {256, 1536},
-        {256, 2560}, {768, 768}, {768, 3072}, {1024, 1024}, {1024, 4096},
-        {1536, 256}, {1536, 768}, {1536, 1536}, {1536, 2048}, {1536, 4096},
-        {1536, 6144}, {1536, 12288}, {2048, 1536}, {2048, 2048}, {2048, 2560},
-        {2048, 6144}, {2560, 256}, {2560, 768}, {2560, 1536}, {2560, 2048},
-        {2560, 4096}, {2560, 9216}, {2560, 10240}, {3072, 768}, {3072, 1024},
-        {3072, 2560}, {3072, 3072}, {3072, 8192}, {3840, 3840}, {3840, 4096},
-        {3840, 6912}, {3840, 8192}, {3840, 15360}, {4096, 1536}, {4096, 2048},
-        {4096, 2560}, {4096, 4096}, {4096, 6656}, {4096, 12288}, {4096, 14336},
-        {4608, 1536}, {4608, 6656}, {5120, 1024}, {5120, 1536}, {5120, 3072},
-        {5120, 4096}, {5120, 5120}, {5120, 6144}, {5120, 17408}, {5120, 17920},
-        {5120, 32768}, {6144, 2560}, {6144, 4096}, {6144, 5120}, {6656, 4096},
-        {6656, 19968}, {7680, 5120}, {8192, 1024}, {8192, 3840}, {8960, 1536},
-        {9216, 3840}, {10240, 2560}, {10240, 4096}, {10752, 2560},
-        {12288, 1536}, {12288, 2048}, {12288, 2560}, {12288, 4096},
-        {14336, 5120}, {16384, 3072}, {16384, 5120}, {18432, 2560},
-        {20480, 2560}, {24576, 1536}, {24576, 4096}, {28672, 4096},
-        {30720, 3840}, {34816, 5120}, {35840, 5120}, {39936, 6656},
-        {65536, 5120}, {100352, 5120}, {128256, 4096}, {131072, 5120},
-        {151936, 2048}, {151936, 4096}, {200064, 3072}, {202048, 6656},
-        {248320, 2560}, {248320, 4096}, {248320, 5120}, {262144, 1536},
-        {262144, 2560}, {262144, 3840}};
-
-/// The model shapes plus narrow outputs at short, odd and long K.
-std::vector<shape_t> grid_shapes() {
-    std::vector<shape_t> v(std::begin(kModelShapes), std::end(kModelShapes));
-    for (int N : {32, 64, 96, 128, 160, 192, 224, 256, 384, 512})
-        for (int K : {1, 7, 64, 1000, 4097})
-            v.push_back({N, K});
-    return v;
-}
-
-std::vector<int> grid_ms() {
-    std::vector<int> v;
-    for (int m = 1; m <= 16; ++m)
-        v.push_back(m);
-    for (int m : {24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096,
-                 8192})
-        v.push_back(m);
-    return v;
-}
-
-const int kThreads[] = {1, 8, 24, 32, 64, 96, 128, 192, 256};
-
-/// Call properties the built-in plan does not read, cycled over the grid.
-struct variant_t {
-    data_type_t src, dst;
-    bool trans_a, dynamic, has_bias;
-    epilogue_t epilogue;
-    nat::native_int8_scheme_t scheme = nat::native_int8_scheme_t::per_channel;
-};
-
-const variant_t kBf16Variants[] = {
-        {kBf16, kBf16, false, false, false, epilogue_t::store},
-        {kBf16, kF32, false, false, true, epilogue_t::bias},
-        {kBf16, kBf16, true, false, false, epilogue_t::postops},
-        {kBf16, kBf16, false, false, true, epilogue_t::gated},
-};
-
-const variant_t kInt8Variants[] = {
-        {kBf16, kBf16, false, true, false, epilogue_t::store},
-        {kU8, kF32, false, false, true, epilogue_t::store},
-        {kS8, kBf16, true, false, false, epilogue_t::postops},
-        {kF32, kBf16, false, true, true, epilogue_t::gated},
-        {kS8, kS8, false, false, false, epilogue_t::postops},
-        {kU8, kBf16, false, false, true, epilogue_t::bias},
-        {kBf16, kBf16, false, true, false, epilogue_t::store, kPerGroup},
-        {kS8, kF32, false, false, false, epilogue_t::store, kPerGroup},
-};
-
-nat::native_problem_t make_problem(int M, int N, int K, int pack_nr,
-        int threads, bool bf16, size_t variant) {
-    const variant_t &v = bf16
-            ? kBf16Variants[variant % std::size(kBf16Variants)]
-            : kInt8Variants[variant % std::size(kInt8Variants)];
-    nat::native_problem_t p;
-    p.M = M;
-    p.N = N;
-    p.K = K;
-    p.pack_nr = pack_nr;
-    p.threads = threads;
-    p.src_dt = v.src;
-    p.wei_dt = bf16 ? kBf16 : kS8;
-    p.dst_dt = v.dst;
-    p.trans_a = v.trans_a;
-    p.dynamic_quant = v.dynamic;
-    p.has_bias = v.has_bias;
-    p.epilogue = v.epilogue;
-    p.int8_scheme = v.scheme;
-    return p;
-}
-
-std::string describe(const nat::native_problem_t &p) {
-    std::ostringstream os;
-    os << (p.bf16() ? "bf16" : "int8") << " M=" << p.M << " N=" << p.N
-       << " K=" << p.K << " pack_nr=" << p.pack_nr << " threads=" << p.threads
-       << " src=" << static_cast<int>(p.src_dt)
-       << " dst=" << static_cast<int>(p.dst_dt) << " trans_a=" << p.trans_a
-       << " epilogue=" << static_cast<int>(p.epilogue);
-    return os.str();
-}
-
-/// The first field in which two plans differ, or nullptr.
-const char *plan_diff(
-        const nat::native_plan_t &a, const nat::native_plan_t &b) {
-    if (a.nr != b.nr) return "nr";
-    if (a.mr != b.mr) return "mr";
-    if (a.mb != b.mb) return "mb";
-    if (a.m_blocks != b.m_blocks) return "m_blocks";
-    if (a.n_tiles != b.n_tiles) return "n_tiles";
-    if (a.kc != b.kc) return "kc";
-    if (a.threads != b.threads) return "threads";
-    if (a.col_groups != b.col_groups) return "col_groups";
-    if (a.unit_tiles != b.unit_tiles) return "unit_tiles";
-    if (a.domain_threads != b.domain_threads) return "domain_threads";
-    if (a.row_unit != b.row_unit) return "row_unit";
-    if (a.traversal != b.traversal) return "traversal";
-    if (a.scratch_floats != b.scratch_floats) return "scratch_floats";
-    if (a.int8_rows_nv1 != b.int8_rows_nv1) return "int8_rows_nv1";
-    if (a.int8_rows_nv2 != b.int8_rows_nv2) return "int8_rows_nv2";
-    if (a.int8_cw_mask != b.int8_cw_mask) return "int8_cw_mask";
-    if (a.int8_pass_budget != b.int8_pass_budget) return "int8_pass_budget";
-    if (a.int8_pass_quads != b.int8_pass_quads) return "int8_pass_quads";
-    if (a.int8_direct_store != b.int8_direct_store) return "int8_direct_store";
-    if (a.int8_bias_in_dequant != b.int8_bias_in_dequant)
-        return "int8_bias_in_dequant";
-    if (a.copy_block != b.copy_block) return "copy_block";
-    if (a.copy_par_min != b.copy_par_min) return "copy_par_min";
-    if (a.sources != b.sources) return "sources";
-    if (a.rules_entry != b.rules_entry) return "rules_entry";
-    if (a.table_entry != b.table_entry) return "table_entry";
-    if (a.override_entry != b.override_entry) return "override_entry";
-    return nullptr;
-}
-
-/// Counts checks and lists the first failures in full.
-class report_t {
-public:
-    template <typename Describe>
-    void check(bool ok, Describe &&describe) {
-        ++checked_;
-        if (ok) return;
-        if (failed_++ < kListed) ADD_FAILURE() << describe();
-    }
-    void finish() const {
-        EXPECT_EQ(failed_, 0u) << "of " << checked_ << " checks (at most "
-                               << kListed << " listed above)";
-    }
-
-private:
-    static constexpr size_t kListed = 20;
-    size_t checked_ = 0;
-    size_t failed_ = 0;
-};
-
-/// The parameters with every rule switch off.
-nat::heuristic_params_t rules_off() {
-    nat::native_config_t cfg;
-    std::string why;
-    EXPECT_TRUE(nat::parse_native_config(
-            native_brgemm_test::kNativeRulesOff, cfg, why))
-            << why;
-    return nat::apply_native_config(nat::heuristic_params_t {}, cfg);
-}
+using namespace native_brgemm_test::tuning_plan;
 
 // The plans with every rule switch off, field by field, on 48 KiB of L1,
 // 1 MiB of L2 and 32 MiB of L3 per 8 cores at 32 threads: the narrowing to
@@ -278,8 +101,8 @@ TEST(NativeTuningPlan, RulesOffWorkedExamples) {
     // INT8 passes come from the tile's budget, half of L2: a tile of 192
     // rows at 32 columns and 12 rows per call takes two passes of K = 14336.
     const nat::native_plan_t i = plan(1024, 4096, 14336, false);
-    EXPECT_EQ(i.int8_pass_quads, 0);
-    EXPECT_EQ(i.int8_pass_budget, 1 << 19);
+    EXPECT_EQ(i.int8.pass_quads, 0);
+    EXPECT_EQ(i.int8.pass_budget, 1 << 19);
     EXPECT_EQ(nat::native_int8_pass_quads(i, 3584, 32, 192, 12), 1792);
 }
 
@@ -380,16 +203,16 @@ TEST(NativeTuningPlan, DefaultParamsAreTheBuiltInConstants) {
     EXPECT_EQ(hp.kc_split, nat::native_kc_split_t::budget);
     EXPECT_EQ(hp.l3_pct, 100);
     EXPECT_EQ(hp.domain_threads, 0);
-    EXPECT_EQ(hp.int8_mr, 12);
-    EXPECT_EQ(hp.int8_cw_mask, nat::kNativeInt8CwAll);
-    EXPECT_EQ(hp.int8_l2_pct, 50);
-    EXPECT_EQ(hp.int8_kc, 0);
-    EXPECT_EQ(hp.int4_l1_pct, -1);
-    EXPECT_TRUE(hp.direct_store);
-    EXPECT_TRUE(hp.bias_in_dequant);
+    EXPECT_EQ(hp.int8.mr, 12);
+    EXPECT_EQ(hp.int8.cw_mask, nat::kNativeInt8CwAll);
+    EXPECT_EQ(hp.int8.l2_pct, 50);
+    EXPECT_EQ(hp.int8.kc, 0);
+    EXPECT_EQ(hp.int4.l1_pct, -1);
+    EXPECT_TRUE(hp.int8.direct_store);
+    EXPECT_TRUE(hp.int8.bias_in_dequant);
     EXPECT_EQ(hp.copy_block, 64);
     EXPECT_EQ(hp.bf16_copy_par_min, 0);
-    EXPECT_EQ(hp.int8_copy_par_min, 65536);
+    EXPECT_EQ(hp.int8.copy_par_min, 65536);
     // Every rule is on.
     EXPECT_EQ(hp.makespan, 1);
     EXPECT_EQ(hp.min_gain_pct, 5);
@@ -400,7 +223,7 @@ TEST(NativeTuningPlan, DefaultParamsAreTheBuiltInConstants) {
     EXPECT_EQ(hp.l1_pass_max_mb, 64);
     EXPECT_EQ(hp.traffic_groups, 1);
     EXPECT_EQ(hp.bf16_alias, 1);
-    EXPECT_EQ(hp.bf16_narrow_n, 1);
+    EXPECT_EQ(hp.bf16.narrow_n, 1);
     EXPECT_EQ(hp.blocks, 1);
     EXPECT_EQ(hp.cost_model, 1);
     // The cost model's inputs.
@@ -427,110 +250,8 @@ TEST(NativeTuningPlan, DefaultParamsAreTheBuiltInConstants) {
     EXPECT_EQ(hp.cm_pass_calls, 4);
     EXPECT_EQ(hp.cm_block_kib, 16384);
     EXPECT_EQ(hp.cm_block_k, 2048);
-    EXPECT_EQ(hp.cm_int8_l1_pct, 0);
-    EXPECT_EQ(hp.cm_int4_min_m, 48);
-}
-
-/// Quads per K pass of an INT8 tile cw columns wide and rows tall, max_mr
-/// rows per call, under budget bytes: all of K unless the tile takes more
-/// than one row call and the B slab plus one call's A rows exceed the
-/// budget; then the fewest equal passes that fit.
-int pass_quads_by_definition(
-        int k_quads, int cw, int rows, int max_mr, int64_t budget) {
-    const int64_t quad_bytes = static_cast<int64_t>(4) * (cw + max_mr);
-    if (rows <= max_mr || k_quads * quad_bytes <= budget) return k_quads;
-    const int64_t per = std::max<int64_t>(1, budget / quad_bytes);
-    const int64_t passes = (k_quads + per - 1) / per;
-    return static_cast<int>((k_quads + passes - 1) / passes);
-}
-
-TEST(NativeTuningPlan, Int8TileHelpers) {
-    report_t report;
-    for (int l2_kib : {256, 512, 1000, 1024, 2048}) {
-        nat::UarchParams uarch = nat::detect_uarch();
-        uarch.l2_bytes = l2_kib * 1024;
-        // Without the L1 pass rule the plan sets no pass of its own.
-        const nat::native_problem_t p = make_problem(
-                64, 256, 4096, nat::kNativeLayoutPackNr, 1, false, 0);
-        const nat::native_plan_t q = nat::heuristic_plan(p, uarch, rules_off());
-        ASSERT_EQ(q.int8_pass_quads, 0);
-        EXPECT_EQ(q.int8_pass_budget, uarch.l2_bytes / 2);
-        // A call is 32 columns wide when the mask allows it and 32 columns
-        // are left, else 16.
-        for (const uint8_t mask : {nat::kNativeInt8CwAll, nat::kNativeInt8Cw16,
-                     nat::kNativeInt8Cw32}) {
-            nat::native_plan_t m = q;
-            m.int8_cw_mask = mask;
-            for (int left = 16; left <= 256; left += 16) {
-                const int cw = nat::native_int8_col_width(m, left);
-                const int want
-                        = (mask & nat::kNativeInt8Cw32) != 0 && left >= 32 ? 32
-                                                                           : 16;
-                report.check(cw == want, [&] {
-                    return "mask " + std::to_string(mask) + ", "
-                            + std::to_string(left)
-                            + " columns left: call width " + std::to_string(cw);
-                });
-            }
-        }
-        // The rows per call of a per-channel call: int8_mr, at most the
-        // kernel's rows at each width; of a per-group call, at most the
-        // group kernel's.
-        nat::native_problem_t pg = p;
-        pg.int8_scheme = kPerGroup;
-        const nat::native_plan_t g
-                = nat::heuristic_plan(pg, uarch, rules_off());
-        for (int nv : {1, 2}) {
-            const int rows = nat::native_int8_call_rows(q, nv);
-            const int want = std::min(12, nat::native_int8_ukernel_max_mr(nv));
-            report.check(rows == want, [&] {
-                return "nv " + std::to_string(nv) + ": rows per call "
-                        + std::to_string(rows);
-            });
-            const int group_rows = nat::native_int8_call_rows(g, nv);
-            const int group_want
-                    = std::min(12, nat::native_int8_group_ukernel_max_mr(nv));
-            report.check(group_rows == group_want, [&] {
-                return "nv " + std::to_string(nv) + ": per-group rows per call "
-                        + std::to_string(group_rows);
-            });
-        }
-        // K quads up to the int32-exact bound of the INT8 layout.
-        for (int k_quads : {1, 2, 3, 63, 64, 255, 256, 1000, 1024, 1025, 1724,
-                     1725, 2048, 4096, 8192, 16449})
-            for (int cw : {16, 32})
-                for (int max_mr : {6, 12})
-                    for (int rows = 1; rows <= 192;
-                            rows += rows < 26 ? 1 : 11) {
-                        const int got = nat::native_int8_pass_quads(
-                                q, k_quads, cw, rows, max_mr);
-                        const int want = pass_quads_by_definition(
-                                k_quads, cw, rows, max_mr, q.int8_pass_budget);
-                        report.check(got == want, [&] {
-                            std::ostringstream os;
-                            os << "K pass quads, L2 " << l2_kib
-                               << " KiB k_quads " << k_quads << " cw " << cw
-                               << " rows " << rows << " max_mr " << max_mr
-                               << ": " << got << ", by definition " << want;
-                            return os.str();
-                        });
-                    }
-        // A pinned pass is kept, at most all of K.
-        nat::native_plan_t pinned = q;
-        for (int pin : {1, 7, 256, 1024, 20000}) {
-            pinned.int8_pass_quads = pin;
-            for (int k_quads : {1, 255, 1024, 16449}) {
-                const int got = nat::native_int8_pass_quads(
-                        pinned, k_quads, 32, 192, 12);
-                report.check(got == std::min(pin, k_quads), [&] {
-                    return "pinned " + std::to_string(pin) + " of "
-                            + std::to_string(k_quads)
-                            + " quads: " + std::to_string(got);
-                });
-            }
-        }
-    }
-    report.finish();
+    EXPECT_EQ(hp.int8.cm_l1_pct, 0);
+    EXPECT_EQ(hp.int4.cm_min_m, 48);
 }
 
 TEST(NativeTuningPlan, PlannerWithoutSettingsIsTheBuiltInPlan) {

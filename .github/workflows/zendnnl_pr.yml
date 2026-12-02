@@ -428,14 +428,17 @@ jobs:
       shell: bash
 
     - name: Run native BRGEMM tuner tests
+      env:
+        TUNER_BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
       run: |
         # Source miniforge profile and activate conda environment
         source ~/.miniforge_profile
         conda activate $CONDA_ENV_NAME
         cd $WORKSPACE/build
 
-        # The native BRGEMM planner's schema and plan line against the offline tuner's fixture, and the key
-        # table the schema dump takes enum defaults from against the planner's defaults
+        # The native BRGEMM planner's schema and plan line against the offline tuner's fixture, the key
+        # table the schema dump takes enum defaults from against the planner's defaults, and the family key
+        # tests (NativeConfigSchema.FamilyKeys*: a data type's keys change no plan of another data type)
         ./install/gtests/gtests --gtest_filter='NativeConfigSchema.*:NativeConfigText.KeyDocsMatchTheKeyTable' --num_threads $ZENDNNL_CI_TEST_NPROC |& tee $WORKSPACE/native_tuner_gtest.log
         if grep -F -q "[  FAILED  ]" "$WORKSPACE/native_tuner_gtest.log" || ! grep -F -q "[  PASSED  ]" "$WORKSPACE/native_tuner_gtest.log" \
             || grep -F -q "[  SKIPPED ] NativeConfigSchema.TheTunerFollowsThePlanner" "$WORKSPACE/native_tuner_gtest.log"; then
@@ -451,7 +454,14 @@ jobs:
         python $T/tests/plan_cases.py cases --nb | $WORKSPACE/native_plan_dump > $WORKSPACE/native_plans_nb.txt
         if ! python $T/tests/plan_cases.py compare $WORKSPACE/native_plans.txt --schema $WORKSPACE/native_tuner_gtest.log \
             || ! python $T/tests/plan_cases.py compare $WORKSPACE/native_plans_nb.txt --nb --schema $WORKSPACE/native_tuner_gtest.log; then
-          echo "The native BRGEMM planner plans otherwise than tools/native_brgemm_tuning/plan.py!"
+          echo "The native BRGEMM planner plans otherwise than the plan mirror in tools/native_brgemm_tuning/plan/!"
+          exit 1
+        fi
+
+        # No data type's plan fixture changed unless a file of that data type, of one it builds on or of the
+        # core did, against the base this job tests the change on
+        if ! python $T/tests/plan_cases.py isolation --base "origin/$TUNER_BASE_REF" --repo $WORKSPACE; then
+          echo "A plan fixture of tools/native_brgemm_tuning changed without a change of its data type or of the core!"
           exit 1
         fi
 

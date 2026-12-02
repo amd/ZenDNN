@@ -19,24 +19,30 @@
 # from the log of its NativeConfigSchema.SchemaDump gtest, keeping the
 # fixture's example machine (its hw, uarch and hw_match values, whose field
 # names alone the planner's test compares) rather than the dump machine's, and
-# fixtures/plan_check.json from its planner's plans for the cases of
-# tests/plan_cases.py, and fixtures/plan_check_nb.json for its nb cases
-# (--nb) on the F16 kernels: the nb dump runs under
-# ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32 and its fixture names the schema's
-# kernel kinds but F16_PH, so that each f16 kernel family has a fixture
-# (NB_DUMP, made elsewhere, takes that setting too). The plan fixtures are
-# written only when plan.py gives the library's plan in every case; otherwise
-# the differences are listed and plan.py must follow the library first. The
-# kernel registry follows the ISA (an f16 call takes the F16_PH kernels only
-# with AVX512-FP16), so the plans come from a machine of the schema dump's ISA:
-# run the script there, or give DUMP, the plan dump's output for the cases made
+# the plan fixture of each family of weight types,
+# fixtures/plan_check_<family>.json, from its planner's plans: its set main for
+# the family's cases of tests/plan_cases.py, its set nb for its nb cases (--nb)
+# on the F16 kernels: the nb dump runs under ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32
+# and its sets name the schema's kernel kinds but F16_PH, so that each f16
+# kernel family has a set (NB_DUMP, made elsewhere, takes that setting too).
+# The plan fixtures are written only when the plan mirror (plan/) gives the
+# library's plan in every case; otherwise the differences are listed and the
+# mirror must follow the library first. The command prints which family
+# fixtures it rewrote. The kernel registry follows the machine (an f16 call
+# takes the F16_PH kernels only where the machine has them), so the plans come
+# from a machine of the schema dump's kernels: run the script there, or give
+# DUMP, the plan
+# dump's output for the cases made
 # there (plan_dump/plan_dump < the output of tests/plan_cases.py cases), and
-# NB_DUMP for the nb cases (without it, plan_check_nb.json is kept). Take the
-# dump from a machine with every kernel kind the planner has, so that the
-# planner's test of the fixture (NativeConfigSchema.TheTunerFollowsThePlanner)
-# passes on every machine.
+# NB_DUMP for the nb cases (without it, the nb sets are kept). Take the dump
+# from a machine with every kernel kind the planner has, so that the planner's
+# test of the fixture (NativeConfigSchema.TheTunerFollowsThePlanner) passes on
+# every machine: the script refuses a schema dump that lacks a kernel kind the
+# schema fixture lists (its plans would rewrite every family's fixture), unless
+# FORCE=1.
 # Usage: refresh_fixtures.sh <worktree> <SchemaDump gtest log> [build dir]
-# env: PYTHON (python3), CXX (c++), DUMP and NB_DUMP (plan dumps made elsewhere)
+# env: PYTHON (python3), CXX (c++), DUMP and NB_DUMP (plan dumps made elsewhere),
+# FORCE (1: take a dump of fewer kernel kinds)
 set -euo pipefail
 [ "$#" -ge 2 ] && [ "$#" -le 3 ] || {
     echo "usage: $0 <worktree> <SchemaDump gtest log> [build dir]" >&2
@@ -51,6 +57,15 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 "$PY" "$HERE/tune.py" schema --extract "$LOG" --machine-of "$HERE/fixtures/schema_dump.json" -o "$T/schema.json"
 "$PY" "$HERE/tune.py" schema --schema "$T/schema.json" --compare "$HERE/fixtures/schema_dump.json" || true
+if ! "$PY" -c 'import json, sys
+kinds = [{k["kind"] for k in json.load(open(p))["kernels"]} for p in sys.argv[1:]]
+missing = sorted(kinds[1] - kinds[0])
+if missing:
+    print("the schema dump lacks the kernel kinds %s of the schema fixture" % ", ".join(missing), file=sys.stderr)
+sys.exit(1 if missing else 0)' "$T/schema.json" "$HERE/fixtures/schema_dump.json" && [ "${FORCE:-0}" != 1 ]; then
+    echo "refresh from a machine with every kernel kind (or FORCE=1): the fixtures are not rewritten" >&2
+    exit 1
+fi
 "$PY" -c 'import json, sys
 doc = json.load(open(sys.argv[1]))
 doc["kernels"] = [k for k in doc["kernels"] if k["kind"] != "f16_ph"]
@@ -68,14 +83,12 @@ fi
 if ! "$PY" "$HERE/tests/plan_cases.py" compare "$T/dump.txt" --schema "$T/schema.json" \
     || { [ -f "$T/nb_dump.txt" ] \
         && ! "$PY" "$HERE/tests/plan_cases.py" compare "$T/nb_dump.txt" --nb --schema "$T/nb_schema.json"; }; then
-    echo "plan.py differs from the library: the fixtures are not rewritten" >&2
+    echo "the plan mirror (plan/) differs from the library: the fixtures are not rewritten" >&2
     exit 1
 fi
 cp "$T/schema.json" "$HERE/fixtures/schema_dump.json"
-"$PY" "$HERE/tests/plan_cases.py" fixture "$T/dump.txt" --schema "$HERE/fixtures/schema_dump.json" \
-    > "$HERE/fixtures/plan_check.json"
+"$PY" "$HERE/tests/plan_cases.py" fixture "$T/dump.txt" --schema "$HERE/fixtures/schema_dump.json"
 if [ -f "$T/nb_dump.txt" ]; then
-    "$PY" "$HERE/tests/plan_cases.py" fixture "$T/nb_dump.txt" --nb --schema "$T/nb_schema.json" \
-        > "$HERE/fixtures/plan_check_nb.json"
+    "$PY" "$HERE/tests/plan_cases.py" fixture "$T/nb_dump.txt" --nb --schema "$T/nb_schema.json"
 fi
 echo "fixtures refreshed from $WT ($(git -C "$WT" rev-parse --short=8 HEAD 2> /dev/null || echo "no git"))"

@@ -1,0 +1,51 @@
+{
+ "origin": "plans of the library's planner for the f32 cases of plan_cases.py (main) and of its N block's cases (nb)",
+ "family": "f32",
+ "main": {
+  "seed": 20261023,
+  "count": 50000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 456,
+   "rules_off": 484,
+   "cost_inputs": 1113,
+   "f32": 3108
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f16_ph",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "22bac5f9f125a909b17216df98a95e916139fbba2bc757e5204f5a8ef560ad61",
+   "66895fcc242fed690637450abc9ecf7087815212c138fd000b261bac64d3b8f0",
+   "c839b6648e80d9680797fc0a562cecaf8cd242738c677854aa1d746d437ce702",
+   "284591d0e8605c4bf7cc1bf66bb0f7e9796b88a77150ab1481dce83d71b54548"
+  ]
+ },
+ "nb": {
+  "seed": 20261121,
+  "count": 20000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 0,
+   "rules_off": 289,
+   "cost_inputs": 489,
+   "f32": 1223
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "07f996584260bcaf0879dffb9dda70a868c9a2dd0acf4e4c451bbbf4957abe05",
+   "2aa0fa11541b9070df808117774bf644f5d280a4f77ab1a59fe0e9bef9c2f221"
+  ]
+ }
+}

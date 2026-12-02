@@ -26,6 +26,7 @@
 #include <string_view>
 
 #include "lowoha_operators/matmul/lowoha_common.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan_fields.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/gemv/native_gemv_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
@@ -143,12 +144,12 @@ struct native_plan_t {
     /// (native_slab_cols): 32-column slabs, each inside one pack block, of
     /// whole blocks or of one block, or the F16_PH slabs of 64.
     int nr = 0;
-    /// BF16 and FP32 rows per call; rows of the row-split rounding
+    /// Rows per call of a plan of rows calls; rows of the row-split rounding
     int mr = 0;
     int mb = 0; ///< rows per M block
     int m_blocks = 0;
     int n_tiles = 0;
-    /// BF16 and FP32 K per pass; BF16 even and F16_PH whole blocks of
+    /// K per pass of a plan of rows calls; BF16 even and F16_PH whole blocks of
     /// kNativeF16AccumBlockK unless it covers K
     int kc = 0;
     /// The kernels of the tiles, the family of the problem's route
@@ -170,20 +171,7 @@ struct native_plan_t {
     /// many, the team splitting each superblock's tiles (bf16_superblock).
     int sb_blocks = 0;
     size_t scratch_floats = 0; ///< accumulators per thread
-    /// The tiles pair a gated call's halves at a width above the plan's
-    /// (native_paired_plan): the plan's INT8 K pass is one call's.
-    bool paired_wider = false;
-    // INT8 tile.
-    int int8_rows_nv1 = 12; ///< rows per INT8 call at NR 16
-    int int8_rows_nv2 = 12; ///< at NR 32
-    uint8_t int8_cw_mask = kNativeInt8CwAll;
-    /// Bytes for one pass's B slab and one call's A rows.
-    int64_t int8_pass_budget = 0;
-    int int8_pass_quads = 0; ///< > 0: quads per pass, replacing the rule
-    bool int8_direct_store = true; ///< permission; the call needs the gate
-    bool int8_bias_in_dequant = true; ///< permission; the call needs the gate
-    /// The problem's: which INT8 keys the plan applies.
-    native_int8_scheme_t int8_scheme = native_int8_scheme_t::per_channel;
+    native_int8_plan_t int8; ///< the INT8 tile's
     // Source preparation.
     int copy_block = 64;
     int64_t copy_par_min = 0; ///< of the problem's dtype
@@ -211,6 +199,12 @@ struct native_plan_t {
 
     int tiles() const { return m_blocks * n_tiles; }
 };
+static_assert(offsetof(native_plan_t, int8)
+                        == offsetof(native_plan_t, scratch_floats)
+                                + sizeof(size_t)
+                && sizeof(native_int8_plan_t) == 32,
+        "a field of native_int8_plan_t moves the plan's later fields, which "
+        "the looper reads: a core commit with the hot-path gates");
 static_assert(offsetof(native_plan_t, rules_entry)
                 == (offsetof(native_plan_t, sources) / alignof(void *) + 1)
                         * alignof(void *),
@@ -257,46 +251,11 @@ inline const char *native_accel_plan_misfit(const native_plan_t &q,
     return nullptr;
 }
 
-/// The accumulators per thread a plan for p needs: one row call's for a BF16
-/// or FP32 plan of one K pass; else a row block's for each tile a unit
-/// computes between K passes.
+/// The accumulators per thread a plan for p needs: one row call's for a plan
+/// of rows calls of one K pass; else a row block's for each tile a unit
+/// computes between K passes (one tile on the INT8 tile).
 size_t native_plan_scratch_floats(
         const native_plan_t &plan, const native_problem_t &p);
-
-/// INT8 tile helpers; the INT8 tile calls these instead of its constants.
-/// The widest INT8 call width, which the tiles' per-call buffers hold.
-inline constexpr int kNativeInt8MaxCallCols = 32;
-/// Widest allowed width <= remaining (remaining is a multiple of 16).
-inline int native_int8_col_width(const native_plan_t &p, int remaining) {
-    if ((p.int8_cw_mask & kNativeInt8Cw32) != 0
-            && remaining >= kNativeInt8MaxCallCols)
-        return kNativeInt8MaxCallCols;
-    return 16;
-}
-/// Rows per INT8 call at NR = 16 * nv, nv 1 or 2.
-inline int native_int8_call_rows(const native_plan_t &p, int nv) {
-    return nv == 2 ? p.int8_rows_nv2 : p.int8_rows_nv1;
-}
-/// Columns of one K pass of an INT8 tile of p: its call width, or the
-/// tile's for a tile of several slabs, whose calls take each row call in
-/// turn, paired or not, unless the pairing widened the plan's tiles
-/// (paired_wider).
-inline int native_int8_pass_cols(const native_plan_t &p) {
-    return p.nr > native_slab_cols(p.kind) && !p.paired_wider
-            ? p.nr
-            : native_int8_col_width(p, p.nr);
-}
-/// Quads per K pass of a tile cw columns wide and rows tall, max_mr rows per
-/// call, with the pass budget of the plan.
-int native_int8_pass_quads(
-        const native_plan_t &p, int k_quads, int cw, int rows, int max_mr);
-/// Quads per K pass of the one group (group_quads quads) of an s4 tile cw
-/// columns wide and rows tall, max_mr rows per call: the whole group while
-/// the tile takes one row call or the group's slab and one call's source
-/// rows fit the pass budget of the plan; else equal passes of whole octets
-/// within it, so every row call after the first reads a pass's slab again.
-int native_int4_pass_quads(
-        const native_plan_t &p, int group_quads, int cw, int rows, int max_mr);
 
 /// M = 1 helpers, inline: the looper evaluates them on every M = 1 call,
 /// whose cost the smallest calls feel.  Whether a call of plan p over a

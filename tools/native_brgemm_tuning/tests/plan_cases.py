@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""Random problems, machines and configs for checking plan.py against the
+"""Random problems, machines and configs for checking the plan mirror (plan/) against the
 library's planner, and the digests of the library's plans for them.
 
 cases(seed, count) draws the same cases on every Python version.  A plan dump
@@ -31,33 +31,52 @@ config plans with the library's defaults, those of its schema (--schema); a
 fraction of the cases sets every rule switch to 0, and another every cost-model
 input.  --machine fixes the machine of every case.  The kernels of an f16 call
 follow the registry, so the dump and the schema come from machines of one ISA.
-fixtures/plan_check.json holds the SHA-256 of each chunk of those lines, the
-counts of the kinds of case and the kernel kinds of the schema given (--schema:
-the dump machine's), which the test plans with: a fixture made on a machine
+Each family of weight types has a fixture, fixtures/plan_check_<family>.json
+(FAMILIES: the kernels of the format's first route, an f16 weight's F16 and
+F16_PH kernels one family), whose set "main" holds the SHA-256 of each chunk
+of the lines of that family's cases, in the order of the draw, the counts of
+their kinds of case and the kernel kinds of the schema given (--schema: the
+dump machine's), which the test plans with: a fixture made on a machine
 without every kernel kind checks no F16_PH plan; tuner_line() is the same line
-from plan.py.
+from the mirror.  Every case of a draw is in the fixture of its weight type's
+family, so a change of one family's plans rewrites that fixture only.
 
 --nb draws the N block's cases instead (their own seed and count): every case
 sets nb, half of them the blocks schedule, a quarter unit_tiles too (nb
 replaces it), and a share the keys of an M = 1 call, most of them at M = 1,
-for which the dump adds the call's GEMV fields. fixtures/plan_check_nb.json holds their digests and kernel kinds
-the same way, from the F16 kernels (a dump and schema made under
-ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32, or without AVX512-FP16), while
-plan_check.json holds the F16_PH kernels' plans: one fixture per f16 kernel
-family.
+for which the dump adds the call's GEMV fields.  The set "nb" of each fixture
+holds their digests and kernel kinds the same way, from the F16 kernels (a
+dump and schema made under ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32, or on a
+machine without the F16_PH kernels), while the set "main" holds the F16_PH
+kernels' plans: one set per f16 kernel family.
+
+The keys the cases set and their values are the generic ones here and each
+family's in its module (CASE_KEYS), each with its place in the draw; a key a
+family adds later draws from the family's own stream, for the cases of the
+family and of the families that build on it, so that the cases of the other
+families stay as they are.  isolation checks that a change rewrote no fixture
+of a family whose files did not change: every fixture that differs from the
+commit where HEAD left --base is of a family whose files (FAMILY_FILES), or
+the files of a family it builds on, changed too, unless a file of the core
+did.  A change of the schema fixture counts for the families whose keys it
+adds, removes or changes alone, else for the core.
 
   plan_cases.py cases   [--nb] [--seed S] [--count N] [--machine M]       the dump's input
   plan_cases.py compare DUMP [--nb] [--seed S] [--count N] [--machine M] [--schema]
-                                                    plan.py against a dump, field by field
-  plan_cases.py fixture DUMP [--nb] [--seed S] [--count N] [--schema]     the digest fixture of a dump
+                                                    the mirror against a dump, field by field
+  plan_cases.py fixture DUMP [--nb] [--seed S] [--count N] [--schema] [--out DIR]
+                                                    the set of a dump in every family's fixture
+  plan_cases.py isolation [--base REF] [--repo DIR] the fixtures a change rewrote, against its families
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -66,63 +85,92 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from native_brgemm_tuning import schema as schema_mod  # noqa: E402
 from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
 from native_brgemm_tuning.plan import (  # noqa: E402
-    RULE_SWITCHES, Plan, any_team_build, gemv_kind, heuristic_plan, params_from_config, validate_plan)
+    FAMILY_MODULES, RULE_SWITCHES, Plan, any_team_build, gemv_kind, heuristic_plan, params_from_config, validate_plan)
 from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
 
-FIXTURE = os.path.join(os.path.dirname(schema_mod.FIXTURE), "plan_check.json")
+FIXTURES = os.path.dirname(schema_mod.FIXTURE)
+# The families of the weight types, each with a fixture of its cases' plans.
+FAMILIES = ("bf16", "f32", "f16", "int8", "int4")
+# The sets of a fixture: the cases and the N block's cases.
+SETS = ("main", "nb")
 SEED = 20261023
 COUNT = 50000
-NB_FIXTURE = os.path.join(os.path.dirname(schema_mod.FIXTURE), "plan_check_nb.json")
 NB_SEED = 20261121
 NB_COUNT = 20000
 CHUNK = 1000
 MASK64 = (1 << 64) - 1
 
-# Each key is set with the given percent chance; values in the override grammar.
-RULE_KEYS = (
-    ("makespan", ["0", "1"]), ("l1_pass", ["0", "1"]), ("traffic_groups", ["0", "1"]),
-    ("min_gain_pct", ["0", "1", "2", "5", "10", "20", "100"]), ("idle_pct", ["1", "5", "10", "25", "50", "100"]),
-    ("l1_pct", ["1", "50", "75", "100", "133", "150", "200", "1000"]),
-    ("l1_pass_max_mb", ["1", "24", "32", "64", "128", "192", "256", "8192"]),
-    ("min_pass_k", ["2", "64", "128", "256", "512", "1024"]),
-    ("bf16_alias", ["0", "1"]), ("bf16_alias_mr", ["1", "4", "6", "8", "12"]),
-    ("bf16_narrow_n", ["0", "1"]), ("bf16_narrow_n_min_m", ["1", "64", "1024", "4096"]),
-    ("f16_wide_min_m", ["1", "64", "192", "1024", "1073741824"]),
-    ("blocks", ["0", "1"]), ("bf16_blocks_min_m", ["1", "256", "1024", "4096"]),
-    ("bf16_superblock", ["0", "1"]), ("sb_kib", ["1", "256", "2048", "16384", "65536"]),
-    ("int8_blocks_min_m", ["1", "1024", "3072", "8192"]),
-    ("int4_l1_pct", ["0", "50", "125", "400"]),
-    ("cost_model", ["0", "1"]), ("cm_gain_pct", ["0", "2", "5", "20", "100"]),
-)
-# The cost model's inputs, each set with its own chance in the cases that vary them.
-COST_KEYS = (
-    ("cm_short_rows", ["1", "4", "6", "8", "10", "12"]), ("cm_fma_pipes", ["0", "1", "2", "4"]),
-    ("cm_fma_lat", ["1", "4", "6", "12"]), ("cm_call_cycles", ["0", "200", "800", "4000"]),
-    ("cm_tall_pct", ["-1", "0", "25", "50", "100"]), ("cm_l2_bytes", ["1", "8", "16", "64"]),
-    ("cm_l3_cycles", ["0", "10", "40"]), ("cm_mem_cycles", ["0", "100", "424", "600", "849", "2400"]),
-    ("cm_prefetch_kib", ["0", "4", "64"]), ("cm_overlap_pct", ["0", "20", "100"]),
-    ("cm_reuse_pct", ["1", "50", "200", "1000"]), ("cm_stream_cycles", ["0", "424", "600", "849", "100000"]),
-    ("cm_sync_tiles", ["0", "1", "5", "100"]), ("cm_group_slab_pct", ["1", "75", "100000"]),
-    ("cm_group_l3_pct", ["1", "75", "100000"]), ("cm_group_skew_pct", ["100", "110", "200"]),
-    ("cm_group_rows_pct", ["100", "115", "200"]), ("cm_drift_kib", ["0", "64", "2048", "4096", "65536"]),
-    ("cm_pass_kib", ["0", "16", "128", "1024"]), ("cm_pass_calls", ["1", "2", "4", "16"]),
-    ("cm_block_kib", ["0", "1024", "16384", "1073741824"]),
-    ("cm_block_k", ["0", "1024", "2048", "4096", "1073741824"]), ("cm_int8_l1_pct", ["0", "50", "100", "200"]),
-    ("cm_int4_min_m", ["0", "1", "16", "48", "1024"]),
-)
-PINS = (
-    ("nr", ["16", "32", "64", "128"]), ("mr", ["1", "4", "6", "7", "8", "12"]),
-    ("mb", ["1", "7", "24", "100", "192", "768"]), ("kc", ["2", "64", "256", "1000"]),
-    ("col_groups", ["0", "1", "2", "4", "8"]), ("threads_cap", ["1", "7", "24"]),
-    ("min_tiles_per_thread", ["1", "2", "8"]), ("row_unit", ["1", "5", "8", "12", "48"]),
-    ("tile_rows", ["1", "4", "6", "7"]), ("tall_rows", ["1", "8", "12"]),
-    ("block_rows", ["24", "100", "192", "768"]), ("min_tile_cols", ["16", "32"]),
-    ("row_split", ["0", "1"]), ("bf16_l2_pct", ["1", "50", "200"]), ("kc_split", ["budget", "equal"]),
-    ("l3_pct", ["1", "100", "400"]), ("domain_threads", ["1", "2", "8", "16", "32"]),
-    ("int8_mr", ["1", "5", "12"]),
-    ("int8_cw", ["16", "32/16"]), ("int8_l2_pct", ["1", "50", "1000"]),
-    ("int8_kc", ["4", "64", "1024"]), ("unit_tiles", ["1", "2", "3", "8", "4096"]),
-)
+
+def case_keys(table: str) -> Tuple[Tuple[str, List[str]], ...]:
+    """The keys of a table of the draw ("rule", "cost" or "pin") and their values, in the order of the draw: the
+    generic entries (GENERIC_CASE_KEYS) and those of the family modules (their CASE_KEYS) with a place, each entry
+    (its place in the draw, the key, its values)."""
+    entries = list(GENERIC_CASE_KEYS[table]) + [e for m in FAMILY_MODULES for e in m.CASE_KEYS.get(table, ())
+                                                if e[0] is not None]
+    return tuple((key, values) for _, key, values in sorted(entries, key=lambda e: e[0]))
+
+
+# The family modules by family.
+FAMILY_MODULE = {m.__name__.rsplit(".", 1)[1]: m for m in FAMILY_MODULES}
+
+
+def added_keys(family: str) -> Dict[str, Tuple[Tuple[str, List[str]], ...]]:
+    """The keys without a place in the draw (place None: a key added later) of family's CASE_KEYS, then of the
+    CASE_KEYS of the families it builds on (BUILDS_ON), and their values, by table.  A case of the family draws
+    them from the family's own stream (family_seed), after its other keys, so that no other family's cases
+    change, and a key of a family reaches the cases of the families that read it too."""
+    out: Dict[str, Tuple[Tuple[str, List[str]], ...]] = {}
+    for owner in (family,) + tuple(FAMILY_MODULE[family].BUILDS_ON):
+        for table, entries in FAMILY_MODULE[owner].CASE_KEYS.items():
+            out[table] = out.get(table, ()) + tuple((key, values) for place, key, values in entries
+                                                    if place is None)
+    return out
+
+
+def family_seed(seed: int, family: str) -> int:
+    """The seed of family's own stream of a draw of seed seed."""
+    return seed ^ int.from_bytes(hashlib.sha256(family.encode("ascii")).digest()[:8], "little")
+
+
+# The generic keys a case sets, by table of the draw: the rule keys, each set with the given percent chance, the
+# cost model's inputs, each set with its own chance in the cases that vary them, and the pins; values in the
+# override grammar.  The keys of the families' tables are in their modules.
+GENERIC_CASE_KEYS = {"rule": (
+    (0, "makespan", ["0", "1"]), (1, "l1_pass", ["0", "1"]), (2, "traffic_groups", ["0", "1"]),
+    (3, "min_gain_pct", ["0", "1", "2", "5", "10", "20", "100"]), (4, "idle_pct", ["1", "5", "10", "25", "50", "100"]),
+    (5, "l1_pct", ["1", "50", "75", "100", "133", "150", "200", "1000"]),
+    (6, "l1_pass_max_mb", ["1", "24", "32", "64", "128", "192", "256", "8192"]),
+    (7, "min_pass_k", ["2", "64", "128", "256", "512", "1024"]),
+    (8, "bf16_alias", ["0", "1"]), (9, "bf16_alias_mr", ["1", "4", "6", "8", "12"]),
+    (13, "blocks", ["0", "1"]), (14, "bf16_blocks_min_m", ["1", "256", "1024", "4096"]),
+    (19, "cost_model", ["0", "1"]), (20, "cm_gain_pct", ["0", "2", "5", "20", "100"]),
+), "cost": (
+    (0, "cm_short_rows", ["1", "4", "6", "8", "10", "12"]), (1, "cm_fma_pipes", ["0", "1", "2", "4"]),
+    (2, "cm_fma_lat", ["1", "4", "6", "12"]), (3, "cm_call_cycles", ["0", "200", "800", "4000"]),
+    (4, "cm_tall_pct", ["-1", "0", "25", "50", "100"]), (5, "cm_l2_bytes", ["1", "8", "16", "64"]),
+    (6, "cm_l3_cycles", ["0", "10", "40"]), (7, "cm_mem_cycles", ["0", "100", "424", "600", "849", "2400"]),
+    (8, "cm_prefetch_kib", ["0", "4", "64"]), (9, "cm_overlap_pct", ["0", "20", "100"]),
+    (10, "cm_reuse_pct", ["1", "50", "200", "1000"]), (11, "cm_stream_cycles", ["0", "424", "600", "849", "100000"]),
+    (12, "cm_sync_tiles", ["0", "1", "5", "100"]), (13, "cm_group_slab_pct", ["1", "75", "100000"]),
+    (14, "cm_group_l3_pct", ["1", "75", "100000"]), (15, "cm_group_skew_pct", ["100", "110", "200"]),
+    (16, "cm_group_rows_pct", ["100", "115", "200"]), (17, "cm_drift_kib", ["0", "64", "2048", "4096", "65536"]),
+    (18, "cm_pass_kib", ["0", "16", "128", "1024"]), (19, "cm_pass_calls", ["1", "2", "4", "16"]),
+    (20, "cm_block_kib", ["0", "1024", "16384", "1073741824"]),
+    (21, "cm_block_k", ["0", "1024", "2048", "4096", "1073741824"]),
+), "pin": (
+    (0, "nr", ["16", "32", "64", "128"]), (1, "mr", ["1", "4", "6", "7", "8", "12"]),
+    (2, "mb", ["1", "7", "24", "100", "192", "768"]), (3, "kc", ["2", "64", "256", "1000"]),
+    (4, "col_groups", ["0", "1", "2", "4", "8"]), (5, "threads_cap", ["1", "7", "24"]),
+    (6, "min_tiles_per_thread", ["1", "2", "8"]), (7, "row_unit", ["1", "5", "8", "12", "48"]),
+    (8, "tile_rows", ["1", "4", "6", "7"]), (9, "tall_rows", ["1", "8", "12"]),
+    (10, "block_rows", ["24", "100", "192", "768"]), (11, "min_tile_cols", ["16", "32"]),
+    (12, "row_split", ["0", "1"]), (13, "bf16_l2_pct", ["1", "50", "200"]), (14, "kc_split", ["budget", "equal"]),
+    (15, "l3_pct", ["1", "100", "400"]), (16, "domain_threads", ["1", "2", "8", "16", "32"]),
+    (21, "unit_tiles", ["1", "2", "3", "8", "4096"]),
+)}
+RULE_KEYS = case_keys("rule")
+COST_KEYS = case_keys("cost")
+PINS = case_keys("pin")
 NB_VALUES = ["16", "48", "64", "128", "256", "4096"]
 # The keys of an M = 1 call, their built-in values among them, drawn in the nb cases at M = 1 in
 # GEMV_PCT percent of them (2 percent at other Ms), each key then with half a chance.
@@ -213,7 +261,9 @@ class Case(NamedTuple):
                                 family_l3_cores=self.family_l3, l3_domain_cores=self.dom)
 
 
-def random_config(rng: Rng, m: int, nb: bool = False) -> str:
+def random_config(rng: Rng, m: int, nb: bool = False, family: str = "", own: Optional[Rng] = None) -> str:
+    """The settings of a case of M m: those of the shared draw rng and, with own (family's stream), the keys
+    family added later (added_keys)."""
     roll = rng.below(100)
     if roll < 15 and not nb:
         return "-"
@@ -225,7 +275,8 @@ def random_config(rng: Rng, m: int, nb: bool = False) -> str:
             cfg[key] = rng.choice(values)
     if rng.percent(10):
         cfg["decode_m"] = rng.choice(["0", "8", "128", "4096", str(m), str(m - 1)])
-    if rng.percent(40):
+    costs = rng.percent(40)
+    if costs:
         for key, values in COST_KEYS:
             if rng.percent(20):
                 cfg[key] = rng.choice(values)
@@ -248,6 +299,17 @@ def random_config(rng: Rng, m: int, nb: bool = False) -> str:
         for key, values in GEMV_KEYS:
             if rng.percent(50):
                 cfg[key] = rng.choice(values)
+    if own is not None:
+        added = added_keys(family)
+        for key, values in added.get("rule", ()):
+            if own.percent(15):
+                cfg[key] = own.choice(values)
+        for key, values in added.get("cost", ()) if costs else ():
+            if own.percent(20):
+                cfg[key] = own.choice(values)
+        for key, values in added.get("pin", ()):
+            if own.percent(5):
+                cfg[key] = own.choice(values)
     return ",".join("%s=%s" % kv for kv in cfg.items()) or "-"
 
 
@@ -260,7 +322,10 @@ def random_dtype(rng: Rng) -> str:
     return DTYPE_SHARES[0][0]
 
 
-def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = None, nb: bool = False) -> Case:
+def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = None, nb: bool = False,
+                streams: Optional[Dict[str, Rng]] = None) -> Case:
+    """A case of the shared draw rng; streams: each family's own stream (family_seed), which only the keys a
+    family added later draw from."""
     if rng.percent(30):
         n, k = rng.choice(LAYERS)
         m = rng.choice(LAYER_MS) if rng.percent(70) else rng.randint(1, 4096)
@@ -296,14 +361,37 @@ def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = No
     dom = rng.choice([0, 8, 16, 32])
     if machine is not None:
         l1d, l2, l3, family_l3, dom = machine
-    return Case(random_config(rng, m, nb), l1d, l2, l3, family_l3, dom, dtype, scheme, n, k, m, threads, pack,
-                group, scale_bytes)
+    family = family_of(dtype)
+    own = streams.get(family) if streams is not None else None
+    return Case(random_config(rng, m, nb, family, own), l1d, l2, l3, family_l3, dom, dtype, scheme, n, k, m, threads,
+                pack, group, scale_bytes)
 
 
 def cases(seed: int = SEED, count: int = COUNT,
           machine: Optional[Tuple[int, int, int, int, int]] = None, nb: bool = False) -> List[Case]:
+    return list(_draw(seed, count, machine, nb))
+
+
+@functools.lru_cache(maxsize=8)
+def _draw(seed: int, count: int, machine: Optional[Tuple[int, int, int, int, int]], nb: bool) -> Tuple[Case, ...]:
     rng = Rng(seed)
-    return [random_case(rng, machine, nb) for _ in range(count)]
+    streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
+    return tuple(random_case(rng, machine, nb, streams) for _ in range(count))
+
+
+def family_of(dtype: str) -> str:
+    """The family whose fixture holds the cases of weight type dtype: the kernels of its format's first route
+    (an f16 weight's F16 and F16_PH kernels are one family)."""
+    return FORMATS[dtype]["routes"][0]["family"]
+
+
+def family_cases(cs: Sequence[Case], family: str) -> List[Case]:
+    """The cases of cs of family's weight types, in their order."""
+    return [c for c in cs if family_of(c.dtype) == family]
+
+
+def fixture_path(family: str, directory: str = FIXTURES) -> str:
+    return os.path.join(directory, "plan_check_%s.json" % family)
 
 
 def parse_machine(text: str) -> Tuple[int, int, int, int, int]:
@@ -315,18 +403,18 @@ def parse_machine(text: str) -> Tuple[int, int, int, int, int]:
 
 
 def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = True) -> str:
-    """The dump's line of plan q of p; with m1 (a config that names a key of an M = 1 call) the
-    GEMV kernels of the call, whether it runs on the calling thread and on the GEMV kernels its
-    threads and blocks per kernel call.  Without sb (a build before the superblocks, whose dump has no
-    sb_blocks) the line has no sb_blocks."""
+    """The dump's line of plan q of p: the INT8 tile's fields for a plan of the INT8 tile (a quantized weight)
+    only; with m1 (a config that names a key of an M = 1 call) the GEMV kernels of the call, whether it runs on
+    the calling thread and on the GEMV kernels its threads and blocks per kernel call.  Without sb (a build
+    before the superblocks, whose dump has no sb_blocks) the line has no sb_blocks."""
+    int8 = (" rows=%d/%d cw=%d budget=%d quads=%d direct=%d dequant_bias=%d scheme=%s" % (
+        q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_pass_budget, q.int8_pass_quads, q.int8_direct_store,
+        q.int8_bias_in_dequant, q.int8_scheme) if p.int8 else "")
     line = ("n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s threads=%d col_groups=%d unit_tiles=%d "
-            "domain_threads=%d row_unit=%d traversal=%s%s scratch=%d rows=%d/%d cw=%d budget=%d "
-            "quads=%d direct=%d dequant_bias=%d scheme=%s copy_block=%d copy_par_min=%d valid=%d" % (
+            "domain_threads=%d row_unit=%d traversal=%s%s scratch=%d%s copy_block=%d copy_par_min=%d valid=%d" % (
                 p.plan_n, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc, q.kind, q.threads, q.col_groups,
                 q.unit_tiles, q.domain_threads, q.row_unit, q.traversal, " sb_blocks=%d" % q.sb_blocks if sb else "",
-                q.scratch_floats, q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_pass_budget,
-                q.int8_pass_quads, q.int8_direct_store, q.int8_bias_in_dequant, q.int8_scheme, q.copy_block,
-                q.copy_par_min, valid))
+                q.scratch_floats, int8, q.copy_block, q.copy_par_min, valid))
     if m1:
         line += " gemv=%s one_thread=%d" % (gemv_kind(q, p), q.one_thread)
         if q.gemv:
@@ -335,7 +423,7 @@ def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = Tru
 
 
 def tuner_line(c: Case, schema: Any, model: str = "") -> str:
-    """The dump's line for c, from plan.py and the tuner's config parser; model: the compute
+    """The dump's line for c, from the plan mirror and the tuner's config parser; model: the compute
     model's values (as ZENDNNL_MATMUL_NATIVE_UARCH gave them to the dump)."""
     try:
         cfg = parse_settings(c.cfg, schema) if c.cfg != "-" else {}
@@ -362,19 +450,171 @@ def digests(lines: Sequence[str], chunk: int = CHUNK) -> List[str]:
     return out
 
 
-def case_counts(cs: Sequence[Case]) -> Dict[str, int]:
+def case_counts(cs: Sequence[Case], family: Optional[str] = None) -> Dict[str, int]:
     """Cases without a config, cases that set every rule switch to 0, cases that set a cost-model
-    input, and the cases of each weight type."""
+    input, and the cases of each weight type (of family's)."""
     out = {"no_config": sum(c.cfg == "-" for c in cs), "rules_off": sum(c.rules_off() for c in cs),
            "cost_inputs": sum(c.costs_varied() for c in cs)}
     for dtype, _ in DTYPE_SHARES:
-        out[dtype] = sum(c.dtype == dtype for c in cs)
+        if family is None or family_of(dtype) == family:
+            out[dtype] = sum(c.dtype == dtype for c in cs)
     return out
 
 
-def load_fixture(path: str = FIXTURE) -> Dict[str, Any]:
-    with open(path, encoding="utf-8") as f:
+def load_fixture(family: str, directory: str = FIXTURES) -> Dict[str, Any]:
+    """The fixture of family: its sets, "main" and "nb"."""
+    with open(fixture_path(family, directory), encoding="utf-8") as f:
         return json.load(f)
+
+
+def write_fixtures(cs: Sequence[Case], dump: Sequence[str], schema: Any, seed: int, count: int, chunk: int,
+                   nb: bool, directory: str = FIXTURES) -> List[Tuple[str, int, bool]]:
+    """Writes the set of a dump of the cases cs (main, or nb) into every family's fixture in directory, the
+    lines of the family's cases in their order, and keeps the fixture's other set: (family, cases,
+    whether its bytes changed) per family."""
+    if len(dump) != len(cs):
+        raise ValueError("%d dump lines for %d cases" % (len(dump), len(cs)))
+    name = SETS[1] if nb else SETS[0]
+    kernels = sorted({k["kind"] for k in schema.doc["kernels"]})
+    done = []
+    for family in FAMILIES:
+        lines = [x for c, x in zip(cs, dump) if family_of(c.dtype) == family]
+        path = fixture_path(family, directory)
+        old = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        sets = json.loads(old) if old else {}
+        sets[name] = {"seed": seed, "count": count, "chunk": chunk,
+                      "cases": case_counts(family_cases(cs, family), family), "kernels": kernels,
+                      "sha256": digests(lines, chunk)}
+        doc = {"origin": "plans of the library's planner for the %s cases of plan_cases.py (main) and of its "
+                         "N block's cases (nb)" % family, "family": family}
+        doc.update((s, sets[s]) for s in SETS if s in sets)
+        text = json.dumps(doc, indent=1) + "\n"
+        if text != old:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        done.append((family, len(lines), text != old))
+    return done
+
+
+# The files of each family by path in the repository (a path ending in / is a directory's, and a prefix of
+# file names one): its planning module (with the builders of its rows of the family table, in its
+# <type>_plan.hpp), its kernels and its module of the tuner.  A change to them may change its fixture and those
+# of the families that build on it (their modules' BUILDS_ON); a change to a file of the core (CORE_FILES) may
+# change every fixture.
+LIBRARY = "zendnnl/src/lowoha_operators/matmul/matmul_native/"
+TUNER = "tools/native_brgemm_tuning/"
+FAMILY_FILES = {
+    "bf16": (LIBRARY + "brgemm/families/bf16/", LIBRARY + "brgemm/kernel/bf16/",
+             LIBRARY + "brgemm/kernel/gemv/native_gemv_bf16.cpp", TUNER + "plan/families/bf16.py"),
+    "f32": (LIBRARY + "brgemm/families/f32/", LIBRARY + "brgemm/kernel/fp32/",
+            LIBRARY + "brgemm/kernel/gemv/native_gemv_float.cpp", TUNER + "plan/families/f32.py"),
+    "f16": (LIBRARY + "brgemm/families/f16/", LIBRARY + "brgemm/kernel/f16/",
+            LIBRARY + "brgemm/kernel/gemv/native_gemv_float.cpp", LIBRARY + "brgemm/kernel/gemv/native_gemv_f16_ph.cpp",
+            TUNER + "plan/families/f16.py"),
+    "int8": (LIBRARY + "brgemm/families/int8/", LIBRARY + "brgemm/kernel/int8/native_int8_ukernel.",
+             LIBRARY + "brgemm/kernel/gemv/native_gemv_int8.cpp", TUNER + "plan/families/int8.py"),
+    "int4": (LIBRARY + "brgemm/families/int4/", LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.",
+             TUNER + "plan/families/int4.py"),
+}
+# The schema fixture, whose change counts for the families whose keys it changes alone (schema_parts).
+SCHEMA_FIXTURE = TUNER + "fixtures/schema_dump.json"
+# The files of the core, which plans read besides the families' files: on the library side the planner, the
+# kernels and their registry, the modules' shared files, the shared code and the headers outside them that the
+# planning code includes (test_isolation checks the closure of its includes), and every build file
+# (core_file); on the tuner side the modules the cases and the plan mirror load (test_isolation checks them),
+# the plan dump, the refresh and the schema fixture.  No other file of the library or the tuner (the execution,
+# the tuner's commands, backends, A/B gate and replay, its tests, tuning files and plan fixtures) and no
+# document changes a plan.
+CORE_FILES = (LIBRARY + "brgemm/planner/", LIBRARY + "brgemm/kernel/", LIBRARY + "brgemm/families/",
+              LIBRARY + "common/", LIBRARY + "native_layout_policy.", LIBRARY + "brgemm/looper/native_exec_traits.hpp",
+              LIBRARY + "brgemm/looper/native_family_traits.hpp", TUNER + "__init__.py", TUNER + "plan/",
+              TUNER + "cost/", TUNER + "schema.py", TUNER + "problems.py", TUNER + "candidates.py",
+              TUNER + "tests/plan_cases.py", TUNER + "plan_dump/", TUNER + "refresh_fixtures.sh", SCHEMA_FIXTURE)
+
+
+def core_file(path: str) -> bool:
+    """Whether a path of the repository is a file of the core: in CORE_FILES, or a build file of the library."""
+    return path.startswith(CORE_FILES) or (path.startswith(LIBRARY) and path.endswith("CMakeLists.txt"))
+
+
+def schema_parts(old: str, new: str) -> Tuple[bool, List[str]]:
+    """(whether the change of the schema fixture from text old to text new is the core's, the families whose keys
+    it adds, removes or changes): a change of keys of the family modules' KEYS alone is theirs; any other change
+    (another key, the order of the keys it keeps, the kernels, the machine's terms, the plan line) is the
+    core's."""
+    try:
+        a, b = (json.loads(t) if t else {} for t in (old, new))
+    except ValueError:
+        return True, []
+    owner = {k: f for f in FAMILIES for k in FAMILY_MODULE[f].KEYS}
+    keys_a = {k["name"]: k for k in a.get("keys", [])}
+    keys_b = {k["name"]: k for k in b.get("keys", [])}
+    changed = {n for n in set(keys_a) | set(keys_b) if keys_a.get(n) != keys_b.get(n)}
+
+    def rest(d: Dict[str, Any]) -> Dict[str, Any]:
+        return dict(d, keys=[k for k in d.get("keys", []) if k["name"] not in changed])
+
+    core = rest(a) != rest(b) or any(n not in owner for n in changed)
+    return core, sorted({owner[n] for n in changed if n in owner}, key=FAMILIES.index)
+
+
+def changed_parts(paths: Sequence[str], schema: Optional[Tuple[str, str]] = None
+                  ) -> Tuple[bool, List[str], List[str]]:
+    """(whether a file of the core changed, the families whose files changed, the families whose fixture changed)
+    of the changed paths of the repository; schema, the texts of the schema fixture before and after where it
+    changed (schema_parts), without which its change is the core's."""
+    core, families, fixtures = False, set(), set()
+    for path in paths:
+        if path.endswith(".md"):
+            continue
+        if path == SCHEMA_FIXTURE and schema is not None:
+            schema_core, owners = schema_parts(*schema)
+            core = core or schema_core
+            families.update(owners)
+            continue
+        fixture = [f for f in FAMILIES if path == TUNER + "fixtures/plan_check_%s.json" % f]
+        owners = [f for f in FAMILIES if any(path.startswith(prefix) for prefix in FAMILY_FILES[f])]
+        fixtures.update(fixture)
+        families.update(owners)
+        if not owners and core_file(path):
+            core = True
+    return core, sorted(families, key=FAMILIES.index), sorted(fixtures, key=FAMILIES.index)
+
+
+def isolation_breaks(paths: Sequence[str], schema: Optional[Tuple[str, str]] = None) -> List[str]:
+    """The families whose fixture changed among the changed paths of the repository although no file of theirs,
+    of the families they build on, or of the core did: fixture isolation holds where there is none."""
+    core, families, fixtures = changed_parts(paths, schema)
+    if core:
+        return []
+    return [f for f in fixtures if not ({f} | set(FAMILY_MODULE[f].BUILDS_ON)) & set(families)]
+
+
+def _git(repo: str, *args: str) -> str:
+    return subprocess.run(["git", "-C", repo] + list(args), check=True, capture_output=True, text=True).stdout
+
+
+def changed_since(repo: str, base: str) -> Tuple[List[str], Optional[Tuple[str, str]]]:
+    """The paths, from the top of the repository of directory repo, that differ in its work tree from the commit
+    where HEAD left base (a renamed file by both its paths), the files git does not track and does not ignore
+    among them; and the schema fixture's texts at that commit and in the work tree where it differs."""
+    top = _git(repo, "rev-parse", "--show-toplevel").strip()
+    fork = _git(top, "merge-base", base, "HEAD").strip()
+    untracked = _git(top, "ls-files", "--others", "--exclude-standard").split()
+    paths = sorted(set(_git(top, "diff", "--no-renames", "--name-only", fork).split() + untracked))
+    if SCHEMA_FIXTURE not in paths:
+        return paths, None
+    known = _git(top, "ls-tree", "--name-only", fork, "--", SCHEMA_FIXTURE).strip()
+    old = _git(top, "show", "%s:%s" % (fork, SCHEMA_FIXTURE)) if known else ""
+    path = os.path.join(top, SCHEMA_FIXTURE)
+    new = ""
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            new = f.read()
+    return paths, (old, new)
 
 
 def _fields(line: str) -> Dict[str, str]:
@@ -382,7 +622,7 @@ def _fields(line: str) -> Dict[str, str]:
 
 
 def compare(cs: Sequence[Case], dump: Sequence[str], schema: Any, model: str = "") -> Tuple[int, List[str]]:
-    """(mismatched cases, the first few as text) of plan.py against a dump's lines."""
+    """(mismatched cases, the first few as text) of the plan mirror against a dump's lines."""
     if len(dump) != len(cs):
         raise ValueError("%d dump lines for %d cases" % (len(dump), len(cs)))
     bad = 0
@@ -402,7 +642,7 @@ def compare(cs: Sequence[Case], dump: Sequence[str], schema: Any, model: str = "
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("cases", "compare", "fixture"))
+    ap.add_argument("command", choices=("cases", "compare", "fixture", "isolation"))
     ap.add_argument("dump", nargs="?", help="the plan dump's output for the cases")
     ap.add_argument("--nb", action="store_true", help="the N block's cases")
     ap.add_argument("--seed", type=int, help="default %d, %d with --nb" % (SEED, NB_SEED))
@@ -412,11 +652,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--machine", help="l1d,l2,l3,family_l3,dom of every case (default: drawn per case)")
     ap.add_argument("--uarch", default="", help="compare: the compute model of every case, as the dump's "
                     "ZENDNNL_MATMUL_NATIVE_UARCH (default: the class default)")
+    ap.add_argument("--out", help="fixture: the directory of the fixtures (default: fixtures/)")
+    ap.add_argument("--base", help="isolation: the commit the changes are of (default: origin/main)")
+    ap.add_argument("--repo", help="isolation: the repository (default: this one)")
     a = ap.parse_args(argv)
     if a.machine and a.command == "fixture":
         ap.error("the fixture's cases draw their machines")
     if a.uarch and a.command != "compare":
         ap.error("--uarch is compare's")
+    if a.out and a.command != "fixture":
+        ap.error("--out is fixture's")
+    if (a.base or a.repo) and a.command != "isolation":
+        ap.error("--base and --repo are isolation's")
+    if a.command == "isolation":
+        repo = a.repo or os.path.dirname(os.path.abspath(__file__))
+        try:
+            paths, schema = changed_since(repo, a.base or "origin/main")
+        except subprocess.CalledProcessError as e:
+            ap.exit(2, "isolation: git %s failed: %s\n" % (" ".join(e.cmd[3:]), (e.stderr or "").strip()))
+        except OSError as e:
+            ap.exit(2, "isolation: git: %s\n" % e)
+        core, families, fixtures = changed_parts(paths, schema)
+        print("%d files changed: the core's %s; of the families %s; their fixtures %s" % (
+            len(paths), "too" if core else "not", ", ".join(families) or "none", ", ".join(fixtures) or "none"))
+        breaks = isolation_breaks(paths, schema)
+        for f in breaks:
+            print("%s changed, but no file of %s, of a family it builds on or of the core did" % (
+                os.path.basename(fixture_path(f)), f))
+        print("fixture isolation %s" % ("broken" if breaks else "holds"))
+        return 1 if breaks else 0
     seed = a.seed if a.seed is not None else (NB_SEED if a.nb else SEED)
     count = a.count if a.count is not None else (NB_COUNT if a.nb else COUNT)
     cs = cases(seed, count, parse_machine(a.machine) if a.machine else None, a.nb)
@@ -437,11 +701,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("cases %d: %d without a config, %d with every rule off, %d plans of the blocks schedule; "
               "mismatches %d" % (len(cs), counts["no_config"], counts["rules_off"], blocks, bad))
         return 1 if bad else 0
-    doc = {"origin": "plans of the library's planner for the %scases of plan_cases.py" % ("nb " if a.nb else ""),
-           "seed": seed, "count": count, "chunk": a.chunk, "cases": counts,
-           "kernels": sorted({k["kind"] for k in schema.doc["kernels"]})}
-    doc["sha256"] = digests(dump, a.chunk)
-    sys.stdout.write(json.dumps(doc, indent=1) + "\n")
+    out = a.out or FIXTURES
+    for family, n, changed in write_fixtures(cs, dump, schema, seed, count, a.chunk, a.nb, out):
+        print("%s: %s set, %d cases, %s" % (os.path.basename(fixture_path(family, out)),
+                                            SETS[1] if a.nb else SETS[0], n, "rewritten" if changed else "unchanged"))
     return 0
 
 

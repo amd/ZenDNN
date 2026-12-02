@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""Shared test fixtures: the dumped schemas and records of a fake session."""
+"""Shared test fixtures: the dumped schemas, the machines, shapes and plans of the rule tests, the check of a
+family's cases against its plan fixture (LibraryPlans) and records of a fake session."""
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import math
@@ -25,11 +27,16 @@ import random
 import sys
 from typing import Any, Callable, Dict, List, Optional
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import plan_cases  # noqa: E402
+from native_brgemm_tuning import plan as PL  # noqa: E402
+from native_brgemm_tuning.plan import families  # noqa: E402
+from native_brgemm_tuning.plan.families import bf16 as bf16_family  # noqa: E402
 from native_brgemm_tuning import schema as schema_mod  # noqa: E402
-from native_brgemm_tuning.candidates import Candidate  # noqa: E402
-from native_brgemm_tuning.problems import Problem  # noqa: E402
+from native_brgemm_tuning.candidates import Candidate, parse_settings  # noqa: E402
+from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
 
 HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
 
@@ -46,12 +53,11 @@ MACHINE = ["--schema", schema_mod.FIXTURE]
 # blocks schedule and hw_match.
 DESIGN = schema_mod.load_schema(os.path.join(os.path.dirname(schema_mod.FIXTURE), "schema_design.json"))
 
-# Every rule switch off.
-RULES_OFF = ("makespan=0,l1_pass=0,traffic_groups=0,bf16_alias=0,bf16_narrow_n=0,bf16_traversal=0,"
-             "bf16_superblock=0,blocks=0,cost_model=0")
+# Every rule switch off: the core's and the family modules' switches.
+RULES_OFF = ",".join(s + "=0" for s in PL.RULE_SWITCHES)
 
-BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr", "bf16_narrow_n", "bf16_narrow_n_min_m", "bf16_traversal",
-                  "bf16_superblock", "sb_kib")
+# The keys of the BF16 rules: the generic keys of the alias rule and the BF16 module's.
+BF16_RULE_KEYS = ("bf16_alias", "bf16_alias_mr") + bf16_family.KEYS
 BLOCKS_RULE_KEYS = ("blocks", "bf16_blocks_min_m", "int8_blocks_min_m")
 
 
@@ -157,6 +163,147 @@ BF16_SLABS = with_bf16_slab_tiles_only(SCHEMA)
 NEWER = with_newer_key(SCHEMA)
 ACCEL = with_accel_family(SCHEMA)
 ACCEL_INT8 = with_accel_int8_family(SCHEMA)
+
+# The cache hierarchies and shapes of the library's rule tests.
+SMALL = schema_mod.Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                         l3_domain_cores=8)
+LARGE = schema_mod.Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=128 << 20, family_l3_cores=1,
+                         l3_domain_cores=32)
+SHAPES = ((32, 64), (96, 4097), (256, 1536), (1024, 1000), (1536, 4096), (3072, 8192), (5120, 32768),
+          (14336, 4096), (28672, 4096))
+MS = (1, 7, 8, 12, 24, 32, 64, 65, 128, 193, 1031, 3077, 4096, 8192)
+GRID = ("nr", "mr", "mb", "m_blocks", "n_tiles", "threads")
+EVERY_RULE = RULES_OFF.replace("=0", "=1")
+PASS = ("kc", "int8_pass_quads")
+SCHEDULE = ("col_groups", "unit_tiles", "domain_threads")
+# The cost model tests' names of the same hierarchies: 48 KiB L1d, 1 MiB L2, an L3 of 32 MiB per 8 cores or
+# of 128 MiB per 32 cores.
+DOMAINS8, DOMAINS32 = SMALL, LARGE
+DOMAINS16 = schema_mod.Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                             l3_domain_cores=16)
+BOTH = (DOMAINS8, DOMAINS32)
+
+
+def builtin(p):
+    return PL.builtin_plan(p, UARCH, SCHEMA)
+
+
+def with_cfg(p, **cfg):
+    return PL.heuristic_plan(p, UARCH, PL.params_from_config(cfg, SCHEMA), SCHEMA)
+
+
+def rules_off(p, **cfg):
+    return with_cfg(p, **dict(parse_settings(RULES_OFF, SCHEMA), **cfg))
+
+
+def plan_of(text, p, uarch=SMALL, schema=SCHEMA):
+    return PL.heuristic_plan(p, uarch, PL.params_from_config(parse_settings(text, schema), schema), schema)
+
+
+def only(rule):
+    """Every rule switch off but rule's."""
+    return RULES_OFF.replace(rule + "=0", rule + "=1")
+
+
+def changed_fields(a, b):
+    return {f.name for f in dataclasses.fields(a) if getattr(a, f.name) != getattr(b, f.name)}
+
+
+def params(text=""):
+    return PL.params_from_config(parse_settings(text, SCHEMA) if text else {}, SCHEMA)
+
+
+def plan(u, p, text=""):
+    return PL.heuristic_plan(p, u, params(text), SCHEMA)
+
+
+def bf16(m, n, k, threads=32):
+    return Problem("bf16", m, n, k, threads=threads)
+
+
+def int4(m, n, k, threads, gs, scale_bytes=2):
+    return Problem("s4", m, n, k, threads=threads, group=gs, scale_bytes=scale_bytes)
+
+
+def with_kernels(kind):
+    """The fixture's schema as a build whose registry has (or lacks) the F16_PH kernels."""
+    doc = dict(SCHEMA.doc)
+    f16 = [k for k in doc["kernels"] if k["kind"] == "f16"]
+    others = [k for k in doc["kernels"] if k["kind"] != "f16_ph"]
+    if kind == "f16_ph":
+        others += [dict(k, kind="f16_ph") for k in f16] + [dict(f16[-1], kind="f16_ph", nr=64)]
+    return schema_mod.Schema(dict(doc, kernels=others), "%s with the %s kernels" % (SCHEMA.source, kind))
+
+
+def fixture_schema(fx: Dict[str, Any]) -> schema_mod.Schema:
+    """The schema of a set of a plan fixture: the fixture's with the kernel kinds of the machine that made the
+    plans (the kernels of an f16 call follow the ISA)."""
+    kernels = [k for k in SCHEMA.doc["kernels"] if k["kind"] in fx["kernels"]]
+    return schema_mod.Schema(dict(SCHEMA.doc, kernels=kernels))
+
+
+class FamilyTable:
+    """The checks of a family module's table (a mixin of the TestTable of each family's tests): FAMILY, the
+    module's name, and KEY_COUNT, the keys of its table."""
+
+    FAMILY = ""
+    KEY_COUNT = 0
+
+    def test_its_keys(self):
+        # The keys of the family's table, each read by the mirror, none of the core's table; its auto keys,
+        # switches, search values and case keys are of its keys, and each value the search tries is legal.
+        family = getattr(families, self.FAMILY)
+        self.assertEqual(len(family.KEYS), self.KEY_COUNT)
+        for k in family.KEYS:
+            self.assertTrue(PL.mirrored(k), k)
+            self.assertNotIn(k, PL.KEYS)
+        keys = set(family.KEYS)
+        self.assertLessEqual(set(family.AUTO) | set(family.SEARCH_VALUES), keys)
+        self.assertLessEqual(set(family.SWITCHES), keys & set(PL.RULE_SWITCHES))
+        self.assertLessEqual({k for entries in family.CASE_KEYS.values() for _, k, _ in entries}, keys)
+        for k, values in family.SEARCH_VALUES.items():
+            for v in [] if callable(values) else values:
+                self.assertIsNone(SCHEMA.key(k).check(v), (k, v))
+
+
+class LibraryPlans:
+    """The plan mirror against the library's plans for a family's cases of plan_cases.py (the random problems,
+    machines and configs of its weight types): the mixin of a TestCase whose FAMILY names the family, checked against
+    the family's fixture."""
+
+    FAMILY = ""
+
+    def family_plans(self, name):
+        """(the fixture's set name, the family's cases of that set, their schema, the mirror's lines of them), the
+        case counts checked against the set's."""
+        fx = plan_cases.load_fixture(self.FAMILY)[name]
+        cs = plan_cases.family_cases(plan_cases.cases(fx["seed"], fx["count"], nb=name == "nb"), self.FAMILY)
+        self.assertEqual(plan_cases.case_counts(cs, self.FAMILY), fx["cases"])
+        schema = fixture_schema(fx)
+        return fx, cs, schema, [plan_cases.tuner_line(c, schema) for c in cs]
+
+    def check_digests(self, fx, lines, flag=""):
+        got = plan_cases.digests(lines, fx["chunk"])
+        bad = [i for i, (a, b) in enumerate(zip(got, fx["sha256"])) if a != b]
+        self.assertEqual((len(got), bad), (len(fx["sha256"]), []),
+                         "%s cases %s differ from the library (plan_cases.py compare%s <dump> shows the fields)" % (
+                             self.FAMILY, ", ".join("%d-%d" % (i * fx["chunk"], (i + 1) * fx["chunk"] - 1)
+                                                    for i in bad), flag))
+
+    def test_plans_match_the_library(self):
+        fx, cs, schema, lines = self.family_plans("main")
+        # Tiles of slabs of the family's kernels are among the legal plans.
+        wide = {x.split(" kind=")[1].split()[0] for x in lines
+                if x.endswith("valid=1") and (" nr=64 " in x or " nr=128 " in x)}
+        kinds = {schema.kind_of(d) for d in FORMATS if plan_cases.family_of(d) == self.FAMILY}
+        self.assertEqual(wide, kinds)
+        self.check_digests(fx, lines)
+
+    def test_nb_plans_match_the_library(self):
+        fx, cs, _, lines = self.family_plans("nb")
+        self.assertTrue(all("nb" in c.settings() for c in cs))
+        self.assertGreater(sum(" unit_tiles=0 " not in x and x != "BADCFG" for x in lines), len(cs) // 4)
+        self.check_digests(fx, lines, " --nb")
 
 
 def strict_json(text: str) -> Any:

@@ -23,7 +23,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import BF16_SLABS, DESIGN, NEWER, NO_BLOCKS, NO_NB, OLDER, RULES_OFF, SCHEMA, UARCH  # noqa: E402
+from helpers import DESIGN, NEWER, NO_BLOCKS, NO_NB, OLDER, RULES_OFF, SCHEMA, UARCH  # noqa: E402
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
@@ -277,37 +277,6 @@ class TestRuleSpace(unittest.TestCase):
                     self.assertTrue(all(s.key(k).same_bits(p.dtype) for k in c.config), c)
                     n += 1
                 self.assertGreater(n, 100, (s.source, p))
-
-
-class TestBf16RuleSpace(unittest.TestCase):
-    def test_wide_widths_and_rule_values(self):
-        b, s = Problem("bf16", 4096, 4096, 4096), Problem("s8", 4096, 4096, 4096)
-        self.assertEqual(C.value_choices("nr", b, SCHEMA), [16, 32, 64, 128])
-        self.assertEqual(C.value_choices("nr", b, OLDER), [16, 32])
-        # Every type searches tiles of 64 and 128 columns where the build has them; a build with BF16's
-        # only gives the others 16 and 32 (F16_PH also its tile of 64).
-        for p in (s, Problem("s8", 64, 4096, 4096, int8_scheme="per_group"),
-                  Problem("s4", 8, 4096, 4096, group=128, scale_bytes=2), Problem("f32", 64, 4096, 4096),
-                  Problem("f16", 64, 4096, 4096)):
-            self.assertEqual(C.value_choices("nr", p, SCHEMA), [16, 32, 64, 128], p.dtype)
-            narrow = [16, 32, 64] if SCHEMA.kind_of(p.dtype) == "f16_ph" else [16, 32]
-            self.assertEqual(C.value_choices("nr", p, BF16_SLABS), narrow, p.dtype)
-            sp = C.Space(p, SCHEMA, UARCH, ["nr"])
-            self.assertTrue({64, 128} <= {c.plan.nr for c in sp.iter_grid(1)}, p.dtype)
-        self.assertEqual(C.value_choices("nr", Problem("bf16", 64, 4096, 4096, pack_nr=64), SCHEMA),
-                         [16, 32, 64, 128])
-        # Slabs of a wide tile lie inside pack blocks: none on 16-column blocks.
-        self.assertEqual(C.value_choices("nr", Problem("bf16", 64, 4096, 4096, pack_nr=16), SCHEMA), [16])
-        for key, values in (("bf16_alias", [0]), ("bf16_alias_mr", [4, 6, 12]), ("bf16_narrow_n", [0]),
-                            ("bf16_narrow_n_min_m", [1]), ("bf16_traversal", [0])):
-            self.assertEqual(C.value_choices(key, b, SCHEMA), values, key)
-            self.assertIn(key, C.search_keys(SCHEMA, "bf16"))
-            self.assertNotIn(key, C.search_keys(SCHEMA, "s8"))
-            self.assertNotIn(key, C.search_keys(OLDER, "bf16"))
-        sp = C.Space(b, SCHEMA, UARCH, ["nr", "bf16_alias", "bf16_alias_mr"])
-        texts = [c.text for c in C.unique(sp.iter_grid(1), sp)]
-        # bf16_alias_mr=12 keeps tall_rows: the plan of bf16_alias=0.
-        self.assertEqual(texts, ["nr=16", "nr=64", "nr=128", "bf16_alias=0", "bf16_alias_mr=4", "bf16_alias_mr=6"])
 
 
 class TestBlocksSpace(unittest.TestCase):

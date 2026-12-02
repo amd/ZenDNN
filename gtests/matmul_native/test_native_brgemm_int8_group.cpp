@@ -48,10 +48,10 @@
 #include "gtest_utils.hpp"
 #include "lowoha_operators/common/operator_instrumentation.hpp"
 #include "lowoha_operators/matmul/backends/reference/reference_kernel.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_internal.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_tile.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_int8_tile_internal.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
@@ -1332,7 +1332,7 @@ TEST(NativeBrgemmInt8GroupTile, SpanFollowsThePassBudget) {
                 for (int cw : {16, 32})
                     for (int max_mr : {6, 12})
                         for (int rows : {1, max_mr, max_mr + 1, 40, 192}) {
-                            plan.int8_pass_budget = budget;
+                            plan.int8.pass_budget = budget;
                             const int got = nat::native_int8_group_span(plan,
                                     groups, group_quads, cw, rows, max_mr, 4);
                             const int64_t group_bytes

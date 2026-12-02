@@ -46,11 +46,13 @@ COST_KEYS = ["cost_model", "cm_gain_pct", "cm_short_rows", "cm_fma_pipes", "cm_f
              "cm_block_kib", "cm_block_k", "cm_int8_l1_pct", "cm_int4_min_m"]
 # The keys of an M = 1 call, after the cost model's.
 M1_KEYS = ["gemv", "gemv_blocks", "gemv_one_thread_pct"]
-# The keys of the planner's schema, in its order: the design's, nb after mb, unit_tiles after
-# traversal, int4_l1_pct after int8_kc, f16_wide_min_m after the BF16 rules, then the cost model's
-# and those of an M = 1 call.
-SCHEMA_KEYS = (DESIGN_KEYS[:3] + ["nb"] + DESIGN_KEYS[3:7] + ["unit_tiles"] + DESIGN_KEYS[7:24] + ["int4_l1_pct"]
-               + DESIGN_KEYS[24:] + RULE_KEYS[:15] + ["f16_wide_min_m"] + RULE_KEYS[15:] + COST_KEYS + M1_KEYS)
+# The keys that came before the families' key tables, in the planner's order: the design's, nb after mb,
+# unit_tiles after traversal, int4_l1_pct after int8_kc, f16_wide_min_m after the BF16 rules, then the cost
+# model's and those of an M = 1 call.  A key a table adds takes its index there (the schema's order).
+OLDER_KEYS = (DESIGN_KEYS[:3] + ["nb"] + DESIGN_KEYS[3:7] + ["unit_tiles"] + DESIGN_KEYS[7:24] + ["int4_l1_pct"]
+              + DESIGN_KEYS[24:] + RULE_KEYS[:15] + ["f16_wide_min_m"] + RULE_KEYS[15:] + COST_KEYS + M1_KEYS)
+# The keys of the planner's schema, in its order.
+SCHEMA_KEYS = [k.name for k in SCHEMA.keys]
 DESIGN_FIXTURE = os.path.join(os.path.dirname(S.FIXTURE), "schema_design.json")
 
 
@@ -64,7 +66,7 @@ class TestFixture(unittest.TestCase):
     def test_keys_in_design_order(self):
         # The blocks schedule's pins: nb, its unit in columns, follows mb; unit_tiles, its unit in
         # tiles, follows traversal.
-        self.assertEqual([k.name for k in SCHEMA.keys], SCHEMA_KEYS)
+        self.assertEqual([k for k in SCHEMA_KEYS if k in OLDER_KEYS], OLDER_KEYS)
         self.assertEqual([k.name for k in DESIGN.keys], DESIGN_KEYS)
         self.assertEqual(SCHEMA.key("schedule").values, ["auto", "slice", "row_groups", "blocks"])
 
@@ -110,13 +112,17 @@ class TestFixture(unittest.TestCase):
         self.assertFalse(SCHEMA.key("int8_blocks_min_m").applies_to("bf16"))
         self.assertFalse(DESIGN.key("min_pass_k").applies_to("s8"))
         # The families a key applies to, which a key of a dump without them takes from its
-        # applies; a problem's families are those of its format's routes.
+        # applies (a family module's key names fewer: those its module plans); a problem's
+        # families are those of its format's routes.
         self.assertEqual(SCHEMA.key("kc").families, ("bf16", "f32", "f16", "f16_ph"))
-        self.assertEqual(SCHEMA.key("int4_l1_pct").families, ("int8", "int4"))
+        self.assertEqual(SCHEMA.key("int4_l1_pct").families, ("int4",))
         self.assertEqual(DESIGN.key("kc").families, SCHEMA.key("kc").families)
         older = S.Schema(dict(SCHEMA.doc, keys=[{f: v for f, v in d.items() if f != "families"}
                                                 for d in SCHEMA.doc["keys"]]))
-        self.assertEqual([k.families for k in older.keys], [k.families for k in SCHEMA.keys])
+        for o, k in zip(older.keys, SCHEMA.keys):
+            self.assertLessEqual(set(k.families), set(o.families), k.name)
+        self.assertEqual(SCHEMA.key("bf16_traversal").families, ("bf16",))
+        self.assertEqual(older.key("bf16_traversal").families, ("bf16", "f32", "f16", "f16_ph"))
         self.assertTrue(SCHEMA.key("kc").applies_to("f16_ph") and SCHEMA.key("kc").applies_to("f16"))
         self.assertFalse(SCHEMA.key("kc").applies_to("int4") or SCHEMA.key("kc").applies_to("s4"))
         self.assertEqual((S.WEIGHT_DTYPES, S.INT8_DTYPES, S.FLOAT_DTYPES),
