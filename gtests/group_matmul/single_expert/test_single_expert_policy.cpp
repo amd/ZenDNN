@@ -775,8 +775,9 @@ TEST(TestGroupMatmulAutoPhaseEnv, SingleDenseExpertPerPhaseKnobs) {
                 << "PROMPT_TILE=0 keeps every prompt off the tile";
     }
 
-    // AOCL-prepacked: the custom kernel converts BF16 (both phases), not a
-    // quantized symmetric pack.
+    // AOCL-prepacked: the custom kernel converts BF16 and symmetric INT8 packs
+    // through the AOCL inverse. Dynamic asymmetric INT8 (compute u8) has no
+    // inverse route and stays on AOCL.
     SingleExpertCkPolicy both(1, 1, 0);
     auto decode = build_auto_probe(/*M=*/1, /*K=*/1280, /*N=*/1280,
             /*num_ops=*/1, /*num_threads=*/8);
@@ -786,7 +787,21 @@ TEST(TestGroupMatmulAutoPhaseEnv, SingleDenseExpertPerPhaseKnobs) {
     if (custom_kernel::avx512vnni_available()) {
         auto int8_prepacked = prepacked;
         apply_dq_int8_auto_probe(int8_prepacked);
-        EXPECT_EQ(select_one(int8_prepacked), 1);
+        EXPECT_EQ(select_one(int8_prepacked), 3);
+        EXPECT_STREQ(select_reason(int8_prepacked), kDecode);
+        // Control: the same asymmetric probe with a raw weight takes the
+        // custom kernel, so the prepacked case below is refused by the
+        // AOCL-prepacked gate alone and not by an unrelated CK gate.
+        auto int8_asym = decode;
+        apply_dq_int8_auto_probe(int8_asym);
+        int8_asym.params[0].dtypes.compute = data_type_t::u8;
+        EXPECT_EQ(select_one(int8_asym), 3)
+                << "raw asymmetric INT8 takes the custom kernel";
+        EXPECT_STREQ(select_reason(int8_asym), kDecode);
+        auto int8_asym_prepacked = int8_prepacked;
+        int8_asym_prepacked.params[0].dtypes.compute = data_type_t::u8;
+        EXPECT_EQ(select_one(int8_asym_prepacked), 1)
+                << "AOCL-prepacked asymmetric INT8 has no CK inverse route";
         auto int8 = decode;
         apply_dq_int8_auto_probe(int8);
         CustomKernelInt8Override int8_off(false);
