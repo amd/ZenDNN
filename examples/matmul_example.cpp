@@ -147,7 +147,7 @@ int matmul_relu_bf16_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int matmul_silu_add_int8_kernel_example() {
@@ -389,7 +389,7 @@ int matmul_silu_mul_bf16_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int matmul_strided_f32_kernel_example() {
@@ -520,7 +520,7 @@ int matmul_relu_forced_ref_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int matmul_broadcast_example() {
@@ -584,7 +584,7 @@ int matmul_broadcast_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int matmul_woq_bf16_kernel_example() {

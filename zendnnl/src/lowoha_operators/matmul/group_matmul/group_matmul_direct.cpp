@@ -1081,7 +1081,7 @@ status_t group_matmul_direct(const std::vector<char> &layout,
     if (any_f16_operand
             && !zendnnl::common::zendnnl_platform_info()
                         .get_avx512_f16_status()) {
-        log_error(
+        apilog_warning(
                 "group_matmul_direct: F16 data type is not supported on "
                 "this platform (requires AVX-512-FP16).");
         return status_t::isa_unsupported;

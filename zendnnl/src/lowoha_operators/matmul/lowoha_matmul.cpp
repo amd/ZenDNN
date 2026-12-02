@@ -531,7 +531,7 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
                     && params.dtypes.wei != data_type_t::f4_e2m1));
     if (is_f16 && !zendnnl_platform_info().get_avx512_f16_status()
             && !native_takes_f16(params, batch_params, call)) {
-        log_error(
+        apilog_warning(
                 "F16 data type is not supported on this platform "
                 "(requires AVX512-FP16).");
         return status_t::isa_unsupported;
@@ -603,7 +603,7 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
             if (po.dtype == data_type_t::f16
                     && !zendnnl_platform_info().get_avx512_f16_status()
                     && !native_takes_f16(params, batch_params, call)) {
-                log_error(
+                apilog_warning(
                         "F16 binary post-op tensor is not supported on this "
                         "platform "
                         "(requires AVX512-FP16).");
@@ -786,7 +786,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         }
         // The other routes read f16 operands only with AVX512-FP16.
         if (call.f16_isa_deferred) {
-            log_error(
+            apilog_warning(
                     "F16 data type is not supported on this platform "
                     "(requires AVX512-FP16).");
             return status_t::isa_unsupported;

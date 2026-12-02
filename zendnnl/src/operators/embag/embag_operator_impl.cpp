@@ -50,7 +50,7 @@ status_t embag_impl_t::validate() {
     if (table_data_type == data_type_t::f16
             || output_data_type == data_type_t::f16) {
         if (!platform_info.get_avx512_f16_status()) {
-            apilog_error(obj_name,
+            apilog_warning(obj_name,
                     ": F16 data type is not supported on this platform "
                     "(requires AVX512-FP16).");
             return status_t::isa_unsupported;
@@ -410,7 +410,7 @@ status_t embag_impl_t::kernel_factory() {
                     kernel = std::shared_ptr<embag_f16_avx512_kernel_t>(
                             get_embag_f16_avx512_kernel());
                 } else {
-                    apilog_error("<", obj_name,
+                    apilog_warning("<", obj_name,
                             "> F16 kernel requires AVX512-FP16 support.");
                     return status_t::isa_unsupported;
                 }

@@ -291,7 +291,7 @@ int batch_matmul_relu_bf16_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int batch_matmul_mul_silu_mul_f32_kernel_example() {
@@ -461,7 +461,7 @@ int batch_matmul_silu_mul_bf16_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int batch_matmul_relu_forced_ref_kernel_example() {
@@ -531,7 +531,7 @@ int batch_matmul_relu_forced_ref_kernel_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 int batchmatmul_broadcast_example() {
@@ -599,7 +599,7 @@ int batchmatmul_broadcast_example() {
         return NOT_OK;
     }
 
-    return NOT_OK;
+    return OK;
 }
 
 } // namespace examples

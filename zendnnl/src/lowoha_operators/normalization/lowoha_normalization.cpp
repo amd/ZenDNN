@@ -290,7 +290,7 @@ status_t normalization_direct(const void *input, void *output,
 #if !defined(ZENDNNL_NATIVE_F32_ACCUM)
     if (is_f16 && !always_reference
             && !zendnnl_platform_info().get_avx512_f16_status()) {
-        log_error(
+        apilog_warning(
                 "F16 data type is not supported on this platform "
                 "(requires AVX512-FP16 ISA).");
         return status_t::isa_unsupported;

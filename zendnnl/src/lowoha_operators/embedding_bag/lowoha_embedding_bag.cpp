@@ -64,7 +64,7 @@ status_t embedding_bag_direct(const void *table, const void *indices,
         const bool is_f16 = (params.dtypes.table == data_type_t::f16
                 || params.dtypes.output == data_type_t::f16);
         if (is_f16 && !zendnnl_platform_info().get_avx512_f16_status()) {
-            log_error(
+            apilog_warning(
                     "F16 data type is not supported on this platform "
                     "(requires AVX512-FP16).");
             return status_t::isa_unsupported;
@@ -171,7 +171,7 @@ status_t group_embedding_bag_direct(const std::vector<const void *> &tables,
                 || mutable_params[i].dtypes.output == data_type_t::f16);
         if (is_f16 && !has_f16_isa
                 && mutable_params[i].kernel != embag_kernel_t::reference) {
-            log_error(
+            apilog_warning(
                     "group_embedding_bag_direct: F16 data type is not "
                     "supported "
                     "on this platform (requires AVX512-FP16). Failing table "

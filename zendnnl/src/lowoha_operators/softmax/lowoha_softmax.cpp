@@ -46,7 +46,7 @@ status_t softmax_direct(
             || params.dst_dt == data_type_t::f16);
     if (is_f16 && algo == softmax_algo_t::onednn
             && !zendnnl_platform_info().get_avx512_f16_status()) {
-        log_error(
+        apilog_warning(
                 "F16 data type is not supported on this platform "
                 "(requires AVX512-FP16).");
         return status_t::isa_unsupported;

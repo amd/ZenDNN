@@ -806,7 +806,7 @@ int batch_matmul_relu_bf16_kernel_example() {
     return NOT_OK;
   }
 
-  return NOT_OK;
+  return OK;
 }
 ```
 

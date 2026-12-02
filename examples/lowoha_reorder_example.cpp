@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <sstream>
 
 namespace zendnnl {
 namespace examples {
@@ -5255,7 +5256,8 @@ int run_lowoha_dynamic_per_token_quant_bf16_s8_native_example() {
                 all_correct = false;
             }
 
-            std::cout << "Token " << m << ": scale=" << scales[m]
+            std::ostringstream token_log;
+            token_log << "Token " << m << ": scale=" << scales[m]
                       << ", first 8 s8=[";
             for (int64_t n = 0; n < N; ++n) {
                 const size_t idx = static_cast<size_t>(m * N + n);
@@ -5283,10 +5285,11 @@ int run_lowoha_dynamic_per_token_quant_bf16_s8_native_example() {
                 }
 
                 if (n < 8) {
-                    std::cout << static_cast<int>(output_s8[idx])
-                              << (n == 7 ? "]\n" : ", ");
+                    token_log << static_cast<int>(output_s8[idx])
+                              << (n == 7 ? "]" : ", ");
                 }
             }
+            log_info(token_log.str());
         }
 
         // M=1 takes the kernel's serial fast path. It must match token 0 above.

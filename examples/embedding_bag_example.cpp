@@ -287,6 +287,10 @@ int embedding_bag_f16_kernel_example() {
         if (status == status_t::success) {
             testlog_info("<", embedding_bag_operator.get_name(), ">",
                     " operator execution successful.");
+        } else if (status == status_t::isa_unsupported) {
+            testlog_info("<", embedding_bag_operator.get_name(),
+                    "> skipped: "
+                    "AVX512-FP16 is not supported on this platform.");
         } else {
             testlog_error("<", embedding_bag_operator.get_name(), ">",
                     " operator execution failed.");
@@ -485,6 +489,10 @@ int embedding_bag_s8_f16_kernel_example() {
         if (status == status_t::success) {
             testlog_info("<", embedding_bag_operator.get_name(), ">",
                     " operator execution successful.");
+        } else if (status == status_t::isa_unsupported) {
+            testlog_info("<", embedding_bag_operator.get_name(),
+                    "> skipped: "
+                    "AVX512-FP16 is not supported on this platform.");
         } else {
             testlog_error("<", embedding_bag_operator.get_name(), ">",
                     " operator execution failed.");

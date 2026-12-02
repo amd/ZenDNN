@@ -308,7 +308,7 @@ status_t sdpa_flash_cpu_varlen_run_internal(
 
         const auto &platform = zendnnl::common::zendnnl_platform_info();
         if (qkv_dt == data_type_t::f16 && !platform.get_avx512_f16_status()) {
-            log_error("sdpa_flash_cpu_varlen: FP16 requires AVX512-FP16");
+            apilog_warning("sdpa_flash_cpu_varlen: FP16 requires AVX512-FP16");
             return status_t::isa_unsupported;
         }
         const bool any_int8_quant = is_qk_quant || is_pv_quant;

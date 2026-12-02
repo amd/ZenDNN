@@ -477,7 +477,7 @@ status_t sdpa_flash_cpu_run_internal(const sdpa_flash_cpu_tensor_view &output,
         if (qkv_dt == data_type_t::f16
                 && !zendnnl::common::zendnnl_platform_info()
                             .get_avx512_f16_status()) {
-            log_error("sdpa_flash_cpu: FP16 requires AVX512-FP16");
+            apilog_warning("sdpa_flash_cpu: FP16 requires AVX512-FP16");
             return status_t::isa_unsupported;
         }
         const bool any_int8_quant = is_qk_quant || is_pv_quant;

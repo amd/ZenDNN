@@ -227,14 +227,14 @@ bool prepare_auto_weight_cache(std::vector<matmul_params> &params,
     static std::atomic<bool> s_wc2_downgrade_warned {false};
     if (!s_wc2_downgrade_warned.exchange(true, std::memory_order_relaxed)) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
-        apilog_warning(
+        apilog_info(
                 "[GRP_MATMUL.WEIGHT_CACHE] weight_cache_type=2 (in-place) "
                 "requires AOCL-DLP (ZENDNNL_DEPENDS_AOCLDLP=OFF): "
                 "mixed-in-place is unavailable. Downgrading process-wide to "
                 "out-of-place (weight_cache_type=1) for the rest of the run; "
                 "kernel selection unchanged.");
 #else
-        apilog_warning(
+        apilog_info(
                 "[GRP_MATMUL.WEIGHT_CACHE] weight_cache_type=2 (in-place) is "
                 "unsafe under AUTO scheduling without prepack+cross_warm, an "
                 "effective custom-kernel or strict-stable AOCL-DLP decode "

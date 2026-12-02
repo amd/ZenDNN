@@ -55,7 +55,7 @@ status_t matmul_impl_t::validate_buffer_post_op(
                 // (gtests, examples) can skip gracefully on non-FP16 hardware.
                 if (add_tensor_obj->second.get_data_type() == data_type_t::f16
                         && !platform_info.get_avx512_f16_status()) {
-                    apilog_error("Binary post-op tensor '",
+                    apilog_warning("Binary post-op tensor '",
                             op.binary_add_params.tensor_name,
                             "' is F16 but platform lacks AVX512-FP16 "
                             "(F16 data type is not supported on this "
@@ -161,7 +161,7 @@ status_t matmul_impl_t::validate_buffer_post_op(
                 // (gtests, examples) can skip gracefully on non-FP16 hardware.
                 if (mul_tensor_obj->second.get_data_type() == data_type_t::f16
                         && !platform_info.get_avx512_f16_status()) {
-                    apilog_error("Binary post-op tensor '",
+                    apilog_warning("Binary post-op tensor '",
                             op.binary_mul_params.tensor_name,
                             "' is F16 but platform lacks AVX512-FP16 "
                             "(F16 data type is not supported on this "
@@ -578,11 +578,11 @@ status_t matmul_impl_t::validate() {
         // F16 requires AVX512-FP16
         if (!platform_info.get_avx512_f16_status()) {
             if (is_f16_bias && !is_f16_core) {
-                apilog_error(
+                apilog_warning(
                         "Bias tensor is F16 but platform lacks AVX512-FP16 "
                         "(F16 data type is not supported on this platform).");
             } else {
-                apilog_error(
+                apilog_warning(
                         "F16 data type is not supported on this platform "
                         "(requires AVX512-FP16).");
             }

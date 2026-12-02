@@ -64,7 +64,7 @@ status_t reorder_impl_t::validate() {
             || output->get_data_type() == data_type_t::f16) {
         // F16 requires AVX512-FP16 ISA support
         if (!platform_info.get_avx512_f16_status()) {
-            apilog_error(
+            apilog_warning(
                     "F16 data type is not supported on this platform "
                     "(requires AVX512-FP16 ISA).");
             reorder_status = status_t::isa_unsupported;
@@ -220,7 +220,7 @@ size_t reorder_impl_t::get_reorder_size() {
         // F16 requires AVX512-FP16 ISA support
         if (input_tensor->get_data_type() == data_type_t::f16) {
             if (!platform_info.get_avx512_f16_status()) {
-                apilog_error(
+                apilog_warning(
                         "F16 data type is not supported on this platform "
                         "(requires AVX512-FP16 ISA).");
                 reorder_status = status_t::isa_unsupported;
