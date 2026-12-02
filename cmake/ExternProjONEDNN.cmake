@@ -19,7 +19,7 @@ include_guard(GLOBAL)
 include(ZenDnnlOptions)
 if (ZENDNNL_DEPENDS_ONEDNN)
   # check if zendnnl needs to build this dependency
-  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configurig ONEDNN...")
+  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configuring ONEDNN...")
 
   if (NOT ZENDNNL_ONEDNN_INJECTED)
 

@@ -19,7 +19,7 @@ include(ZenDnnlOptions)
 
 if(ZENDNNL_DEPENDS_AOCLDLP)
 
-  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configurig AOCL-DLP...")
+  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configuring AOCL-DLP...")
 
   if (NOT ZENDNNL_AOCLDLP_INJECTED)
     list(APPEND AD_CMAKE_ARGS "-DDLP_THREADING_MODEL=openmp")

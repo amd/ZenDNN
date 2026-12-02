@@ -61,7 +61,7 @@ set(zendnnl_ROOT "${ZENDNNL_INSTALL_DIR}")
 set(zendnnl_DIR "${zendnnl_ROOT}/lib/cmake")
 find_package(zendnnl REQUIRED)
 if(zendnnl_FOUND)
-  message(STATUS "zendnnl forund at ${zendnnl_ROOT}")
+  message(STATUS "zendnnl found at ${zendnnl_ROOT}")
 endif()
 
  set(examples_sources

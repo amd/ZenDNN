@@ -18,7 +18,7 @@ include_guard(GLOBAL)
 include(ZenDnnlOptions)
 
 if(ZENDNNL_BUILD_GTEST)
-  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configurig GTEST...")
+  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configuring GTEST...")
 
   # Option to include AI gtests
   option(ZENDNNL_BUILD_AI_GTESTS "Build AI-specific Google Tests" ON)

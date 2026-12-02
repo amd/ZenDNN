@@ -53,10 +53,10 @@ operator does not currently support an output dtype that differs from the
 QKV dtype.
 
 > **`f16` runtime requirement:** the flash backend dispatches the FP16 path
-> only when `zendnnl_platform_info().get_avx512_f16_status()` returns true
-> (Zen5 / Granite Rapids and newer). On CPUs without AVX512-FP16 support
-> the `sdpa_direct` call will fail at runtime; the benchdnn driver logs the
-> failure and skips the config rather than aborting the whole sweep.
+> only when `zendnnl_platform_info().get_avx512_f16_status()` returns true.
+> Availability is CPU-model dependent. On CPUs without AVX512-FP16 support
+> the `sdpa_direct` call returns `status_t::isa_unsupported`; the benchdnn
+> driver logs the skip rather than aborting the whole sweep.
 
 `dropout_p` must be `0.0` (only zero dropout is supported by the standalone
 flash backend today).

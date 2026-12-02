@@ -15,9 +15,11 @@
   - [Examples](#31-examples)
   - [GoogleTest](#32-gtests)
   - [BenchDNN](#33-benchdnn)
+  - [Logging](#34-logging)
 - [Inference Frameworks Integration](#4-inference-frameworks-integration)
 - [License](#5-license)
-- [Technical Support](#6-technical-support)
+- [Code Formatting](#6-code-formatting)
+- [Technical Support](#7-technical-support)
 <!-- tocstop -->
 
 # 1. About ZenDNN
@@ -57,10 +59,14 @@ ZenDNN
 |   |   |- lowoha_operators : direct, low overhead (function-based) operator implementations (the performance-first API path).
 |   |   |   |- matmul        : matmul_direct and group_matmul_direct (incl. fused MoE), and backends.
 |   |   |   |- reorder       : data type conversion, quantization/dequantization, and weight prepack.
+|   |   |   |- conv          : low overhead convolution operators.
 |   |   |   |- normalization : LayerNorm, RMSNorm, FusedAddRMSNorm, FusedLayerNormAdd, and BatchNorm kernels.
 |   |   |   |- sdpa          : scaled dot-product (flash) attention and BMM-based SDPA.
 |   |   |   |- softmax       : low overhead softmax.
 |   |   |   |- pooling       : low overhead pooling.
+|   |   |   |- embedding_bag : low overhead embedding bag operators.
+|   |   |   |- gdn           : gated delta network operators.
+|   |   |   |- hstu_attention : HSTU attention operators.
 |   |   |- operators : object-oriented operator implementations (the modular Tensor Operator API path).
 |   |   |   |- common   : base classes needed for the operators (operator, context, kernel, post-op).
 |   |   |   |- matmul   : implements matrix multiplication with optional post-op.
@@ -110,17 +116,17 @@ Please refer to the [build system documentation](docs/zendnnl_build.md) for buil
 
 ## 3.1. Examples
 
-ZenDNN provides many examples demonstrating the usage of the library API. Executables of these examples can be found in the `install/examples/bin/` directory, and can be executed as follows:
+ZenDNN provides many examples demonstrating the usage of the library API. Executables of these examples can be found in the `build/install/examples/bin/` directory, and can be executed as follows:
 
 ```bash
-./install/examples/bin/examples
+./build/install/examples/bin/examples
 ```
 
 ## 3.2. GTests
 
-GTests are found in `install/gtests`, and can be executed as follows:
+GTests are found in `build/install/gtests`, and can be executed as follows:
 ```bash
-./install/gtests/gtests
+./build/install/gtests/gtests
 ```
 
 For detailed usage instructions, refer to the [zendnn gtests documentation](gtests/Readme.md).

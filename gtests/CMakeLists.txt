@@ -21,7 +21,7 @@ if(ZENDNNL_BUILD_GTEST)
   set(GTest_DIR "${GTest_ROOT}/lib/cmake/GTest")
   find_package(GTest REQUIRED)
   if(GTest_FOUND)
-    message(STATUS "GTest forund at ${GTest_ROOT}")
+    message(STATUS "GTest found at ${GTest_ROOT}")
   endif()
 
   message(DEBUG "building gtests...")

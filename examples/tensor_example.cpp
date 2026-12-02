@@ -281,7 +281,7 @@ int tensor_broadcast_example() {
             return NOT_OK;
         } else {
             testlog_info(
-                    "Created detphwise broadcast tensor of size {10,6,4}, "
+                    "Created depthwise broadcast tensor of size {10,6,4}, "
                     "stride {0,6,1}");
         }
 

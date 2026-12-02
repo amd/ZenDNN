@@ -217,7 +217,7 @@ AVX512-F, AVX512-BW, AVX512-VL and AVX512-VNNI.
 
 ##### ISA requirement for FP16
 
-The FP16 paths require **AVX512-FP16** at runtime (CPUID leaf 7, subleaf 0, EDX bit 23; available on Zen 5 / Sapphire Rapids and later). The operator probes this via `zendnnl_platform_info().get_avx512_f16_status()` and rejects FP16 calls early with `status_t::isa_unsupported` when the ISA is absent, mirroring the gate enforced by the matmul backend (`lowoha_matmul.cpp`).
+The FP16 paths require **AVX512-FP16** at runtime (CPUID leaf 7, subleaf 0, EDX bit 23). Availability is CPU-model dependent, so callers should use the runtime check rather than infer support from the processor family. The operator probes this via `zendnnl_platform_info().get_avx512_f16_status()` and rejects FP16 calls early with `status_t::isa_unsupported` when the ISA is absent, mirroring the gate enforced by the matmul backend (`lowoha_matmul.cpp`).
 
 #### Attention mask
 

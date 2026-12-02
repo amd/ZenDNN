@@ -19,7 +19,7 @@ include_guard(GLOBAL)
 include(ZenDnnlOptions)
 if (ZENDNNL_DEPENDS_PARLOOPER)
   # check if zendnnl needs to build this dependency
-  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configurig PARLOOPER...")
+  message(DEBUG "${ZENDNNL_MSG_PREFIX}Configuring PARLOOPER...")
 
   if (NOT ZENDNNL_PARLOOPER_INJECTED)
 
