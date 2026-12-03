@@ -98,11 +98,14 @@ class TestNamesAndFeatures(unittest.TestCase):
         for s in schemas():
             mk = s.match_keys
             self.assertEqual(list(mk), list(E.MATCH_NUMERIC) + list(E.MATCH_ENUM) + list(E.MATCH_BOOL), s.source)
+            # The filters of an override clause are the match keys.
+            self.assertEqual(list(C.FILTER_KEYS), list(mk), s.source)
             self.assertEqual([k for k, v in mk.items() if v == "range"], list(E.MATCH_NUMERIC), s.source)
             self.assertEqual([k for k, v in mk.items() if v == "bool"], list(E.MATCH_BOOL), s.source)
             # The rule feature epilogue is the index of the problem's name in this order.
-            self.assertEqual((mk["dtype"], mk["src"], mk["dst"], mk["epilogue"]),
-                             (list(P.DTYPES), list(P.SRC_TYPES), list(P.DST_TYPES), list(P.EPILOGUES)), s.source)
+            self.assertEqual((mk["dtype"], mk["src"], mk["dst"], mk["epilogue"], mk["int8_scheme"]),
+                             (list(P.DTYPES), list(P.SRC_TYPES), list(P.DST_TYPES), list(P.EPILOGUES),
+                              list(P.INT8_SCHEMES)), s.source)
             self.assertEqual(list(S.WEIGHT_DTYPES), list(P.DTYPES))
             for p in PROBLEMS:
                 for k in E.MATCH_NUMERIC + E.MATCH_ENUM + E.MATCH_BOOL:

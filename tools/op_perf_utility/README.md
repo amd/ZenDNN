@@ -223,7 +223,8 @@ projection.
 `python3 -m unittest discover -s tools/op_perf_utility/tests -t tools` (host only, no
 library, no probe): the ceilings file and its lookups, the work and bound arithmetic
 on hand-worked cases, benchdnn parsing and the cost-model inputs, all on the synthetic
-machine. CI also builds the probe against its build and reads back a short run's file.
+machine. CI also builds the probe against its build and reads back a short run's file;
+the step runs whenever the build passes its check, even after a gtest failure.
 
 ## Nothing measured is committed
 

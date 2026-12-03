@@ -1068,6 +1068,16 @@ TEST(NativeConfigOverride, EveryFilter) {
     EXPECT_TRUE(holds("dtype=s8/s4", g));
     EXPECT_TRUE(holds("group=0", p));
     EXPECT_FALSE(holds("group=1-", q));
+    // The INT8 scheme: per_channel for a float call and an s8 call of
+    // per-channel scales, per_group for an s8 call of scales in groups of K.
+    EXPECT_TRUE(holds("int8_scheme=per_channel", p));
+    EXPECT_TRUE(holds("dtype=s8,int8_scheme=per_channel", q));
+    EXPECT_FALSE(holds("int8_scheme=per_group", q));
+    native_problem_t grouped = q;
+    grouped.int8_scheme = native_int8_scheme_t::per_group;
+    EXPECT_TRUE(holds("dtype=s8,int8_scheme=per_group", grouped));
+    EXPECT_FALSE(holds("int8_scheme=per_channel", grouped));
+    EXPECT_TRUE(holds("INT8_SCHEME = Per_Channel/Per_Group", grouped));
 }
 
 TEST(NativeConfigOverride, EmptySettingsExemptLaterClauses) {
@@ -1609,6 +1619,41 @@ TEST(NativeConfigTuningFile, MatchValues) {
             "int8_cw=16,direct_store=0");
     EXPECT_EQ(config_of(t, problem(64, 4096, 4096, false, 65)), "<none>");
     EXPECT_EQ(config_of(t, problem(64, 4096, 2048, false)), "<none>");
+}
+
+// An s8 weight's entries can name the INT8 scheme: an entry of per-channel
+// scales keys no call of scales in groups of K, and one without the key keys
+// both.
+TEST(NativeConfigTuningFile, Int8SchemeEntries) {
+    const native_tuning_sources_t s = load(tuning(R"("entries": [
+        {"id": "a", "match": {"dtype": "s8", "int8_scheme": "per_channel",
+                              "n": 4096, "k": 4096},
+         "config": {"int8_mr": 2}},
+        {"id": "b", "match": {"dtype": "s8", "int8_scheme": ["per_group"],
+                              "n": 4096, "k": 4096},
+         "config": {"int8_cw": [16]}},
+        {"id": "c", "match": {"dtype": "s8", "n": 1024},
+         "config": {"nr": 16}}])"));
+    ASSERT_NE(s.table, nullptr);
+    const native_config_source_t *t = s.table.get();
+    native_problem_t channel = problem(8, 4096, 4096, false);
+    native_problem_t grouped = channel;
+    grouped.int8_scheme = native_int8_scheme_t::per_group;
+    EXPECT_EQ(config_of(t, channel), "int8_mr=2");
+    EXPECT_EQ(config_of(t, grouped), "int8_cw=16");
+    channel.N = grouped.N = 1024;
+    EXPECT_EQ(config_of(t, channel), "nr=16");
+    EXPECT_EQ(config_of(t, grouped), "nr=16");
+    // An entry of a scheme the planner does not name is dropped.
+    native_tuning_sources_t d;
+    EXPECT_EQ(warnings_of([&] {
+        d = load(tuning(R"("entries": [
+            {"match": {"int8_scheme": "per_tensor"}, "config": {"nr": 16}},
+            {"id": "good", "config": {"mb": 24}}])"));
+    }),
+            shown(1));
+    ASSERT_NE(d.table, nullptr);
+    EXPECT_EQ(config_of(d.table.get(), grouped), "mb=24");
 }
 
 // An s4 weight's entries name its dtype and group size; those of one dtype
@@ -3268,7 +3313,9 @@ nlohmann::ordered_json schema_json() {
             {std::begin(kNativeDtypeNames), std::end(kNativeDtypeNames)},
             {std::begin(kNativeSrcNames), std::end(kNativeSrcNames)},
             {std::begin(kNativeDstNames), std::end(kNativeDstNames)},
-            {std::begin(kNativeEpilogueNames), std::end(kNativeEpilogueNames)}};
+            {std::begin(kNativeEpilogueNames), std::end(kNativeEpilogueNames)},
+            {std::begin(kNativeInt8SchemeNames),
+                    std::end(kNativeInt8SchemeNames)}};
     for (int i = 0; i < static_cast<int>(std::size(kNativeMatchKeys)); ++i) {
         if (i < kNativeNumericMatchKeys)
             match[kNativeMatchKeys[i]] = "range";
@@ -3773,10 +3820,12 @@ TEST(NativeConfigSchema, SchemaDump) {
     for (const json &f : doc.at("families"))
         EXPECT_TRUE(dot.contains(f.at("path").get<std::string>()))
                 << f.at("name");
-    EXPECT_EQ(doc.at("match_keys").size(), 13u);
+    EXPECT_EQ(doc.at("match_keys").size(), 14u);
     EXPECT_EQ(doc.at("match_keys").at("group"), "range");
     EXPECT_EQ(doc.at("match_keys").at("dtype"),
             json::array({"bf16", "s8", "f32", "s4", "f16"}));
+    EXPECT_EQ(doc.at("match_keys").at("int8_scheme"),
+            json::array({"per_channel", "per_group"}));
     EXPECT_EQ(doc.at("features").size(), 27u);
     EXPECT_EQ(doc.at("features").back(), "group");
     // The formats with their routes, and the families.

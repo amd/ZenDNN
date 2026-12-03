@@ -698,6 +698,40 @@ class TestInt4Entries(unittest.TestCase):
         doc = {"format": E.FORMAT, "version": 2, "entries": [{"id": w.entry_id(), "match": m, "config": {"nr": 16}}]}
         self.assertEqual(E.validate_doc(doc, SCHEMA)[0], [])
 
+    def test_s8_entries_key_their_int8_scheme(self):
+        # The entries of a per-channel and a per-group s8 winner of one shape and M class: each keys its scheme and
+        # has an id of its own (the per-channel one as before), so their files merge.
+        docs = []
+        for scheme, entry_id in (("per_channel", "s8-n4096-k4096-m9-16-t32"),
+                                 ("per_group", "s8-per_group-n4096-k4096-m9-16-t32")):
+            p = Problem("s8", 16, 4096, 4096, int8_scheme=scheme)
+            m = E.match_block(p, 9, 16, SCHEMA.match_keys)
+            self.assertEqual(m["int8_scheme"], scheme)
+            self.assertTrue(E.match_entry(m, p))
+            other = "per_group" if scheme == "per_channel" else "per_channel"
+            self.assertFalse(E.match_entry(m, Problem("s8", 16, 4096, 4096, int8_scheme=other)))
+            w = E.Winner(p.shape_key(), MClass(9, 16, (16,)), [p])
+            self.assertEqual(w.entry_id(), entry_id)
+            doc = E.build_doc([{"id": w.entry_id(), "match": m, "config": {"nr": 16}}], None, SCHEMA)
+            self.assertEqual(E.validate_doc(doc, SCHEMA)[0], [])
+            docs.append(("%s.json" % scheme, doc))
+        merged = E.merge_docs(docs)
+        self.assertEqual([e["id"] for e in merged["entries"]],
+                         ["s8-n4096-k4096-m9-16-t32", "s8-per_group-n4096-k4096-m9-16-t32"])
+        self.assertNotIn("int8_scheme", E.match_block(Problem("bf16", 16, 4096, 4096), 9, 16))
+        self.assertNotIn("int8_scheme", E.match_block(Problem("s4", 16, 4096, 4096, group=128), 9, 16))
+        # A build whose loader reads no int8_scheme drops an entry that names it: the export leaves the key out
+        # for that build's schema, and validation against it refuses a file that names it.
+        older = copy.deepcopy(SCHEMA)
+        del older.match_keys["int8_scheme"]
+        p = Problem("s8", 16, 4096, 4096)
+        self.assertNotIn("int8_scheme", E.match_block(p, 9, 16, older.match_keys))
+        # A schema that lists no match keys leaves the match whole.
+        self.assertEqual(E.match_block(p, 9, 16, {}), E.match_block(p, 9, 16))
+        doc = docs[0][1]
+        self.assertIn("entry 0 (s8-n4096-k4096-m9-16-t32): match key 'int8_scheme', which the loader of the "
+                      "schema's build drops the entry for", E.validate_doc(doc, older)[0])
+
 
 class TestHardware(unittest.TestCase):
     def test_entries_match_the_padded_width(self):

@@ -396,12 +396,16 @@ int main(int argc, char **argv) {
         std::vector<std::vector<double>> t(shapes.size());
         for (int wi = 0; wi < warmup; ++wi)
             for (int l = 0; l < layers; ++l)
-                for (size_t s = 0; s < shapes.size(); ++s)
-                    if (call(s, l, M) != status_t::success) {
-                        std::fprintf(stderr, "matmul_direct failed: %s M=%d\n",
-                                shapes[s].name.c_str(), M);
+                for (size_t s = 0; s < shapes.size(); ++s) {
+                    const status_t st = call(s, l, M);
+                    if (st != status_t::success) {
+                        std::fprintf(stderr,
+                                "matmul_direct failed: %s M=%d status=%d\n",
+                                shapes[s].name.c_str(), M,
+                                static_cast<int>(st));
                         return 1;
                     }
+                }
         // Size the timed passes from one probe pass.
         const auto p0 = std::chrono::steady_clock::now();
         for (int l = 0; l < layers; ++l)
@@ -420,8 +424,10 @@ int main(int argc, char **argv) {
                     const status_t st = call(s, l, M);
                     const auto t1 = std::chrono::steady_clock::now();
                     if (st != status_t::success) {
-                        std::fprintf(stderr, "matmul_direct failed: %s M=%d\n",
-                                shapes[s].name.c_str(), M);
+                        std::fprintf(stderr,
+                                "matmul_direct failed: %s M=%d status=%d\n",
+                                shapes[s].name.c_str(), M,
+                                static_cast<int>(st));
                         return 1;
                     }
                     t[s].push_back(
@@ -449,7 +455,13 @@ int main(int argc, char **argv) {
                 const size_t bytes
                         = static_cast<size_t>(M) * shapes[s].N * o_es;
                 std::memset(buf[s].c, 0, bytes);
-                if (call(s, 0, M) != status_t::success) return 1;
+                const status_t st = call(s, 0, M);
+                if (st != status_t::success) {
+                    std::fprintf(stderr,
+                            "matmul_direct failed: %s M=%d status=%d\n",
+                            shapes[s].name.c_str(), M, static_cast<int>(st));
+                    return 1;
+                }
                 const auto *c = static_cast<const uint8_t *>(buf[s].c);
                 uint64_t h = 1469598103934665603ull;
                 for (size_t i = 0; i < bytes; ++i)

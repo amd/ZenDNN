@@ -375,6 +375,7 @@ jobs:
       shell: bash
       
     - name: Verify build output
+      id: verify_build
       run: |
         echo "Verifying build output..."
         if grep -F "Completed 'zendnnl'" "$WORKSPACE/build_output.log" && \
@@ -428,6 +429,8 @@ jobs:
       shell: bash
 
     - name: Run native BRGEMM tuner tests
+      # After a gtest failure too: the tuner's checks need only the build
+      if: ${{ !cancelled() && steps.verify_build.outcome == 'success' }}
       env:
         TUNER_BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
       run: |
@@ -465,11 +468,18 @@ jobs:
           exit 1
         fi
 
-        # The tuner's own tests, on its fixtures and on this build's schema dump
-        ZENDNNL_NATIVE_SCHEMA=$WORKSPACE/native_tuner_gtest.log python -m unittest discover -s $WORKSPACE/tools/native_brgemm_tuning/tests -t $WORKSPACE/tools
+        # The tuner's own tests, on its fixtures and on this build's schema dump, with its replay driver and
+        # A/B corpus built against this build for the tests that run them
+        bash $T/replay/build.sh $WORKSPACE/build $WORKSPACE/native_replay
+        bash $T/ab/build.sh $WORKSPACE $WORKSPACE/native_ab_corpus $WORKSPACE/build
+        ZENDNNL_NATIVE_SCHEMA=$WORKSPACE/native_tuner_gtest.log ZENDNNL_NATIVE_REPLAY=$WORKSPACE/native_replay \
+            ZENDNNL_AB_CORPUS=$WORKSPACE/native_ab_corpus \
+            python -m unittest discover -s $WORKSPACE/tools/native_brgemm_tuning/tests -t $WORKSPACE/tools
       shell: bash
 
     - name: Run native convolution tuner tests
+      # After a gtest failure too: the tuner's tests run on the host only
+      if: ${{ !cancelled() && steps.verify_build.outcome == 'success' }}
       run: |
         # Source miniforge profile and activate conda environment
         source ~/.miniforge_profile
@@ -480,6 +490,8 @@ jobs:
       shell: bash
 
     - name: Run op performance utility tests
+      # After a gtest failure too: the utility's checks need only the build
+      if: ${{ !cancelled() && steps.verify_build.outcome == 'success' }}
       run: |
         # Source miniforge profile and activate conda environment
         source ~/.miniforge_profile

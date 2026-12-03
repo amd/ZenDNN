@@ -89,6 +89,7 @@ const data_type_t kDstTypes[] = {data_type_t::f32, data_type_t::bf16,
         data_type_t::f16, data_type_t::u8, data_type_t::s8, data_type_t::s32};
 const int kDstBytes[] = {4, 2, 2, 1, 1, 4};
 constexpr auto &kEpilogueNames = kNativeEpilogueNames;
+constexpr auto &kInt8SchemeNames = kNativeInt8SchemeNames;
 static_assert(std::size(kSrcTypes) == std::size(kSrcNames)
                 && std::size(kDstTypes) == std::size(kDstNames)
                 && std::size(kDstBytes) == std::size(kDstNames),
@@ -139,7 +140,8 @@ names_t named_key_values(int named) {
         case 0: return {kDtypeNames.data(), kDtypeNames.size()};
         case 1: return {kSrcNames, std::size(kSrcNames)};
         case 2: return {kDstNames, std::size(kDstNames)};
-        default: return {kEpilogueNames, std::size(kEpilogueNames)};
+        case 3: return {kEpilogueNames, std::size(kEpilogueNames)};
+        default: return {kInt8SchemeNames, std::size(kInt8SchemeNames)};
     }
 }
 
@@ -285,7 +287,8 @@ int named_value(const native_problem_t &p, int named) {
         case 0: return dtype_index(p.wei_dt);
         case 1: return type_index(kSrcTypes, p.src_dt);
         case 2: return type_index(kDstTypes, p.dst_dt);
-        default: return static_cast<int>(p.epilogue);
+        case 3: return static_cast<int>(p.epilogue);
+        default: return static_cast<int>(p.int8_scheme);
     }
 }
 

@@ -53,5 +53,15 @@ fi
     -I"$WT/zendnnl/src" "${inc[@]}" \
     "$SRC" -o "$OUT" "$LIB" -Wl,--push-state,--whole-archive "${extra[@]}" -Wl,--pop-state -ldl -lpthread
 printf '%s\n' "$native_algo_id" > "$OUT.native_algo_id"
+# A call the native BRGEMM refuses goes back to a default route that differs with AOCL-DLP, and so do some
+# verdicts of the corpus: record the build's setting from its generated header (a reconfigured build can keep an
+# installed archive it no longer uses), and nothing where the header does not state it. Each configure appends
+# its definitions to the header, so the last one is the build's.
+rm -f "$OUT.aocl_dlp"
+H=$I/zendnnl/include/zendnnl.hpp
+aocl_dlp=$( [ -f "$H" ] && awk '$1 == "#define" && $2 == "ZENDNNL_DEPENDS_AOCLDLP" {v = $3} END {print v}' "$H" || true)
+case "$aocl_dlp" in
+    0|1) printf '%s\n' "$aocl_dlp" > "$OUT.aocl_dlp" ;;
+esac
 echo "built $OUT from $WT ($(git -C "$WT" rev-parse --short=8 HEAD 2> /dev/null || echo "no git"), \
 $(git -C "$WT" status --porcelain --untracked-files=no 2> /dev/null | wc -l) dirty) and $B"

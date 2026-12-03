@@ -43,7 +43,7 @@ MAX_CLAUSES = 64
 # the problem and the schema.
 FAMILY_VALUES: Dict[str, Any] = {k: v for m in FAMILY_MODULES for k, v in m.SEARCH_VALUES.items()}
 FILTER_KEYS = ("m", "n", "k", "threads", "pack_nr", "group", "dtype", "src", "dst", "epilogue",
-               "trans_a", "dynamic", "has_bias")
+               "int8_scheme", "trans_a", "dynamic", "has_bias")
 
 
 # ---------------------------------------------------------------- config text

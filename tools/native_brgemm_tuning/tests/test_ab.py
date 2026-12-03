@@ -37,6 +37,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from native_brgemm_tuning.ab import ab as A  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from helpers import ISA_UNSUPPORTED  # noqa: E402
+
 CALLS = """\
 BEGIN bf16/M1
 [API    ][verbose][0.001421]:[MATMUL.NATIVE_BRGEMM PACK] weight=0x5654a8 wei=bf16 K=4 N=32 into=in_place
@@ -630,6 +633,23 @@ class TestObjects(unittest.TestCase):
 class TestCorpusRun(unittest.TestCase):
     """The ab_corpus binary that ZENDNNL_AB_CORPUS names, on a few cases."""
 
+    @classmethod
+    def setUpClass(cls):
+        # The verdicts below are those of a machine whose instruction sets the native bf16 and s8 kernels have: a
+        # machine without them skips, and any other verdict on these plain calls fails.
+        out = A.run_corpus(os.environ["ZENDNNL_AB_CORPUS"], "rules", 4, ["--filter", "/q=none/K64/sg"])
+        verdicts = A.parse_records(out, A.RECORD_KINDS["rules"])
+        unserved = []
+        for name in ("wei=bf16/src=bf16/dst=f32/q=none/K64/sg0", "wei=s8/src=u8/dst=f32/q=none/K64/sg1"):
+            fields = verdicts.get(("RULE", name))
+            if fields == "taken=1 st=1 why=":
+                continue
+            if fields is None or fields.split(" ")[1] != "st=%d" % ISA_UNSUPPORTED:
+                raise AssertionError("the corpus gives %s the verdict %r, not the native BRGEMM's" % (name, fields))
+            unserved.append(name)
+        if unserved:
+            raise unittest.SkipTest("the native BRGEMM does not serve %s on this machine" % ", ".join(unserved))
+
     def records(self, mode, text):
         out = A.run_corpus(os.environ["ZENDNNL_AB_CORPUS"], mode, 4, ["--filter", text])
         return A.parse_calls(out) if mode == "calls" else A.parse_records(out, A.RECORD_KINDS[mode])
@@ -642,13 +662,23 @@ class TestCorpusRun(unittest.TestCase):
         ):
             self.assertEqual([n for _, n in self.records("rules", text)], names)
 
-    def test_weight_scale_groups_that_do_not_split_k_are_refused(self):
+    def test_weight_scale_groups_that_do_not_split_k_go_back_to_the_default_route(self):
+        # A build without AOCL-DLP keeps the error of the s8 weight: its default route does not compute per-group
+        # weight scales without source scales of the same groups.
+        aocl = A.corpus_links_aocl_dlp(os.environ["ZENDNNL_AB_CORPUS"])
+        s8_taken = {"0", "1"} if aocl is None else {"0" if aocl else "1"}
         verdicts = self.records("rules", "/q=none/K")
-        for wei, why in (("s8/src=u8", "per-group weight scales over groups of other than whole K quads"),
-                         ("s4/src=s8", "an s4 weight in groups of other than whole K quads")):
+        for wei, why, taken in (
+            ("s8/src=u8", "per-group weight scales over groups of other than whole K quads", s8_taken),
+            ("s4/src=s8", "an s4 weight in groups of other than whole K quads", {"0"}),
+        ):
             for K in (1, 6, 64, 96):
-                fields = verdicts[("RULE", f"wei={wei}/dst=f32/q=none/K{K}/sg-1")]
-                self.assertEqual(fields, f"taken=1 st=-1 why={why}", (wei, K))
+                name = f"wei={wei}/dst=f32/q=none/K{K}/sg-1"
+                fields = verdicts[("RULE", name)]
+                self.assertIn(fields, {f"taken={t} st=-1 why={why}" for t in taken}, (wei, K))
+                self.assertEqual(verdicts[("RULE", name + "/algo3")], fields, (wei, K))
+                # One build: without a record its first verdict stands for every K.
+                taken = {fields.split(" ")[0][len("taken="):]}
 
     def test_a_case_holds_both_statuses_and_the_source_quantization(self):
         cases = self.records("calls", "s8c/M8/N96/K262/tA0/tB1/pad0/src=bf16:u8/dst=bf16/")

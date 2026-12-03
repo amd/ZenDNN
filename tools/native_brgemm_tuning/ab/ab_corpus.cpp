@@ -61,8 +61,8 @@
 //         out) over source, weight and dst types, static and dynamic
 //         quantization, weight scale groups, K bounds and ldb; each call
 //         with lowoha_algo native_brgemm_blocked, then with lowoha_algo none
-//         (<case>/algo3), whose refusal may hand it back to the default
-//         route (taken=0); --filter selects verdicts by these names:
+//         (<case>/algo3); a refusal under either may hand it back to the
+//         default route (taken=0); --filter selects verdicts by these names:
 //           RULE <case> taken=<0|1> st=<status> why=<reason>
 // pack    The prepack time of native_pack_weight per format on weights of
 //         model size and, for bf16 and f16, the time of the unpack of their
@@ -956,7 +956,9 @@ std::vector<call_case_t> call_cases() {
             }
         // lowoha_algo none: the native BRGEMM serves the base call; a sum
         // post-op, which its epilogue does not apply, goes back to the
-        // default route (and is refused with lowoha_algo native_brgemm).
+        // default route, with lowoha_algo native_brgemm_blocked as well,
+        // unless the default route does not compute the route's weight and
+        // scale types correctly (s4), where the call keeps its error.
         for (const int M : {1, 8}) {
             call_case_t c = base;
             c.M = M;
@@ -1253,9 +1255,8 @@ int run_rules(const char *filter) {
         }
         // The verdict on a call that asks for the native BRGEMM (lowoha_algo
         // native_brgemm_blocked), then on the same call that
-        // ZENDNNL_MATMUL_ALGO=3
-        // alone selects (lowoha_algo none), which a refusal may hand back
-        // to the default route (taken=0).
+        // ZENDNNL_MATMUL_ALGO=3 alone selects (lowoha_algo none); a refusal
+        // of either may hand it back to the default route (taken=0).
         for (int i = 0; i < 2; ++i) {
             if (!kept[i]) continue;
             ++verdicts;

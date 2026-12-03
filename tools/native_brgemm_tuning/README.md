@@ -296,8 +296,10 @@ The checks that hold the families apart:
    calibration). With a dry run, collect and rerun `confirm` after each
    written round.
 8. **Export.** `tune.py export -o tuning.json` writes an entry per class
-   whose confirmation agrees: `match` holds every problem field and the M
-   range (from M 2: an M = 1 call runs on the GEMV kernels, so the entry of a
+   whose confirmation agrees: `match` holds every problem field (an s4
+   problem's `group`, an s8 problem's INT8 scheme `int8_scheme`, which keeps
+   an entry timed on per-channel scales off calls of scales in groups of K)
+   and the M range (from M 2: an M = 1 call runs on the GEMV kernels, so the entry of a
    class of M = 1 alone, at M 1, takes a winner that gives them another
    schedule than the built-in plan's, by their keys or a cap on the plan's
    threads, and a winner that leaves it gets none), `config` the full knob
@@ -478,8 +480,9 @@ problems of the epilogue classes other than `store` (and replay's `gated`,
 benchdnn's `bias`) are not timed. A type no backend times is bounded and
 rated (`report` on benchdnn's output) but not tuned. A per-group s8 problem
 may give its group (`group=`, with `scale_bytes=`, 4 by default) for the
-bound's scale bytes; the planner reads no s8 group, so the plan, the rule
-features and the match stay those of the problem without it.
+bound's scale bytes; the planner reads no s8 group, so the plan and the rule
+features stay those of the problem without it, and its entries match
+`int8_scheme` per_group.
 
 On the 8-core-domain machine type of `tunings/` (32 threads, replay backend,
 the CI shapes in bf16 and s8 at M 4, 16, 128 and 2048):
@@ -675,8 +678,9 @@ kernels follow its instruction sets), under `ZENDNNL_MATMUL_ALGO=3` and
 - `rules`: the native BRGEMM's verdict (`native_layout_check`: served, or the status and reason
   of its refusal) on about 14000 calls over source, weight and dst types, static and dynamic
   quantization, weight scale groups, the K bounds of the int32 sums and ldb, each with
-  `lowoha_algo` native_brgemm_blocked and with `lowoha_algo` none (`/algo3`, where a refusal may hand
-  the call back to the default route: `taken=0`); `--filter` selects verdicts by these names.
+  `lowoha_algo` native_brgemm_blocked and with `lowoha_algo` none (`/algo3`); under either, a
+  refusal may hand the call back to the default route (`taken=0`); `--filter` selects verdicts by
+  these names.
 
 It prints one line per mode and the first differences (`--show`), and exits with status 1 when
 any differs, 2 when a mode compares nothing (an empty `--modes`, or a `--filter` that leaves
@@ -753,7 +757,9 @@ enum defaults from, against the planner's defaults), then the plan
 comparison below on the build (`plan_cases.py compare` of the build's plan
 dump on the build's schema, for the cases and for the N block's cases,
 `--nb`: the f16 kernel kind and the plans come from one machine, so it
-holds on any), then these tests on the build's dump.
+holds on any), then these tests on the build's dump, with the replay binary
+and the A/B corpus built against the build. The step runs whenever the build
+passes its check, even after a gtest failure.
 `test_cost_model.py` checks the cost model's mirror and choices against the
 library's NativeCostModel cases. `test_ab.py` checks the A/B gate's comparison
 on corpus outputs (equal runs pass; a changed byte, line, layout or verdict and
@@ -1001,9 +1007,9 @@ iterations).
 
 | File | Machine type | Teams | Entries |
 |---|---|---|---|
-| `l3_domain_8_cores_32mib.json` | L3 domains of 8 cores and 32 MiB, L2 1 MiB, L1d 48 KiB; AVX512-BF16 and VNNI, no AVX512-FP16 | 32 threads (four L3 domains) | 245: bf16 72, s8 44, s4 29, f16 100 |
+| `l3_domain_8_cores_32mib.json` | L3 domains of 8 cores and 32 MiB, L2 1 MiB, L1d 48 KiB; AVX512-BF16 and VNNI, no AVX512-FP16 | 32 threads (four L3 domains) | 249: bf16 79, s8 48, s4 55, f16 67 |
 
-Its entries start at M 5: decode sizes up to M 4 keep the built-in plan. A hardware block cannot name
+Its entries start at M 2: M = 1 calls keep the built-in plan. A hardware block cannot name
 AVX512-FP16: a file made on a machine with it also loads on one of the same caches without it, where an
 f16 entry of 64-column tiles is illegal for the F16 kernels and dropped for that call, with a warning.
 
@@ -1016,12 +1022,12 @@ never loads one by itself: a run names it, with the native BRGEMM selected:
     ZENDNNL_MATMUL_NATIVE_TUNING_FILE=tools/native_brgemm_tuning/tunings/models/<model>/l3_domain_8_cores_32mib.json \
         <the model's run>
 
-The entries of both are for 32 threads, at decode M 5-8 and 17-32 and prefill
+The entries of both are for 32 threads, in the classes decode M 5-8 and 17-32 and prefill
 M 513-2048 and from 2049 (timed at 8, 32, 1024, 3077 and 4096, with cold
 weights). Every other call keeps the built-in plan, the gated gate_up_proj
 among them.
 
 | Folder | Checkpoint | Shapes (N x K) | Entries |
 |---|---|---|---|
-| `llama-3.1-8b-instruct-w4a8-g128` | Llama-3.1-8B-Instruct in W4A8: int4 symmetric weights in groups of 128 along K, int8 activations quantized per token in the call; `lm_head` in bf16 | s4: qkv_proj 6144 x 4096, o_proj 4096 x 4096, gate_up_proj 28672 x 4096 (gated), down_proj 4096 x 14336; bf16: lm_head 128256 x 4096 (decode) | 4: o_proj at M 5-8 and 17-32, qkv_proj at M 17-32, down_proj from M 2049 |
-| `qwen3.5-9b-w8a8` | `RedHatAI/Qwen3.5-9B-quantized.w8a8`: int8 weights with per-channel scales, int8 activations quantized per token in the call; the linear attention and `lm_head` in bf16 | s8: the full attention's qkv_proj 10240 x 4096 and o_proj 4096 x 4096, gate_up_proj 24576 x 4096 (gated), down_proj 4096 x 12288; bf16: the linear attention's in_proj_qkvz 12288 x 4096, in_proj_ba 64 x 4096 and out_proj 4096 x 4096, lm_head 248320 x 4096 (decode) | 4: in_proj_ba at M 5-8, 17-32, 513-2048 and from 2049 |
+| `llama-3.1-8b-instruct-w4a8-g128` | Llama-3.1-8B-Instruct in W4A8: int4 symmetric weights in groups of 128 along K, int8 activations quantized per token in the call; `lm_head` in bf16 | s4: qkv_proj 6144 x 4096, o_proj 4096 x 4096, gate_up_proj 28672 x 4096 (gated), down_proj 4096 x 14336; bf16: lm_head 128256 x 4096 (decode) | 1: o_proj from M 2049 |
+| `qwen3.5-9b-w8a8` | `RedHatAI/Qwen3.5-9B-quantized.w8a8`: int8 weights with per-channel scales, int8 activations quantized per token in the call; the linear attention and `lm_head` in bf16 | s8: the full attention's qkv_proj 10240 x 4096 and o_proj 4096 x 4096, gate_up_proj 24576 x 4096 (gated), down_proj 4096 x 12288; bf16: the linear attention's in_proj_qkvz 12288 x 4096, in_proj_ba 64 x 4096 and out_proj 4096 x 4096, lm_head 248320 x 4096 (decode) | 4: in_proj_ba at M 17-32 and 513-2048, lm_head at M 17-32, down_proj at M 513-2048 |

@@ -29,7 +29,7 @@ import warnings
 from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import SCHEMA, UARCH  # noqa: E402
+from helpers import ISA_UNSUPPORTED, SCHEMA, UARCH  # noqa: E402
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import results as R  # noqa: E402
@@ -465,9 +465,11 @@ class TestReplayBuild(unittest.TestCase):
         "libxsmm/lib/libxsmm.a",
     )
 
-    def build(self, archives, program="replay", current_native_enum=False):
+    def build(self, archives, program="replay", current_native_enum=False, header=None, stale_record=None):
         """<program>/build.sh on a build tree holding the zendnnl archive and archives (under install/deps),
-        with a compiler that records its arguments: (exit status, stderr, arguments)."""
+        and the generated zendnnl.hpp header when given, with a compiler that records its arguments: (exit
+        status, stderr, arguments); self.record is the AOCL-DLP record next to the output (None without one),
+        written over stale_record when given."""
         root = tempfile.mkdtemp(prefix="nbt_build_")
         self.addCleanup(shutil.rmtree, root)
         b = os.path.join(root, "build")
@@ -477,6 +479,13 @@ class TestReplayBuild(unittest.TestCase):
             if rel.startswith("install/deps/"):
                 os.makedirs(os.path.join(b, "install/deps", rel.split("/")[2], "include"), exist_ok=True)
         os.makedirs(os.path.join(b, "install/zendnnl/include"))
+        if header is not None:
+            with open(os.path.join(b, "install/zendnnl/include/zendnnl.hpp"), "w") as f:
+                f.write(header)
+        record = os.path.join(root, "out.aocl_dlp")
+        if stale_record is not None:
+            with open(record, "w") as f:
+                f.write(stale_record)
         if current_native_enum:
             header = os.path.join(root, "zendnnl/src/common/op_config.hpp")
             os.makedirs(os.path.dirname(header), exist_ok=True)
@@ -494,6 +503,10 @@ class TestReplayBuild(unittest.TestCase):
         if os.path.exists(os.path.join(root, "args")):
             with open(os.path.join(root, "args")) as f:
                 args = [a.replace(os.path.realpath(b) + "/install/deps/", "") for a in f.read().split("\n") if a]
+        self.record = None
+        if os.path.exists(record):
+            with open(record) as f:
+                self.record = f.read().strip()
         return r.returncode, r.stderr, args
 
     def whole(self, args):
@@ -534,27 +547,46 @@ class TestReplayBuild(unittest.TestCase):
         self.assertNotIn("-Ilibxsmm/include", args)
         self.assertIn("-DZENDNNL_HAS_NATIVE_BRGEMM_BLOCKED=1", args)
 
+    def test_ab_build_records_the_aocl_dlp_setting_of_its_header(self):
+        # The header's last definition, whatever archive the tree still holds (each configure appends its
+        # definitions); no record, and none left from an earlier build, where the header states none.
+        dlp, no_dlp = "#define ZENDNNL_DEPENDS_AOCLDLP  1\n\n", "#define ZENDNNL_DEPENDS_AOCLDLP  0\n\n"
+        for header, record in ((dlp, "1"), (no_dlp, "0"), (dlp + no_dlp, "0"), (no_dlp + dlp, "1"),
+                               ("#define ZENDNNL_DEPENDS_ONEDNN  1\n\n", None), (None, None)):
+            rc, _, _ = self.build([self.UTILS, self.DLP, self.DNN], "ab", current_native_enum=True,
+                                  header=header, stale_record="1")
+            self.assertEqual((rc, self.record), (0, record), header)
+
 
 @unittest.skipUnless(os.environ.get("ZENDNNL_NATIVE_REPLAY"), "ZENDNNL_NATIVE_REPLAY names no replay binary")
 class TestReplayRun(unittest.TestCase):
     """The replay binary that ZENDNNL_NATIVE_REPLAY names, on a small shape."""
 
-    def check_hash(self, *args):
-        """The CHECK hash of one call of the shape."""
+    def check_hash(self, *args, skip_unsupported=False):
+        """The CHECK hash of one call of the shape; with skip_unsupported, a machine without the instruction sets
+        of the call skips, else every failure fails."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZENDNNL_")}
         env.update({"ZENDNNL_MATMUL_ALGO": "3", "OMP_NUM_THREADS": "4"})
-        out = subprocess.run([os.environ["ZENDNNL_NATIVE_REPLAY"], "--shapes", "t:64:256", "--ms", "4",
-                              "--layers", "1", "--iters", "3", "--warmup", "1", "--check", "1", *args],
-                             env=env, stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout
-        return [line.split("hash=")[1] for line in out.splitlines() if line.startswith("CHECK ")]
+        proc = subprocess.run([os.environ["ZENDNNL_NATIVE_REPLAY"], "--shapes", "t:64:256", "--ms", "4",
+                               "--layers", "1", "--iters", "3", "--warmup", "1", "--check", "1", *args],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        if proc.returncode != 0:
+            if skip_unsupported and any(line.endswith(" status=%d" % ISA_UNSUPPORTED)
+                                        for line in proc.stderr.splitlines()):
+                self.skipTest("this machine cannot run the replay call %s" % " ".join(args))
+            self.fail("the replay binary failed (%s): %s" % (" ".join(args), proc.stderr[-400:]))
+        return [line.split("hash=")[1] for line in proc.stdout.splitlines() if line.startswith("CHECK ")]
 
     def test_a_float_call_fills_its_source_whatever_src(self):
-        # A float weight sets the source type of the call, so --src changes nothing.
+        # A float weight sets the source type of the call, so --src changes nothing. One subtest a weight type:
+        # a type whose first call this machine cannot run skips alone; once that call ran, the calls of other
+        # --src values run the same kernels, so any failure of theirs fails.
         for wei in ("bf16", "f16", "f32"):
-            ref = self.check_hash("--wei", wei)
-            self.assertEqual(len(ref), 1)
-            for src in ("u8", "s8"):
-                self.assertEqual(self.check_hash("--wei", wei, "--src", src), ref, (wei, src))
+            with self.subTest(wei=wei):
+                ref = self.check_hash("--wei", wei, skip_unsupported=True)
+                self.assertEqual(len(ref), 1)
+                for src in ("u8", "s8"):
+                    self.assertEqual(self.check_hash("--wei", wei, "--src", src), ref, (wei, src))
 
 
 class TestSession(unittest.TestCase):

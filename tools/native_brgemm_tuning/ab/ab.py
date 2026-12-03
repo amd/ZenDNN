@@ -96,6 +96,16 @@ def corpus_env(binary: str, threads: int) -> Dict[str, str]:
     return env
 
 
+def corpus_links_aocl_dlp(binary: str) -> Optional[bool]:
+    """Whether the build of a corpus binary links AOCL-DLP (build.sh's <binary>.aocl_dlp); None for a binary
+    built without that record."""
+    path = binary + ".aocl_dlp"
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip() == "1"
+
+
 def run_corpus(binary: str, mode: str, threads: int, extra: Sequence[str] = ()) -> str:
     """The output of one corpus run; raises when the run fails or stops early."""
     proc = subprocess.run([binary, mode, *extra], env=corpus_env(binary, threads), stdout=subprocess.PIPE,

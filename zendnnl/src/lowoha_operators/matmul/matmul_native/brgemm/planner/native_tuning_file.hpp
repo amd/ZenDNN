@@ -51,12 +51,15 @@ inline constexpr int64_t kNativeTuningVersions[]
 /// (make_native_problem), as are the rule features computed from it; the
 /// [MATMUL.NATIVE_BRGEMM] line shows it as padded_n.  group is the group
 /// size of a weight of a format of group scales only (s4;
-/// native_problem_t::wei_group_size), 0 for any other.
+/// native_problem_t::wei_group_size), 0 for any other.  int8_scheme is the
+/// INT8 scheme of the call (native_problem_t::int8_scheme): per_group for an
+/// s8 call whose weight or source scales come in groups of K and for an s4
+/// call, per_channel for any other call.
 inline constexpr const char *kNativeMatchKeys[]
         = {"m", "n", "k", "threads", "pack_nr", "group", "dtype", "src", "dst",
-                "epilogue", "trans_a", "dynamic", "has_bias"};
+                "epilogue", "int8_scheme", "trans_a", "dynamic", "has_bias"};
 inline constexpr int kNativeNumericMatchKeys = 6;
-inline constexpr int kNativeNamedMatchKeys = 4;
+inline constexpr int kNativeNamedMatchKeys = 5;
 /// The formats the dtype match key names, in its order: the table index
 /// holds the first four in two bits.  Every format of kNativeFormats, each
 /// once, so that a tuning file keys a weight of any of them.
@@ -87,8 +90,9 @@ native_dtype_names() {
     return names;
 }
 
-/// The names the named match keys dtype, src, dst and epilogue take; dtype's
-/// are its formats'.
+/// The names the named match keys dtype, src, dst, epilogue and int8_scheme
+/// take; dtype's are its formats', int8_scheme's the schemes' in the order of
+/// native_int8_scheme_t.
 inline constexpr auto kNativeDtypeNames = native_dtype_names();
 inline constexpr const char *kNativeSrcNames[]
         = {"bf16", "f32", "u8", "s8", "f16"};
@@ -96,6 +100,12 @@ inline constexpr const char *kNativeDstNames[]
         = {"f32", "bf16", "f16", "u8", "s8", "s32"};
 inline constexpr const char *kNativeEpilogueNames[]
         = {"store", "bias", "postops", "gated"};
+inline constexpr const char *kNativeInt8SchemeNames[]
+        = {native_int8_scheme_name(native_int8_scheme_t::per_channel),
+                native_int8_scheme_name(native_int8_scheme_t::per_group)};
+static_assert(static_cast<int>(native_int8_scheme_t::per_channel) == 0
+                && static_cast<int>(native_int8_scheme_t::per_group) == 1,
+        "int8_scheme names the schemes by their values");
 
 /// The problem features rules compare, and their comparisons.  esz is the
 /// bytes of a weight element of the weight's format (0.5 for s4, 2 for f16);

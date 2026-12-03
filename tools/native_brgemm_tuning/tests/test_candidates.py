@@ -69,6 +69,10 @@ class TestOverrideText(unittest.TestCase):
         self.assertEqual(C.problem_filters(p, 513, None), "dtype=s8,m=513-,n=4096,k=4096,threads=32")
         # A call of N not a multiple of 32 matches n on its padded width.
         self.assertEqual(C.problem_filters(Problem("bf16", 8, 4113, 4096)), "dtype=bf16,m=8,n=4128,k=4096,threads=32")
+        # Every match key of the library is a filter, the INT8 scheme among them.
+        text = "dtype=s8,int8_scheme=per_channel:nr=16"
+        self.assertEqual(C.parse_override(text, SCHEMA), [({"dtype": "s8", "int8_scheme": "per_channel"}, {"nr": 16})])
+        self.assertEqual(C.format_override([("dtype=s8,int8_scheme=per_channel", "nr=16")]), text)
         with self.assertRaises(ValueError):
             C.format_override([("m=%d" % i, "nr=16") for i in range(C.MAX_CLAUSES + 1)])
 

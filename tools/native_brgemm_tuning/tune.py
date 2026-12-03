@@ -476,6 +476,11 @@ def cmd_export(a: argparse.Namespace) -> int:
     exp.attach_confirmation(winners, recs, camp.spaces, camp.c["min_gain"], camp.c["z"])
     entries, skipped = exp.build_entries(winners, camp.spaces, camp.schema, camp.uarch,
                                          a.allow_bit_changing, not a.no_confirm)
+    unread = sorted({k for p in camp.problems for k in exp.match_block(p, 1, None)
+                     if camp.schema.match_keys and k not in camp.schema.match_keys})
+    if unread:
+        log("warning: the loader of the schema's build reads no match key %s: the entries leave it out and match "
+            "calls of any value of it" % ", ".join(unread))
     if a.exclude:
         entries, dropped = exp.exclude_entries(entries, a.exclude)
         skipped += dropped

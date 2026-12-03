@@ -39,6 +39,8 @@ from native_brgemm_tuning.candidates import Candidate, parse_settings  # noqa: E
 from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
 
 HAVE_NUMPY = importlib.util.find_spec("numpy") is not None
+# status_t::isa_unsupported: the status of a call this machine's instruction sets cannot run.
+ISA_UNSUPPORTED = -21
 
 SCHEMA = schema_mod.load_schema()
 # The machine the tests' plans are worked out for (8-core L3 domains of 32 MiB), whichever

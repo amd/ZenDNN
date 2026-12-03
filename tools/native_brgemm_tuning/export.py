@@ -90,7 +90,7 @@ HW_DEFAULT_KEYS = ("vendor", "family", "model", "isa", "l1d_kib", "l2_kib", "l3_
 # Those of a version 3 file: the binding keys among them.
 MODEL_HW_DEFAULT_KEYS = tuple(k for k in HW_KEYS if k in HW_DEFAULT_KEYS or k in MODEL_HW_KEYS)
 MATCH_NUMERIC = ("m", "n", "k", "threads", "pack_nr", "group")
-MATCH_ENUM = ("dtype", "src", "dst", "epilogue")
+MATCH_ENUM = ("dtype", "src", "dst", "epilogue", "int8_scheme")
 MATCH_BOOL = ("trans_a", "dynamic", "has_bias")
 MAX_ENTRIES = 65536
 MAX_TREE_NODES = 65535
@@ -253,7 +253,10 @@ def config_from_json(obj: Dict[str, Any], schema: Schema) -> Dict[str, Any]:
     return out
 
 
-def match_block(p: Problem, m_lo: int, m_hi: Optional[int]) -> Dict[str, Any]:
+def match_block(p: Problem, m_lo: int, m_hi: Optional[int],
+                match_keys: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The match of p over M m_lo..m_hi; with match_keys (a schema's), only the keys that build's loader reads,
+    which drops a whole entry with a key it does not know (a schema that lists none keeps them all)."""
     m: Dict[str, int] = {"min": m_lo}
     if m_hi is not None:
         m["max"] = m_hi
@@ -262,6 +265,12 @@ def match_block(p: Problem, m_lo: int, m_hi: Optional[int]) -> Dict[str, Any]:
            "pack_nr": p.pack_nr, "m": m}
     if p.int4:
         out["group"] = p.group
+    elif p.int8:
+        # An s8 weight's scales per channel and in groups of K plan alike but were timed apart: the entry
+        # keys the scheme it was timed on.
+        out["int8_scheme"] = p.int8_scheme
+    if match_keys:
+        out = {k: v for k, v in out.items() if k in match_keys}
     return out
 
 
@@ -287,7 +296,9 @@ class Winner:
     def entry_id(self) -> str:
         p = self.problems[0]
         group = "-g%d" % p.group if p.int4 else ""
-        return "%s%s-n%d-k%d-m%s-t%d" % (p.dtype, group, p.n, p.k, self.mclass.label(), p.threads)
+        # A per-group s8 entry of a shape and M class is another than the per-channel one, whose id stays.
+        scheme = "-per_group" if not p.int4 and p.int8_scheme == "per_group" else ""
+        return "%s%s%s-n%d-k%d-m%s-t%d" % (p.dtype, group, scheme, p.n, p.k, self.mclass.label(), p.threads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"id": self.entry_id(), "class": self.mclass.label(), "ms": [p.m for p in self.problems],
@@ -618,7 +629,7 @@ def build_entries(winners: List[Winner], spaces: Dict[str, Space], schema: Schem
                 why = "changes output bits (%s): needs a model-level accuracy check" % ",".join(bad)
             else:
                 p = w.problems[0]
-                entries.append({"id": w.entry_id(), "match": match_block(p, m_lo, w.mclass.hi),
+                entries.append({"id": w.entry_id(), "match": match_block(p, m_lo, w.mclass.hi, schema.match_keys),
                                 "config": config_json(cfg, schema)})
                 continue
         skipped.append({"id": w.entry_id(), "reason": why or "no winner"})
@@ -966,6 +977,9 @@ def validate_doc(doc: Any, schema: Schema) -> Tuple[List[str], List[str]]:
             errs.append("%s: not an object with a match object" % where)
             continue
         for k, val in e.get("match", {}).items():
+            if schema.match_keys and k in MATCH_NUMERIC + MATCH_ENUM + MATCH_BOOL and k not in schema.match_keys:
+                errs.append("%s: match key %r, which the loader of the schema's build drops the entry for" % (where, k))
+                continue
             if k in MATCH_NUMERIC:
                 good = _num_or_range(val, ints=True) or (isinstance(val, list) and val and all(
                     isinstance(x, int) and not isinstance(x, bool) for x in val))
