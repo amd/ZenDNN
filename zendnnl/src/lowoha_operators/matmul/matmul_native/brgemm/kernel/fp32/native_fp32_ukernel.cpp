@@ -34,60 +34,60 @@ namespace {
 
 constexpr int kMaxMr = 12;
 
-/// Row k of B into the accumulators: one fused multiply-add per element.
-template <int MR, int NV>
+/// One K step of one row: its element of A against the NV runs of row k of
+/// B, one fused multiply-add per element.
+template <int NV>
 ZENDNNL_INLINE_TARGET("avx512f,fma")
-inline void fma_row(__m512 (&acc)[MR][NV], const float *__restrict a, int lda,
-        const float *__restrict b) {
-    __m512 bv[NV];
-    for (int v = 0; v < NV; ++v)
-        bv[v] = _mm512_loadu_ps(b + v * 16);
-    for (int m = 0; m < MR; ++m) {
-        const __m512 av = _mm512_set1_ps(a[static_cast<size_t>(m) * lda]);
-        for (int v = 0; v < NV; ++v)
-            acc[m][v] = _mm512_fmadd_ps(av, bv[v], acc[m][v]);
+inline void fma_row(__m512 (&row)[NV], float a, const __m512 (&bv)[NV]) {
+    const __m512 av = _mm512_set1_ps(a);
+    row[0] = _mm512_fmadd_ps(av, bv[0], row[0]);
+    if constexpr (NV > 1) row[1] = _mm512_fmadd_ps(av, bv[1], row[1]);
+}
+
+/// The kernel of native_fp32_ukernel.  Each accumulator is named by constant
+/// indices (R: the row indices 0 .. MR - 1) from its start to its store, so
+/// that none is kept in memory between them, and the offsets of the rows
+/// are of the width of a pointer, which takes the fewest instructions
+/// around the loop.  K runs in one loop: the blocks of BK share the
+/// accumulators, and an element takes its multiply-adds in K order
+/// whatever BK.
+template <int MR, int NV, int... R>
+ZENDNNL_INLINE_TARGET("avx512f,fma")
+inline void native_fp32_body(const float *__restrict A, int lda,
+        const float *__restrict B, int b_stride, float *__restrict C, int ldc,
+        int K, float beta, std::integer_sequence<int, R...>) {
+    static_assert(NV == 1 || NV == 2, "runs of the f32 kernels");
+    const ptrdiff_t row = lda, step = b_stride, ld = ldc;
+    __m512 acc[MR][NV];
+    if (beta != 0.0f) {
+        const __m512 bv = _mm512_set1_ps(beta);
+        ((acc[R][0] = _mm512_mul_ps(bv, _mm512_loadu_ps(C + R * ld))), ...);
+        if constexpr (NV > 1)
+            ((acc[R][1] = _mm512_mul_ps(bv, _mm512_loadu_ps(C + R * ld + 16))),
+                    ...);
+    } else {
+        ((acc[R][0] = _mm512_setzero_ps()), ...);
+        if constexpr (NV > 1) ((acc[R][1] = _mm512_setzero_ps()), ...);
     }
+
+    for (ptrdiff_t k = 0; k < K; ++k) {
+        __m512 bv[NV];
+        bv[0] = _mm512_loadu_ps(B + k * step);
+        if constexpr (NV > 1) bv[1] = _mm512_loadu_ps(B + k * step + 16);
+        (fma_row<NV>(acc[R], A[R * row + k], bv), ...);
+    }
+
+    (_mm512_storeu_ps(C + R * ld, acc[R][0]), ...);
+    if constexpr (NV > 1) (_mm512_storeu_ps(C + R * ld + 16, acc[R][1]), ...);
 }
 
 template <int MR, int NV>
 ZENDNNL_TARGET_NOINLINE("avx512f,fma")
 void native_fp32_ukernel(const float *__restrict A, int lda,
         const float *__restrict B, int b_stride, float *__restrict C, int ldc,
-        int K, int BK, float beta) {
-    __m512 acc[MR][NV];
-    if (beta != 0.0f) {
-        const __m512 bv = _mm512_set1_ps(beta);
-        for (int m = 0; m < MR; ++m)
-            for (int v = 0; v < NV; ++v)
-                acc[m][v] = _mm512_mul_ps(bv,
-                        _mm512_loadu_ps(
-                                C + static_cast<size_t>(m) * ldc + v * 16));
-    } else {
-        for (int m = 0; m < MR; ++m)
-            for (int v = 0; v < NV; ++v)
-                acc[m][v] = _mm512_setzero_ps();
-    }
-
-    // A block ends at its start plus what is left: the start plus a block
-    // may pass the int bound.
-    for (int pc = 0, kb = 0; pc < K; pc += kb) {
-        kb = std::min(BK, K - pc);
-        const float *a_off = A + pc;
-        const float *b_off = B + static_cast<size_t>(pc) * b_stride;
-        int kk = 0;
-        for (; kk + 3 < kb; kk += 4)
-            for (int u = 0; u < 4; ++u)
-                fma_row<MR, NV>(acc, a_off + kk + u, lda,
-                        b_off + static_cast<size_t>(kk + u) * b_stride);
-        for (; kk < kb; ++kk)
-            fma_row<MR, NV>(acc, a_off + kk, lda,
-                    b_off + static_cast<size_t>(kk) * b_stride);
-    }
-
-    for (int m = 0; m < MR; ++m)
-        for (int v = 0; v < NV; ++v)
-            _mm512_storeu_ps(
-                    C + static_cast<size_t>(m) * ldc + v * 16, acc[m][v]);
+        int K, int, float beta) {
+    native_fp32_body<MR, NV>(A, lda, B, b_stride, C, ldc, K, beta,
+            std::make_integer_sequence<int, MR> {});
 }
 
 template <int NV, int... I>

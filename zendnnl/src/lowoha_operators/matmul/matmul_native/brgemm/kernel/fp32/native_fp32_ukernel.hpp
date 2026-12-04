@@ -25,11 +25,12 @@ namespace native {
 /// One MR x NR tile (NR = 16 * nv) over a native-layout f32 block: C[m][n]
 /// = beta * C[m][n] + the sum over k of A[m][k] * B[k][n].  A holds MR rows
 /// lda apart, B the K rows of the tile's first pack column b_stride floats
-/// apart, C MR rows ldc apart.  K runs as a batch of blocks of BK (the last
-/// one shorter); the accumulators stay in registers across the batch, from
-/// beta * C, rounded once before the first block (C is not read when beta is
-/// 0, where they start at +0.0), and every element then takes one fused
-/// multiply-add per k in K order: equal inputs give equal bits, whatever BK.
+/// apart, C MR rows ldc apart.  The accumulators stay in registers over all
+/// of K, from beta * C, rounded once before the first k (C is not read when
+/// beta is 0, where they start at +0.0), and every element then takes one
+/// fused multiply-add per k in K order: equal inputs give equal bits,
+/// whatever BK, the K of a block of the caller, which the kernel does not
+/// read.
 using native_fp32_ukernel_fn_t = void (*)(const float *__restrict A, int lda,
         const float *__restrict B, int b_stride, float *__restrict C, int ldc,
         int K, int BK, float beta);

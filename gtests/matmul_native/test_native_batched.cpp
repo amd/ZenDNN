@@ -16,9 +16,9 @@
 
 // The native BRGEMM as the kernel of the tiles of a batched matmul_direct
 // call.  Under ZENDNNL_MATMUL_ALGO=3 or 6 with no batched algorithm set (or
-// with ZENDNNL_BMM_ALGO=3 or 6), the batched layer partitions the call as it
-// does for any kernel, and each tile runs on the native BRGEMM over the
-// weight of its batch, which the call packs into the native layout once.
+// with ZENDNNL_BMM_ALGO=3 or 6), the threads of a batched call take equal
+// shares of its rows, and each tile runs on the native BRGEMM over the
+// weight of its batch, which its thread packs into the native layout.
 // The result has the bits of one native call per matrix. Native BMM selection
 // is terminal: a call its tiles do not run returns their status. A batched
 // call on native prepacks runs its tiles over them where they lie.
@@ -31,17 +31,24 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #include "common/zendnnl_global.hpp"
 #include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/group_matmul_parallel_common.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_bmm_pack_arena.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
+#include "lowoha_operators/matmul/partitioning/bmm/kernel/bmm_kernel.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "native_brgemm_test_utils.hpp"
 
@@ -311,11 +318,11 @@ status_t native_single(const batch_t &d, int b, const ParamsOf &params_of,
 
 // Under ZENDNNL_MATMUL_ALGO=3, a batched call runs on the native BRGEMM: its
 // result has the bits of one native call per matrix, at one row (the GEMV
-// kernels), at M the layer splits over the threads of a batch (13 rows over
-// four threads: tiles of 4, 4, 4 and 1 rows) and at M it leaves whole, for
-// sources and weights of the batch or one of either shared by it, on a
-// weight that is constant or not.  The call keeps no layout and writes no
-// weight.
+// kernels), at an M whose rows are one share (13 rows: the call runs on one
+// thread) and at one whose matrices the shares of its threads cut (37
+// rows), for sources and weights of the batch or one of either shared by
+// it, on a weight that is constant or not.  The call keeps no layout and
+// writes no weight.
 TEST_F(NativeBatched, TilesRunOnTheNativeBrgemm) {
     struct shape_t {
         int batch_a, batch_b, M, threads;
@@ -485,6 +492,588 @@ TEST_F(NativeBatched, PlainNarrowAndDecodeCallsReadRawWeights) {
     }
 }
 
+// The packs of a batched call lie in one lease of the pack arena, whoever
+// makes them: the threads of its shares, each of the weight of the matrix it
+// is on (more matrices than threads, and fewer), or the call before its
+// tiles, part by part, of a few weights of 1 MiB or more.  A later call of
+// the form takes the arena again, and a clear frees it.  An f32 call of
+// more rows than one share that only stores its sums leases none: its
+// kernels read the raw [K, N] weights where they lie, and pack [N, K] ones.
+// Either way each matrix has the bits of one native call.
+TEST_F(NativeBatched, ThePacksOfACallShareOneLease) {
+    struct shape_t {
+        types_t types;
+        int batch, M, N, K, threads;
+        bool transB;
+        uint64_t leases;
+    };
+    const shape_t shapes[] = {
+            // A pack per thread: six matrices to a thread, then three
+            // threads to a matrix.
+            {{bf16, bf16, bf16}, 24, 40, 72, 96, 4, false, 1},
+            {{bf16, bf16, f32}, 3, 160, 72, 96, 8, true, 1},
+            {{s8, s8, f32}, 12, 40, 72, 96, 4, false, 1},
+            // Two weights of more than 1 MiB in the layout, on four threads:
+            // a share for each, and two shares in the team of four that
+            // packed them.
+            {{bf16, bf16, bf16}, 2, 4, 1024, 520, 4, false, 1},
+            {{bf16, bf16, bf16}, 2, 2, 1024, 520, 4, false, 1},
+            // The raw read of an f32 call, and its pack of [N, K] weights.
+            {{f32, f32, f32}, 6, 64, 72, 96, 4, false, 0},
+            {{f32, f32, f32}, 6, 64, 72, 96, 4, true, 1},
+    };
+    uint32_t seed = 41850;
+    bool ran = false;
+    for (const shape_t &s : shapes) {
+        if (!runs_here(s.types.wei)) continue;
+        ran = true;
+        SCOPED_TRACE(name_of(s.types) + " batch " + std::to_string(s.batch)
+                + " M " + std::to_string(s.M) + " N " + std::to_string(s.N)
+                + " K " + std::to_string(s.K) + " threads "
+                + std::to_string(s.threads) + (s.transB ? " transB" : ""));
+        nat::release_native_bmm_pack_arenas();
+        const auto initial = nat::native_bmm_pack_arena_stats();
+        const batch_t d(
+                s.types, s.batch, s.batch, s.M, s.N, s.K, seed += 7, s.transB);
+        const mm::matmul_params p = d.params(s.threads);
+        nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+        on();
+        for (int call = 0; call < 2; ++call) {
+            nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+            ASSERT_EQ(d.run(p, dst), status_t::success);
+            const auto stats = nat::native_bmm_pack_arena_stats();
+            EXPECT_EQ(stats.allocations, initial.allocations + s.leases);
+            EXPECT_EQ(stats.idle_arenas, s.leases);
+            for (int b = 0; b < d.batches(); ++b) {
+                ASSERT_EQ(native_single(d, b, [&](int) { return p; },
+                                  d.dst_of(b, want)),
+                        status_t::success);
+                EXPECT_TRUE(d.same_bits(b, dst, want));
+            }
+        }
+        EXPECT_TRUE(d.weights_kept());
+        mm::clear_matmul_weight_caches();
+        EXPECT_EQ(nat::native_bmm_pack_arena_stats().idle_arenas, 0u);
+        ::reset_grp_matmul_caches();
+    }
+    if (!ran) GTEST_SKIP() << "no native ISA for any tested weight type";
+}
+
+// The threads of a batched call take equal shares of its batch x M rows,
+// and a share ends inside a matrix only where it leaves tiles of two rows or
+// more.  Whatever the shares cut, each matrix has the bits of one native
+// call on it: matrices of one to five rows (those below four rows stay
+// whole), of a few rows and of more rows than a thread's share, more
+// matrices than threads and fewer, at thread counts that divide the rows
+// and that do not, for weights of the batch ([K, N] and [N, K]) and one
+// weight the batch shares, with padded strides.  The plain bf16 call of one
+// column whose kernel reads the raw weights sums a column in another
+// grouping than a native call (PlainNarrowAndDecodeCallsReadRawWeights):
+// its shares give the bits of the call on one thread, and the values of
+// the reference.
+TEST_F(NativeBatched, SharesOfTheRows) {
+    struct shape_t {
+        int batch, M, N, K;
+    };
+    // N * K of 5000 and more: the grain of a share is 34 rows at most, so
+    // these calls run on several threads.
+    const shape_t shapes[] = {{160, 1, 72, 96}, {160, 2, 72, 96},
+            {120, 3, 72, 96}, {90, 4, 72, 96}, {70, 5, 72, 96},
+            {19, 23, 80, 66}, {5, 131, 64, 80}, {2, 301, 96, 65},
+            {40, 9, 33, 160}, {300, 7, 1, 5120}};
+    uint32_t seed = 41700;
+    for (const types_t &t :
+            {types_t {f32, f32, f32}, types_t {bf16, bf16, bf16},
+                    types_t {bf16, bf16, f32}, types_t {s8, s8, f32}}) {
+        if (!runs_here(t.wei)) continue;
+        int turn = 0;
+        for (const shape_t &sh : shapes)
+            for (const int threads : {1, 2, 3, 7, 16}) {
+                // Two thread counts of each shape, in turn over the shapes.
+                if ((turn++ + (&sh - shapes)) % 5 > 1) continue;
+                // Each form of the weights at some thread count of a shape.
+                const int form = (threads + sh.M) % 3;
+                const bool shared = form == 1, transB = form == 2;
+                const int pad = threads == 7 ? 3 : 0;
+                SCOPED_TRACE(name_of(t) + " batch " + std::to_string(sh.batch)
+                        + " M " + std::to_string(sh.M) + " N "
+                        + std::to_string(sh.N) + " K " + std::to_string(sh.K)
+                        + " threads " + std::to_string(threads)
+                        + (shared ? " shared weight" : "")
+                        + (transB ? " transB" : ""));
+                const batch_t d(t, sh.batch, shared ? 1 : sh.batch, sh.M, sh.N,
+                        sh.K, seed += 7, transB, pad);
+                const mm::matmul_params p = d.params(threads);
+                nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+                nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+                std::memset(dst.get(), 0x5A, d.dst_bytes());
+                std::memset(want.get(), 0x5A, d.dst_bytes());
+                on();
+                ASSERT_TRUE(nat::native_bmm_selected(p));
+                ASSERT_EQ(d.run(p, dst), status_t::success);
+                EXPECT_TRUE(d.weights_kept());
+                // The raw-weight kernel of one bf16 column, 32 products of
+                // K to a sum: [K, 1] weights a column apart.
+                const bool other_grouping
+                        = t.wei == bf16 && sh.N == 1 && !transB && d.ldb() == 1;
+                if (other_grouping) {
+                    ASSERT_EQ(d.run(d.params(1), want), status_t::success);
+                    for (int b = 0; b < d.batches(); ++b)
+                        EXPECT_TRUE(d.matches_reference(b, p, dst));
+                } else {
+                    for (int b = 0; b < d.batches(); ++b)
+                        ASSERT_EQ(native_single(d, b, [&](int) { return p; },
+                                          d.dst_of(b, want)),
+                                status_t::success);
+                }
+                // The values, and every byte between them.
+                EXPECT_EQ(std::memcmp(dst.get(), want.get(), d.dst_bytes()), 0);
+                ::reset_grp_matmul_caches();
+            }
+    }
+}
+
+/// The share edges of a batched call that fall inside a matrix, leaving
+/// tiles of two rows or more on both sides: batch matrices of M rows of N * K
+/// multiply-adds on threads threads, by the rule of bmm_native_execute (the
+/// grain TheGrainOfTheShares pins, equal shares of the rows, an edge moved
+/// off the second and the last row of its matrix, matrices of fewer than
+/// four rows whole).
+int edges_inside_a_matrix(int batch, int M, int N, int K, int threads) {
+    const int64_t rows = static_cast<int64_t>(batch) * M;
+    const int64_t per_row = static_cast<int64_t>(N) * K + 1000;
+    const int64_t grain = std::max<int64_t>(
+            M == 1 ? 1 : 2, (200000 + per_row - 1) / per_row);
+    if (threads < 2 || rows <= grain || M < 4) return 0;
+    const int64_t workers
+            = std::min<int64_t>(threads, (rows + grain - 1) / grain);
+    const int64_t chunk = (rows + workers - 1) / workers;
+    int inside = 0;
+    for (int64_t r = chunk; r < rows; r += chunk) {
+        const int64_t m = r % M;
+        inside += m > 1 && m < M - 1;
+    }
+    return inside;
+}
+
+// The shares of a call whose kernels read the raw weights of the batch end
+// inside its matrices as any other's do: a plain bf16 call of a narrow N on
+// the raw-weight kernels (bmm_native_raw_tile), into both destination
+// types, and a plain f32 call on the kernels of the call each thread
+// prepares (native_matrix_tiles_t::run_rows_raw), of N below a block of 32
+// columns (the block of its last columns alone) and above one.  Each packs
+// nothing and gives the bits of the call on one thread, which no share
+// cuts, with every byte between its rows left as it was.  The bf16 call of
+// two columns or more and the f32 call have the bits of one native call
+// per matrix too; the bf16 call of one column, whose kernel groups its sums
+// otherwise, the values of the reference.
+TEST_F(NativeBatched, SharesCutMatricesOnTheRawWeights) {
+    struct shape_t {
+        types_t types;
+        int batch, M, N, K;
+    };
+    const shape_t shapes[] = {
+            {{bf16, bf16, bf16}, 300, 7, 1, 5120},
+            {{bf16, bf16, f32}, 300, 7, 1, 5120},
+            {{bf16, bf16, bf16}, 300, 7, 3, 640},
+            {{bf16, bf16, f32}, 300, 7, 3, 640},
+            {{bf16, bf16, bf16}, 120, 13, 8, 640},
+            {{bf16, bf16, f32}, 120, 13, 8, 640},
+            {{f32, f32, f32}, 300, 7, 8, 640},
+            {{f32, f32, f32}, 120, 13, 40, 160},
+    };
+    uint32_t seed = 41600;
+    bool ran = false;
+    for (const shape_t &s : shapes) {
+        if (!runs_here(s.types.wei)) continue;
+        ran = true;
+        for (const int threads : {7, 16}) {
+            SCOPED_TRACE(name_of(s.types) + " batch " + std::to_string(s.batch)
+                    + " M " + std::to_string(s.M) + " N " + std::to_string(s.N)
+                    + " K " + std::to_string(s.K) + " threads "
+                    + std::to_string(threads));
+            // What the test is about: a share of this call ends inside a
+            // matrix.
+            ASSERT_GT(
+                    edges_inside_a_matrix(s.batch, s.M, s.N, s.K, threads), 0);
+            nat::release_native_bmm_pack_arenas();
+            const auto before = nat::native_bmm_pack_arena_stats();
+            // A pad between the rows and the matrices of the destination.
+            const batch_t d(s.types, s.batch, s.batch, s.M, s.N, s.K, seed += 7,
+                    false, threads == 7 ? 3 : 0);
+            const mm::matmul_params p = d.params(threads);
+            nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+            nt::buffer_t one_thread = nt::make_buffer(d.dst_bytes());
+            std::memset(dst.get(), 0x5A, d.dst_bytes());
+            std::memset(one_thread.get(), 0x5A, d.dst_bytes());
+            on();
+            ASSERT_TRUE(nat::native_bmm_selected(p));
+            ASSERT_EQ(d.run(p, dst), status_t::success);
+            ASSERT_EQ(d.run(d.params(1), one_thread), status_t::success);
+            // Nothing packed, on either thread count.
+            EXPECT_EQ(nat::native_bmm_pack_arena_stats().allocations,
+                    before.allocations);
+            EXPECT_TRUE(d.weights_kept());
+            EXPECT_EQ(
+                    std::memcmp(dst.get(), one_thread.get(), d.dst_bytes()), 0);
+            if (s.types.wei == bf16 && s.N == 1) {
+                for (int b = 0; b < d.batches(); b += 37)
+                    EXPECT_TRUE(d.matches_reference(b, p, dst));
+            } else {
+                nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+                std::memset(want.get(), 0x5A, d.dst_bytes());
+                for (int b = 0; b < d.batches(); ++b)
+                    ASSERT_EQ(native_single(d, b, [&](int) { return p; },
+                                      d.dst_of(b, want)),
+                            status_t::success);
+                EXPECT_EQ(std::memcmp(dst.get(), want.get(), d.dst_bytes()), 0);
+            }
+            ::reset_grp_matmul_caches();
+        }
+    }
+    if (!ran) GTEST_SKIP() << "no native ISA for any tested weight type";
+}
+
+#if defined(__linux__)
+/// A mapping of bytes bytes that reads zero until written and commits only
+/// the pages it is written at (MAP_NORESERVE), unmapped when it goes; null
+/// without address space.
+struct sparse_map_t {
+    void *at = nullptr;
+    size_t bytes = 0;
+    explicit sparse_map_t(size_t n) : bytes(n) {
+        void *const p = mmap(nullptr, n, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) return;
+        at = p;
+        // Pages of 4 KiB: a row commits its own pages, not 2 MiB.
+        madvise(at, bytes, MADV_NOHUGEPAGE);
+    }
+    ~sparse_map_t() {
+        if (at != nullptr) munmap(at, bytes);
+    }
+    sparse_map_t(const sparse_map_t &) = delete;
+    sparse_map_t &operator=(const sparse_map_t &) = delete;
+};
+
+/// The rows of TilesStartInsideAMatrixOfRowsFarApart: two matrices of 40
+/// rows whose source or destination rows lie kFarRows elements apart, on
+/// three threads, whose second share starts at row 27 of the first matrix.
+constexpr int kFarBatch = 2, kFarM = 40, kFarThreads = 3, kFarRows = 90000000;
+
+/// The calls of TilesStartInsideAMatrixOfRowsFarApart: the failures, each
+/// described on stderr.
+int far_rows_off() {
+    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
+    struct form_t {
+        const char *what;
+        int N, K;
+        bool far_src, operand;
+    };
+    const form_t forms[] = {
+            {"the raw-weight kernels, dst rows far apart", 8, 640, false,
+                    false},
+            {"the raw-weight kernels, src rows far apart", 8, 640, true, false},
+            {"tiles that are calls of their own, dst rows far apart", 72, 128,
+                    false, true},
+            {"tiles that are calls of their own, src rows far apart", 72, 128,
+                    true, true},
+    };
+    constexpr int B = kFarBatch, M = kFarM;
+    int bad = 0;
+    uint32_t seed = 47300;
+    for (const form_t &f : forms) {
+        const int N = f.N, K = f.K;
+        const int lda = f.far_src ? kFarRows : K;
+        const int ldc = f.far_src ? N : kFarRows;
+        const size_t src_stride = static_cast<size_t>(M) * lda;
+        const size_t dst_stride = static_cast<size_t>(M) * ldc;
+        const sparse_map_t src_map((src_stride * B + K) * sizeof(uint16_t));
+        const sparse_map_t dst_map((dst_stride * B + N) * sizeof(uint16_t));
+        if (src_map.at == nullptr || dst_map.at == nullptr) {
+            std::fprintf(stderr, "%s: no address space\n", f.what);
+            ++bad;
+            continue;
+        }
+        uint16_t *const src = static_cast<uint16_t *>(src_map.at);
+        uint16_t *const dst = static_cast<uint16_t *>(dst_map.at);
+        const nt::buffer_t rows = nt::random_buffer(
+                bf16, static_cast<size_t>(B) * M * K, seed += 7, -1.0f, 1.0f);
+        const nt::buffer_t wei = nt::random_buffer(
+                bf16, static_cast<size_t>(B) * K * N, seed + 1, -1.0f, 1.0f);
+        const nt::buffer_t operand = nt::random_buffer(
+                f32, static_cast<size_t>(B) * M * N, seed + 2, 0.5f, 1.5f);
+        for (int b = 0; b < B; ++b)
+            for (int m = 0; m < M; ++m)
+                std::memcpy(src + b * src_stride + static_cast<size_t>(m) * lda,
+                        rows.as<uint16_t>()
+                                + (static_cast<size_t>(b) * M + m) * K,
+                        K * sizeof(uint16_t));
+        const auto row = [&](int b, int m) {
+            return dst + b * dst_stride + static_cast<size_t>(m) * ldc;
+        };
+        // The N values of every row of the call on threads threads, or
+        // nothing when the call fails.
+        const auto run = [&](int threads) {
+            std::vector<uint16_t> out;
+            for (int b = 0; b < B; ++b)
+                for (int m = 0; m < M; ++m)
+                    std::memset(row(b, m), 0x5A, N * sizeof(uint16_t));
+            mm::matmul_params p;
+            p.dtypes.src = p.dtypes.wei = p.dtypes.dst = bf16;
+            p.num_threads = threads;
+            if (f.operand) {
+                // An operand of the batch: every tile is a call of its own.
+                mm::matmul_post_op po;
+                po.po_type = post_op_type_t::binary_add;
+                po.dtype = f32;
+                po.buff = operand.get();
+                po.dims = {B, M, N};
+                p.postop_.push_back(po);
+            }
+            mm::matmul_batch_params_t batch;
+            batch.Batch_A = B;
+            batch.Batch_B = B;
+            batch.batch_stride_src = src_stride;
+            batch.batch_stride_dst = dst_stride;
+            if (mm::matmul_direct('r', false, false, M, N, K, 1.0f, src, lda,
+                        wei.get(), N, nullptr, 0.0f, dst, ldc, false, batch, p)
+                    != status_t::success)
+                return out;
+            for (int b = 0; b < B; ++b)
+                for (int m = 0; m < M; ++m)
+                    out.insert(out.end(), row(b, m), row(b, m) + N);
+            return out;
+        };
+        // One thread starts every tile at row 0 of its matrix.
+        const std::vector<uint16_t> want = run(1);
+        const std::vector<uint16_t> got = run(kFarThreads);
+        if (want.empty() || got != want) {
+            std::fprintf(stderr, "%s: %s\n", f.what,
+                    want.empty()          ? "the call on one thread failed"
+                            : got.empty() ? "the call on its threads failed"
+                                          : "rows differ from one thread's");
+            ++bad;
+        }
+        ::reset_grp_matmul_caches();
+    }
+    return bad;
+}
+
+// A tile that starts inside a matrix lies row * lda elements into the
+// source and row * ldc into the destination, which no int holds where the
+// rows lie far apart: 27 * 90000000 for the second share of 2 x 40 rows on
+// three threads.  Over a sparse source or destination of such rows, the
+// call gives the rows of the call on one thread, on the raw-weight kernels
+// (a plain call of N = 8) and for tiles that are calls of their own (a
+// binary operand of the batch).  In a child process: an offset that wraps
+// reads or writes far outside the mapping.
+TEST_F(NativeBatched, TilesStartInsideAMatrixOfRowsFarApart) {
+    if (!runs_here(bf16)) GTEST_SKIP() << "needs AVX512-BF16";
+    // What the test is about: the second share starts at row 27.
+    for (const auto &nk : {std::pair<int, int> {8, 640}, {72, 128}})
+        ASSERT_GT(edges_inside_a_matrix(
+                          kFarBatch, kFarM, nk.first, nk.second, kFarThreads),
+                0);
+    ASSERT_GT(static_cast<int64_t>(27) * kFarRows,
+            static_cast<int64_t>(std::numeric_limits<int>::max()));
+    {
+        const sparse_map_t probe(
+                (static_cast<size_t>(kFarM) * kFarRows * kFarBatch + 640)
+                * sizeof(uint16_t));
+        if (probe.at == nullptr)
+            GTEST_SKIP() << "no address space for rows far apart";
+    }
+    nt::expect_in_child({}, [] { return far_rows_off(); },
+            "tiles that start inside a matrix of rows far apart");
+}
+#endif
+
+// The call a thread prepares for its tiles (native_matrix_tiles_t), from one
+// matrix of the batch and its weight in the native layout: it runs every
+// matrix of the batch, and any rows of one, with the bits of one native
+// call on that matrix, a bias and a post-op included, and writes no row it
+// is not asked for.  An f32 call that only stores its sums also runs on
+// the raw weight, which its kernels read where it lies.  It prepares f32
+// and bf16 calls of two rows or more whose source is not transposed, and
+// no other.
+TEST_F(NativeBatched, ThePreparedCallOfAThread) {
+    struct shape_t {
+        int M, N, K;
+    };
+    const shape_t shapes[]
+            = {{2, 31, 9}, {13, 64, 33}, {50, 70, 96}, {301, 45, 20}};
+    constexpr int kPackNr = nat::kNativeLayoutPackNr;
+    uint32_t seed = 41900;
+    for (const types_t &t : {types_t {f32, f32, f32},
+                 types_t {bf16, bf16, bf16}, types_t {bf16, bf16, f32}}) {
+        if (!runs_here(t.wei)) continue;
+        for (const shape_t &sh : shapes)
+            for (const bool plain : {true, false}) {
+                SCOPED_TRACE(name_of(t) + " M " + std::to_string(sh.M) + " N "
+                        + std::to_string(sh.N) + " K " + std::to_string(sh.K)
+                        + (plain ? "" : " bias and relu"));
+                const int M = sh.M, N = sh.N, K = sh.K;
+                const batch_t d(t, 3, 3, M, N, K, seed += 7);
+                const nt::buffer_t bias
+                        = nt::random_buffer(f32, N, seed + 3, -1.0f, 1.0f);
+                mm::matmul_params p = d.params(1);
+                if (!plain) {
+                    p.dtypes.bias = f32;
+                    mm::matmul_post_op relu;
+                    relu.po_type = post_op_type_t::relu;
+                    p.postop_.push_back(relu);
+                }
+                const void *bp = plain ? nullptr : bias.get();
+                // The weights in the native layout, and the params of a tile.
+                const size_t one
+                        = nat::native_packed_bytes(t.wei, K, N, kPackNr);
+                ASSERT_GT(one, 0u);
+                nt::buffer_t packed = nt::make_buffer(one * 3);
+                for (int b = 0; b < 3; ++b)
+                    ASSERT_EQ(nat::native_pack_weight(t.wei, d.wei_of(b, d.wei),
+                                      K, N, d.ldb(), kPackNr, false,
+                                      packed.as<uint8_t>() + b * one, 1),
+                            status_t::success);
+                mm::matmul_params tile = p;
+                mm::bmm::bmm_native_tile_params(tile, 0, 0, M, M, N);
+                nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+                nt::buffer_t got = nt::make_buffer(d.dst_bytes());
+                std::memset(want.get(), 0x5A, d.dst_bytes());
+                nat::native_matrix_tiles_t tiles;
+                ASSERT_TRUE(nat::native_layout_prepare(tiles, 'r', false, M, N,
+                        K, 1.0f, d.src_of(0), d.lda(), packed.get(), bp, 0.0f,
+                        got.get(), d.ldc(), tile));
+                ASSERT_TRUE(tiles.ready());
+                for (int b = 0; b < 3; ++b)
+                    ASSERT_EQ(native_single(d, b, [&](int) { return p; },
+                                      d.dst_of(b, want), bp),
+                            status_t::success);
+                // Whole matrices.
+                std::memset(got.get(), 0x5A, d.dst_bytes());
+                for (int b = 0; b < 3; ++b)
+                    ASSERT_EQ(tiles.run(d.src_of(b),
+                                      packed.as<uint8_t>() + b * one,
+                                      d.dst_of(b, got)),
+                            status_t::success);
+                EXPECT_EQ(std::memcmp(got.get(), want.get(), d.dst_bytes()), 0);
+                // Each matrix in two parts, at every row: after the first
+                // part the other rows are as they were.
+                const size_t row_bytes
+                        = static_cast<size_t>(d.ldc()) * nt::dt_bytes(t.dst);
+                int bad = 0;
+                for (int cut = 1; cut < M; cut += M > 40 ? 17 : 1) {
+                    std::memset(got.get(), 0x5A, d.dst_bytes());
+                    for (int b = 0; b < 3; ++b)
+                        ASSERT_EQ(tiles.run_rows(d.src_of(b),
+                                          packed.as<uint8_t>() + b * one,
+                                          d.dst_of(b, got), 0, cut),
+                                status_t::success);
+                    for (int b = 0; b < 3; ++b) {
+                        const uint8_t *g = static_cast<const uint8_t *>(
+                                d.dst_of(b, got));
+                        const uint8_t *w = static_cast<const uint8_t *>(
+                                d.dst_of(b, want));
+                        bad += std::memcmp(g, w, cut * row_bytes) != 0;
+                        for (size_t i = cut * row_bytes; i < M * row_bytes; ++i)
+                            bad += g[i] != 0x5A;
+                    }
+                    for (int b = 0; b < 3; ++b)
+                        ASSERT_EQ(tiles.run_rows(d.src_of(b),
+                                          packed.as<uint8_t>() + b * one,
+                                          d.dst_of(b, got), cut, M - cut),
+                                status_t::success);
+                    bad += std::memcmp(got.get(), want.get(), d.dst_bytes())
+                            != 0;
+                }
+                EXPECT_EQ(bad, 0);
+                // An f32 call that only stores its sums reads the raw
+                // weight where it lies, whole and in two parts.
+                EXPECT_EQ(tiles.reads_raw(), plain && t.wei == f32);
+                if (tiles.reads_raw()) {
+                    std::memset(got.get(), 0x5A, d.dst_bytes());
+                    for (int b = 0; b < 3; ++b) {
+                        const int cut = b == 0 ? M : (M + b) / 2;
+                        ASSERT_EQ(tiles.run_rows_raw(d.src_of(b),
+                                          d.wei_of(b, d.wei), d.ldb(),
+                                          d.dst_of(b, got), 0, cut),
+                                status_t::success);
+                        if (cut < M) {
+                            ASSERT_EQ(tiles.run_rows_raw(d.src_of(b),
+                                              d.wei_of(b, d.wei), d.ldb(),
+                                              d.dst_of(b, got), cut, M - cut),
+                                    status_t::success);
+                        }
+                    }
+                    EXPECT_EQ(std::memcmp(got.get(), want.get(), d.dst_bytes()),
+                            0);
+                    // A thread whose rows all read raw weights never runs
+                    // rows of a pack: the call it prepares makes the block
+                    // of its last columns when asked, and no units.
+                    nat::native_matrix_tiles_t raw_only;
+                    ASSERT_TRUE(nat::native_layout_prepare(raw_only, 'r', false,
+                            M, N, K, 1.0f, d.src_of(0), d.lda(), packed.get(),
+                            bp, 0.0f, got.get(), d.ldc(), tile));
+                    ASSERT_TRUE(raw_only.reads_raw());
+                    std::memset(got.get(), 0x5A, d.dst_bytes());
+                    for (int b = 0; b < 3; ++b)
+                        ASSERT_EQ(raw_only.run_rows_raw(d.src_of(b),
+                                          d.wei_of(b, d.wei), d.ldb(),
+                                          d.dst_of(b, got), 0, M),
+                                status_t::success);
+                    EXPECT_EQ(std::memcmp(got.get(), want.get(), d.dst_bytes()),
+                            0);
+                }
+                // No call with a softmax, whose rows the tiles of one call
+                // count: turned away by its post-ops.
+                {
+                    nat::native_matrix_tiles_t soft;
+                    mm::matmul_params with_softmax = tile;
+                    mm::matmul_post_op softmax;
+                    softmax.po_type = post_op_type_t::softmax;
+                    with_softmax.postop_.push_back(softmax);
+                    EXPECT_FALSE(nat::native_layout_prepare(soft, 'r', false, M,
+                            N, K, 1.0f, d.src_of(0), d.lda(), packed.get(), bp,
+                            0.0f, got.get(), d.ldc(), with_softmax));
+                    EXPECT_FALSE(soft.ready());
+                    EXPECT_FALSE(soft.reads_raw());
+                }
+                // No call of one row, and none of a transposed source.
+                nat::native_matrix_tiles_t none;
+                mm::matmul_params row = p;
+                mm::bmm::bmm_native_tile_params(row, 0, 0, 1, 1, N);
+                EXPECT_FALSE(nat::native_layout_prepare(none, 'r', false, 1, N,
+                        K, 1.0f, d.src_of(0), d.lda(), packed.get(), bp, 0.0f,
+                        got.get(), d.ldc(), row));
+                EXPECT_FALSE(none.ready());
+                if (M <= K) {
+                    EXPECT_FALSE(nat::native_layout_prepare(none, 'r', true, M,
+                            N, K, 1.0f, d.src_of(0), d.lda(), packed.get(), bp,
+                            0.0f, got.get(), d.ldc(), tile));
+                    EXPECT_FALSE(none.ready());
+                }
+                ::reset_grp_matmul_caches();
+            }
+    }
+    // An INT8 call prepares none: its tiles run as calls of their own.
+    if (runs_here(s8)) {
+        const batch_t d(types_t {s8, s8, f32}, 2, 2, 13, 64, 33, seed += 7);
+        mm::matmul_params tile = d.params(1);
+        mm::bmm::bmm_native_tile_params(tile, 0, 0, d.M, d.M, d.N);
+        const size_t one = nat::native_packed_bytes(s8, d.K, d.N, kPackNr);
+        nt::buffer_t packed = nt::make_buffer(one);
+        ASSERT_EQ(nat::native_pack_weight(s8, d.wei_of(0, d.wei), d.K, d.N,
+                          d.ldb(), kPackNr, false, packed.get(), 1),
+                status_t::success);
+        nt::buffer_t got = nt::make_buffer(d.dst_bytes());
+        nat::native_matrix_tiles_t none;
+        EXPECT_FALSE(nat::native_layout_prepare(none, 'r', false, d.M, d.N, d.K,
+                1.0f, d.src_of(0), d.lda(), packed.get(), nullptr, 0.0f,
+                got.get(), d.ldc(), tile));
+        EXPECT_FALSE(none.ready());
+    }
+}
+
 // The matrices of a batch lie where the call says: leading dimensions and
 // batch strides wider than the matrices, and weights stored [N, K].
 TEST_F(NativeBatched, StridesAndTransposedWeights) {
@@ -590,8 +1179,10 @@ TEST_F(NativeBatched, PostOpsOfTheTiles) {
         if (!runs_here(t.wei)) continue;
         for (const form_t &f : forms) {
             SCOPED_TRACE(name_of(t) + " " + f.name);
-            // 13 rows over four threads a batch: tiles of 4, 4, 4 and 1.
-            const int B = 2, M = 13, N = 70, K = 64;
+            // 53 rows a matrix on eight threads: the three shares its rows
+            // keep busy, of 36, 36 and 34 rows, which end at row 36 of the
+            // first matrix and at row 19 of the second.
+            const int B = 2, M = 53, N = 70, K = 64;
             const batch_t d(t, B, B, M, N, K, seed += 7);
             const nt::buffer_t bias
                     = nt::random_buffer(f32, N, seed + 3, -1, 1);
@@ -1654,6 +2245,139 @@ TEST_F(NativeBatched, ABatchedCallLogsOneLine) {
         }
         return bad;
     }, "the lines of a batched call");
+}
+
+// The line of a batched call names layout=raw for the plain calls on the
+// raw-weight kernels and no other: a bf16 call of one row or of a narrow N,
+// and an f32 call of a narrow N.  An f32 call of wide rows that only stores
+// its sums reads its raw weights too, by the kernels of the call each
+// thread prepares, and is a call on the native tiles: its line names
+// layout=native_nr32, as that of a call that packs its weights does.  The
+// calls that read raw weights lease no pack.
+TEST_F(NativeBatched, TheLineNamesTheLayoutOfARawRead) {
+    if (!runs_here(bf16)) GTEST_SKIP() << "needs AVX512-BF16";
+    nt::expect_in_child({{"ZENDNNL_API_LOG_LEVEL", "4"}}, [] {
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
+        struct shape_t {
+            const char *what;
+            types_t types;
+            int B, M, N, K;
+            bool transB;
+            const char *layout;
+            uint64_t leases;
+        };
+        const shape_t shapes[] = {
+                {"bf16 decode", {bf16, bf16, bf16}, 3, 1, 128, 256, false,
+                        "raw", 0},
+                {"bf16 narrow", {bf16, bf16, f32}, 3, 32, 8, 256, false, "raw",
+                        0},
+                {"f32 narrow", {f32, f32, f32}, 3, 27, 27, 128, false, "raw",
+                        0},
+                {"f32 wide, raw read", {f32, f32, f32}, 6, 64, 72, 96, false,
+                        "native_nr32", 0},
+                {"f32 wide, [N, K] weights", {f32, f32, f32}, 6, 64, 72, 96,
+                        true, "native_nr32", 1},
+                {"bf16 wide", {bf16, bf16, bf16}, 6, 64, 72, 96, false,
+                        "native_nr32", 1},
+        };
+        int bad = 0;
+        uint32_t seed = 46300;
+        for (const shape_t &s : shapes) {
+            nat::release_native_bmm_pack_arenas();
+            const auto before = nat::native_bmm_pack_arena_stats();
+            const batch_t d(
+                    s.types, s.B, s.B, s.M, s.N, s.K, seed += 7, s.transB);
+            const mm::matmul_params p = d.params(4);
+            nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+            ::testing::internal::CaptureStdout();
+            const status_t st = d.run(p, dst);
+            const std::string log = ::testing::internal::GetCapturedStdout();
+            const uint64_t leases
+                    = nat::native_bmm_pack_arena_stats().allocations
+                    - before.allocations;
+            const std::string line
+                    = std::string("kernel=native_brgemm_blocked, layout=")
+                    + s.layout + ", weight_cache=0";
+            if (st != status_t::success || lines_with(log, line) != 1
+                    || lines_with(log, ", layout=") != 1
+                    || leases != s.leases) {
+                std::fprintf(stderr,
+                        "%s: status %d, leases %llu (want %llu), want one "
+                        "line with %s:\n%s\n",
+                        s.what, static_cast<int>(st),
+                        static_cast<unsigned long long>(leases),
+                        static_cast<unsigned long long>(s.leases), line.c_str(),
+                        log.c_str());
+                ++bad;
+            }
+        }
+        return bad;
+    }, "the layout the line of a batched call names");
+}
+
+/// The rows per thread the info line of a batched call names, or -1.
+int64_t logged_grain(const std::string &log) {
+    const std::string text = "rows per thread at least ";
+    const size_t at = log.find(text);
+    if (at == std::string::npos) return -1;
+    return std::strtoll(log.c_str() + at + text.size(), nullptr, 10);
+}
+
+// The rows a thread of a batched call takes at least, which its info line
+// names: those of 200000 multiply-adds, a row counted as its N * K and a
+// thousand more for its kernel calls, so that a call of rows of few
+// multiply-adds (N = 1, K = 9) runs on the threads its time pays for; two
+// rows at least, and one for matrices of one row, which no share cuts, so
+// that a decode batch of at most one matrix per thread runs one on each.
+// Each matrix keeps the bits of one native call.
+TEST_F(NativeBatched, TheGrainOfTheShares) {
+    if (!runs_here(bf16)) GTEST_SKIP() << "needs AVX512-BF16";
+    nt::expect_in_child({{"ZENDNNL_API_LOG_LEVEL", "4"}}, [] {
+        const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
+        struct shape_t {
+            int B, M, N, K;
+            int64_t grain;
+        };
+        const shape_t shapes[] = {
+                // Rows of 262144 multiply-adds: one of a one-row matrix is a
+                // share, two of a longer one.
+                {4, 1, 2048, 128, 1},
+                {4, 2, 2048, 128, 2},
+                // 200000 / (6720 + 1000), rounded up.
+                {6, 5, 70, 96, 26},
+                // 200000 / (9 + 1000), rounded up: not 200000 / 9.
+                {64, 64, 1, 9, 199},
+        };
+        int bad = 0;
+        uint32_t seed = 46900;
+        for (const shape_t &s : shapes) {
+            const batch_t d(types_t {bf16, bf16, bf16}, s.B, s.B, s.M, s.N, s.K,
+                    seed += 7);
+            const mm::matmul_params p = d.params(4);
+            nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+            nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+            ::testing::internal::CaptureStdout();
+            const status_t st = d.run(p, dst);
+            const std::string log = ::testing::internal::GetCapturedStdout();
+            bool same = st == status_t::success;
+            for (int b = 0; same && b < d.batches(); ++b)
+                same = native_single(
+                               d, b, [&](int) { return p; }, d.dst_of(b, want))
+                                == status_t::success
+                        && d.same_bits(b, dst, want);
+            if (!same || logged_grain(log) != s.grain) {
+                std::fprintf(stderr,
+                        "batch %d M %d N %d K %d: status %d, bits %s, rows "
+                        "per thread at least %lld, want %lld\n",
+                        s.B, s.M, s.N, s.K, static_cast<int>(st),
+                        same ? "same" : "differ",
+                        static_cast<long long>(logged_grain(log)),
+                        static_cast<long long>(s.grain));
+                ++bad;
+            }
+        }
+        return bad;
+    }, "the grain of the shares of a batched call");
 }
 
 // ─── Every form of a single call, as a batched call ────────────────────────

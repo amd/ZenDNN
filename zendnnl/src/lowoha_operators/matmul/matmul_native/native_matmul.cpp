@@ -617,7 +617,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         matmul_gated_act_t gated_act, const matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
         const char *&reason, const matmul_batch_params_t *batch, bool quiet,
-        bool report_handback) {
+        bool report_handback, native_matrix_tiles_t *prepared = nullptr) {
     const matmul_algo_t requested_algo
             = native_brgemm_requested_algo(params, batch_count);
     // A native prepack is checked by this route whatever else the call carries
@@ -760,9 +760,13 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                 // one set below the team's on the thread that starts the
                 // regions makes an OpenMP runtime that keeps its team
                 // (libiomp5) drop the team's other threads at once and
-                // gather them again for the next region.
-                status = native_brgemm_check(
-                        desc, ref, src, dst, bias, params, &why);
+                // gather them again for the next region.  With prepared,
+                // the check keeps what it made of the call.
+                status = prepared != nullptr
+                        ? prepared->prepare(
+                                  desc, ref, src, dst, bias, params, &why)
+                        : native_brgemm_check(
+                                  desc, ref, src, dst, bias, params, &why);
             } else {
                 const thread_guard tg(num_threads, thread_guard::max_threads());
                 status = native_brgemm_execute(
@@ -905,6 +909,21 @@ bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
             weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
             num_threads, gated_act, params, nullptr, status, reason, nullptr,
             false, true);
+}
+
+bool native_layout_prepare(native_matrix_tiles_t &tiles, char layout,
+        bool transA, int M, int N, int K, float alpha, const void *src, int lda,
+        const void *weight, const void *bias, float beta, void *dst, int ldc,
+        const matmul_params &params) {
+    status_t status = status_t::success;
+    const char *reason = nullptr;
+    // The weight in the native layout: no ldb, no transB.
+    const bool taken = take_call<true>(layout, transA, false, M, N, K, alpha,
+            src, lda, weight, N, bias, beta, dst, ldc,
+            /*is_weights_const=*/true, /*batch_count=*/1, /*num_threads=*/1,
+            matmul_gated_act_t::none, params, nullptr, status, reason, nullptr,
+            /*quiet=*/false, /*report_handback=*/true, &tiles);
+    return taken && status == status_t::success && tiles.ready();
 }
 
 status_t native_hold_handed_back_weight(native_weight_raw_hold_t &hold,

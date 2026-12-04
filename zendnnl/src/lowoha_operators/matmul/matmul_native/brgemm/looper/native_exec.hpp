@@ -88,7 +88,13 @@ struct native_block_operands_t : native_row_operands_t<T, Kernel> {
 /// columns).  direct_store: the route's kernels store a row call of a
 /// one-pass tile of full columns themselves, and its masked kernels one of
 /// fewer, with the epilogue's bias and post-op (operands_t::direct,
-/// direct_bias and masked, the kernels of the BF16 signature).
+/// direct_bias and masked, the kernels of the BF16 signature; masked_last,
+/// the masked kernels of a tile of last_cols columns where every kernel
+/// call has one form, plain or not).  tail_from_sums: where the kernels write an f32
+/// destination themselves, in one K pass, the last tile of a weight of
+/// padded columns is computed into the accumulators, by the kernels of 16
+/// columns (operands_t::runs) when it has no more, and its columns stored
+/// from there as they are, with no epilogue.
 template <native_route_t R>
 struct native_block_traits;
 
@@ -100,6 +106,7 @@ struct native_block_route_traits {
     using operands_t = Op;
     using b_t = B;
     static constexpr bool direct_store = false;
+    static constexpr bool tail_from_sums = false;
     static const B *column(const native_weight_view_t &w, int c) {
         return reinterpret_cast<const B *>(w.block(c / w.pack_nr))
                 + c % w.pack_nr;

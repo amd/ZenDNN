@@ -50,13 +50,25 @@ struct native_bf16_operands_t
     /// columns, else null): a tile of fewer columns than nr is stored by them
     /// too.
     const bf16_brgemm_masked_fn_t *masked = nullptr;
+    /// Where every kernel call of the call has one form, kern holds the
+    /// kernels of that form, not the entries that go on to them: the plain
+    /// kernels (bf16_brgemm_plain_table) or the general ones
+    /// (bf16_brgemm_general_table).  masked_last then holds the masked
+    /// kernels of the same form for a tile of last_cols columns, the last
+    /// of a weight of padded columns.
+    const bf16_brgemm_masked_fn_t *masked_last = nullptr;
+    int last_cols = 0;
 };
 
 /// The BF16 source rows (native_prepare_source_rows), the kernels of the
 /// plan's rows per call, with paired tiles also the paired kernels, and the
 /// destination (native_take_f32_dst) unless its rows of one kernel call lie
 /// past the bf16 kernels' int offsets.  A call on the GEMV kernels (gemv),
-/// which apply the epilogue themselves, takes no direct store.
+/// which apply the epilogue themselves, takes no direct store.  A call of
+/// one K pass whose kernels add no bias and apply no post-op takes the plain
+/// kernels themselves (bf16_brgemm_plain_table), and one whose kernels
+/// store its tiles with a bias or a post-op the general ones
+/// (bf16_brgemm_general_table).
 ZENDNNL_ALWAYS_INLINE inline status_t native_bf16_prepare(
         const native_execute_call_t &c, const native_plan_t &p, int threads,
         const native_epilogue_t &ep, bool gemv, native_bf16_operands_t &op) {
@@ -88,6 +100,40 @@ ZENDNNL_ALWAYS_INLINE inline status_t native_bf16_prepare(
         op.direct = ep.bias_raw == nullptr || op.bias_f32 != nullptr;
         if (op.direct) op.masked = bf16_brgemm_masked_table(p.nr);
     }
+    // One K pass whose kernels add no bias and apply no post-op: every
+    // kernel call is plain (beta 0 in the only pass), and calls the plain
+    // kernel itself.  The entry it would go through reads the arguments of
+    // the call that lie on the stack and writes them back for the kernel it
+    // goes on to, between the pushes and pops of five registers; the two
+    // entries of a masked call of 16 columns or fewer were 14% of the time
+    // of the shares of 49152x(64x9@9x1) (bf16, 32 threads).
+    const bool plain = !gemv && p.kc >= c.desc.K
+            && (!op.direct
+                    || (op.direct_bias == nullptr
+                            && ep.direct_op == fused_postop_t::none));
+    // The kernels store the tiles of the call with a bias or a post-op, in
+    // its one K pass: no kernel call of its tiles is plain, and each calls
+    // the general kernel of one pass itself.  The entry goes on to a kernel
+    // that also holds the loop of the passes of BK: a call of 12 rows by 32
+    // columns with a bias took 14% less time on the kernel of one pass than
+    // through the entry at K 8, 10% at K 32, 6% at K 64 and 2% at K 256.
+    const bool general = !gemv && op.direct && !plain;
+    if (plain || general) {
+        const bf16_brgemm_fn_t *table = plain ? bf16_brgemm_plain_table(p.nr)
+                                              : bf16_brgemm_general_table(p.nr);
+        if (table != nullptr && p.mr <= (p.nr == 16 ? 6 : 12)) {
+            op.kern = table;
+            // The masked kernels store the one tile of fewer columns, the
+            // last: those of the call's form and of its column count.
+            const int last = c.desc.N % p.nr;
+            if (op.masked != nullptr && last != 0 && p.mr <= 12) {
+                op.masked_last = plain
+                        ? bf16_brgemm_plain_masked_table(p.nr, last)
+                        : bf16_brgemm_general_masked_table(p.nr, last);
+                if (op.masked_last != nullptr) op.last_cols = last;
+            }
+        }
+    }
     return status_t::success;
 }
 
@@ -96,6 +142,7 @@ struct native_block_traits<native_route_t::bf16> {
     using operands_t = native_bf16_operands_t;
     using b_t = uint16_t;
     static constexpr bool direct_store = true;
+    static constexpr bool tail_from_sums = false;
     static const uint16_t *column(const native_weight_view_t &w, int c) {
         return reinterpret_cast<const uint16_t *>(w.layout_column(c));
     }

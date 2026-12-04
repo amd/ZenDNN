@@ -17,8 +17,10 @@
 #include "lowoha_operators/matmul/partitioning/bmm/looper/bmm_looper.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
@@ -27,6 +29,7 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_bmm_pack_arena.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
@@ -330,21 +333,114 @@ void bmm_execute(const char layout, const bool transA, const bool transB,
 
 namespace {
 
+/// Where in a page of kPackPage bytes a pack of a batched call starts
+/// (native_call_packs_t).  The kernel calls of a tile read the pack block by
+/// block, and a block that is a whole number of pages (32 bf16 columns by a
+/// K that is a multiple of 64) starts every kernel call at the same place
+/// in a page.  A thread whose stack held the arguments of its kernel calls
+/// on both sides of a page boundary ran such a tile up to 16% slower where
+/// the blocks started in the last 11 cache lines of a page, and 6% slower
+/// where they started on its first.  From here a block of a page, of half
+/// or of a quarter of one starts 128 to 3200 bytes into a page.
+constexpr size_t kPackPage = 4096;
+constexpr size_t kPackLead = 128;
+
+/// The bytes from one pack of a batched call to the next
+/// (native_call_packs_t): whole pages over the lead and a pack of bytes
+/// bytes, 0 past the size of an address.
+inline size_t native_pack_slot_bytes(size_t bytes) {
+    if (bytes == 0
+            || bytes > std::numeric_limits<size_t>::max() - kPackLead
+                            - kPackPage)
+        return 0;
+    return (bytes + kPackLead + kPackPage - 1) & ~(kPackPage - 1);
+}
+
+/// The packs of a batched call, in one lease of the pack arena of the
+/// batched calls, which the pool takes back when the call ends and hands to
+/// a later call: each kPackLead bytes into a page, slot bytes
+/// (native_pack_slot_bytes) from the one before.  They are the packs of the
+/// weights of the batch, or one for each thread of the call, which packs
+/// the weight of the matrix it is on there, apart from every other
+/// thread's.
+struct native_call_packs_t {
+    native::native_bmm_pack_arena_t lease;
+    uint8_t *first = nullptr;
+    size_t slot = 0;
+
+    /// Leases count packs, slot_bytes apart; false without memory.  For a
+    /// count of at most (the size of an address - kPackPage) / slot_bytes.
+    bool acquire(size_t slot_bytes, size_t count) {
+        lease = native::acquire_native_bmm_pack_arena(
+                slot_bytes * count + kPackPage);
+        if (!lease) return false;
+        const uintptr_t page
+                = (reinterpret_cast<uintptr_t>(lease.data()) + kPackPage - 1)
+                & ~static_cast<uintptr_t>(kPackPage - 1);
+        first = reinterpret_cast<uint8_t *>(page) + kPackLead;
+        slot = slot_bytes;
+        return true;
+    }
+    uint8_t *at(size_t i) const { return first + i * slot; }
+};
+
+/// Where the share of a thread may begin or end: row r of the rows of the
+/// batch (matrices of M rows one after the other), moved off the second and
+/// the last row of its matrix, and in a matrix of fewer than four rows to
+/// its first row, so that a matrix a share cuts is cut into tiles of two or
+/// more rows.  The same r gives the same edge to the two shares it parts.
+inline int64_t native_row_edge(int64_t r, int64_t rows, int M) {
+    if (r >= rows) return rows;
+    const int64_t m = r % M;
+    if (M < 4) return r - m;
+    if (m == 1) return r - 1;
+    if (m == M - 1) return r + 1;
+    return r;
+}
+
+/// The multiply-adds of a share at least: about a fifth of a million, below
+/// which the threads of a call cost more than they compute.
+constexpr int64_t kShareWork = 200000;
+
+/// What a row costs beside its N x K multiply-adds, in multiply-adds: its
+/// kernel calls.  A row of 9 multiply-adds on the raw-weight kernel of one
+/// column takes the time of about a thousand in the K loop of a full tile,
+/// so that a grain of multiply-adds alone left a call of such rows on a
+/// tenth of the threads its time pays for.
+constexpr int64_t kRowWork = 1000;
+
+/// The rows a thread takes at least (the grain of the shares): those of
+/// kShareWork multiply-adds, a row counted as its own and kRowWork.  Two at
+/// least, so that a share cuts a matrix into tiles of two rows or more; one
+/// for matrices of one row, which no share cuts (native_row_edge), so that
+/// a batch of at most one such matrix per thread runs one on each.
+inline int64_t native_share_rows(int M, int N, int K) {
+    const int64_t per_row = static_cast<int64_t>(N) * K + kRowWork;
+    return std::max<int64_t>(
+            M == 1 ? 1 : 2, (kShareWork + per_row - 1) / per_row);
+}
+
+/// Whether the layout rule gives the K x N weights of the call the native
+/// layout; status and reason are the rule's when it does not.
+bool native_rule_takes(const matmul_params &params, int K, int N,
+        status_t &status, const char *&reason) {
+    const native::native_layout_decision_t layout_rule
+            = native::decide_native_layout(
+                    native::native_layout_query_for(params, K, N, N, false));
+    if (layout_rule.native) return true;
+    status = layout_rule.isa ? status_t::isa_unsupported
+                             : status_t::unimplemented;
+    reason = layout_rule.reason;
+    return false;
+}
+
 /// Whether the native BRGEMM runs a tile of m_len rows of the call: every
-/// check of a call on a weight in the native layout, up to its work.
+/// check of a call on a weight in the native layout, up to its work.  For a
+/// call native_rule_takes.
 bool native_runs_tile(char layout, bool transA, int m_len, int M, int N, int K,
         float alpha, const void *src, int lda, const void *weight,
         const void *bias, float beta, void *dst, int ldc,
         const matmul_params &params, status_t &status, const char *&reason) {
-    const native::native_layout_decision_t layout_rule
-            = native::decide_native_layout(
-                    native::native_layout_query_for(params, K, N, N, false));
-    if (!layout_rule.native) {
-        status = layout_rule.isa ? status_t::isa_unsupported
-                                 : status_t::unimplemented;
-        reason = layout_rule.reason;
-        return false;
-    }
     matmul_params tile_params = params;
     bmm_native_tile_params(tile_params, 0, 0, m_len, M, N);
     status = status_t::success;
@@ -405,13 +501,9 @@ bool bmm_native_execute(const char layout, const bool transA, const bool transB,
     const size_t out_type_size = size_of(params.dtypes.dst);
     const size_t unset = static_cast<size_t>(-1);
 
+    // The strides of the batch, in bytes: the call takes no plan of BMM
+    // tiles, so nothing else of the config is set or read.
     BmmConfig config;
-    config.M = M;
-    config.N = N;
-    config.K = K;
-    config.batch_count = batch_count;
-    config.num_threads = num_threads;
-    config.kernel = matmul_algo_t::native_brgemm_blocked;
     const auto to_bytes
             = [&](size_t elements, size_t element_size, size_t &bytes) {
         if (elements > std::numeric_limits<size_t>::max() / element_size)
@@ -440,13 +532,17 @@ bool bmm_native_execute(const char layout, const bool transA, const bool transB,
 
     // A raw pack and an in-place backend rewrite never overlap.  The guard
     // is free of a lock for caller-prepacked weights, which are only read.
+    // It is held until the last raw read of the call: the pack of the whole
+    // batch, or the end of the tiles where the threads pack the weights of
+    // their matrices or their kernels read them.
     weight_raw_read_guard raw_read_guard(packed == nullptr);
+    // The raw weights of the batch: one, or one per batch.
+    const int matrices = packed == nullptr && batch_params.Batch_B > 1
+                    && config.weight_batch_stride_bytes != 0
+            ? batch_params.Batch_B
+            : 1;
+    const uint8_t *raw = static_cast<const uint8_t *>(weight);
     if (packed == nullptr) {
-        const int matrices = batch_params.Batch_B > 1
-                        && config.weight_batch_stride_bytes != 0
-                ? batch_params.Batch_B
-                : 1;
-        const uint8_t *raw = static_cast<const uint8_t *>(weight);
         const bool any_images = any_weights_rewritten_in_place()
                 || custom_kernel::any_weight_packed_in_place()
                 || native::native_any_weight_packed_in_place();
@@ -491,22 +587,27 @@ bool bmm_native_execute(const char layout, const bool transA, const bool transB,
         }
     }
 
-    // The tiles of the plan: whole blocks of M_block rows, and the rows
-    // left.  A one-row tile runs on other kernels than a longer one.
-    BmmPlan plan;
-    plan.M_block = M;
-    if (num_threads > 1) plan = plan_bmm(config);
-    const int M_block = std::min(std::max(plan.M_block, 1), M);
-    const int last = M % M_block;
+    // The tiles: each thread takes an equal share of the batch x M rows
+    // (native_row_edge), a tile per matrix it reaches into.  A one-row tile
+    // runs on other kernels than a longer one, and no share cuts one off a
+    // longer matrix: the tiles are of M rows, or of two or more of them.
+    const int64_t rows = static_cast<int64_t>(batch_count) * M;
+    const int64_t grain = native_share_rows(M, N, K);
+    const bool threaded = num_threads > 1 && rows > grain;
+    // The threads of the shares: the caller's, one for each share of the
+    // grain's rows at most, and one inside a region of the caller.  The one
+    // number sizes the region of the shares below and the packs its threads
+    // write (thread_slots), so that every thread of the region has its own.
+    const int64_t shares = (rows + grain - 1) / grain;
+    const int team = !threaded
+            ? 1
+            : static_cast<int>(std::min<int64_t>(
+                      omp_in_parallel() ? 1 : omp_get_max_threads(), shares));
     const void *checked = packed != nullptr ? packed : weight;
-    if (!native_runs_tile(layout, transA, M_block, M, N, K, alpha, src, lda,
-                checked, bias, beta, dst, ldc, params, status, reason))
-        return false;
-    if (last != 0
-            && !native_runs_tile(layout, transA, last, M, N, K, alpha, src, lda,
-                    checked, bias, beta, dst, ldc, params, status, reason))
-        return false;
+    if (!native_rule_takes(params, K, N, status, reason)) return false;
 
+    // The plain calls whose kernels read the raw weights of the batch where
+    // they lie (bmm_native_raw_tile): of one row, or of a narrow N.
     const bool plain = (layout == 'r' || layout == 'R') && !transA && !transB
             && alpha == 1.0f && beta == 0.0f && bias == nullptr
             && params.postop_.empty();
@@ -522,97 +623,167 @@ bool bmm_native_execute(const char layout, const bool transA, const bool transB,
             && params.dtypes.dst == data_type_t::f32
             && (M == 1 || N <= 8 || (K <= 256 && N <= 32));
     const bool raw_plain = raw_bf16 || raw_f32;
+
+    // The params of a tile, where every tile has the same.
+    const bool params_vary = bmm_native_tile_params_vary(params, M, N);
+    matmul_params same_params;
+    if (!params_vary) {
+        same_params = params;
+        bmm_native_tile_params(same_params, 0, 0, M, M, N);
+    }
+    // Where every tile takes the same params, a thread prepares one call of
+    // M rows and runs its tiles on it (native_matrix_tiles_t), a matrix or
+    // some of its rows at a time.  The calling thread prepares its own
+    // here, which checks the call as a tile's check does and reads no byte
+    // of the weight.  The tiles of any other call are calls of their own,
+    // checked here at both their sizes, as are the tiles of a bf16 call on
+    // the raw-weight kernels, which run on no prepared call.
+    native::native_matrix_tiles_t first;
+    const bool prepared_tiles = !params_vary && !raw_bf16
+            && native::native_layout_prepare(first, layout, transA, M, N, K,
+                    alpha, src, lda, checked, bias, beta, dst, ldc,
+                    same_params);
+    if (!prepared_tiles) {
+        if (!native_runs_tile(layout, transA, M, M, N, K, alpha, src, lda,
+                    checked, bias, beta, dst, ldc, params, status, reason))
+            return false;
+        if (threaded && M >= 4
+                && !native_runs_tile(layout, transA, 2, M, N, K, alpha, src,
+                        lda, checked, bias, beta, dst, ldc, params, status,
+                        reason))
+            return false;
+    }
+
+    // What reads the raw weights of the batch where they lie, so that the
+    // call packs none: the kernels of a prepared f32 call that only stores
+    // its sums (native_matrix_tiles_t::reads_raw), given rows of N values
+    // or more, for one of the plain calls above or a call of more rows than
+    // one share (a smaller call packs its weights); else the raw-weight
+    // kernels of those plain calls.  The prepared call is asked last: it
+    // makes the block of its last columns when it is.
+    const bool raw_rows = prepared_tiles && packed == nullptr && !transB
+            && wei_dt == data_type_t::f32 && ldb >= N
+            && (raw_f32 || rows > grain) && first.reads_raw();
+    const bool raw_kernels = raw_plain && !raw_rows;
+    const bool reads_raw = raw_kernels || raw_rows;
+    // The plain calls above, which the line of the call names layout=raw.
+    // Any other call, the f32 one that reads its raw weights by the kernels
+    // of its prepared call among them, is a call on the native tiles.
     raw_execution = raw_plain;
 
-    // The weight of each batch in the native layout.
-    native::native_bmm_pack_arena_t own;
+    // The weight of each batch in the native layout: the prepacks of the
+    // call, or packs in the call's lease of the pack arena.  One pack every
+    // batch shares, and the packs of a few large weights, which the threads
+    // of the call write part by part, are made here, before the tiles.  Of
+    // any other batch of weights each thread packs the weight of the matrix
+    // it is on, in a pack of its own, once for the rows of that matrix in
+    // its share.
+    native_call_packs_t packs;
     const uint8_t *tile_packed = static_cast<const uint8_t *>(packed);
     size_t tile_stride = packed_stride;
-    if (packed == nullptr && !raw_plain) {
-        const int matrices = batch_params.Batch_B > 1
-                        && config.weight_batch_stride_bytes != 0
-                ? batch_params.Batch_B
-                : 1;
+    size_t slot_bytes = 0;
+    int thread_slots = 0;
+    // The threads of the region that packed the weights of the batch
+    // before the tiles, 0 without one.
+    int pack_team = 0;
+    // The tiles read weights the call was given raw: packs of them, or with
+    // raw_rows the weights themselves.
+    const bool from_raw = packed == nullptr && !raw_kernels;
+    bool whole_packs = false;
+    if (from_raw) {
         // The tile checks took K and N: the layout holds the weight.
         const size_t one = native::native_packed_bytes(
                 wei_dt, K, N, native::kNativeLayoutPackNr);
-        if (one == 0
-                || static_cast<size_t>(matrices)
-                        > std::numeric_limits<size_t>::max() / one) {
+        slot_bytes = native_pack_slot_bytes(one);
+        const int pack_parts = native::native_pack_part_count(
+                wei_dt, K, N, native::kNativeLayoutPackNr, transB);
+        constexpr size_t kCooperativePackBytes = size_t {1} << 20;
+        const bool cooperative = matrices < num_threads
+                && one >= kCooperativePackBytes && pack_parts > 1;
+        whole_packs = !raw_rows
+                && (matrices == 1
+                        || (cooperative && num_threads > 1
+                                && !omp_in_parallel()));
+        // A call that reads its raw weights leases none.
+        const size_t count = whole_packs ? static_cast<size_t>(matrices)
+                : raw_rows               ? 0
+                                         : static_cast<size_t>(team);
+        if (slot_bytes == 0
+                || count > (std::numeric_limits<size_t>::max() - kPackPage)
+                                / slot_bytes) {
             status = status_t::unimplemented;
             reason = "a batch of weights past the size of a buffer";
             return false;
         }
-        own = native::acquire_native_bmm_pack_arena(
-                one * static_cast<size_t>(matrices));
-        if (!own) {
-            status = status_t::unimplemented;
-            reason = "no memory for the native layout of the batch";
-            return false;
-        }
-        uint8_t *out = static_cast<uint8_t *>(own.data());
-        const uint8_t *raw = static_cast<const uint8_t *>(weight);
-        std::atomic<int> pack_status {static_cast<int>(status_t::success)};
-        const auto pack_one = [&](int b, int threads) {
-            const status_t st = native::native_pack_weight(wei_dt,
-                    raw
-                            + static_cast<size_t>(b)
-                                    * config.weight_batch_stride_bytes,
-                    K, N, ldb, native::kNativeLayoutPackNr, transB,
-                    out + static_cast<size_t>(b) * one, threads);
-            if (st != status_t::success) {
-                int none = static_cast<int>(status_t::success);
-                pack_status.compare_exchange_strong(none, static_cast<int>(st));
-            }
-        };
-        const int pack_parts = native::native_pack_part_count(
-                wei_dt, K, N, native::kNativeLayoutPackNr, transB);
         if (pack_parts <= 0) {
             status = status_t::unimplemented;
             reason = "a weight the native layout is not packed from";
             return false;
         }
-        const int64_t pack_work = static_cast<int64_t>(matrices) * pack_parts;
-        constexpr size_t kCooperativePackBytes = size_t {1} << 20;
-        const bool cooperative = matrices < num_threads
-                && one >= kCooperativePackBytes && pack_parts > 1;
-        // Keep the tile-team width. A few large matrices split into independent
-        // matrix/part work; numerous or small matrices retain matrix ownership
-        // and its cache locality.
-        if (matrices > 1 && num_threads > 1 && !omp_in_parallel()) {
+        if (count != 0 && !packs.acquire(slot_bytes, count)) {
+            status = status_t::unimplemented;
+            reason = "no memory for the native layout of the batch";
+            return false;
+        }
+        if (whole_packs) {
+            // The pack below is a region of the caller's team where it has
+            // parts for it: of the weights of a few large matrices, or of
+            // one weight in several parts (native_pack_weight).
+            if (num_threads > 1 && !omp_in_parallel()
+                    && (matrices > 1 || pack_parts > 1))
+                pack_team = num_threads;
+            std::atomic<int> pack_status {static_cast<int>(status_t::success)};
+            const auto packed_as = [&](status_t st) {
+                if (st == status_t::success) return;
+                int none = static_cast<int>(status_t::success);
+                pack_status.compare_exchange_strong(none, static_cast<int>(st));
+            };
+            if (matrices > 1) {
+                // A few large matrices split into independent matrix/part
+                // work, at the width of the tile team.
+                const int64_t pack_work
+                        = static_cast<int64_t>(matrices) * pack_parts;
 #pragma omp parallel for num_threads(num_threads) schedule(static)
-            for (int64_t i = 0; i < (cooperative ? pack_work : matrices); ++i) {
-                if (!cooperative) {
-                    pack_one(static_cast<int>(i), 1);
-                } else {
+                for (int64_t i = 0; i < pack_work; ++i) {
                     const int b = static_cast<int>(i / pack_parts);
                     const int part = static_cast<int>(i % pack_parts);
-                    const status_t st = native::native_pack_weight_part(wei_dt,
+                    packed_as(native::native_pack_weight_part(wei_dt,
                             raw
                                     + static_cast<size_t>(b)
                                             * config.weight_batch_stride_bytes,
                             K, N, ldb, native::kNativeLayoutPackNr, transB,
-                            out + static_cast<size_t>(b) * one, part);
-                    if (st != status_t::success) {
-                        int none = static_cast<int>(status_t::success);
-                        pack_status.compare_exchange_strong(
-                                none, static_cast<int>(st));
-                    }
+                            packs.at(static_cast<size_t>(b)), part));
                 }
+            } else {
+                packed_as(native::native_pack_weight(wei_dt, raw, K, N, ldb,
+                        native::kNativeLayoutPackNr, transB, packs.at(0),
+                        omp_in_parallel() ? 1 : num_threads));
             }
-        } else {
-            for (int b = 0; b < matrices; ++b)
-                pack_one(b, omp_in_parallel() ? 1 : num_threads);
+            if (pack_status.load() != static_cast<int>(status_t::success)) {
+                status = status_t::unimplemented;
+                reason = "a weight the native layout is not packed from";
+                return false;
+            }
+            tile_packed = packs.first;
+            tile_stride = matrices > 1 ? packs.slot : 0;
+        } else if (!raw_rows) {
+            thread_slots = team;
+            // What native_pack_weight turns away it turns away of every
+            // weight of the batch, an ldb below the row length: said here,
+            // by the pack itself, before a tile runs.
+            if (ldb < (transB ? K : N)
+                    && native::native_pack_weight(wei_dt, raw, K, N, ldb,
+                               native::kNativeLayoutPackNr, transB, packs.at(0),
+                               1)
+                            != status_t::success) {
+                status = status_t::unimplemented;
+                reason = "a weight the native layout is not packed from";
+                return false;
+            }
         }
-        if (pack_status.load() != static_cast<int>(status_t::success)) {
-            status = status_t::unimplemented;
-            reason = "a weight the native layout is not packed from";
-            return false;
-        }
-        tile_packed = out;
-        tile_stride = matrices > 1 ? one : 0;
     }
-    if (!raw_plain) raw_read_guard.release();
+    // No thread reads a raw weight after the packs of the whole batch.
+    if (packed != nullptr || whole_packs) raw_read_guard.release();
 
     std::atomic<int> tile_status {static_cast<int>(status_t::success)};
     BmmKernelContext ctx;
@@ -633,48 +804,153 @@ bool bmm_native_execute(const char layout, const bool transA, const bool transB,
     ctx.kernel = matmul_algo_t::native_brgemm_blocked;
     ctx.bias = bias;
     ctx.is_weights_const = true;
-    ctx.native_packed = tile_packed;
-    ctx.native_packed_stride = tile_stride;
     ctx.native_raw_dt = raw_plain ? wei_dt : data_type_t::none;
     ctx.native_raw_dst_dt = params.dtypes.dst;
     ctx.native_status = &tile_status;
 
-    // The tiles read their params and copy what they change.
-    matmul_params tile_params = params;
-    matmul_batch_params_t tile_batch = batch_params;
-    apilog_info(
-            "Executing BMM LOWOHA kernel with the native BRGEMM as the "
-            "kernel of its tiles, M_block=",
-            M_block);
-    if (num_threads > 1) {
-        const auto process_tile
-                = [&](int batch_idx, int m_start, int m_len,
-                          const uint8_t *src_ptr, const uint8_t *weight_ptr,
-                          uint8_t *dst_ptr) {
-            bmm_tile_execute(batch_idx, m_start, m_len, src_ptr, weight_ptr,
-                    dst_ptr, ctx, tile_params, tile_batch);
+    const auto fail = [&](status_t st) {
+        int none = static_cast<int>(status_t::success);
+        tile_status.compare_exchange_strong(none, static_cast<int>(st));
+    };
+    // The tiles of the rows r0 .. r1 of the batch, on the thread that calls
+    // it: thread tid of the region of the shares, 0 without one.
+    const auto run_rows_of = [&](int tid, int64_t r0, int64_t r1) {
+        // Thread 0 of the region is the thread of the call, which prepared
+        // first: that prepared call is its own, and no other thread's.
+        const bool calling_thread = tid == 0;
+        r0 = native_row_edge(r0, rows, M);
+        r1 = native_row_edge(r1, rows, M);
+        if (r0 >= r1) return;
+        // The pack of the weight the thread is on, made when a tile reads
+        // it: of weight wb, or nullptr without memory or a pack.  It lies in
+        // the thread's place in the lease of the call; a thread of a call
+        // that reads its raw weights, when its own prepared call does not,
+        // leases one.
+        native_call_packs_t own_packs;
+        uint8_t *pack = nullptr;
+        int held = -1;
+        const auto packed_of = [&](int wb) -> const uint8_t * {
+            if (!from_raw || whole_packs)
+                return tile_packed + static_cast<size_t>(wb) * tile_stride;
+            if (pack == nullptr) {
+                if (thread_slots > 0) {
+                    // One pack for each thread of the region (team).
+                    if (tid < 0 || tid >= thread_slots) return nullptr;
+                    pack = packs.at(static_cast<size_t>(tid));
+                } else {
+                    if (!own_packs.acquire(slot_bytes, 1)) return nullptr;
+                    pack = own_packs.at(0);
+                }
+            }
+            if (held != wb) {
+                if (native::native_pack_weight(wei_dt,
+                            raw
+                                    + static_cast<size_t>(wb)
+                                            * config.weight_batch_stride_bytes,
+                            K, N, ldb, native::kNativeLayoutPackNr, transB,
+                            pack, 1)
+                        != status_t::success)
+                    return nullptr;
+                held = wb;
+            }
+            return pack;
         };
-        scoped_active_levels active_levels_guard(1);
-        if (plan.use_zendnnl_parallel) {
-            run_parallel_zendnnl(src, weight, dst, config, tile_batch, M_block,
-                    process_tile);
-        } else {
-            run_parallel_omp(src, weight, dst, config, tile_batch, M_block,
-                    process_tile);
-        }
-    } else {
-        for (int b = 0; b < batch_count; ++b) {
+        // The prepared call of the thread: the calling thread's is ready,
+        // any other prepares its own at its first matrix.
+        native::native_matrix_tiles_t own_tiles;
+        native::native_matrix_tiles_t &tiles
+                = calling_thread ? first : own_tiles;
+        bool prepared = !prepared_tiles || calling_thread;
+        // The params of a tile that runs as a call of its own, where every
+        // tile takes the same: a copy the call may write, made at the first
+        // such tile.
+        std::optional<matmul_params> tile_params;
+        while (r0 < r1) {
+            const int b = static_cast<int>(r0 / M);
+            const int m0 = static_cast<int>(r0 % M);
+            const int len
+                    = static_cast<int>(std::min<int64_t>(M - m0, r1 - r0));
+            const int wb = get_batch_index(b, batch_params.Batch_B);
+            const uint8_t *raw_of_batch = reads_raw ? raw
+                            + static_cast<size_t>(wb)
+                                    * config.weight_batch_stride_bytes
+                                                    : nullptr;
             const uint8_t *src_ptr = static_cast<const uint8_t *>(src)
-                    + get_batch_index(b, batch_params.Batch_A)
+                    + static_cast<size_t>(
+                              get_batch_index(b, batch_params.Batch_A))
                             * config.src_batch_stride_bytes;
-            const uint8_t *weight_ptr = static_cast<const uint8_t *>(weight)
-                    + get_batch_index(b, batch_params.Batch_B)
-                            * config.weight_batch_stride_bytes;
             uint8_t *dst_ptr = static_cast<uint8_t *>(dst)
                     + static_cast<size_t>(b) * config.dst_batch_stride_bytes;
-            bmm_tile_execute(b, 0, M, src_ptr, weight_ptr, dst_ptr, ctx,
-                    tile_params, tile_batch);
+            r0 += len;
+            if (raw_kernels) {
+                bmm_native_raw_tile(
+                        m0, len, src_ptr, raw_of_batch, dst_ptr, ctx);
+                continue;
+            }
+            if (!prepared) {
+                // The check of the call reads no byte of the weight.
+                prepared = true;
+                (void)native::native_layout_prepare(tiles, layout, transA, M, N,
+                        K, alpha, src_ptr, lda, checked, bias, beta, dst_ptr,
+                        ldc, same_params);
+            }
+            if (raw_rows && tiles.reads_raw()) {
+                if (tiles.run_rows_raw(
+                            src_ptr, raw_of_batch, ldb, dst_ptr, m0, len)
+                        != status_t::success)
+                    fail(status_t::failure);
+                continue;
+            }
+            if (raw_rows && raw_plain) {
+                // The same sums, by the raw-weight kernels.
+                bmm_native_raw_tile(
+                        m0, len, src_ptr, raw_of_batch, dst_ptr, ctx);
+                continue;
+            }
+            const uint8_t *of_batch = packed_of(wb);
+            if (of_batch == nullptr) return fail(status_t::failure);
+            if (tiles.ready()) {
+                if (tiles.run_rows(src_ptr, of_batch, dst_ptr, m0, len)
+                        != status_t::success)
+                    fail(status_t::failure);
+                continue;
+            }
+            if (!params_vary && !tile_params) tile_params.emplace(same_params);
+            bmm_native_tile(b, m0, len, src_ptr, of_batch, dst_ptr, ctx, params,
+                    tile_params ? &*tile_params : nullptr);
         }
+    };
+    // The share of thread tid.  No exception leaves it, so none leaves the
+    // region or the call (the copy of a tile's params allocates): a share
+    // that throws fails the call, as a tile that fails does.
+    const auto run_share = [&](int tid, int64_t r0, int64_t r1) {
+        try {
+            run_rows_of(tid, r0, r1);
+        } catch (...) { fail(status_t::failure); }
+    };
+    apilog_info(
+            "Executing BMM LOWOHA kernel with the native BRGEMM as the "
+            "kernel of its tiles, rows per thread at least ",
+            grain);
+    if (threaded) {
+        // One region for the shares, of the team that packed the weights
+        // where one did, else of the threads of the shares (team): a region
+        // of the threads of the shares alone after that pack, where those
+        // are fewer, would make the runtime resize its team for it, and
+        // again for the pack of the next call.  Each of the first workers
+        // threads takes the rows of its place, an equal count each.
+        scoped_active_levels active_levels_guard(1);
+#pragma omp parallel num_threads(pack_team > 1 ? pack_team : team)
+        {
+            const int64_t workers
+                    = std::min<int64_t>(omp_get_num_threads(), shares);
+            const int64_t chunk = (rows + workers - 1) / workers;
+            const int tid = omp_get_thread_num();
+            const int64_t r0 = tid * chunk;
+            if (r0 < rows) run_share(tid, r0, std::min(rows, r0 + chunk));
+        }
+    } else {
+        run_share(0, 0, rows);
     }
     status = static_cast<status_t>(tile_status.load());
     return true;

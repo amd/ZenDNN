@@ -199,38 +199,66 @@ void raw_f32_tile(const void *src, const void *weight, void *dst, int rows,
         }
 }
 
-/// One tile of a batched call on the native BRGEMM, which reads the weight
-/// of the tile's batch in the native layout where it lies: m_len rows from
-/// A into C, on the calling thread.  A tile it does not run leaves its
-/// status in the context.
-void native_tile_execute(int batch_idx, int m_start, int m_len, const void *A,
-        const void *raw_weight, void *C, const BmmKernelContext &ctx,
-        const matmul_params &params,
-        const matmul_batch_params_t &batch_params) {
-    if (ctx.native_raw_dt == data_type_t::bf16) {
+} // namespace
+
+void bmm_native_raw_tile(int m_start, int m_len, const uint8_t *src_ptr,
+        const uint8_t *raw_weight, uint8_t *dst_ptr,
+        const BmmKernelContext &ctx) {
+    const void *A = get_matrix_block(
+            src_ptr, m_start, 0, ctx.lda, false, ctx.src_type_size);
+    void *C = get_output_block(dst_ptr, m_start, 0, ctx.ldc, ctx.out_type_size);
+    if (ctx.native_raw_dt == data_type_t::bf16)
         raw_bf16_tile(A, raw_weight, C, m_len, ctx.N, ctx.K, ctx.lda, ctx.ldb,
                 ctx.ldc, ctx.native_raw_dst_dt);
-        return;
-    }
-    if (ctx.native_raw_dt == data_type_t::f32) {
+    else
         raw_f32_tile(A, raw_weight, C, m_len, ctx.N, ctx.K, ctx.lda, ctx.ldb,
                 ctx.ldc);
-        return;
+}
+
+bool bmm_native_tile_params_vary(const matmul_params &params, int M, int N) {
+    for (const matmul_post_op &po : params.postop_) {
+        if (!zendnnl::common::is_binary_post_op(po.po_type)
+                || po.buff == nullptr)
+            continue;
+        // The rows of the tile, in its batch.
+        if (operand_shape(po, 0, M, N) == operand_shape_t::matrix) return true;
     }
-    matmul_params tile_params = params;
-    bmm_native_tile_params(
-            tile_params, batch_idx, m_start, m_len, ctx.M, ctx.N);
-    const uint8_t *packed = ctx.native_packed
-            + static_cast<size_t>(
-                      get_batch_index(batch_idx, batch_params.Batch_B))
-                    * ctx.native_packed_stride;
+    // slice_src_quant: a value per row, or per row and group.
+    const auto per_row
+            = [M](const matmul_quantization_params_t::matmul_quant_t &q) {
+        if (q.buff == nullptr || M <= 1) return false;
+        const int64_t count = checked_quant_param_num_elements(q.dims);
+        return count >= M && count % M == 0;
+    };
+    const auto &qp = params.quant_params;
+    return per_row(qp.src_scale) || per_row(qp.src_zp);
+}
+
+void bmm_native_tile(int batch_idx, int m_start, int m_len,
+        const uint8_t *src_ptr, const uint8_t *packed, uint8_t *dst_ptr,
+        const BmmKernelContext &ctx, const matmul_params &params,
+        matmul_params *tile_params) {
+    const void *A = get_matrix_block(
+            src_ptr, m_start, 0, ctx.lda, ctx.transA, ctx.src_type_size);
+    void *C = get_output_block(dst_ptr, m_start, 0, ctx.ldc, ctx.out_type_size);
     status_t status = status_t::success;
-    // The native layout is the weight's own: no ldb, no transB.
-    const bool taken = native::native_layout_matmul(ctx.layout, ctx.transA,
-            false, m_len, ctx.N, ctx.K, ctx.alpha, A, ctx.lda, packed, ctx.N,
-            ctx.bias, ctx.beta, C, ctx.ldc, /*is_weights_const=*/true,
-            /*batch_count=*/1, /*num_threads=*/1, matmul_gated_act_t::none,
-            tile_params, nullptr, status, nullptr, /*quiet=*/true);
+    bool taken;
+    if (tile_params != nullptr) {
+        // The native layout is the weight's own: no ldb, no transB.
+        taken = native::native_layout_matmul(ctx.layout, ctx.transA, false,
+                m_len, ctx.N, ctx.K, ctx.alpha, A, ctx.lda, packed, ctx.N,
+                ctx.bias, ctx.beta, C, ctx.ldc, /*is_weights_const=*/true,
+                /*batch_count=*/1, /*num_threads=*/1, matmul_gated_act_t::none,
+                *tile_params, nullptr, status, nullptr, /*quiet=*/true);
+    } else {
+        matmul_params own = params;
+        bmm_native_tile_params(own, batch_idx, m_start, m_len, ctx.M, ctx.N);
+        taken = native::native_layout_matmul(ctx.layout, ctx.transA, false,
+                m_len, ctx.N, ctx.K, ctx.alpha, A, ctx.lda, packed, ctx.N,
+                ctx.bias, ctx.beta, C, ctx.ldc, /*is_weights_const=*/true,
+                /*batch_count=*/1, /*num_threads=*/1, matmul_gated_act_t::none,
+                own, nullptr, status, nullptr, /*quiet=*/true);
+    }
     if (!taken) status = status_t::unimplemented;
     if (status != status_t::success && ctx.native_status != nullptr) {
         int none = static_cast<int>(status_t::success);
@@ -238,8 +266,6 @@ void native_tile_execute(int batch_idx, int m_start, int m_len, const void *A,
                 none, static_cast<int>(status));
     }
 }
-
-} // namespace
 
 bool bmm_native_reads_operands(
         const matmul_params &params, int batch_count, int M, int N) {
@@ -300,13 +326,6 @@ void bmm_tile_execute(int batch_idx, int m_start, int m_len,
     const void *A = get_matrix_block(
             src_ptr, m_start, 0, ctx.lda, ctx.transA, ctx.src_type_size);
     void *C = get_output_block(dst_ptr, m_start, 0, ctx.ldc, ctx.out_type_size);
-
-    if (ctx.native_packed != nullptr
-            || ctx.native_raw_dt != data_type_t::none) {
-        native_tile_execute(batch_idx, m_start, m_len, A, weight_ptr, C, ctx,
-                params, batch_params);
-        return;
-    }
 
     matmul_params tile_params = params;
     // Shared tiles sum raw columns before the weight-cache lock. Force

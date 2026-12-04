@@ -1523,6 +1523,448 @@ TEST(NativeBrgemmHardeningKernel, MaskedKernelsStoreOnlyTheirColumns) {
     EXPECT_EQ(bad, 0);
 }
 
+// A plain call (beta 0, no bias, no post-op) stores a bf16 dst with the bits
+// the integer rounding gives the sums the same kernel stores as f32
+// (avx512_f32_to_bf16_rne: to nearest even, a NaN quieted), whatever its
+// tile holds: only normal sums, a row of zeros, a row whose sums would be
+// subnormal, a row of infinite ones or of NaNs, or all of them; on the
+// kernels of every row count the registry has at both widths, the masked
+// kernels at every column count and the paired kernels, at an odd and an
+// even K.  The kernels store such a dst by VCVTNEPS2BF16, which rounds
+// every float but a subnormal as the integer rounding does: no sum of a
+// plain call is subnormal, as VDPBF16PS gives a zero for a subnormal
+// result.
+TEST(NativeBrgemmHardeningKernel, PlainStoreRoundsEverySumAsTheIntegers) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    const auto rne = [](float f) {
+        const uint32_t u = bits_of(f);
+        if ((u & 0x7fffffffu) > 0x7f800000u)
+            return static_cast<uint16_t>((u >> 16) | 0x40u);
+        return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    };
+    std::mt19937 gen(23);
+    // A weight of magnitudes near 2^-12: against source rows near 1 the
+    // sums are normal, against rows near 2^-120 below the least normal
+    // float.
+    std::uniform_real_distribution<float> dist(1.0f, 2.0f);
+    const auto value = [&](int exp2) {
+        const float v = std::ldexp(dist(gen), exp2);
+        return bf16_of((gen() & 1u) != 0 ? -v : v);
+    };
+    constexpr uint16_t kUntouched = 0x7fc1;
+    // What the special row of a tile holds: nothing special, zeros, values
+    // that make its sums subnormal, an infinity, a NaN; kAll: a row of each.
+    enum { kNormal, kZeros, kSubnormal, kInf, kNan, kAll, kKinds };
+    int bad = 0, subnormal_sums = 0, zero_sums = 0, nan_sums = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        const nat::bf16_brgemm_paired_fn_t *paired
+                = nr == 32 ? nat::bf16_brgemm_paired_table() : nullptr;
+        ASSERT_NE(masked, nullptr) << nr;
+        for (const int K : {1, 2, 31, 64}) {
+            const int b_stride = 2 * nr;
+            std::vector<uint16_t> b(
+                    static_cast<size_t>((K + 1) / 2) * b_stride);
+            for (uint16_t &x : b)
+                x = value(-12);
+            for (int kind = 0; kind < kKinds; ++kind) {
+                std::vector<uint16_t> a(static_cast<size_t>(12) * K);
+                for (uint16_t &x : a)
+                    x = value(0);
+                const auto fill_row = [&](int r, int what) {
+                    for (int k = 0; k < K; ++k) {
+                        uint16_t &x = a[static_cast<size_t>(r) * K + k];
+                        if (what == kZeros) x = (k & 1) != 0 ? 0x8000 : 0;
+                        if (what == kSubnormal) x = value(-120);
+                        if (what == kInf && k == 0) x = 0x7f80;
+                        if (what == kNan && k == K - 1) x = 0x7fc0;
+                    }
+                };
+                for (int mr = 1; mr <= (nr == 16 ? 6 : 12); ++mr) {
+                    if (kind == kAll) {
+                        for (int r = 0; r < mr; ++r)
+                            fill_row(r, r % kAll);
+                    } else if (kind != kNormal) {
+                        fill_row(mr - 1, kind);
+                    }
+                    const nat::bf16_brgemm_fn_t full
+                            = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+                    ASSERT_NE(full, nullptr) << nr << " " << mr;
+                    const size_t n = static_cast<size_t>(mr) * nr;
+                    std::vector<float> sums(n), scratch(n);
+                    full(a.data(), K, b.data(), b_stride, sums.data(), nr, K, K,
+                            0.0f, nullptr, nat::fused_postop_t::none, nullptr,
+                            0);
+                    std::vector<uint16_t> want(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        want[i] = rne(sums[i]);
+                        const uint32_t u = bits_of(sums[i]) & 0x7fffffffu;
+                        subnormal_sums += u != 0 && u < 0x00800000u;
+                        zero_sums += u == 0;
+                        nan_sums += u > 0x7f800000u;
+                    }
+                    std::vector<uint16_t> got(n, kUntouched);
+                    full(a.data(), K, b.data(), b_stride, scratch.data(), nr, K,
+                            K, 0.0f, nullptr, nat::fused_postop_t::none,
+                            got.data(), nr);
+                    for (size_t i = 0; i < n; ++i)
+                        bad += got[i] != want[i];
+                    if (paired != nullptr) {
+                        std::fill(got.begin(), got.end(), kUntouched);
+                        paired[mr](a.data(), K, b.data(), b_stride, 32,
+                                scratch.data(), nr, K, K, 0.0f, nullptr,
+                                nat::fused_postop_t::none, got.data(), nr);
+                        for (size_t i = 0; i < n; ++i)
+                            bad += got[i] != want[i];
+                    }
+                    for (int cols = 1; cols < nr; ++cols) {
+                        std::fill(got.begin(), got.end(), kUntouched);
+                        masked[mr](a.data(), K, b.data(), b_stride,
+                                scratch.data(), nr, K, K, 0.0f, nullptr,
+                                nat::fused_postop_t::none, got.data(), nr,
+                                cols);
+                        for (int r = 0; r < mr; ++r)
+                            for (int j = 0; j < nr; ++j) {
+                                const size_t i
+                                        = static_cast<size_t>(r) * nr + j;
+                                bad += got[i]
+                                        != (j < cols ? want[i] : kUntouched);
+                            }
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+    // What the stores rest on, and the tiles held what the test is about:
+    // the rows of small values gave zeros.
+    EXPECT_EQ(subnormal_sums, 0);
+    EXPECT_GT(zero_sums, 0);
+    EXPECT_GT(nan_sums, 0);
+}
+
+// The kernels of a plain call of one K pass (bf16_brgemm_plain_table,
+// bf16_brgemm_plain_masked_table), which a call whose every kernel call is
+// one takes in place of the entries that go on to them, against the general
+// kernels (bf16_brgemm_general_table, bf16_brgemm_general_masked_table),
+// which hold and store the sums of the same call by other code (the store
+// of any call, the bf16 of each sum by the integer rounding): the bits of
+// the general kernel in an f32 and in a bf16 destination whose rows lie
+// further apart than the tile is wide, and nothing past the tile's columns,
+// at every row count of both widths and every row and column count of the
+// masked kernels, at an odd and an even K.  The entry, which goes on to the
+// plain kernel, stores those bits too.
+TEST(NativeBrgemmHardeningKernel, PlainKernelsStoreTheBitsOfTheGeneralKernels) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    std::mt19937 gen(29);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr float kUntouchedF32 = -7.0f;
+    constexpr uint16_t kUntouched = 0x7fc1;
+    EXPECT_EQ(nat::bf16_brgemm_plain_table(8), nullptr);
+    EXPECT_EQ(nat::bf16_brgemm_plain_masked_table(8, 1), nullptr);
+    EXPECT_EQ(nat::bf16_brgemm_general_table(8), nullptr);
+    EXPECT_EQ(nat::bf16_brgemm_general_masked_table(8, 1), nullptr);
+    int bad = 0, calls = 0, masked_calls = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_fn_t *plain = nat::bf16_brgemm_plain_table(nr);
+        const nat::bf16_brgemm_fn_t *general
+                = nat::bf16_brgemm_general_table(nr);
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        ASSERT_NE(plain, nullptr) << nr;
+        ASSERT_NE(general, nullptr) << nr;
+        ASSERT_NE(masked, nullptr) << nr;
+        for (const int cols : {0, nr + 1}) {
+            EXPECT_EQ(nat::bf16_brgemm_plain_masked_table(nr, cols), nullptr);
+            EXPECT_EQ(nat::bf16_brgemm_general_masked_table(nr, cols), nullptr);
+        }
+        const int b_stride = 2 * nr, ld = nr + 5;
+        for (const int K : {1, 2, 31, 64}) {
+            std::vector<uint16_t> a(static_cast<size_t>(12) * K),
+                    b(static_cast<size_t>((K + 1) / 2) * b_stride);
+            for (uint16_t &x : a)
+                x = bf16_of(dist(gen));
+            for (uint16_t &x : b)
+                x = bf16_of(dist(gen));
+            // One kernel of mr rows against another of the same call, into
+            // an f32 and into a bf16 destination: run(c, c_bf16, ld_bf16)
+            // calls either.
+            const auto compare = [&](int mr, int cols, const auto &reference,
+                                         const auto &kernel) {
+                const size_t n = static_cast<size_t>(mr) * ld;
+                std::vector<float> want(n, kUntouchedF32),
+                        got(n, kUntouchedF32), scratch(n);
+                std::vector<uint16_t> want16(n, kUntouched),
+                        got16(n, kUntouched);
+                reference(want.data(), nullptr, 0);
+                kernel(got.data(), nullptr, 0);
+                reference(scratch.data(), want16.data(), ld);
+                kernel(scratch.data(), got16.data(), ld);
+                for (int r = 0; r < mr; ++r) {
+                    for (int j = 0; j < ld; ++j) {
+                        const size_t i = static_cast<size_t>(r) * ld + j;
+                        bad += bits_of(got[i]) != bits_of(want[i]);
+                        bad += got16[i] != want16[i];
+                        if (j < cols) continue;
+                        bad += bits_of(got[i]) != bits_of(kUntouchedF32);
+                        bad += got16[i] != kUntouched;
+                    }
+                }
+            };
+            for (int mr = 1; mr <= (nr == 16 ? 6 : 12); ++mr) {
+                const nat::bf16_brgemm_fn_t entry
+                        = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+                ASSERT_NE(entry, nullptr) << nr << " " << mr;
+                ASSERT_NE(plain[mr], nullptr) << nr << " " << mr;
+                ASSERT_NE(general[mr], nullptr) << nr << " " << mr;
+                // The three are functions of their own.
+                EXPECT_NE(plain[mr], general[mr]) << nr << " " << mr;
+                EXPECT_NE(plain[mr], entry) << nr << " " << mr;
+                EXPECT_NE(general[mr], entry) << nr << " " << mr;
+                const auto run = [&](nat::bf16_brgemm_fn_t fn) {
+                    return [&, fn](float *c, uint16_t *c16, int ld16) {
+                        fn(a.data(), K, b.data(), b_stride, c, ld, K, K, 0.0f,
+                                nullptr, nat::fused_postop_t::none, c16, ld16);
+                    };
+                };
+                compare(mr, nr, run(general[mr]), run(plain[mr]));
+                compare(mr, nr, run(general[mr]), run(entry));
+                ++calls;
+            }
+            // The masked kernels have every row count at both widths.
+            for (int cols = 1; cols <= nr; ++cols) {
+                const nat::bf16_brgemm_masked_fn_t *plain_masked
+                        = nat::bf16_brgemm_plain_masked_table(nr, cols);
+                const nat::bf16_brgemm_masked_fn_t *general_masked
+                        = nat::bf16_brgemm_general_masked_table(nr, cols);
+                ASSERT_NE(plain_masked, nullptr) << nr << " " << cols;
+                ASSERT_NE(general_masked, nullptr) << nr << " " << cols;
+                for (int mr = 1; mr <= 12; ++mr) {
+                    ASSERT_NE(plain_masked[mr], nullptr) << nr << " " << mr;
+                    ASSERT_NE(general_masked[mr], nullptr) << nr << " " << mr;
+                    EXPECT_NE(plain_masked[mr], general_masked[mr])
+                            << nr << " " << mr;
+                    const auto run = [&](nat::bf16_brgemm_masked_fn_t fn) {
+                        return [&, fn](float *c, uint16_t *c16, int ld16) {
+                            fn(a.data(), K, b.data(), b_stride, c, ld, K, K,
+                                    0.0f, nullptr, nat::fused_postop_t::none,
+                                    c16, ld16, cols);
+                        };
+                    };
+                    compare(mr, cols, run(general_masked[mr]),
+                            run(plain_masked[mr]));
+                    compare(mr, cols, run(general_masked[mr]), run(masked[mr]));
+                    ++masked_calls;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(calls, 4 * (6 + 12));
+    EXPECT_EQ(masked_calls, 4 * 12 * (16 + 32));
+}
+
+// The general kernels (bf16_brgemm_general_table,
+// bf16_brgemm_general_masked_table), which a call whose kernels store its
+// tiles with a bias or a post-op takes in place of the entries that go on
+// to them: the bits of the entry of the same rows, width and columns for a
+// call with a bias, with a bias and a post-op, and with beta 1, in an f32
+// and in a bf16 destination, and nothing past the tile's columns.  A table
+// that named the kernel of another row count, or at 32 columns the kernel
+// of the wrong run count for the columns of its tile, would store other
+// values or other cells.
+TEST(NativeBrgemmHardeningKernel, GeneralKernelsStoreTheBitsOfTheirEntries) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    std::mt19937 gen(31);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr uint16_t kUntouched = 0x7fc1;
+    struct form_t {
+        float beta;
+        bool bias;
+        nat::fused_postop_t op;
+    };
+    const form_t forms[] = {{0.0f, true, nat::fused_postop_t::none},
+            {0.0f, true, nat::fused_postop_t::relu},
+            {0.0f, false, nat::fused_postop_t::relu},
+            {1.0f, false, nat::fused_postop_t::none}};
+    int bad = 0, calls = 0, masked_calls = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_fn_t *general
+                = nat::bf16_brgemm_general_table(nr);
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        ASSERT_NE(general, nullptr) << nr;
+        ASSERT_NE(masked, nullptr) << nr;
+        const int b_stride = 2 * nr, ld = nr + 5;
+        for (const int K : {1, 31, 64}) {
+            std::vector<uint16_t> a(static_cast<size_t>(12) * K),
+                    b(static_cast<size_t>((K + 1) / 2) * b_stride);
+            std::vector<float> bias(nr), c0(static_cast<size_t>(12) * ld);
+            for (uint16_t &x : a)
+                x = bf16_of(dist(gen));
+            for (uint16_t &x : b)
+                x = bf16_of(dist(gen));
+            for (float &x : bias)
+                x = dist(gen);
+            for (float &x : c0)
+                x = dist(gen);
+            for (const form_t &f : forms) {
+                // want / got: the f32 destination of the call (which beta
+                // reads), then its bf16 destination.
+                const auto compare = [&](int mr, int cols, const auto &entry,
+                                             const auto &kernel) {
+                    const size_t n = static_cast<size_t>(mr) * ld;
+                    std::vector<float> want(c0.begin(), c0.begin() + n),
+                            got(want), scratch_a(want), scratch_b(want);
+                    std::vector<uint16_t> want16(n, kUntouched),
+                            got16(n, kUntouched);
+                    entry(want.data(), nullptr, 0);
+                    kernel(got.data(), nullptr, 0);
+                    entry(scratch_a.data(), want16.data(), ld);
+                    kernel(scratch_b.data(), got16.data(), ld);
+                    for (int r = 0; r < mr; ++r) {
+                        for (int j = 0; j < ld; ++j) {
+                            const size_t i = static_cast<size_t>(r) * ld + j;
+                            bad += bits_of(got[i]) != bits_of(want[i]);
+                            bad += got16[i] != want16[i];
+                            if (j < cols) continue;
+                            bad += bits_of(got[i]) != bits_of(c0[i]);
+                            bad += got16[i] != kUntouched;
+                        }
+                    }
+                };
+                const float *bias_of = f.bias ? bias.data() : nullptr;
+                for (int mr = 1; mr <= (nr == 16 ? 6 : 12); ++mr) {
+                    const nat::bf16_brgemm_fn_t entry
+                            = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+                    ASSERT_NE(entry, nullptr) << nr << " " << mr;
+                    ASSERT_NE(general[mr], nullptr) << nr << " " << mr;
+                    const auto run = [&](nat::bf16_brgemm_fn_t fn) {
+                        return [&, fn](float *c, uint16_t *c16, int ld16) {
+                            fn(a.data(), K, b.data(), b_stride, c, ld, K, K,
+                                    f.beta, bias_of, f.op, c16, ld16);
+                        };
+                    };
+                    compare(mr, nr, run(entry), run(general[mr]));
+                    ++calls;
+                }
+                for (int cols = 1; cols <= nr; ++cols) {
+                    const nat::bf16_brgemm_masked_fn_t *general_masked
+                            = nat::bf16_brgemm_general_masked_table(nr, cols);
+                    ASSERT_NE(general_masked, nullptr) << nr << " " << cols;
+                    for (const int mr : {1, 5, 12}) {
+                        ASSERT_NE(general_masked[mr], nullptr)
+                                << nr << " " << mr;
+                        const auto run = [&](nat::bf16_brgemm_masked_fn_t fn) {
+                            return [&, fn](float *c, uint16_t *c16, int ld16) {
+                                fn(a.data(), K, b.data(), b_stride, c, ld, K, K,
+                                        f.beta, bias_of, f.op, c16, ld16, cols);
+                            };
+                        };
+                        compare(mr, cols, run(masked[mr]),
+                                run(general_masked[mr]));
+                        ++masked_calls;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(calls, 3 * 4 * (6 + 12));
+    EXPECT_EQ(masked_calls, 3 * 4 * 3 * (16 + 32));
+}
+
+// A call in K passes of BK (BK < K) sums the K pairs in the order of one
+// pass, so that with an even BK it stores the bits of the call of one pass:
+// the entries, which no caller of the library gives a BK below K, go on to
+// kernels of their own for such a call (the plain kernel of K passes, and
+// the general one), and those have the bits of the kernels of one pass, for
+// a plain call and for one with a bias and a post-op, into an f32 and into
+// a bf16 destination, at every row count of both widths and for masked
+// tiles of each run count.
+TEST(NativeBrgemmHardeningKernel, KPassesStoreTheBitsOfOnePass) {
+    if (!nat::detect_uarch().avx512bf16) GTEST_SKIP() << "needs AVX512-BF16";
+    std::mt19937 gen(37);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    constexpr uint16_t kUntouched = 0x7fc1;
+    constexpr float kUntouchedF32 = -7.0f;
+    int bad = 0, calls = 0, masked_calls = 0;
+    for (const int nr : {16, 32}) {
+        const nat::bf16_brgemm_masked_fn_t *masked
+                = nat::bf16_brgemm_masked_table(nr);
+        ASSERT_NE(masked, nullptr) << nr;
+        const int b_stride = 2 * nr, ld = nr + 5;
+        for (const int K : {31, 64}) {
+            std::vector<uint16_t> a(static_cast<size_t>(12) * K),
+                    b(static_cast<size_t>((K + 1) / 2) * b_stride);
+            std::vector<float> bias(nr);
+            for (uint16_t &x : a)
+                x = bf16_of(dist(gen));
+            for (uint16_t &x : b)
+                x = bf16_of(dist(gen));
+            for (float &x : bias)
+                x = dist(gen);
+            // run(BK, c, c_bf16, ld_bf16) calls a kernel in passes of BK.
+            const auto compare
+                    = [&](int mr, int cols, int BK, const auto &run) {
+                const size_t n = static_cast<size_t>(mr) * ld;
+                std::vector<float> want(n, kUntouchedF32),
+                        got(n, kUntouchedF32), scratch(n);
+                std::vector<uint16_t> want16(n, kUntouched),
+                        got16(n, kUntouched);
+                run(K, want.data(), nullptr, 0);
+                run(BK, got.data(), nullptr, 0);
+                run(K, scratch.data(), want16.data(), ld);
+                run(BK, scratch.data(), got16.data(), ld);
+                for (int r = 0; r < mr; ++r) {
+                    for (int j = 0; j < ld; ++j) {
+                        const size_t i = static_cast<size_t>(r) * ld + j;
+                        bad += bits_of(got[i]) != bits_of(want[i]);
+                        bad += got16[i] != want16[i];
+                        if (j < cols) continue;
+                        bad += bits_of(got[i]) != bits_of(kUntouchedF32);
+                        bad += got16[i] != kUntouched;
+                    }
+                }
+            };
+            for (const bool plain : {true, false}) {
+                const float *bias_of = plain ? nullptr : bias.data();
+                const nat::fused_postop_t op = plain
+                        ? nat::fused_postop_t::none
+                        : nat::fused_postop_t::relu;
+                for (const int BK : {2, 8}) {
+                    for (int mr = 1; mr <= (nr == 16 ? 6 : 12); ++mr) {
+                        const nat::bf16_brgemm_fn_t entry
+                                = nat::select_bf16_brgemm_tall_kernel(mr, nr);
+                        ASSERT_NE(entry, nullptr) << nr << " " << mr;
+                        compare(mr, nr, BK,
+                                [&](int bk, float *c, uint16_t *c16, int ld16) {
+                            entry(a.data(), K, b.data(), b_stride, c, ld, K, bk,
+                                    0.0f, bias_of, op, c16, ld16);
+                        });
+                        ++calls;
+                    }
+                    for (const int cols : {1, nr / 2 + 1, nr - 1})
+                        for (const int mr : {1, 5, 12}) {
+                            compare(mr, cols, BK,
+                                    [&](int bk, float *c, uint16_t *c16,
+                                            int ld16) {
+                                masked[mr](a.data(), K, b.data(), b_stride, c,
+                                        ld, K, bk, 0.0f, bias_of, op, c16, ld16,
+                                        cols);
+                            });
+                            ++masked_calls;
+                        }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(bad, 0);
+    EXPECT_EQ(calls, 2 * 2 * 2 * (6 + 12));
+    EXPECT_EQ(masked_calls, 2 * 2 * 2 * 2 * 3 * 3);
+}
+
 // With beta 1 the masked kernels read and write C's first cols columns only:
 // the full kernel's bits there from the same C, and nothing past them.
 TEST(NativeBrgemmHardeningKernel, MaskedKernelsReadOnlyTheirColumnsOfC) {

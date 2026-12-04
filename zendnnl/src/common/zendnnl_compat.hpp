@@ -37,12 +37,21 @@
  * | ZENDNNL_TARGET(isa)         | __attribute__((target(isa)))             | (empty)               |
  * | ZENDNNL_INLINE_TARGET(isa)  | __attribute__((always_inline,target(isa)))| __forceinline        |
  * | ZENDNNL_TARGET_NOINLINE(isa)| __attribute__((target(isa),noinline))    | __declspec(noinline)  |
+ * | ZENDNNL_TARGET_NOIPA(isa)   | GCC: __attribute__((target(isa),noipa)); | __declspec(noinline)  |
+ * |                             | Clang: as ZENDNNL_TARGET_NOINLINE(isa)   |                       |
  * | ZENDNNL_ALWAYS_INLINE       | __attribute__((always_inline))           | __forceinline         |
  * | ZENDNNL_LAMBDA_ALWAYS_INLINE| __attribute__((always_inline))           | (empty)               |
  * | ZENDNNL_NOINLINE            | __attribute__((noinline))                | __declspec(noinline)  |
  * | ZENDNNL_HOT                 | __attribute__((hot))                     | (empty)               |
  * | ZENDNNL_FLATTEN             | __attribute__((flatten))                 | (empty)               |
  * | ZENDNNL_EXPECT(e, v)        | __builtin_expect((e), (v))               | (e)                   |
+ *
+ * ZENDNNL_TARGET_NOIPA is ZENDNNL_TARGET_NOINLINE for a function that must keep
+ * its signature as written: on GCC `noipa` also stops the interprocedural
+ * passes from cloning it without the arguments it does not read, which moves
+ * the ones it does. A function another one of the same signature jumps to
+ * takes it, so that the jump leaves every argument where it is. Clang has no
+ * such attribute and takes the noinline form.
  *
  * ZENDNNL_LAMBDA_ALWAYS_INLINE is the lambda-safe form of ZENDNNL_ALWAYS_INLINE.
  * A lambda's inline attribute sits in the TRAILING position (after the parameter
@@ -57,6 +66,7 @@
 #define ZENDNNL_TARGET(isa)
 #define ZENDNNL_INLINE_TARGET(isa) __forceinline
 #define ZENDNNL_TARGET_NOINLINE(isa) __declspec(noinline)
+#define ZENDNNL_TARGET_NOIPA(isa) __declspec(noinline)
 #define ZENDNNL_ALWAYS_INLINE __forceinline
 #define ZENDNNL_LAMBDA_ALWAYS_INLINE
 #define ZENDNNL_NOINLINE __declspec(noinline)
@@ -69,6 +79,11 @@
 #define ZENDNNL_TARGET(isa) __attribute__((target(isa)))
 #define ZENDNNL_INLINE_TARGET(isa) __attribute__((always_inline, target(isa)))
 #define ZENDNNL_TARGET_NOINLINE(isa) __attribute__((target(isa), noinline))
+#if defined(__GNUC__) && !defined(__clang__)
+#define ZENDNNL_TARGET_NOIPA(isa) __attribute__((target(isa), noipa))
+#else
+#define ZENDNNL_TARGET_NOIPA(isa) ZENDNNL_TARGET_NOINLINE(isa)
+#endif
 #define ZENDNNL_ALWAYS_INLINE __attribute__((always_inline))
 #define ZENDNNL_LAMBDA_ALWAYS_INLINE __attribute__((always_inline))
 #define ZENDNNL_NOINLINE __attribute__((noinline))

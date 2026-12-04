@@ -72,6 +72,36 @@ bf16_brgemm_fn_t select_bf16_brgemm_kernel(int MR, int NR);
 ZENDNNL_TARGET("avx512f,avx512bf16,fma")
 bf16_brgemm_fn_t select_bf16_brgemm_tall_kernel(int MR, int NR);
 
+/// The kernels of plain calls of one K pass (beta 0, no bias, no post-op,
+/// BK >= K) by MR, 1 .. 12 at NR 32 and 1 .. 6 at NR 16 (entry 0 null), or
+/// nullptr for any other NR: what the kernels of
+/// select_bf16_brgemm_tall_kernel go on to for such a call, for a caller
+/// whose every call is one.
+const bf16_brgemm_fn_t *bf16_brgemm_plain_table(int NR);
+
+/// The same of the masked kernels of NR 16 or 32 by MR, 1 .. 12 (entry 0
+/// null), for tiles of cols columns (1 .. NR): what the kernels of
+/// bf16_brgemm_masked_table go on to for a plain call of one K pass on that
+/// many columns.  nullptr for any other NR or column count.
+const bf16_brgemm_masked_fn_t *bf16_brgemm_plain_masked_table(int NR, int cols);
+
+/// The kernels of any call of one K pass (any beta, bias and post-op,
+/// BK >= K) by MR, 1 .. 12 at NR 32 and 1 .. 6 at NR 16 (entry 0 null), or
+/// nullptr for any other NR: the sums and the store the kernels of
+/// select_bf16_brgemm_tall_kernel go on to for a call that is not plain,
+/// without the loop of the passes of BK, with the bits those give every
+/// call of one K pass, for a caller whose every call is one with a bias or
+/// a post-op.
+const bf16_brgemm_fn_t *bf16_brgemm_general_table(int NR);
+
+/// The same of the masked kernels of NR 16 or 32 by MR, 1 .. 12 (entry 0
+/// null), for tiles of cols columns (1 .. NR): the sums and the store the
+/// kernels of bf16_brgemm_masked_table go on to for a call of one K pass
+/// that is not plain on that many columns.  nullptr for any other NR or
+/// column count.
+const bf16_brgemm_masked_fn_t *bf16_brgemm_general_masked_table(
+        int NR, int cols);
+
 } // namespace native
 } // namespace matmul
 } // namespace lowoha

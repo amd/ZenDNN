@@ -104,22 +104,30 @@ inline void zendnnl_parallel_for(const int64_t begin, const int64_t end,
     if (eptr) { std::rethrow_exception(eptr); }
 }
 
+// The element offsets below are computed in size_t: row_start * lda as ints
+// overflows for a tile that starts inside a matrix of rows far apart.
 inline const void *get_matrix_block(const void *base, int row_start,
         int col_start, int lda, bool trans, size_t type_size) {
     if (trans) {
         // Accessing column-major layout when transposed
         return static_cast<const uint8_t *>(base)
-                + (col_start * lda + row_start) * type_size;
+                + (static_cast<size_t>(col_start) * static_cast<size_t>(lda)
+                          + static_cast<size_t>(row_start))
+                * type_size;
     } else {
         return static_cast<const uint8_t *>(base)
-                + (row_start * lda + col_start) * type_size;
+                + (static_cast<size_t>(row_start) * static_cast<size_t>(lda)
+                          + static_cast<size_t>(col_start))
+                * type_size;
     }
 }
 
 inline void *get_output_block(
         void *base, int row_start, int col_start, int ldc, size_t type_size) {
     return static_cast<uint8_t *>(base)
-            + (row_start * ldc + col_start) * type_size;
+            + (static_cast<size_t>(row_start) * static_cast<size_t>(ldc)
+                      + static_cast<size_t>(col_start))
+            * type_size;
 }
 
 inline int get_batch_index(int b, int batch_size) {

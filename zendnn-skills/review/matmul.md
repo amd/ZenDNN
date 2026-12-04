@@ -86,9 +86,13 @@ Current pairing:
   algorithm and must apply that algorithm's post-op and dtype limits. Under
   `ZENDNNL_BMM_ALGO=3` or `6`, or with none set under
   `ZENDNNL_MATMUL_ALGO=3` or `6`, the tiles run on the native BRGEMM
-  (`bmm_native_execute`): each weight of the batch is packed once for the
-  call, nothing is cached, and a call whose tiles it does not run returns
-  their status without falling back. A batched call on native prepacks runs its tiles over them
+  (`bmm_native_execute`): the threads of one region take equal shares of the
+  batch x M rows, a thread packs the weight of the matrix it is on into a
+  pack of its own (a weight the batch shares, and a few large weights, are
+  packed once before the tiles; plain narrow or decode calls and an f32
+  call that only stores its sums read the raw weights and pack none),
+  nothing is cached, and a call whose tiles it does not run returns their
+  status without falling back. A batched call on native prepacks runs its tiles over them
   where the process names a native algorithm for its single or its batched
   calls (`native_bmm_prepacks_selected`); elsewhere it keeps the route it had.
   A call that quantizes the source of an s8 weight runs its tiles after the
@@ -203,8 +207,11 @@ or native change. Highlight any edit that moves them.
   It does not use the single-matmul kernel or `group_matmul_direct`. Where
   `native_bmm_selected` holds (a native `ZENDNNL_BMM_ALGO`, or none under a
   native `ZENDNNL_MATMUL_ALGO`), `bmm::bmm_native_execute` runs the tiles
-  first, each as one native BRGEMM call on a weight packed for the batched
-  call; a call it turns away returns its status with dst untouched. Flag a
+  first: where every tile takes the same params a thread prepares one
+  native BRGEMM call (`native_matrix_tiles_t`) and runs the rows of its
+  share on it, and any other tile is a native BRGEMM call of its own, on a
+  weight packed for the batched call or read where it lies; a call it turns
+  away returns its status with dst untouched. Flag a
   change that lets a default process (no native algorithm named) reach it.
 - `batched_sgemm` stays the F16 batch path only when bias and post-ops are
   absent.

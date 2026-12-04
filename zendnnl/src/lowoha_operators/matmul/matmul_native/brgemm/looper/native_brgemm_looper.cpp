@@ -16,6 +16,8 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -98,6 +100,25 @@ constexpr int max_slabs(native_kernel_kind_t kind) {
 /// Runs of 16 columns of a slab of kind's kernels.
 constexpr int slab_runs(native_kernel_kind_t kind) {
     return native_slab_cols(kind) / 16;
+}
+
+/// rows rows of cols floats (1 .. 32), ld_src apart at src, to rows ld_dst
+/// apart at dst: the columns of a tile of fewer columns than its kernel,
+/// from the kernel's sums to an f32 destination.
+ZENDNNL_TARGET("avx512f")
+void copy_f32_columns(const float *src, size_t ld_src, float *dst,
+        size_t ld_dst, int rows, int cols) {
+    const __mmask16 lo = cols >= 16 ? static_cast<__mmask16>(0xFFFF)
+                                    : static_cast<__mmask16>((1u << cols) - 1);
+    const __mmask16 hi = cols > 16
+            ? static_cast<__mmask16>((1u << (cols - 16)) - 1)
+            : static_cast<__mmask16>(0);
+    for (int r = 0; r < rows; ++r, src += ld_src, dst += ld_dst) {
+        _mm512_mask_storeu_ps(dst, lo, _mm512_maskz_loadu_ps(lo, src));
+        if (hi != 0)
+            _mm512_mask_storeu_ps(
+                    dst + 16, hi, _mm512_maskz_loadu_ps(hi, src + 16));
+    }
 }
 
 /// The kernel calls of tiles column tiles from n0 on the kernels of float
@@ -184,6 +205,26 @@ void route_block(const native_plan_t &p, const void *ops,
                         call(mr, a, slab_b[s], d + s * slab, op.ldc, kl, beta);
                     continue;
                 }
+                if constexpr (tiles_t::tail_from_sums) {
+                    // The last tile of a weight of padded columns, of a
+                    // call whose f32 dst the kernels write themselves (the
+                    // store alone, in one pass): its sums go to acc, by the
+                    // kernels of 16 columns when it has no more, and its
+                    // columns from there to dst as they are.
+                    if (op.dst != nullptr && Tail && cols < p.nr && one_pass
+                            && slabs == 1) {
+                        if (cols <= 16 && op.runs != nullptr)
+                            op.runs[mr](a, op.lda, slab_b[0], b_stride,
+                                    tile_acc, p.nr, kl, kl, beta);
+                        else
+                            call(mr, a, slab_b[0], tile_acc, p.nr, kl, beta);
+                        copy_f32_columns(tile_acc, p.nr,
+                                op.dst + static_cast<size_t>(m0 + ir) * op.ldc
+                                        + n,
+                                op.ldc, mr, cols);
+                        continue;
+                    }
+                }
                 if constexpr (tiles_t::direct_store) {
                     if (op.direct && Tail && cols < p.nr
                             && op.masked != nullptr) {
@@ -192,14 +233,16 @@ void route_block(const native_plan_t &p, const void *ops,
                         const float *bias = op.direct_bias != nullptr
                                 ? op.direct_bias + n
                                 : nullptr;
+                        const auto masked = cols == op.last_cols
+                                ? op.masked_last[mr]
+                                : op.masked[mr];
                         if (ep.dst_dt == data_type_t::bf16)
-                            op.masked[mr](a, op.lda, slab_b[0], b_stride,
-                                    tile_acc, p.nr, kl, kl, beta, bias,
-                                    ep.direct_op,
+                            masked(a, op.lda, slab_b[0], b_stride, tile_acc,
+                                    p.nr, kl, kl, beta, bias, ep.direct_op,
                                     static_cast<uint16_t *>(ep.dst) + at,
                                     ep.ldc, cols);
                         else
-                            op.masked[mr](a, op.lda, slab_b[0], b_stride,
+                            masked(a, op.lda, slab_b[0], b_stride,
                                     static_cast<float *>(ep.dst) + at, ep.ldc,
                                     kl, kl, beta, bias, ep.direct_op, nullptr,
                                     0, cols);
@@ -1117,6 +1160,254 @@ status_t native_brgemm_execute_on_tiles(const GemmDescriptor &desc,
         const void *bias, const matmul_params &params, const char **why) {
     return run_tiles<false>(
             desc, weight, src, dst, bias, params, why, &kTilesOnly, false);
+}
+
+/// The units of a prepared call at most: a plan of more is not prepared.
+constexpr int64_t kMaxPreparedUnits = int64_t {1} << 20;
+
+/// What prepare() made of the call: the plan, the epilogue, the operands of
+/// its route and the view of the weight, which run() points at each matrix,
+/// and what the two ways to run it make at their first use: run_rows() the
+/// units of the plan on one thread, in their order, and reads_raw() the
+/// block of the last columns of a raw weight.  A thread whose rows all run
+/// one way makes nothing for the other.
+struct native_matrix_tiles_t::state_t {
+    GemmDescriptor desc;
+    native_weight_ref_t weight;
+    native_plan_t plan;
+    native_epilogue_t ep;
+    native_bf16_operands_t bf16_op;
+    native_f32_operands_t f32_op;
+    native_weight_view_t view;
+    unit_block_t block = nullptr;
+    const void *ops = nullptr;
+    /// Null until make_units().
+    std::unique_ptr<native_work_unit_t[]> units;
+    int unit_count = 0;
+    /// reads_raw(): the call's f32 kernels read a raw weight.
+    bool raw = false;
+    /// The columns of the raw weight past its last whole block, K rows of
+    /// kNativeLayoutPackNr floats, zero past them: of the weight at tail_of.
+    /// Null until reads_raw() when N has such columns.
+    std::unique_ptr<float[]> tail;
+    const void *tail_of = nullptr;
+
+    bool make_units();
+};
+
+/// The units native_run_cpu_team gives the one worker of the call, in the
+/// order run_rows() takes them; false without memory for them.  prepare()
+/// checked their count.
+bool native_matrix_tiles_t::state_t::make_units() {
+    const native_partition_t part(plan, desc.M, 0, plan.n_tiles);
+    const int64_t bound = part.units();
+    if (bound < 1 || bound > kMaxPreparedUnits) return false;
+    std::unique_ptr<native_work_unit_t[]> made(
+            new (std::nothrow) native_work_unit_t[static_cast<size_t>(bound)]);
+    if (!made) return false;
+    native_unit_deal_t deal;
+    if (part.kind(1) == native_partition_kind_t::blocks) part.deal(1, deal);
+    int64_t count = 0;
+    part.for_each(0, 1, [&](const native_work_unit_t &u) {
+        if (count < bound) made[static_cast<size_t>(count)] = u;
+        ++count;
+    }, &deal);
+    if (count > bound) return false;
+    // The units of a row block one after the other, whatever the plan's
+    // order: the threads of a batched call each read their own matrices,
+    // from memory, and a matrix of source rows past L2 is then read once,
+    // not once per column tile.  The weight's layout, which every row block
+    // reads again, stays in L2 when it fits half of it; a larger one keeps
+    // the plan's order.
+    if (view.bytes() <= static_cast<size_t>(detect_uarch().l2_bytes) / 2)
+        std::sort(made.get(), made.get() + count,
+                [](const native_work_unit_t &a, const native_work_unit_t &b) {
+            return a.m0 != b.m0 ? a.m0 < b.m0 : a.n0 < b.n0;
+        });
+    units = std::move(made);
+    unit_count = static_cast<int>(count);
+    return true;
+}
+
+native_matrix_tiles_t::native_matrix_tiles_t() = default;
+
+native_matrix_tiles_t::~native_matrix_tiles_t() {
+    delete state_;
+}
+
+status_t native_matrix_tiles_t::prepare(const GemmDescriptor &desc_in,
+        const native_weight_ref_t &weight_in, const void *src, void *dst,
+        const void *bias, const matmul_params &params, const char **why) {
+    delete state_;
+    state_ = nullptr;
+    std::unique_ptr<state_t> s(new (std::nothrow) state_t);
+    if (!s) return status_t::unimplemented;
+    s->desc = desc_in;
+    s->weight = weight_in;
+    const GemmDescriptor &desc = s->desc;
+    // The steps of run_tiles, in its order, up to the run.
+    const native_execute_call_t c
+            = make_call(desc, s->weight, src, dst, bias, params);
+    status_t st = check_call(c, why);
+    if (st != status_t::success) return st;
+    if (!(c.bf16 || c.f32) || !s->weight.prepacked || desc.transA || desc.M < 2
+            || desc.gated_act != matmul_gated_act_t::none)
+        return status_t::unimplemented;
+    const native_int8_decision_t decision;
+    const native_problem_t problem = make_native_problem(
+            desc, params, bias, s->weight.pack_nr, decision);
+    if (problem.threads != 1) return status_t::unimplemented;
+    s->plan = native_planner().plan(problem);
+    const native_plan_t &p = s->plan;
+    if (p.gemv) return status_t::unimplemented;
+    // The epilogue without the rows of a softmax or of staged halves
+    // (buffers false): a call with either is turned away here, by what the
+    // epilogue says of its post-ops, before any such buffer is made.  A
+    // softmax counts the columns of its rows as the tiles of one call store
+    // them.
+    st = prepare_call_epilogue(c, decision, false, false, false, s->ep, why);
+    if (st != status_t::success) return st;
+    if (s->ep.softmax_at < s->ep.ops.size() || s->ep.staged_halves)
+        return status_t::unimplemented;
+    if (c.bf16) {
+        st = native_bf16_prepare(c, p, 1, s->ep, false, s->bf16_op);
+        s->ops = &s->bf16_op;
+    } else {
+        st = native_f32_prepare(c, p, 1, s->ep, s->f32_op);
+        s->ops = &s->f32_op;
+    }
+    if (st != status_t::success) return st;
+    // The weight is a prepack of the caller's (checked above), so the lease
+    // holds nothing of the view's and the view may outlive it: run_rows()
+    // points the view at the pack of each matrix.
+    native_weight_lease_t lease;
+    st = acquire_native_weight(s->weight, desc.wei_dt, desc.K, desc.N, desc.ldb,
+            desc.transB, s->view, lease, 1);
+    if (st != status_t::success) return st;
+    s->view.paired = false;
+    const bool tail = s->view.N % kNativeLayoutPackNr != 0;
+    if (c.bf16)
+        s->block = tail ? &route_block<native_route_t::bf16, true>
+                        : &route_block<native_route_t::bf16, false>;
+    else
+        s->block = tail ? &route_block<native_route_t::f32, true>
+                        : &route_block<native_route_t::f32, false>;
+    // The units of the plan are made by the first run_rows() (make_units):
+    // their count is checked here, so that a plan of too many is turned
+    // away before a row is run.
+    const int64_t units = native_partition_t(p, desc.M, 0, p.n_tiles).units();
+    if (units < 1 || units > kMaxPreparedUnits) return status_t::unimplemented;
+    if (native_thread_scratch(p.scratch_floats) == nullptr)
+        return status_t::unimplemented;
+    // A call the f32 kernels store themselves, in one pass, reads a raw
+    // weight as well as its layout (reads_raw).
+    s->raw = c.f32 && s->f32_op.dst != nullptr && p.kc >= desc.K
+            && native_tile_slab_cols(native_kernel_kind_t::f32, p.nr)
+                    == kNativeLayoutPackNr;
+    // No plan line: the tiles of a batched call log none, its call logs one.
+    state_ = s.release();
+    return status_t::success;
+}
+
+bool native_matrix_tiles_t::reads_raw() {
+    if (state_ == nullptr || !state_->raw) return false;
+    state_t &s = *state_;
+    // The block of the last columns when N is no whole blocks, zero past
+    // them, made once: without memory for it the call reads no raw weight.
+    if (s.desc.N % kNativeLayoutPackNr != 0 && !s.tail) {
+        const size_t floats
+                = static_cast<size_t>(s.desc.K) * kNativeLayoutPackNr;
+        s.tail.reset(new (std::nothrow) float[floats]());
+        s.raw = s.tail != nullptr;
+    }
+    return s.raw;
+}
+
+status_t native_matrix_tiles_t::run_rows_raw(const void *src,
+        const void *weight, int ldb, void *dst, int m0, int rows) {
+    state_t &s = *state_;
+    const native_plan_t &p = s.plan;
+    constexpr int kBlock = kNativeLayoutPackNr;
+    const int N = s.desc.N, K = s.desc.K;
+    const int lda = s.f32_op.lda, ldc = s.f32_op.ldc;
+    const int tail_cols = N % kBlock, whole = N - tail_cols;
+    // The block of the last columns is reads_raw()'s: none, no row.
+    if (tail_cols != 0 && !s.tail) return status_t::failure;
+    // The sums of the last columns, before they are stored: one row call.
+    float *acc = native_thread_scratch(p.scratch_floats);
+    if (acc == nullptr) return status_t::failure;
+    const float *A = static_cast<const float *>(src);
+    const float *B = static_cast<const float *>(weight);
+    float *C = static_cast<float *>(dst);
+    if (tail_cols != 0 && s.tail_of != weight) {
+        copy_f32_columns(B + whole, ldb, s.tail.get(), kBlock, K, tail_cols);
+        s.tail_of = weight;
+    }
+    // Row block by row block, each over every 32 columns in turn: the
+    // order of run_rows(), and its row calls.
+    const int m1 = m0 + rows;
+    for (int r0 = m0; r0 < m1; r0 += p.mb) {
+        const int r1 = std::min(m1, r0 + p.mb);
+        for (int n = 0; n < N; n += kBlock) {
+            const bool last = n >= whole;
+            const float *b = last ? s.tail.get() : B + n;
+            const int b_stride = last ? kBlock : ldb;
+            for (int ir = r0; ir < r1; ir += p.mr) {
+                const int mr = std::min(p.mr, r1 - ir);
+                const float *a = A + static_cast<size_t>(ir) * lda;
+                float *d = C + static_cast<size_t>(ir) * ldc + n;
+                if (!last) {
+                    s.f32_op.kern[mr](a, lda, b, b_stride, d, ldc, K, K, 0.0f);
+                    continue;
+                }
+                if (tail_cols <= 16 && s.f32_op.runs != nullptr)
+                    s.f32_op.runs[mr](
+                            a, lda, b, b_stride, acc, kBlock, K, K, 0.0f);
+                else
+                    s.f32_op.kern[mr](
+                            a, lda, b, b_stride, acc, kBlock, K, K, 0.0f);
+                copy_f32_columns(acc, kBlock, d, ldc, mr, tail_cols);
+            }
+        }
+    }
+    return status_t::success;
+}
+
+status_t native_matrix_tiles_t::run(
+        const void *src, const void *packed, void *dst) {
+    return run_rows(src, packed, dst, 0, state_->desc.M);
+}
+
+status_t native_matrix_tiles_t::run_rows(
+        const void *src, const void *packed, void *dst, int m0, int rows) {
+    state_t &s = *state_;
+    // The units of the plan, at the first rows the call runs this way.
+    if (!s.units && !s.make_units()) return status_t::failure;
+    // The thread's scratch: a call between two matrices may have grown it.
+    float *acc = native_thread_scratch(s.plan.scratch_floats);
+    if (acc == nullptr) return status_t::failure;
+    s.view.base = static_cast<const uint8_t *>(packed);
+    s.ep.dst = dst;
+    s.ep.beta_src = dst;
+    if (s.ops == &s.bf16_op) {
+        s.bf16_op.A = static_cast<const uint16_t *>(src);
+        if (s.bf16_op.dst != nullptr) s.bf16_op.dst = static_cast<float *>(dst);
+    } else {
+        s.f32_op.A = static_cast<const float *>(src);
+        if (s.f32_op.dst != nullptr) s.f32_op.dst = static_cast<float *>(dst);
+    }
+    // The rows of each unit in the range: a unit's rows are computed row
+    // call by row call, each from its own row on, so that part of a unit
+    // is the same sums as the unit's.
+    const int K = s.desc.K, m1 = m0 + rows;
+    for (int i = 0; i < s.unit_count; ++i) {
+        const native_work_unit_t &u = s.units[i];
+        const int lo = std::max(u.m0, m0), hi = std::min(u.m0 + u.rows, m1);
+        if (lo < hi)
+            s.block(s.plan, s.ops, s.view, s.ep, hi - lo, K, lo, u.n0, u.tiles,
+                    acc);
+    }
+    return status_t::success;
 }
 
 } // namespace native

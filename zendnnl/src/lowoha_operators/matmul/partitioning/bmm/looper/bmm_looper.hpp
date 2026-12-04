@@ -44,18 +44,40 @@ void bmm_execute(const char layout, const bool transA, const bool transB,
 
 /// A batched call with the native BRGEMM as the kernel of its tiles.
 ///
-/// The layer is the one of bmm_execute: the planner blocks M, and the
-/// parallel loops run the batch x M-block tiles.  Each tile is a call of the
-/// native BRGEMM on the calling thread (bmm_tile_execute), over the weight
-/// of its batch in the native layout (native_pack_weight), which every tile
-/// of the batch reads where it lies.
+/// The threads of one parallel region take equal shares of the batch x M
+/// rows, one after the other, and a thread runs a tile for each matrix its
+/// share reaches into: the rows of that matrix in its share, on the calling
+/// thread, over the weight of its batch in the native layout.  A share ends
+/// inside a matrix only where it leaves tiles of two or more rows; a call
+/// of few rows runs on the threads its rows keep busy.  Where every tile
+/// takes the same params (bmm_native_tile_params_vary), a thread prepares
+/// one call of the native BRGEMM and runs its tiles on it
+/// (native_matrix_tiles_t), so that a tile costs its kernels alone; the
+/// tiles of any other call, and of a call that prepares none, are calls of
+/// their own (bmm_native_tile).  Either way a matrix has the bits of one
+/// call of the native BRGEMM on it.
 ///
 /// packed null: weight holds the Batch_B raw matrices of the call ([K, N]
 /// ldb apart, [N, K] with transB), batch_stride_wei elements apart (by
-/// default a matrix apart).  Each is packed into the native layout once for
-/// the call, into a bounded reusable scratch arena, except eligible plain
-/// BF16/F32 decode or narrow-N calls whose kernels read the raw weight.
-/// No weight layout is cached and no caller buffer is written.
+/// default a matrix apart).  Each is packed into the native layout
+/// (native_pack_weight) for the call, into its lease of a bounded reusable
+/// scratch arena: a thread packs the weight of the matrix it is on into a
+/// pack of its own in the lease, once for the tiles of that matrix in its
+/// share; a weight every batch shares is packed once, and a few large
+/// weights are packed part by part by the threads of the call, before the
+/// tiles, whose shares then run in a region of the same team (so that the
+/// runtime does not resize its team between the two, where the shares are
+/// fewer than its threads).  Nothing is packed where the kernels read the
+/// raw weights where they lie: eligible plain BF16/F32 decode or narrow-N
+/// calls, for which raw_execution is true (the line of the call then names
+/// layout=raw), on the raw-weight kernels (bmm_native_raw_tile, whose bf16
+/// sums of one column are grouped otherwise than a call of the native
+/// BRGEMM groups them) or, of an f32 call of two rows or more, on the
+/// kernels of its prepared call; and a prepared f32 call of more rows than
+/// one share that only stores its sums (native_matrix_tiles_t::reads_raw),
+/// whose native kernels read the rows of the raw [K, N] weights in place of
+/// a pack (raw_execution false: a call on the native tiles, as when it
+/// packs).  No weight layout is cached and no caller buffer is written.
 /// packed not null: the matrices already in the native layout (native
 /// prepacks), packed_stride bytes apart (one shared matrix when 0), read
 /// where they lie; weight is not read.
@@ -69,7 +91,9 @@ void bmm_execute(const char layout, const bool transA, const bool transB,
 /// batch, or the native BRGEMM does not serve a tile's form
 /// (native_layout_check).  dst and the weight are then untouched.
 /// Returns true when the tiles ran, with status success, or the status of
-/// the first tile that failed (dst is then partly written).
+/// the first tile that failed, failure when a thread had no pack, could not
+/// pack a weight or threw (dst is then partly written).  No exception
+/// leaves the shares.
 ///
 /// For a row-major or column-major call of batch_count > 1 that
 /// matmul_direct's checks took, with num_threads the threads of its

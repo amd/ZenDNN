@@ -33,7 +33,9 @@ using native_f32_operands_t
         = native_block_operands_t<float, native_fp32_ukernel_fn_t>;
 
 /// The FP32 source rows (native_prepare_source_rows), then the kernels and
-/// the destination (native_take_block_kernels).
+/// the destination (native_take_block_kernels); where the kernels write the
+/// destination themselves, also the kernels of 16 columns, which compute a
+/// last tile of at most 16 columns (tail_from_sums).
 ZENDNNL_ALWAYS_INLINE inline status_t native_f32_prepare(
         const native_execute_call_t &c, const native_plan_t &p, int threads,
         const native_epilogue_t &ep, native_f32_operands_t &op) {
@@ -44,12 +46,18 @@ ZENDNNL_ALWAYS_INLINE inline status_t native_f32_prepare(
                 p.mr, " rows at nr ", p.nr);
         return status_t::failure;
     }
+    const native_kernel_registry_t &kernels = native_kernel_registry();
+    if (op.dst != nullptr && op.runs == nullptr
+            && kernels.covers(native_kernel_kind_t::f32, p.mr, 16))
+        op.runs = kernels.table<native_kernel_kind_t::f32>(16);
     return status_t::success;
 }
 
 template <>
 struct native_block_traits<native_route_t::f32>
-    : native_block_route_traits<native_f32_operands_t, float, float> {};
+    : native_block_route_traits<native_f32_operands_t, float, float> {
+    static constexpr bool tail_from_sums = true;
+};
 
 /// The FP32 GEMV kernel of an M = 1 call over the blocks cols, which the
 /// core's GEMV driver runs on the call's source row.  The kernels read

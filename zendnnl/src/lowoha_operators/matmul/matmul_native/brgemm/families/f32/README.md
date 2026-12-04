@@ -18,9 +18,12 @@ is the built-in one.
 ## Execution
 
 `f32_exec.hpp`: `native_f32_prepare`, once per call (the
-source rows, then the kernels and the destination);
+source rows, then the kernels and the destination, with the kernels of 16
+columns where the kernels write the destination themselves);
 `native_block_traits<native_route_t::f32>`, which `route_block` reads at
-compile time; `native_f32_gemv_kernel` (the M = 1 kernel of the call's
+compile time, with `tail_from_sums`: the last tile of a weight of padded
+columns, of such a call in one K pass, is stored from its sums with no
+epilogue; `native_f32_gemv_kernel` (the M = 1 kernel of the call's
 blocks, which the core's GEMV driver runs).
 
 ## Machine conditions

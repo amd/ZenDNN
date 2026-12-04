@@ -189,6 +189,21 @@ bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
         matmul_gated_act_t gated_act, const matmul_params &params,
         status_t &status, const char *&reason);
 
+class native_matrix_tiles_t; // native_brgemm_looper.hpp
+
+/// native_layout_check of one matrix of a batched call on a weight in the
+/// native layout (params as bmm_native_tile_params makes them; weight where
+/// native_pack_weight packs or will pack it, no byte of which is read),
+/// which keeps the call it checked in tiles: true when tiles.run() and
+/// tiles.run_rows() run the matrices of the call's shape and params, false
+/// when they run as calls of native_layout_matmul instead, or not at all
+/// (native_matrix_tiles_t::prepare; native_layout_check tells which).  Runs
+/// nothing and logs nothing.
+bool native_layout_prepare(native_matrix_tiles_t &tiles, char layout,
+        bool transA, int M, int N, int K, float alpha, const void *src, int lda,
+        const void *weight, const void *bias, float beta, void *dst, int ldc,
+        const matmul_params &params);
+
 class native_weight_raw_hold_t;
 
 /// For a call of layout native_layout_matmul handed back, or a batched call

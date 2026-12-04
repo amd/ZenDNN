@@ -43,7 +43,12 @@ field of its own: the rules set the generic `traversal` and `sb_blocks`.
 `bf16_exec.hpp`: `native_bf16_prepare`, once per call
 (the source rows, the kernels of the plan's rows per call and, for tiles
 that pair gated halves, the paired kernels, the destination of a direct
-store); `native_block_traits<native_route_t::bf16>` (the operands, the
+store; for a call of one K pass whose kernels add no bias and apply no
+post-op, the plain kernels themselves, `bf16_brgemm_plain_table`, and for
+one whose kernels store its tiles with a bias or a post-op the general
+ones, `bf16_brgemm_general_table`, in place of the entries that go on to
+them);
+`native_block_traits<native_route_t::bf16>` (the operands, the
 kernel calls and the direct-store flag, which `route_block` reads at
 compile time; the direct and masked store calls stay in `route_block`, on
 the BF16 operands and kernel signature); `native_bf16_gemv_kernel` (the
