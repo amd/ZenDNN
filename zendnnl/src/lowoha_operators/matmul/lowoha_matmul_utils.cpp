@@ -104,8 +104,8 @@ status_t validate_w4a8_inputs(
     // contract: a GGML Q4_0 weight arrives as s4 with a pre-quantized s8 source
     // and carries its scales inside the packed blob, so the checks below (which
     // require an explicit {G,N} wei_scale) do not apply.  Such a weight is
-    // validated by validate_ggml_packed_inputs and unpacked/widened to s8
-    // before the sym-quant reorder.
+    // validated by validate_ggml_packed_inputs and unpacked to raw s8 (Q8_0)
+    // or compact signed s4 (Q4) before the sym-quant reorder.
     if (params.packing.pack_format_b == 1) { return status_t::success; }
 
     if (params.dtypes.wei == data_type_t::s4
@@ -340,8 +340,8 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
     const bool is_w4a8 = is_w4a8_config(params);
 
     // INT8 quantization: s8 weights.  GGML packed weights (pack_format_b == 1)
-    // are also an int8 sym-quant path — Q8_0 arrives as s8, Q4_0 as s4 that the
-    // unpack widens to s8 — and carry a per-group source scale, so treat them as
+    // are also an int8 sym-quant path — Q8_0 arrives as s8, while Q4_0 remains
+    // compact signed s4 — and carry a per-group source scale, so treat them as
     // INT8 here to admit their src/wei quant params through the gates below.
     const bool is_int8 = params.dtypes.wei == data_type_t::s8
             || params.packing.pack_format_b == 1;
@@ -713,11 +713,21 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         // GGML packed weights: a Q4_0 weight is still s4 here, so
         // is_sym_quant_config does not recognise it yet, but the unpack keeps
         // packed s4 and the call runs on the s8×s4 sym_quant kernel.  The
-        // native BRGEMM applies mish on the calls it serves, which are not
-        // GGML packed.
+        // blocked native BRGEMM applies mish on the dense Q4 calls it serves.
         else if (po.po_type == post_op_type_t::mish) {
             if (!dlp_int8_path_checked) {
-                dlp_int8_path = !(native && params.packing.pack_format_b != 1)
+                const int batch_count = std::max(Batch_A, Batch_B);
+                const bool native_ggml_q4 = batch_count == 1
+                        && params.packing.pack_format_b == 1
+                        && (params.dtypes.wei == data_type_t::s4
+                                || (params.packing.ggml_type == 1
+                                        && params.dtypes.wei
+                                                == data_type_t::none))
+                        && native::native_brgemm_requested_algo(
+                                   params, batch_count)
+                                == matmul_algo_t::native_brgemm_blocked;
+                dlp_int8_path = !((native && params.packing.pack_format_b != 1)
+                                        || native_ggml_q4)
                         && (is_sym_quant_config(params)
                                 || is_dynamic_quant_config(params) || is_w4a8
                                 || params.packing.pack_format_b == 1);

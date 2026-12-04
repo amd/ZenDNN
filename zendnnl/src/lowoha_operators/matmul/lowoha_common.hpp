@@ -231,8 +231,8 @@ struct matmul_batch_params_t {
  * pack_format_b = 1: weights are in GGML block-quantized packed format and
  *                     must be unpacked.  The concrete block format is inferred
  *                     from the weight dtype: s8 -> Q8_0 (int8 weights + per-
- *                     group fp16 scales), s4 -> Q4_0 (4-bit weights that the
- *                     unpack path widens to s8 before the sym-quant reorder).
+ *                     group fp16 scales), s4 -> Q4_0 (4-bit weights converted
+ *                     to compact signed s4 plus a separate scale table).
  *
  * Q4_0 defaults to plain block_q4_0.  Set is_superblock to select the 8-row
  * interleaved repack: block_q4_0x8 for Q4_0, block_q4_Kx8 for Q4_K

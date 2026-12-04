@@ -595,14 +595,16 @@ For memory-bounded deployments (multi-tenant, container quotas):
   reload the original raw weights before the next call. For a `1 → 0 → 1`
   transition in which weights may change, quiesce, clear, replace or reload
   the weights, and only then re-enable caching.
-- Under the blocked native BRGEMM (ALGO 3), after replacing or reloading
-  weights, call `clear_matmul_weight_caches()` from a quiescent window:
-  it frees every native layout, and also what the default route caches
-  for the calls the native BRGEMM hands to it, which
-  `clear_matmul_native_weight_caches()` does not reach.  After either
-  clear, a weight a mode 2 call rewrote in place fails its calls until
-  its raw weight is reloaded.  The native BRGEMM keeps a record of up to
-  64 KiB for each buffer it rewrote, which no clear frees.
+- `clear_matmul_native_weight_caches()` clears native layouts and native-derived
+  AOCL fallback prepacks before shared GGML normalizations; it retains ordinary
+  grp_matmul/CK and AOCL layouts. `clear_matmul_aocl_weight_caches()` clears
+  grp_matmul/CK and AOCL layouts before GGML, but retains native layouts. Both
+  are process-wide within that scope and cannot restore caller-owned buffers
+  rewritten at mode 2: free/replace those buffers, or reload every raw weight,
+  before reuse. Library-owned GGML normalizations are recreated from immutable
+  packs. The full clear additionally reaches every backend, oneDNN, and the
+  calling thread's AOCL post-op metadata. The native BRGEMM keeps a record of
+  up to 64 KiB for each buffer it rewrote, which no clear frees.
 - `ZENDNNL_LRU_CACHE_CAPACITY=<N>` caps the AOCL reorder cache at
   `N` entries.  Smaller `N` yields lower steady-state memory but
   reintroduces reorder spikes when prepacked entries are evicted

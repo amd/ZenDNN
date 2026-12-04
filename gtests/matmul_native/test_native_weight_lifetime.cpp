@@ -53,6 +53,7 @@
 #include <gtest/gtest.h>
 
 #include "gtest_utils.hpp"
+#include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
@@ -4036,6 +4037,21 @@ TEST(NativeWeightLifetimeExit, ClearInAnExitHookRegisteredFirst) {
         dense_t e(kS8, 64);
         if (e.run(cached, 1) != status_t::success
                 || nt::native_layouts(cached.ptr()) != 1)
+            ++bad;
+        // Construct the GGML cache after registering the exit hook.  The
+        // native clear reaches it, so both its LRU and mutex must outlive
+        // ordinary function-static destruction.
+        const int GN = 32, GK = 32;
+        static const std::vector<uint8_t> *const ggml_pack
+                = new std::vector<uint8_t>(static_cast<size_t>(GN) * 18, 0);
+        mm::matmul_params ggml;
+        ggml.dtypes.wei = kS4;
+        ggml.packing.pack_format_b = 1;
+        const void *ggml_weight = ggml_pack->data();
+        if (mm::unpack_ggml_weights_and_cache(
+                    ggml_weight, GN, GK, GK, 't', ggml, true)
+                        != status_t::success
+                || ggml_weight == ggml_pack->data())
             ++bad;
         // W4A16 with per-channel scales, which the native BRGEMM hands
         // back.

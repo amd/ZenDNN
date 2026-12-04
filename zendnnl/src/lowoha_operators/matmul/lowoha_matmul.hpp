@@ -301,12 +301,18 @@ ZENDNNL_API status_t group_matmul_direct(const std::vector<char> &layout,
         const grp_matmul_fused_moe_params *fused_moe = nullptr);
 
 /**
- * @brief Clear AOCL DLP matmul weight caches (typed LRUs, symquant, woq,
- *        w4a8, GGML unpack, zero-point compensation).
+ * @brief Clear AOCL DLP matmul weight caches and their shared GGML sources.
  *
- * No-op when ZenDNNL is built without AOCL-DLP (`ZENDNNL_DEPENDS_AOCLDLP=0`).
- * GGML unpack is cleared only as part of that AOCL-DLP implementation; an
- * AOCL-off build does not drop the GGML LRU from this wrapper.
+ * Grp_matmul/CK layouts are cleared first because they may be pointer-keyed
+ * derivatives of the same GGML normalization.  AOCL's typed LRUs, symquant,
+ * WOQ, W4A8 and zero-point compensation follow, then the shared GGML unpack
+ * allocation.  The next GGML call rebuilds from the caller's immutable pack.
+ * Native layouts are not cleared.  This API remains a no-op in a build
+ * without AOCL-DLP.
+ *
+ * At weight cache mode 2 this also drops grouped/AOCL in-place records, but
+ * cannot restore caller-owned buffers they rewrote.  Free/replace those
+ * buffers, or reload their raw weights, before reuse.
  *
  * @note Call only during a quiescent window: no in-flight matmul/group_matmul
  *       and no thread holding cached weight pointers. Not safe inside an OMP
@@ -338,8 +344,16 @@ ZENDNNL_API void clear_matmul_aocl_postop_metadata_cache();
 ZENDNNL_API void clear_matmul_onednn_weight_caches();
 
 /**
- * @brief Clear native prepacked weight caches and native-derived AOCL-DLP
- *        fallback prepacks.
+ * @brief Clear native weight caches and their shared GGML sources.
+ *
+ * Drops native layouts, native BMM pack arenas, native-derived AOCL fallback
+ * prepacks, widened F16 sources and staged rows, then the shared GGML
+ * allocation.  The latter is recreated from its immutable pack.  Ordinary
+ * grp_matmul/CK and AOCL layouts are not cleared.
+ *
+ * At weight cache mode 2 this cannot restore caller-owned buffers that native
+ * rewrote.  Free/replace those buffers, or reload their raw weights, before
+ * reuse.
  *
  * @note Same quiescent-window contract as @ref clear_matmul_aocl_weight_caches.
  */
@@ -380,14 +394,16 @@ ZENDNNL_API void clear_matmul_native_weight_caches();
 ZENDNNL_API void clear_grp_matmul_weight_caches();
 
 /**
- * @brief Clear AOCL, oneDNN, native, and grp_matmul weight caches,
- *        plus the calling thread's AOCL post-op metadata cache.
+ * @brief Clear AOCL, oneDNN, native, grp_matmul, and shared GGML unpack
+ *        weight caches, plus the calling thread's AOCL post-op metadata cache.
  *
  * Preferred entry point when releasing cached reordered weights on
  * model unload, swap, or heap-address reuse. Covers the caches used by
  * @ref matmul_direct and the custom-kernel packs used by
  * @ref group_matmul_direct (including fused FFN / MoE paths that
  * dispatch @c matmul_algo_t::moe_custom_kernel).
+ * Dependent native, grp_matmul, AOCL, and oneDNN layouts are released before
+ * the GGML raw buffers they may use as pointer-keyed sources.
  *
  * Under @c ZENDNNL_MATMUL_WEIGHT_CACHE=2 this also removes in-place
  * sentinels. Call only after replacing or releasing those weights; reusing

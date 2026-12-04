@@ -586,11 +586,25 @@ std::string postOpTypesToStr(const std::vector<post_op_type_t> &po_types);
 
 /**
  * @fn neutralize_mish_quant_int8
- * @brief Replace mish post-op with `none` when running INT8 tests on the dynamic quant or sym quant.
+ * @brief Replace mish with `none` in INT8 dynamic- and symmetric-quant tests.
  *
  * @param po_types Post-op chain to mutate in place.
  */
 void neutralize_mish_quant_int8(std::vector<post_op_type_t> &po_types);
+
+/**
+ * @fn neutralize_unsupported_quant_int8_postops
+ * @brief Replace post-ops outside the common INT8 per-group backend support
+ *        intersection with `none`.
+ *
+ * Portable randomized tests can select AOCL-DLP, oneDNN or their blocked
+ * variants. Extended backend-specific post-op coverage belongs in focused
+ * tests; these tests need a chain that every fallback can execute.
+ *
+ * @param po_types Post-op chain to mutate in place.
+ */
+void neutralize_unsupported_quant_int8_postops(
+        std::vector<post_op_type_t> &po_types);
 
 /** @fn read_matmul_inputs
  *  @brief Read and parse matmul test configurations from a file
@@ -1007,9 +1021,8 @@ void compare_norm_tensors(tensor_t &output, tensor_t &output_ref,
  *  weight-scale memo, the prepack fingerprint, plus the calling thread's
  *  AOCL post-op metadata).
  *  Intended for fixture TearDown() to avoid stale pointer-keyed entries from
- *  freed tensors affecting subsequent tests. `reset_grp_matmul_caches()`
- *  still clears the fingerprint first, then the GGML unpack cache, which
- *  this wrapper does not.
+ *  freed tensors affecting subsequent tests. The umbrella also releases the
+ *  shared GGML unpack cache after its dependent backend caches.
  */
 void clear_matmul_test_caches();
 
@@ -1022,11 +1035,11 @@ void clear_matmul_test_caches();
  *       (`clear_custom_kernel_pack_cache_f16()`), and W4A8
  *       (`clear_custom_kernel_pack_cache_w4()`); each is a disjoint singleton.
  *    2. Prepack-module fingerprint cache (`clear_fingerprint_cache_for_test()`)
- *    3. GGML unpack cache and the N-tile f32 weight-scale memo
+ *    3. N-tile f32 weight-scale memo
  *    4. `matmul_direct` AOCL / oneDNN / native caches, custom-kernel packs
- *       (again), the N-tile scale memo (again), and calling-thread AOCL
- *       post-op metadata via `clear_matmul_test_caches()` →
- *       `clear_matmul_weight_caches()`
+ *       (again), the N-tile scale memo (again), calling-thread AOCL post-op
+ *       metadata, and finally the shared GGML unpack cache via
+ *       `clear_matmul_test_caches()` → `clear_matmul_weight_caches()`
  *
  *  Required for any `group_matmul` test running in the same process as
  *  another test that touches the same shape (the AOCL weight LRU is

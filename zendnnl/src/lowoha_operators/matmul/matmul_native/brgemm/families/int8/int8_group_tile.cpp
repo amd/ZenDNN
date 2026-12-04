@@ -140,6 +140,18 @@ void gather_group_wei_scales_below(const native_int8_call_t &call,
     }
 }
 
+void gather_group_offsets_below(const native_int8_call_t &call,
+        const native_weight_view_t &w, int g0, int n, int p0, int cw, int cols,
+        float *buf) {
+    assert(call.wei_offset != nullptr && cols >= 0 && cols <= cw);
+    for (int i = 0; i < n; ++i) {
+        const size_t row = static_cast<size_t>(g0 + i) * w.N;
+        float *out = buf + static_cast<size_t>(i) * cw;
+        for (int j = 0; j < cw; ++j)
+            out[j] = j < cols ? call.wei_offset[row + p0 + j] : 0.0f;
+    }
+}
+
 int native_int8_group_span(const native_plan_t &plan, int groups,
         int group_quads, int cw, int rows, int max_mr, int quad_bytes) {
     // All groups, unless the tile takes more than one row call and the B
@@ -349,6 +361,7 @@ void compute_int4_group_tile(const native_plan_t &plan,
     assert(!(one_group && src_groups));
     const size_t out_esz = out != nullptr && out->bf16 ? 2 : 4;
     alignas(64) float scale_buf[kScaleGroups * kMaxTileNr];
+    alignas(64) float offset_buf[kScaleGroups * kMaxTileNr];
     // The weight columns of each of the calls that take a row call in turn,
     // their K octet 0, their weight scales of group 0 and the octets of one
     // group their requests may reach.
@@ -357,6 +370,7 @@ void compute_int4_group_tile(const native_plan_t &plan,
         size_t b_second;
         const uint8_t *b0;
         const char *scale0;
+        const float *offset0;
         int64_t reach;
     } turn[kMaxTileCalls];
     const size_t scale_bytes = native_scale_bytes(call.wei_scale_type);
@@ -399,6 +413,8 @@ void compute_int4_group_tile(const native_plan_t &plan,
             k.b0 = w.column(k.p0);
             k.scale0 = static_cast<const char *>(call.wei_scale)
                     + static_cast<size_t>(k.p0) * scale_bytes;
+            k.offset0 = call.wei_offset != nullptr ? call.wei_offset + k.p0
+                                                   : nullptr;
             k.reach = one_group
                     ? native_int4_request_octets(w, k.p0, nv, k.b_second)
                     : 0;
@@ -440,6 +456,18 @@ void compute_int4_group_tile(const native_plan_t &plan,
                 args.wei_scale_step = w.N;
                 args.wei_scale_type = call.wei_scale_type;
             }
+            if (call.wei_offset == nullptr) {
+                args.wei_offset = nullptr;
+                args.wei_offset_step = 0;
+            } else if (gather_part) {
+                gather_group_offsets_below(
+                        call, w, g0, args.batch, p0, cw, cols, offset_buf);
+                args.wei_offset = offset_buf;
+                args.wei_offset_step = cw;
+                args.offset_second = 16;
+            } else {
+                args.wei_offset_step = w.N;
+            }
             for (int k0 = 0; k0 < call.group_quads; k0 += pass) {
                 const bool whole = k0 + pass >= call.group_quads;
                 args.k_quads = whole ? call.group_quads - k0 : pass;
@@ -479,6 +507,11 @@ void compute_int4_group_tile(const native_plan_t &plan,
                                     + static_cast<size_t>(g0) * w.N
                                             * scale_bytes;
                             args.scale_second = t.p1 - t.p0;
+                        }
+                        if (call.wei_offset != nullptr && !gather_part) {
+                            args.wei_offset
+                                    = t.offset0 + static_cast<size_t>(g0) * w.N;
+                            args.offset_second = t.p1 - t.p0;
                         }
                         args.request_limit_octets = one_group && k == 0
                                 ? static_cast<int>(std::min<int64_t>(

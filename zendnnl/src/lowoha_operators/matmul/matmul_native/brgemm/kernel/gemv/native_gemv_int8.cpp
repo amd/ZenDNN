@@ -239,6 +239,12 @@ inline __m512 group_scales(const native_gemv_group_args_t &p, int g, int col) {
             p.wei_scale_type);
 }
 
+ZENDNNL_INLINE_TARGET("avx512f")
+inline __m512 group_offsets(const native_gemv_group_args_t &p, int g, int col) {
+    return _mm512_loadu_ps(
+            p.wei_offset + static_cast<size_t>(g) * p.wei_scale_ld + col);
+}
+
 /// The column of vector v of block i.
 inline int col_of(const native_gemv_group_args_t &p, int i, int v) {
     return v == 0 ? p.col_lo[i] : p.col_hi[i];
@@ -472,6 +478,13 @@ void int4_group_gemv(const native_gemv_group_args_t &p) {
                             avx512_mul_unfused(
                                     _mm512_mul_ps(_mm512_cvtepi32_ps(s), sa),
                                     ws));
+                if (p.wei_offset != nullptr) {
+                    __m512 off = group_offsets(p, g, col_of(p, i, v));
+                    if (p.src_groups || !fused) off = _mm512_mul_ps(off, sa);
+                    const __m512 sum = _mm512_set1_ps(
+                            -0.125f * static_cast<float>(p.shift[g]));
+                    c[i][v] = _mm512_fnmadd_ps(off, sum, c[i][v]);
+                }
             }
         first += p.k_quads;
     }

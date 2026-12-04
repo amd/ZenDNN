@@ -84,6 +84,11 @@ struct native_int4_group_ukernel_args_t {
     const void *wei_scale = nullptr;
     int wei_scale_step = 0;
     native_scale_t wei_scale_type = native_scale_t::f32;
+    /// Optional Q4_K f32 M' offsets, with the same {group, column} layout as
+    /// the weight scales.
+    const float *wei_offset = nullptr;
+    int wei_offset_step = 0;
+    int offset_second = 16;
     /// The f32 tile, ldc apart.  With accumulate it holds the sum of the
     /// groups before this batch; else the sum starts at +0.0.
     float *C = nullptr;

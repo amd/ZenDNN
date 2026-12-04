@@ -707,6 +707,7 @@ void gemv_units_call(
         a.wei_scale = call.wei_scale;
         a.wei_scale_type = call.wei_scale_type;
         a.wei_scale_ld = static_cast<size_t>(N);
+        a.wei_offset = call.wei_offset;
         // The weight columns of each kernel block's two runs of 16, as its
         // tile holds them.
         for (int i = 0, b = 0; i < full; ++i) {

@@ -265,10 +265,10 @@ matmul_algo_t pin_of(const request_t &r) {
 // mish on the quantized calls of the native BRGEMM: matmul_direct takes it
 // for a call that asks for the native BRGEMM, which applies it to the
 // result of the same call without it (an f32 dst, within the band of the
-// epilogue's mish); with the algorithm unset, on a GGML pack that names the
-// native BRGEMM, and on a gated call with beta over a dst of N / 2 columns
-// native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks
-// refuse it, dst untouched.
+// epilogue's mish); with the algorithm unset, and on a gated call with beta
+// over a dst of N / 2 columns native BRGEMM hands back under
+// ZENDNNL_MATMUL_ALGO=3, the checks refuse it, dst untouched. Real GGML Q4
+// native mish is covered with its packed representation in the refusal suite.
 TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -307,10 +307,6 @@ TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
         {
             const nt::algo_pin_t unset(matmul_algo_t::none);
             EXPECT_EQ(nt::run_matmul(c), status_t::failure);
-            nt::call_t ggml = c;
-            ggml.params.packing.pack_format_b = 1;
-            ggml.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-            EXPECT_EQ(nt::run_matmul(ggml), status_t::failure);
         }
         {
             const nt::algo_pin_t algo3(matmul_algo_t::native_brgemm_blocked);

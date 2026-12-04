@@ -59,7 +59,6 @@ static inline int unsetenv(const char *name) {
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
-void clear_ggml_weight_unpack_cache();
 void clear_weight_scale_f32_cache();
 namespace custom_kernel {
 void clear_custom_kernel_pack_cache_w4();
@@ -96,7 +95,6 @@ void reset_grouped_s4_caches() {
     zendnnl::lowoha::matmul::custom_kernel::clear_custom_kernel_pack_cache_w4();
     zendnnl::lowoha::matmul::group_matmul_prepack::
             clear_fingerprint_cache_for_test();
-    zendnnl::lowoha::matmul::clear_ggml_weight_unpack_cache();
     zendnnl::lowoha::matmul::clear_weight_scale_f32_cache();
     zendnnl::lowoha::matmul::clear_matmul_weight_caches();
 }

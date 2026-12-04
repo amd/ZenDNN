@@ -616,7 +616,8 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         int ldc, bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, const matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const char *&reason, const matmul_batch_params_t *batch, bool quiet) {
+        const char *&reason, const matmul_batch_params_t *batch, bool quiet,
+        bool report_handback) {
     const matmul_algo_t requested_algo
             = native_brgemm_requested_algo(params, batch_count);
     // A native prepack is checked by this route whatever else the call carries
@@ -689,7 +690,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         // on it, and says so itself when it does not.
         if (!CheckOnly && process_native
                 && params.lowoha_algo == matmul_algo_t::none && batch_count != 1
-                && !native_bmm_selected(params))
+                && !native_bmm_selected(params) && report_handback)
             note_default_route("a batched call");
         return false;
     }
@@ -740,7 +741,8 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     if (reason != nullptr
             && (!requested || (out_of_scope(status) && hands_back()))
             && !image_now()) {
-        if (requested && !CheckOnly) note_default_route(reason);
+        if (requested && !CheckOnly && report_handback)
+            note_default_route(reason);
         return false;
     }
     std::string error_text;
@@ -778,7 +780,8 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
             reason = why != nullptr ? why : kernel_status_text(status);
             if (out_of_scope(status) && !image
                     && (!requested || hands_back())) {
-                if (requested && !CheckOnly) note_default_route(reason);
+                if (requested && !CheckOnly && report_handback)
+                    note_default_route(reason);
                 return false;
             }
             if (image) {
@@ -877,12 +880,15 @@ bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const matmul_batch_params_t *batch, bool quiet) {
+        const matmul_batch_params_t *batch, bool quiet,
+        const char **handback_reason, bool report_handback) {
     const char *reason = nullptr;
-    return take_call<false>(layout, transA, transB, M, N, K, alpha, src, lda,
-            weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
-            num_threads, gated_act, params, profiler, status, reason, batch,
-            quiet);
+    const bool taken = take_call<false>(layout, transA, transB, M, N, K, alpha,
+            src, lda, weight, ldb, bias, beta, dst, ldc, is_weights_const,
+            batch_count, num_threads, gated_act, params, profiler, status,
+            reason, batch, quiet, report_handback);
+    if (handback_reason != nullptr) *handback_reason = taken ? nullptr : reason;
+    return taken;
 }
 
 void native_note_default_route(const char *reason) {
@@ -898,7 +904,7 @@ bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
     return take_call<true>(layout, transA, transB, M, N, K, alpha, src, lda,
             weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
             num_threads, gated_act, params, nullptr, status, reason, nullptr,
-            false);
+            false, true);
 }
 
 status_t native_hold_handed_back_weight(native_weight_raw_hold_t &hold,

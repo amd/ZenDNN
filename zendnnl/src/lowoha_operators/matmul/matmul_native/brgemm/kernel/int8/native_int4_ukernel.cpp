@@ -297,6 +297,7 @@ void native_int4_group_ukernel(const native_int4_group_ukernel_args_t &p) {
             = static_cast<size_t>(p.wei_scale_step) * wei_scale_esz;
     const size_t scale_second
             = static_cast<size_t>(p.scale_second) * wei_scale_esz;
+    const float *wei_offset = p.wei_offset;
     const bool partial_in = Passes && p.partial_in;
     const bool partial_out = Passes && p.partial_out;
     // The group's first K quad, counted from the octet at B.
@@ -374,21 +375,38 @@ void native_int4_group_ukernel(const native_int4_group_ukernel_args_t &p) {
         ZENDNNL_NATIVE_INT4_UNROLL(4)
         for (int v = 0; v < NV; ++v)
             ws[v] = native_scales_as_f32<S>(wei_scale + v * scale_second);
+        __m512 offset[NV];
+        if (wei_offset != nullptr) {
+            ZENDNNL_NATIVE_INT4_UNROLL(4)
+            for (int v = 0; v < NV; ++v)
+                offset[v] = _mm512_loadu_ps(
+                        wei_offset + static_cast<size_t>(v) * p.offset_second);
+        }
         ZENDNNL_NATIVE_INT4_UNROLL(12)
         for (int m = 0; m < MR; ++m) {
             __m512 sa = _mm512_setzero_ps();
             if constexpr (SrcGroups || !Fused)
                 sa = _mm512_set1_ps(src_scale[m * p.src_scale_ld]);
             ZENDNNL_NATIVE_INT4_UNROLL(4)
-            for (int v = 0; v < NV; ++v)
+            for (int v = 0; v < NV; ++v) {
                 c[m][v] = int4_group_step<Fused, SrcGroups>(
                         acc[0][m][v], ws[v], sa, c[m][v]);
+                if (wei_offset != nullptr) {
+                    __m512 off = offset[v];
+                    if constexpr (SrcGroups || !Fused)
+                        off = _mm512_mul_ps(off, sa);
+                    const __m512 sum = _mm512_set1_ps(-0.125f
+                            * static_cast<float>(shift[m * p.shift_ld]));
+                    c[m][v] = _mm512_fnmadd_ps(off, sum, c[m][v]);
+                }
+            }
         }
         first += k_quads;
         a += p.a_step;
         shift += p.shift_step;
         src_scale += p.src_scale_step;
         wei_scale += wei_scale_step;
+        if (wei_offset != nullptr) wei_offset += p.wei_offset_step;
     }
     if (Fused && !SrcGroups && p.finish) int4_finish(p, c);
     int4_store(p, c);

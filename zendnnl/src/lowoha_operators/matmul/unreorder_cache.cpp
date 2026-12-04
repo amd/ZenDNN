@@ -47,8 +47,11 @@ lru_cache_t<Key_matmul, cache_value_t> &aocl_ck_weight_cache() {
 }
 
 lru_cache_t<Key_matmul, cache_value_t> &native_aocl_weight_cache() {
-    static lru_cache_t<Key_matmul, cache_value_t> cache;
-    return cache;
+    // A native-cache clear may run from an exit hook registered before this
+    // cache's first use.  Keep the state alive until process termination so
+    // that late clear never reaches a destroyed function-static object.
+    static auto *cache = new lru_cache_t<Key_matmul, cache_value_t>;
+    return *cache;
 }
 
 std::array<std::mutex, 64> &unreorder_mutexes() {

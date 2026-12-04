@@ -134,10 +134,6 @@ void run_fused_ggml_scenario(const std::string &label,
     for (int r : rows)
         M_buf = std::max(M_buf, r);
 
-    // Independent weight set per scenario (the GGML reorder cache is keyed by
-    // weight pointer, and these buffers are freed on return).
-    zendnnl::lowoha::matmul::clear_ggml_weight_unpack_cache();
-
     tensor_factory_t factory;
     const data_type_t dt = data_type_t::bf16; // fused Op2 quant is bf16-only
     const data_type_t scale_dt = data_type_t::bf16;
@@ -635,7 +631,6 @@ TEST(FusedMoEGgml, Q4KSiluOffsetMatchesTwoCall) {
     };
 
     reset_grp_matmul_caches();
-    zendnnl::lowoha::matmul::clear_ggml_weight_unpack_cache();
     std::vector<uint8_t> w1, w2;
     fill(w1, N_gate, H, 1);
     fill(w2, H, dim, 9);

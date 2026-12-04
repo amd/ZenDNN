@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 
 #include "gtest_utils.hpp"
+#include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
@@ -1478,18 +1479,19 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsGgmlPack) {
                 pack.bytes, wei_dt == s8 ? 65536 : 32768, K, N, K, true);
         mm::clear_matmul_weight_caches();
     }
-    nt::buffer_t pack = pack_of(s8);
-    const std::vector<uint8_t> blocks(
-            pack.as<uint8_t>(), pack.as<uint8_t>() + pack.bytes);
+    const nt::buffer_t view_src = nt::random_buffer(
+            bf16, static_cast<size_t>(4) * 32, 8712, -1.0f, 1.0f);
+    std::vector<float> view_dst(static_cast<size_t>(4) * 32);
     const auto call = [&](const void *w, float *dst) {
         mm::matmul_batch_params_t batch;
         mm::matmul_params p = params(s8);
         return mm::matmul_direct('r', false, true, M, N, K, 1.0f, src.get(), K,
                 w, K, nullptr, 0.0f, dst, N, true, batch, p, nullptr);
     };
-    const nt::buffer_t view_src = nt::random_buffer(
-            bf16, static_cast<size_t>(4) * 32, 8712, -1.0f, 1.0f);
-    std::vector<float> view_dst(static_cast<size_t>(4) * 32);
+
+    nt::buffer_t pack = pack_of(s8);
+    const std::vector<uint8_t> blocks(
+            pack.as<uint8_t>(), pack.as<uint8_t>() + pack.bytes);
     ASSERT_EQ(native_view_call(pack.as<uint8_t>() + 65536, view_src.get(),
                       view_dst.data()),
             status_t::success);
@@ -1520,6 +1522,346 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsGgmlPack) {
                     << "row " << m << " column " << n;
         }
     mm::clear_matmul_weight_caches();
+}
+
+// Plain block_q4_0 and llama.cpp's block_q4_0x8 layout run on cached native
+// BRGEMM only when ALGO 3 is selected.  With the algorithm unset they retain
+// the existing non-native route.
+TEST(NativeBrgemmRefusal, DenseGgmlQ4_0RunsNativeOnlyWhenSelected) {
+    if (!native_isa())
+        GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
+    if (!ZENDNNL_DEPENDS_AOCLDLP)
+        GTEST_SKIP() << "the override cases need AOCL-DLP";
+    constexpr int M = 5, N = 64, K = 128, groups = K / 32;
+    const nt::buffer_t src = nt::random_buffer(
+            s8, static_cast<size_t>(M) * K, 8720, -100.0f, 100.0f);
+    std::vector<int8_t> raw_weight(static_cast<size_t>(N) * K);
+    std::mt19937 rng(8721);
+    for (int8_t &v : raw_weight)
+        v = static_cast<int8_t>(static_cast<int>(rng() & 15) - 8);
+    std::vector<float> weight_scale(static_cast<size_t>(groups) * N);
+    std::vector<float> source_scale(static_cast<size_t>(M) * groups);
+    std::vector<uint16_t> source_scale_bf16(source_scale.size());
+    for (size_t i = 0; i < weight_scale.size(); ++i)
+        weight_scale[i] = (i % 3 == 0 ? -0.5f : 1.0f);
+    for (size_t i = 0; i < source_scale.size(); ++i) {
+        source_scale[i] = 0.25f + 0.125f * static_cast<float>(i % 7);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &source_scale[i], sizeof(bits));
+        source_scale_bf16[i] = static_cast<uint16_t>(bits >> 16);
+    }
+
+    const auto pack_of = [&](bool x8) {
+        nt::buffer_t pack = nt::kept_until_exit(
+                nt::make_buffer(static_cast<size_t>(N) * groups * 18));
+        if (x8) {
+            repack_weights_q4_0_superblock(
+                    raw_weight.data(), weight_scale.data(), N, K, pack.get());
+        } else {
+            repack_weights_q4_0(
+                    raw_weight.data(), weight_scale.data(), N, K, pack.get());
+        }
+        return pack;
+    };
+    const auto params = [&](bool x8) {
+        mm::matmul_params p;
+        p.dtypes.src = s8;
+        p.dtypes.wei = s4;
+        p.dtypes.dst = f32;
+        p.dtypes.compute = s8;
+        p.packing.pack_format_b = 1;
+        p.packing.is_superblock = x8;
+        p.weight_cache_type = 2;
+        p.quant_params.src_scale.buff = source_scale_bf16.data();
+        p.quant_params.src_scale.dt = bf16;
+        p.quant_params.src_scale.dims = {M, groups};
+        return p;
+    };
+    const auto call
+            = [&](const void *weight, const mm::matmul_params &p, float *dst) {
+        mm::matmul_batch_params_t batch;
+        return mm::matmul_direct('r', false, true, M, N, K, 1.0f, src.get(), K,
+                weight, K, nullptr, 0.0f, dst, N, true, batch, p, nullptr);
+    };
+    const auto expect_model = [&](const std::vector<float> &dst) {
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                double sum = 0.0;
+                for (int g = 0; g < groups; ++g) {
+                    double part = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        part += static_cast<double>(
+                                        src.as<int8_t>()[m * K + g * 32 + k])
+                                * raw_weight[static_cast<size_t>(n) * K + g * 32
+                                        + k];
+                    }
+                    sum += part * weight_scale[static_cast<size_t>(g) * N + n]
+                            * source_scale[static_cast<size_t>(m) * groups + g];
+                }
+                EXPECT_NEAR(dst[static_cast<size_t>(m) * N + n], sum,
+                        1e-3 * std::max(1.0, std::fabs(sum)))
+                        << "row " << m << " column " << n;
+            }
+    };
+    const auto unpacked_weight
+            = [&](const nt::buffer_t &pack, mm::matmul_params p) {
+        const void *unpacked = pack.get();
+        EXPECT_EQ(mm::unpack_ggml_weights_and_cache(
+                          unpacked, N, K, K, 't', p, true),
+                status_t::success);
+        EXPECT_NE(unpacked, pack.get());
+        return unpacked;
+    };
+
+    WeightCacheGuard cache_mode(2);
+
+    // With the algorithm unset, GGML keeps the existing non-native route.
+    {
+        nt::buffer_t pack = pack_of(false);
+        const nt::algo_pin_t process_algo(matmul_algo_t::none);
+        std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(
+                call(pack.get(), params(false), dst.data()), status_t::success);
+        expect_model(dst);
+        EXPECT_EQ(nt::native_layouts(unpacked_weight(pack, params(false))), 0u);
+        EXPECT_EQ(mm::ggml_weight_unpack_cache_size(), 1u);
+        mm::clear_matmul_aocl_weight_caches();
+        EXPECT_EQ(mm::ggml_weight_unpack_cache_size(), 0u);
+        std::fill(dst.begin(), dst.end(), 123.0f);
+        ASSERT_EQ(
+                call(pack.get(), params(false), dst.data()), status_t::success);
+        expect_model(dst);
+        mm::clear_matmul_weight_caches();
+    }
+
+    // Process-wide ALGO 3 serves both Q4_0 layouts without modifying the
+    // caller's packed blocks.
+    for (const bool x8 : {false, true}) {
+        SCOPED_TRACE(x8 ? "block_q4_0x8" : "block_q4_0");
+        nt::buffer_t pack = pack_of(x8);
+        const std::vector<uint8_t> original(
+                pack.as<uint8_t>(), pack.as<uint8_t>() + pack.bytes);
+        {
+            const nt::algo_pin_t process_algo(
+                    matmul_algo_t::native_brgemm_blocked);
+            std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+            ASSERT_EQ(call(pack.get(), params(x8), dst.data()),
+                    status_t::success);
+            expect_model(dst);
+            const void *raw = unpacked_weight(pack, params(x8));
+            EXPECT_GE(nt::native_layouts(raw), 1u)
+                    << "ALGO 3 did not use native for Q4_0";
+            EXPECT_TRUE(nat::native_weight_packed_in_place(
+                    raw, static_cast<size_t>(N) * K / 2));
+        }
+        EXPECT_EQ(std::memcmp(pack.get(), original.data(), original.size()), 0)
+                << "the caller's pack was written";
+        mm::clear_matmul_weight_caches();
+    }
+
+    // An explicit native selection uses the same supported path.
+    {
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params p = params(false);
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        const nt::algo_pin_t process_algo(matmul_algo_t::none);
+        std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), p, dst.data()), status_t::success);
+        expect_model(dst);
+        const void *raw = unpacked_weight(pack, p);
+        EXPECT_GE(nt::native_layouts(raw), 1u);
+        EXPECT_FALSE(nat::native_weight_packed_in_place(
+                raw, static_cast<size_t>(N) * K / 2));
+        mm::clear_matmul_weight_caches();
+    }
+
+    // Transient native (ALGO 6) still sees the original GGML pack and takes
+    // the existing non-native route; normalization alone does not opt it into
+    // native GGML support.
+    {
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params p = params(false);
+        p.lowoha_algo = matmul_algo_t::native_brgemm;
+        const nt::algo_pin_t process_algo(matmul_algo_t::none);
+        std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), p, dst.data()), status_t::success);
+        expect_model(dst);
+        EXPECT_EQ(nt::native_layouts(unpacked_weight(pack, p)), 0u);
+        mm::clear_matmul_weight_caches();
+    }
+
+    // The native preflight checks the same normalized Q4_0 representation as
+    // execution. gelu_tanh_and_mul has no default backend, so checking the
+    // original pack would incorrectly report unimplemented.
+    {
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params p = params(false);
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        const nt::algo_pin_t process_algo(matmul_algo_t::none);
+        mm::matmul_gated_act_params gated;
+        gated.act = mm::matmul_gated_act_t::gelu_tanh_and_mul;
+        std::vector<float> dst(static_cast<size_t>(M) * (N / 2), 123.0f);
+        mm::matmul_batch_params_t batch;
+        const char *reason = nullptr;
+        EXPECT_EQ(mm::native_brgemm_refusal('r', false, true, M, N, K, 1.0f,
+                          src.get(), K, pack.get(), K, nullptr, 0.0f,
+                          dst.data(), N / 2, true, batch, p, &gated, &reason),
+                status_t::success);
+        EXPECT_EQ(reason, nullptr);
+        EXPECT_EQ(mm::matmul_direct('r', false, true, M, N, K, 1.0f, src.get(),
+                          K, pack.get(), K, nullptr, 0.0f, dst.data(), N / 2,
+                          true, batch, p, &gated),
+                status_t::success);
+        mm::clear_matmul_weight_caches();
+    }
+
+    // Diagnostics admit mish on a real dense GGML Q4_0 call selected for
+    // blocked native, whose epilogue applies it.
+    {
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params p = params(false);
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        const nt::algo_pin_t process_algo(matmul_algo_t::none);
+        std::vector<float> pre(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), p, pre.data()), status_t::success);
+        mm::matmul_post_op mish;
+        mish.po_type = zendnnl::common::post_op_type_t::mish;
+        p.postop_.push_back(mish);
+        std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), p, dst.data()), status_t::success);
+        for (size_t i = 0; i < dst.size(); ++i) {
+            const float x = pre[i];
+            const float softplus = x > 20.0f ? x : std::log1p(std::exp(x));
+            const float want = x * std::tanh(softplus);
+            EXPECT_NEAR(dst[i], want, 1e-5f + 1e-4f * std::fabs(want))
+                    << "mish element " << i;
+        }
+        mm::clear_matmul_weight_caches();
+    }
+
+    // A shared-weight BMM is not a native request. Process-wide and explicit
+    // ALGO 3 both keep the existing BMM route over the normalized weight.
+    {
+        constexpr int B = 2;
+        std::vector<int8_t> batch_src(static_cast<size_t>(B) * M * K);
+        for (int b = 0; b < B; ++b)
+            std::memcpy(batch_src.data() + static_cast<size_t>(b) * M * K,
+                    src.get(), static_cast<size_t>(M) * K);
+        mm::matmul_batch_params_t batch;
+        batch.Batch_A = B;
+        batch.Batch_B = 1;
+        for (const bool explicit_algo : {false, true}) {
+            SCOPED_TRACE(explicit_algo ? "explicit ALGO 3" : "process ALGO 3");
+            nt::buffer_t pack = pack_of(false);
+            mm::matmul_params p = params(false);
+            if (explicit_algo)
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+            const nt::algo_pin_t process_algo(explicit_algo
+                            ? matmul_algo_t::none
+                            : matmul_algo_t::native_brgemm_blocked);
+            std::vector<float> batch_dst(
+                    static_cast<size_t>(B) * M * N, 123.0f);
+            ASSERT_EQ(run_matmul_direct('r', false, true, M, N, K, 1.0f,
+                              batch_src.data(), K, pack.get(), K, nullptr, 0.0f,
+                              batch_dst.data(), N, true, batch, p),
+                    status_t::success);
+            for (int b = 0; b < B; ++b) {
+                const auto first
+                        = batch_dst.begin() + static_cast<size_t>(b) * M * N;
+                expect_model(std::vector<float>(first, first + M * N));
+            }
+            mm::clear_matmul_weight_caches();
+        }
+    }
+
+    // In mode 1 the normalization stays raw, so an explicit per-call backend
+    // override wins over the process default and can read it safely.
+    {
+        WeightCacheGuard mode1(1);
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params native_params = params(false);
+        const nt::algo_pin_t process_algo(matmul_algo_t::native_brgemm_blocked);
+        std::vector<float> native_dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), native_params, native_dst.data()),
+                status_t::success);
+        expect_model(native_dst);
+        const void *raw = unpacked_weight(pack, native_params);
+        EXPECT_FALSE(nat::native_weight_packed_in_place(
+                raw, static_cast<size_t>(N) * K / 2));
+
+        mm::matmul_params aocl_params = params(false);
+        aocl_params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        std::vector<float> aocl_dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), aocl_params, aocl_dst.data()),
+                status_t::success);
+        expect_model(aocl_dst);
+        mm::clear_matmul_weight_caches();
+    }
+
+    // Mode 2 gives the normalized buffer exclusively to native. A later AOCL
+    // override fails closed instead of reading the native image as raw S4.
+    {
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params native_params = params(false);
+        const nt::algo_pin_t process_algo(matmul_algo_t::native_brgemm_blocked);
+        std::vector<float> native_dst(static_cast<size_t>(M) * N, 123.0f);
+        ASSERT_EQ(call(pack.get(), native_params, native_dst.data()),
+                status_t::success);
+        expect_model(native_dst);
+        const void *raw = unpacked_weight(pack, native_params);
+        EXPECT_GE(nt::native_layouts(raw), 1u);
+        EXPECT_TRUE(nat::native_weight_packed_in_place(
+                raw, static_cast<size_t>(N) * K / 2));
+
+        mm::matmul_params aocl_params = params(false);
+        aocl_params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        std::vector<float> aocl_dst(static_cast<size_t>(M) * N, 123.0f);
+        EXPECT_EQ(call(pack.get(), aocl_params, aocl_dst.data()),
+                status_t::failure);
+        EXPECT_TRUE(std::all_of(aocl_dst.begin(), aocl_dst.end(),
+                [](float v) { return v == 123.0f; }));
+
+        mm::clear_matmul_native_weight_caches();
+        EXPECT_EQ(mm::ggml_weight_unpack_cache_size(), 0u)
+                << "native-only clear retained its rewritten GGML buffer";
+    }
+    mm::clear_matmul_weight_caches();
+    EXPECT_EQ(mm::ggml_weight_unpack_cache_size(), 0u);
+
+    // A GGML ALGO-3 call that native does not serve fails instead of handing
+    // the normalized buffer to another backend, in every cache mode.
+    for (const int mode : {1, 2}) {
+        SCOPED_TRACE("weight cache mode " + std::to_string(mode));
+        WeightCacheGuard cache(mode);
+        nt::buffer_t pack = pack_of(false);
+        mm::matmul_params p = params(false);
+        mm::matmul_post_op pool;
+        pool.po_type = zendnnl::common::post_op_type_t::pooling;
+        p.postop_.push_back(pool);
+        const nt::algo_pin_t process_algo(matmul_algo_t::native_brgemm_blocked);
+        std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+        mm::matmul_batch_params_t batch;
+        const char *reason = nullptr;
+        const status_t predicted = mm::native_brgemm_refusal('r', false, true,
+                M, N, K, 1.0f, src.get(), K, pack.get(), K, nullptr, 0.0f,
+                dst.data(), N, true, batch, p, nullptr, &reason);
+        EXPECT_NE(predicted, status_t::success);
+        EXPECT_NE(reason, nullptr);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            std::fill(dst.begin(), dst.end(), 123.0f);
+            EXPECT_EQ(run_matmul_direct('r', false, true, M, N, K, 1.0f,
+                              src.get(), K, pack.get(), K, nullptr, 0.0f,
+                              dst.data(), N, true, batch, p),
+                    predicted)
+                    << "repeat " << repeat;
+            EXPECT_TRUE(std::all_of(dst.begin(), dst.end(),
+                    [](float v) {
+                return v == 123.0f;
+            })) << "repeat "
+                << repeat;
+        }
+        mm::clear_matmul_weight_caches();
+    }
 }
 
 // The hold of a handed-back call outlives a drop of the process's weight

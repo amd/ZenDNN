@@ -103,6 +103,12 @@ bool ggml_packed_gemm_supported(const matmul_params &params);
  *   - Batch_B must be 1 (single-buffer unpack/reorder cache)
  *   - transB must be true (GGML stores weights as N x K row-major,
  *     i.e. the transpose of B)
+ * The caller also guarantees that the packed storage remains immutable and
+ * does not overlap any writable weight view for the cache lifetime.
+ * At weight cache mode 2, one packed pointer/shape stays in one call family
+ * until a dependent-cache clear: a dense native weight is not also submitted
+ * through group_matmul_direct, and conversely.  matmul_direct enforces this
+ * ownership across its native, BMM and explicit-backend routes.
  *
  * Designed to be invoked through op_instrumentation::validate(...).
  */
@@ -157,7 +163,9 @@ status_t unpack_ggml_weights_and_cache(const void *&weight, int N, int K,
         int ldb, char trans, matmul_params &params,
         bool is_weights_const = true);
 
-/** Clear cached GGML unpacked weight buffers. */
+/** Clear shared GGML unpacked weight buffers after dependent backend caches.
+ *  Normal callers use clear_matmul_weight_caches(), which enforces that order.
+ */
 void clear_ggml_weight_unpack_cache();
 
 /** Number of cached GGML unpacked/reordered weight buffers currently resident.

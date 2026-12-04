@@ -96,6 +96,9 @@ struct native_int8_call_t {
     const void *wei_scale = nullptr;
     native_scale_t wei_scale_type = native_scale_t::f32;
     int wei_scale_stride = 0;
+    /// Q4_K's optional f32 {groups, N} M' offset.  Group dequantization is
+    /// S * dot(A, q - 8) - M' * sum(A).  Null for every other S4 call.
+    const float *wei_offset = nullptr;
     /// decide_int8_call's.  per_group: the weight scales are per group of
     /// group_quads K quads, element (g, n) at g * N + n, and the source scale
     /// of row m and group g is at src_scale_stride * m +
@@ -179,9 +182,10 @@ struct native_int8_call_t {
 /// The INT8 tile serves the call's weight, source and quantization params
 /// with decision, decide_int8_call's for them (unimplemented otherwise, with
 /// *why, when why is not null, naming the reason).  Does no work and reads
-/// no buffer.  Weight zero points, a gated
-/// activation with beta over a dst of fewer than N columns, and a source
-/// the call quantizes to s8 with a source zero point buffer are not served.
+/// no buffer.  Weight zero points other than Q4_K's marked F32 affine offset,
+/// a gated activation with beta over a dst of fewer than N columns, and a
+/// source the call quantizes to s8 with a source zero point buffer are not
+/// served.
 /// Per-group weight scales
 /// need groups of whole K quads, an f32, bf16, u8, s8 or s32 dst, and an s8
 /// source without a zero point (or a bf16 / f32 source quantized to s8) with

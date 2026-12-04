@@ -373,10 +373,12 @@ Checks:
   model in the process into tombstones, and a weight that stays loaded fails
   its calls until its raw weight is reloaded. Flag a doc or test that treats
   a clear as safe while in-place weights stay loaded.
-- `clear_matmul_native_weight_caches()` reaches only the native state.
-  Handed-back calls keep the default route's caches, which only
-  `clear_matmul_weight_caches()` clears. A doc that names a clear for reloaded
-  weights under `ZENDNNL_MATMUL_ALGO=3` names the one that reaches both.
+- `clear_matmul_native_weight_caches()` clears native and native-derived AOCL
+  state before shared GGML normalizations; the AOCL-specific clear instead
+  clears grouped/CK and AOCL state before GGML.  Neither partial clear reaches
+  the other call family. Flag documentation that does not require the
+  caller-owned mode-2 images in the clear's scope to be freed/replaced or
+  reloaded before reuse.
 - New native state is freed by `clear_all_weight_caches()`, and
   `benchdnn/matmul/matmul_lowoha.cpp`'s clear between lines reaches it.
 

@@ -849,6 +849,38 @@ ZENDNNL_NOINLINE bool batched_on_native_prepacks(const char layout,
     return true;
 }
 
+/// Whether p names one of the GGML Q4 representations normalized before a
+/// selected blocked-native call.  Q4_K's fused-MoE scratch params may carry
+/// no weight dtype; ggml_type is its unambiguous discriminator there.
+bool ggml_q4_packed(const matmul_params &p) {
+    return p.packing.pack_format_b == 1
+            && (p.dtypes.wei == data_type_t::s4
+                    || (p.packing.ggml_type == 1
+                            && p.dtypes.wei == data_type_t::none));
+}
+
+/// The one GGML validation and normalization path shared by execution and its
+/// native preflight.  It changes only the call's params copy and redirects
+/// weight to library-owned storage; the caller's packed bytes stay read-only.
+status_t unpack_ggml_for_matmul(const void *&weight, int N, int K, int ldb,
+        bool transB, matmul_params &params, bool is_weights_const,
+        int Batch_B) {
+    const status_t valid = zendnnl::common::op_instrumentation::validate([&]() {
+        return validate_ggml_packed_inputs(
+                params, is_weights_const, Batch_B, transB);
+    });
+    if (valid != status_t::success) return valid;
+    if (!ggml_packed_gemm_supported(params)) {
+        log_error(
+                "GGML packed weights require sym-quant per-group int8: "
+                "an s8 source, or an f32/bf16 source with dynamic_quant, "
+                "and a non-scalar source scale");
+        return status_t::failure;
+    }
+    return unpack_ggml_weights_and_cache(
+            weight, N, K, ldb, transB ? 't' : 'n', params, is_weights_const);
+}
+
 } // namespace
 
 status_t native_brgemm_refusal(const char layout, const bool transA,
@@ -865,6 +897,19 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
             || params.dtypes.wei == data_type_t::f4_e2m1
             || !native::native_brgemm_selected(call.params))
         return status_t::success;
+    const void *exec_weight = weight;
+    const matmul_algo_t requested_algo = native::native_brgemm_requested_algo(
+            call.params, call.batch_count);
+    const bool native_only_q4 = call.batch_count == 1
+            && ggml_q4_packed(call.params)
+            && requested_algo == matmul_algo_t::native_brgemm_blocked;
+    if (native_only_q4) {
+        const status_t unpacked = unpack_ggml_for_matmul(exec_weight, N, K, ldb,
+                transB, call.params, is_weights_const, batch_params.Batch_B);
+        // Let execution report malformed GGML input through its normal
+        // validation path; a refusal must always carry a native reason.
+        if (unpacked != status_t::success) return status_t::success;
+    }
     // A dynamic quantization writes the scales and zero points it makes
     // into the buffers of the call's params: the check writes into copies.
     std::vector<uint8_t> scale_copy, zp_copy;
@@ -876,12 +921,16 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
             call.params.num_threads, thread_guard::max_threads());
     status_t status = status_t::success;
     const char *why = nullptr;
-    if (!native::native_layout_check(layout, transA, transB, M, N, K, alpha,
-                src, lda, weight, ldb, bias, beta, dst, ldc, is_weights_const,
-                call.batch_count, num_threads,
-                call.run_gated_act ? gated_act->act : matmul_gated_act_t::none,
-                call.params, status, why))
-        return status_t::success;
+    const bool native_checked = native::native_layout_check(layout, transA,
+            transB, M, N, K, alpha, src, lda, exec_weight, ldb, bias, beta, dst,
+            ldc, is_weights_const, call.batch_count, num_threads,
+            call.run_gated_act ? gated_act->act : matmul_gated_act_t::none,
+            call.params, status, why);
+    if (!native_checked && !native_only_q4) return status_t::success;
+    if (!native_checked && status == status_t::success) {
+        status = status_t::failure;
+        why = "a selected GGML Q4 call handed back by the native BRGEMM";
+    }
     if (reason != nullptr) *reason = why;
     return status;
 }
@@ -965,6 +1014,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             && native::native_bmm_environment_selected();
     const bool native_raw_bmm = batch_count > 1 && !mxfp4 && !run_gated_act
             && !is_native_prepacked_weight(exec_params)
+            && exec_params.packing.pack_format_b == 0
             && (native::native_bmm_selected(exec_params)
                     || named_native_raw_bmm);
     const bool native_bmm_terminal = native_prepacked_bmm || native_raw_bmm;
@@ -974,6 +1024,37 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             && is_dynamic_quant_config(exec_params);
     // A single native call may hand a safe refusal to its default route.
     // Native BMM selection is terminal below: it never falls back to AOCL.
+
+    // One normalization path serves selected blocked-native Q4 and the
+    // existing group/scalar route.  Only an effective ALGO 3 request
+    // normalizes before native inspection; ALGO 6 and non-native overrides
+    // retain their old packed-weight refusal followed by the normal unpack.
+    bool ggml_unpacked = false;
+    const auto unpack_ggml = [&]() -> status_t {
+        const status_t unpacked = unpack_ggml_for_matmul(exec_weight, N, K, ldb,
+                transB, exec_params, is_weights_const,
+                exec_batch_params.Batch_B);
+        if (unpacked == status_t::success) ggml_unpacked = true;
+        return unpacked;
+    };
+    const matmul_algo_t requested_native_algo
+            = native::native_brgemm_requested_algo(exec_params, batch_count);
+    if (batch_count == 1 && ggml_q4_packed(exec_params)
+            && requested_native_algo == matmul_algo_t::native_brgemm_blocked) {
+        const status_t unpacked = unpack_ggml();
+        if (unpacked != status_t::success) return unpacked;
+    }
+    const bool ggml_algo3_only = ggml_unpacked
+            && requested_native_algo == matmul_algo_t::native_brgemm_blocked;
+    // A selected native route that sees the original GGML Q4 pack may hand it
+    // back.  Its actual downstream reader uses the normalized allocation, so
+    // defer the raw hold and cache-mode cap until that allocation exists.
+    const bool defer_ggml_hold = ggml_q4_packed(exec_params)
+            && native::native_brgemm_selected(exec_params);
+
+    // The native BRGEMM takes the calls that ask for it: it serves them or
+    // hands safe refusals back for AOCL-DLP fallback (native_layout_matmul).
+    // Those and the calls it only inspects continue below as without it.
     // MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
     // A batched call on native prepacks runs its tiles on the native BRGEMM
@@ -1005,13 +1086,26 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                 = native::selected_prepacked_weight_is_aocl(
                         exec_params, K, N, transB);
         status_t native_status = status_t::success;
+        const char *native_handback_reason = nullptr;
         if (native::native_layout_matmul(layout, transA, transB, M, N, K, alpha,
-                    src, lda, weight, ldb, bias, beta, dst, ldc,
+                    src, lda, exec_weight, ldb, bias, beta, dst, ldc,
                     is_weights_const, batch_count, num_threads,
                     run_gated_act ? gated_act->act : matmul_gated_act_t::none,
                     exec_params, is_profile ? &profiler : nullptr,
-                    native_status, &exec_batch_params)) {
+                    native_status, &exec_batch_params, /*quiet=*/false,
+                    &native_handback_reason,
+                    /*report_handback=*/!ggml_algo3_only)) {
             return native_status;
+        }
+        if (ggml_algo3_only) {
+            log_error(
+                    "matmul_direct: native BRGEMM did not serve the GGML "
+                    "ALGO-3 call (",
+                    native_handback_reason != nullptr ? native_handback_reason
+                                                      : "unimplemented",
+                    "); the call is native-only and cannot fall back");
+            return native_status == status_t::success ? status_t::failure
+                                                      : native_status;
         }
         // The other routes read f16 operands only with AVX512-FP16.  The
         // tiles of a batched call on raw weights run below, on the native
@@ -1051,14 +1145,19 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                 // a separate pointer-keyed sentinel beyond the shared lease.
                 exec_params.weight_cache_type = 0;
             }
-            const bool ggml_fallback = exec_params.packing.pack_format_b == 1;
+            // A normalized GGML weight retains the packed call's fallback
+            // contract rather than being treated as a caller-provided raw
+            // weight.
+            const bool ggml_fallback
+                    = exec_params.packing.pack_format_b == 1 || ggml_unpacked;
             // A raw BMM must retain its normal ZENDNNL_BMM_ALGO selection.
             // AOCL-prepacked fallback weights need the blocked reader.
-            if (!ggml_fallback)
+            if (!ggml_fallback) {
                 exec_params.lowoha_algo
                         = batch_count > 1 && exec_params.mem_format_b == 'n'
                         ? matmul_algo_t::none
                         : matmul_algo_t::aocl_dlp_blocked;
+            }
             // Native accepts an infinite side as an open clip bound.  The
             // fallback backends take the existing finite representation, so
             // normalize their copy before applying their validation rules.
@@ -1080,10 +1179,12 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                         params_to_validate, is_weights_const, false);
             });
             if (status != status_t::success) { return status; }
-            if (!native_prepacked) {
+            if (!native_prepacked && !defer_ggml_hold) {
+                // exec_weight is the caller's weight, or a library-owned GGML
+                // normalization.
                 const status_t held = native::native_hold_handed_back_weight(
-                        handed_back_weight, layout, weight, K, N, ldb, transB,
-                        exec_params, &exec_batch_params);
+                        handed_back_weight, layout, exec_weight, K, N, ldb,
+                        transB, exec_params, &exec_batch_params);
                 if (held != status_t::success) { return held; }
             }
             exec_params.weight_cache_type
@@ -1094,10 +1195,12 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             // A process-wide native mode inspects batched and other
             // non-requested calls to protect them from a concurrent in-place
             // native rewrite. They keep their original backend selection.
-            const status_t held = native::native_hold_handed_back_weight(
-                    handed_back_weight, layout, weight, K, N, ldb, transB,
-                    exec_params, &exec_batch_params);
-            if (held != status_t::success) return held;
+            if (!defer_ggml_hold) {
+                const status_t held = native::native_hold_handed_back_weight(
+                        handed_back_weight, layout, exec_weight, K, N, ldb,
+                        transB, exec_params, &exec_batch_params);
+                if (held != status_t::success) return held;
+            }
             exec_params.weight_cache_type
                     = std::min<int32_t>(exec_params.weight_cache_type, 1);
         }
@@ -1147,32 +1250,17 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // finite representation now.
     if (!native_bmm_after_quant) bound_infinite_clips(exec_params);
 
-    // Unpack GGML before the group route. The route rejects pack_format_b==1,
-    // so a still-packed weight can never enter group_matmul_direct. After
-    // unpack the weight is raw per-group s8 in a buffer sized for the AOCL
-    // blocked image, and the same route that accepts a caller-provided s8
-    // weight can hand that buffer to group_matmul_direct.
     if (exec_params.packing.pack_format_b == 1) {
-        status_t ggml_val_status
-                = zendnnl::common::op_instrumentation::validate([&]() {
-            return validate_ggml_packed_inputs(exec_params, is_weights_const,
-                    exec_batch_params.Batch_B, transB);
-        });
-        if (ggml_val_status != status_t::success) { return ggml_val_status; }
-        // Unpack reads only the packed weight. The GEMM contract is checked
-        // here, before that unpack: an f32/bf16 activation with dynamic_quant
-        // is accepted, and source quantization runs later. A scalar source
-        // scale is not a sym-quant per-group matmul.
-        if (!ggml_packed_gemm_supported(exec_params)) {
-            log_error(
-                    "GGML packed weights require sym-quant per-group int8: "
-                    "an s8 source, or an f32/bf16 source with dynamic_quant, "
-                    "and a non-scalar source scale");
-            return status_t::failure;
-        }
-        status_t unpack_status = unpack_ggml_weights_and_cache(exec_weight, N,
-                K, ldb, transB ? 't' : 'n', exec_params, is_weights_const);
-        if (unpack_status != status_t::success) { return unpack_status; }
+        const status_t unpacked = unpack_ggml();
+        if (unpacked != status_t::success) return unpacked;
+    }
+    if (defer_ggml_hold && ggml_unpacked) {
+        const status_t held = native::native_hold_handed_back_weight(
+                handed_back_weight, layout, exec_weight, K, N, ldb, transB,
+                exec_params, &exec_batch_params);
+        if (held != status_t::success) return held;
+        exec_params.weight_cache_type
+                = std::min<int32_t>(exec_params.weight_cache_type, 1);
     }
 
     // AOCL records a reorder refusal against the buffer it was asked to
@@ -1562,28 +1650,14 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     return status_t::success;
 }
 
-ZENDNNL_API void clear_matmul_aocl_weight_caches() {
-    zendnnl::lowoha::matmul::clear_aocl_matmul_weight_caches();
-}
+namespace {
 
-ZENDNNL_API void clear_matmul_aocl_postop_metadata_cache() {
-#if ZENDNNL_DEPENDS_AOCLDLP
-    zendnnl::lowoha::matmul::clear_aocl_postop_metadata_cache();
-#endif
-}
-
-ZENDNNL_API void clear_matmul_native_weight_caches() {
+void clear_native_weight_caches_only() {
     zendnnl::lowoha::matmul::clear_native_aocl_weight_cache();
     zendnnl::lowoha::matmul::native::clear_all_weight_caches();
 }
 
-ZENDNNL_API void clear_matmul_onednn_weight_caches() {
-#if ZENDNNL_DEPENDS_ONEDNN
-    zendnnl::lowoha::matmul::clear_onednn_matmul_weight_cache();
-#endif
-}
-
-ZENDNNL_API void clear_grp_matmul_weight_caches() {
+void clear_grp_weight_caches_only() {
     clear_aocl_ck_weight_cache();
     custom_kernel::clear_custom_kernel_pack_cache_bf16();
     custom_kernel::clear_custom_kernel_pack_cache_int8();
@@ -1594,12 +1668,48 @@ ZENDNNL_API void clear_grp_matmul_weight_caches() {
     ntile_flat_parallel::flush();
 }
 
+void clear_ggml_weight_dependencies_only() {
+    clear_native_weight_caches_only();
+    clear_grp_weight_caches_only();
+    zendnnl::lowoha::matmul::clear_aocl_matmul_weight_caches();
+}
+
+} // namespace
+
+ZENDNNL_API void clear_matmul_aocl_weight_caches() {
+#if ZENDNNL_DEPENDS_AOCLDLP
+    clear_grp_weight_caches_only();
+    zendnnl::lowoha::matmul::clear_aocl_matmul_weight_caches();
+    clear_ggml_weight_unpack_cache();
+#endif
+}
+
+ZENDNNL_API void clear_matmul_aocl_postop_metadata_cache() {
+#if ZENDNNL_DEPENDS_AOCLDLP
+    zendnnl::lowoha::matmul::clear_aocl_postop_metadata_cache();
+#endif
+}
+
+ZENDNNL_API void clear_matmul_native_weight_caches() {
+    clear_native_weight_caches_only();
+    clear_ggml_weight_unpack_cache();
+}
+
+ZENDNNL_API void clear_matmul_onednn_weight_caches() {
+#if ZENDNNL_DEPENDS_ONEDNN
+    zendnnl::lowoha::matmul::clear_onednn_matmul_weight_cache();
+#endif
+}
+
+ZENDNNL_API void clear_grp_matmul_weight_caches() {
+    clear_grp_weight_caches_only();
+}
+
 ZENDNNL_API void clear_matmul_weight_caches() {
-    clear_matmul_aocl_weight_caches();
+    clear_ggml_weight_dependencies_only();
     clear_matmul_aocl_postop_metadata_cache();
     clear_matmul_onednn_weight_caches();
-    clear_matmul_native_weight_caches();
-    clear_grp_matmul_weight_caches();
+    clear_ggml_weight_unpack_cache();
 }
 
 } // namespace matmul

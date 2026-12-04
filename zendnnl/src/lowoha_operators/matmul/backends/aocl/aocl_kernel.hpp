@@ -202,8 +202,8 @@ inline size_t static_quant_colsum_offset(
  * @brief Widen packed signed-s4 weights to a K×N s8 buffer.
  *
  * Sign-extends each 4-bit nibble to a full int8 code (range [-8, 7]); performs
- * NO dequantization.  Shared by the W4A8 AOCL sym-quant reorder and the GGML
- * Q4_0 unpack path (which upcasts to s8 before the per-group sym-quant reorder).
+ * NO dequantization.  Used by the W4A8 AOCL sym-quant reorder; GGML Q4_0 keeps
+ * its normalized weight compact s4 until a backend consumes it.
  *
  * @param weights       Packed s4 source (two nibbles per byte).
  * @param wei_s8        Destination, written in K×N row-major (non-transposed).

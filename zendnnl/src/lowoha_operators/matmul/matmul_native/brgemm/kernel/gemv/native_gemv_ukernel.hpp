@@ -157,6 +157,8 @@ struct native_gemv_group_args_t {
     const void *wei_scale = nullptr;
     native_scale_t wei_scale_type = native_scale_t::f32;
     size_t wei_scale_ld = 0;
+    /// Optional Q4_K f32 M' offsets in {group, column} order.
+    const float *wei_offset = nullptr;
     int col_lo[kNativeGemvMaxBlocks] = {};
     int col_hi[kNativeGemvMaxBlocks] = {};
     bool unit_scales = false;

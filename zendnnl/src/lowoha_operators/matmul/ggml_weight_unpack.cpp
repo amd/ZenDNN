@@ -177,17 +177,21 @@ size_t align_up(size_t size, size_t alignment = 64) {
 // refcounts, mirroring pack_cache_singleton() in custom_kernel/pack.cpp;
 // it explicitly overrides any global ZENDNNL_LRU_CACHE_CAPACITY setting.
 // The footprint is model-bounded (one entry per distinct weight
-// pointer/shape); weight-rotating workloads should call
-// clear_ggml_weight_unpack_cache() during a quiescent window.
+// pointer/shape); weight-rotating workloads should call the full
+// clear_matmul_weight_caches() API during a quiescent window.
 lru_cache_t<Key_matmul, void *> &get_ggml_reordered_weight_cache() {
-    static lru_cache_t<Key_matmul, void *> cache(
+    // A native-cache clear may run from an exit hook registered before the
+    // first GGML call.  Keep this small cache container alive; explicit clear
+    // still releases every large unpacked buffer it owns.
+    static auto *cache = new lru_cache_t<Key_matmul, void *>(
             std::numeric_limits<uint32_t>::max());
-    return cache;
+    return *cache;
 }
 
 std::mutex &get_ggml_reordered_weight_cache_mutex() {
-    static std::mutex mutex;
-    return mutex;
+    // Same exit-hook lifetime as the cache it protects.
+    static auto *mutex = new std::mutex;
+    return *mutex;
 }
 
 struct uncached_unpack_slot_t {
@@ -787,12 +791,12 @@ int ggml_unpack_weight_buffer(const void *weight_data, int ggml_type,
     return -1; // unsupported type
 }
 
-// Out-of-place GGML unpack: cache the UNPACKED s8 weight (N x K) + {K/32, N}
-// bf16 scales and hand that buffer back UN-reordered (mem_format 'n',
-// pack_format_b cleared).  This function never reorders.  The GEMM reorders
-// later IN PLACE into this library-owned allocation (weight_cache_type=2 +
-// wei_buffer_capacity_bytes covering the sym-quant blocked image).  Scales
-// sit past that capacity so the write-back cannot clobber them.  The packed
+// Out-of-place GGML unpack: cache the raw weight (Q8_0 s8 or Q4 packed s4)
+// plus {K/32, N} scales and hand that buffer back UN-reordered (mem_format
+// 'n', pack_format_b cleared).  This function never reorders.  The buffer has
+// capacity for the blocked image used by the default route; native callers
+// cap their cache mode so their separately cached layout cannot overwrite this
+// shared raw representation.  Scales sit past the image capacity.  The packed
 // GGML allocation from the caller (often read-only) is never written.
 // n_tile_execute still reorders each N-tile from the raw bytes while the buffer
 // remains unreordered (`execute_tile` caps its tile WC to out-of-place).
@@ -945,6 +949,15 @@ status_t unpack_ggml_weights_and_cache(const void *&weight, int N, int K,
     int ggml_type = (params.dtypes.wei == data_type_t::s4) ? kGgmlBlockQ4_0
                                                            : kGgmlBlockQ8_0;
     const bool is_superblock = params.packing.is_superblock;
+    // Every unpacked format is a tight N x K matrix.  A different stride
+    // makes its consumer skip rows or read beyond the cached allocation.
+    if (trans != 't' || ldb != K) {
+        log_error(
+                "GGML packed weights require a transposed weight with ldb=K, "
+                "got trans=",
+                trans, ", ldb=", ldb, ", K=", K);
+        return status_t::failure;
+    }
     if (params.packing.ggml_type == 1) {
         if (params.dtypes.wei != data_type_t::s4
                 && params.dtypes.wei != data_type_t::none) {
@@ -954,17 +967,6 @@ status_t unpack_ggml_weights_and_cache(const void *&weight, int N, int K,
         }
         if (K % 256 != 0) {
             log_error("GGML Q4_K requires K divisible by 256, got K=", K);
-            return status_t::failure;
-        }
-        // The unpack writes N rows of K, element (n, k) at n*K + k.  The s4
-        // packer reaches that element only for a transposed weight with
-        // ldb == K.  Any other trans or ldb reads a different element, or
-        // past the allocation when ldb is larger than K.
-        if (trans != 't' || ldb != K) {
-            log_error(
-                    "GGML Q4_K requires a transposed weight with ldb=K, got "
-                    "trans=",
-                    trans, ", ldb=", ldb, ", K=", K);
             return status_t::failure;
         }
         ggml_type = kGgmlBlockQ4_K;

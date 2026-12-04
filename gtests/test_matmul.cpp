@@ -213,7 +213,8 @@ TEST_P(TestMatmul, F32_F32) {
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, false, beta);
+                enable_f32_relaxation, alpha, false, beta, &po_types,
+                &binary_tensors);
     }
 
     EXPECT_TRUE(is_test_successful);
@@ -1161,7 +1162,8 @@ TEST_P(TestMatmul, F32_F32_Stride) {
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, false, beta);
+                enable_f32_relaxation, alpha, false, beta, &po_types,
+                &binary_tensors);
     }
 
     EXPECT_TRUE(is_test_successful);
@@ -1227,7 +1229,8 @@ TEST_P(TestMatmul, BF16_F32_Stride) {
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, false, beta);
+                enable_f32_relaxation, alpha, false, beta, &po_types,
+                &binary_tensors);
     }
 
     EXPECT_TRUE(is_test_successful);
@@ -1544,7 +1547,8 @@ TEST_P(TestMatmul, INT8_SYM_QUANT_PER_GROUP_BF16) {
     bool ok = (status == status_t::success && ref_status == status_t::success);
     if (ok) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, sym_k,
-                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true);
+                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true, 0.0f, &po_types,
+                &binary_tensors);
     }
     EXPECT_TRUE(ok);
 }
@@ -1618,7 +1622,8 @@ TEST_P(TestMatmul, INT8_SYM_QUANT_PER_GROUP_F32) {
     bool ok = (status == status_t::success && ref_status == status_t::success);
     if (ok) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, sym_k,
-                rtol_f32, epsilon_f32, ok, false, 1.0f, true);
+                rtol_f32, epsilon_f32, ok, false, 1.0f, true, 0.0f, &po_types,
+                &binary_tensors);
     }
     EXPECT_TRUE(ok);
 }
@@ -1641,7 +1646,7 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED) {
 
     source_dtype = data_type_t::s8;
     use_LOWOHA = true;
-    neutralize_mish_quant_int8(po_types);
+    neutralize_unsupported_quant_int8_postops(po_types);
 
     uint64_t num_groups = sym_k / 32;
     data_type_t scale_dt = data_type_t::bf16;
@@ -1733,7 +1738,8 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED) {
     bool ok = (status == status_t::success && ref_status == status_t::success);
     if (ok) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, sym_k,
-                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true);
+                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true, 0.0f, &po_types,
+                &binary_tensors);
     }
     EXPECT_EQ(
             std::memcmp(packed_before.data(),
@@ -1762,7 +1768,7 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED_Q4_0) {
 
     source_dtype = data_type_t::s8;
     use_LOWOHA = true;
-    neutralize_mish_quant_int8(po_types);
+    neutralize_unsupported_quant_int8_postops(po_types);
 
     uint64_t num_groups = sym_k / 32;
     data_type_t scale_dt = data_type_t::bf16;
@@ -1867,7 +1873,8 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED_Q4_0) {
     bool ok = (status == status_t::success && ref_status == status_t::success);
     if (ok) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, sym_k,
-                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true);
+                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true, 0.0f, &po_types,
+                &binary_tensors);
     }
     EXPECT_EQ(
             std::memcmp(packed_before.data(),
@@ -1896,7 +1903,7 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED_Q4_0_SUPERBLOCK) {
 
     source_dtype = data_type_t::s8;
     use_LOWOHA = true;
-    neutralize_mish_quant_int8(po_types);
+    neutralize_unsupported_quant_int8_postops(po_types);
 
     uint64_t num_groups = sym_k / 32;
     data_type_t scale_dt = data_type_t::bf16;
@@ -1995,7 +2002,8 @@ TEST_P(TestMatmul, INT8_PER_GROUP_GGML_PACKED_Q4_0_SUPERBLOCK) {
     bool ok = (status == status_t::success && ref_status == status_t::success);
     if (ok) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, sym_k,
-                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true);
+                rtol_bf16, epsilon_bf16, ok, false, 1.0f, true, 0.0f, &po_types,
+                &binary_tensors);
     }
     EXPECT_EQ(
             std::memcmp(packed_before.data(),
@@ -2081,7 +2089,7 @@ uint16_t fp16_pow2(int exp) {
 TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
     using zendnnl::lowoha::matmul::ggml_unpack_weight_buffer;
     constexpr int M = 2;
-    constexpr int N = 32;
+    constexpr int N = 33;
     constexpr int K = 512;
     constexpr int nblocks = K / 256;
     constexpr int ng = K / 32;
@@ -2096,8 +2104,9 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
     auto group_S = [&](int g) {
         return d_b[g / 8] * static_cast<float>(sc6[g / 8][g % 8]);
     };
-    auto group_M = [&](int g) {
-        return dmin_b[g / 8] * static_cast<float>(mn6[g / 8][g % 8]);
+    auto group_M = [&](int g, int n) {
+        const float dmin = std::ldexp(dmin_b[g / 8], n % 3);
+        return dmin * static_cast<float>(mn6[g / 8][g % 8]);
     };
 
     struct block_q4_K {
@@ -2112,7 +2121,7 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
         for (int b = 0; b < nblocks; ++b) {
             block_q4_K &blk = blocks[static_cast<size_t>(row) * nblocks + b];
             blk.d = fp16_pow2(b == 0 ? -3 : -2);
-            blk.dmin = fp16_pow2(b == 0 ? -2 : -1);
+            blk.dmin = fp16_pow2((b == 0 ? -2 : -1) + row % 3);
             for (int j = 0; j < 4; ++j) {
                 blk.scales[j] = static_cast<uint8_t>(
                         (sc6[b][j] & 63) | ((sc6[b][j + 4] >> 4) << 6));
@@ -2156,7 +2165,8 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
         for (int row = 0; row < N; ++row) {
             EXPECT_FLOAT_EQ(f_scale[g * N + row], group_S(g))
                     << "scale g=" << g;
-            EXPECT_FLOAT_EQ(f_min[g * N + row], group_M(g) - 8.0f * group_S(g))
+            EXPECT_FLOAT_EQ(
+                    f_min[g * N + row], group_M(g, row) - 8.0f * group_S(g))
                     << "offset g=" << g;
         }
     }
@@ -2201,7 +2211,7 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
                     const float a = 0.5f * static_cast<float>(src[m * K + k]);
                     const float w
                             = group_S(g) * static_cast<float>(qcode[n * K + k])
-                            - group_M(g);
+                            - group_M(g, n);
                     acc += a * w;
                 }
                 out[m * N + n] = acc;
@@ -2231,6 +2241,7 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
     clear_matmul_test_caches();
     std::vector<float> dst(static_cast<size_t>(M) * N, 0.f);
     matmul_params params = make_params();
+    params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     matmul_batch_params_t batch;
     const status_t st = run_matmul_direct('r', false, true, M, N, K, 1.f,
             src.data(), K, blocks.data(), K, nullptr, 0.f, dst.data(), N, true,
@@ -2242,16 +2253,61 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
         }
     }
 
+    // M=1 runs on native S4 GEMV.  Its varied-column Q4_K offsets have the
+    // exact bits of the M>1 tiles for per-group and per-row source scales,
+    // alpha/beta included; N=33 exercises the last tail column.
+    std::vector<uint16_t> token_scale(M,
+            static_cast<uint16_t>(
+                    zendnnl::common::bfloat16_t::f32_to_bf16_val(0.5f)));
+    const auto expect_gemv_bits = [&](bool per_group, float alpha, float beta) {
+        SCOPED_TRACE(std::string(per_group ? "per-group" : "per-row")
+                + " alpha=" + std::to_string(alpha)
+                + " beta=" + std::to_string(beta));
+        std::vector<float> tile(static_cast<size_t>(M) * N);
+        for (size_t i = 0; i < tile.size(); ++i)
+            tile[i] = 0.25f * static_cast<float>(static_cast<int>(i % 7) - 3);
+        std::vector<float> gemv(tile.begin(), tile.begin() + N);
+
+        clear_matmul_test_caches();
+        matmul_params tile_params = make_params();
+        const void *raw_weight = blocks.data();
+        ASSERT_EQ(zendnnl::lowoha::matmul::unpack_ggml_weights_and_cache(
+                          raw_weight, N, K, K, 't', tile_params, true),
+                status_t::success);
+        tile_params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        tile_params.weight_cache_type = 1;
+        tile_params.quant_params.src_scale.buff = per_group
+                ? static_cast<const void *>(src_scale.data())
+                : static_cast<const void *>(token_scale.data());
+        tile_params.quant_params.src_scale.dims = {M, per_group ? ng : 1};
+        ASSERT_EQ(run_matmul_direct('r', false, true, M, N, K, alpha,
+                          src.data(), K, raw_weight, K, nullptr, beta,
+                          tile.data(), N, true, batch, tile_params),
+                status_t::success);
+
+        matmul_params gemv_params = tile_params;
+        gemv_params.quant_params.src_scale.dims = {1, per_group ? ng : 1};
+        ASSERT_EQ(run_matmul_direct('r', false, true, 1, N, K, alpha,
+                          src.data(), K, raw_weight, K, nullptr, beta,
+                          gemv.data(), N, true, batch, gemv_params),
+                status_t::success);
+        EXPECT_EQ(0, std::memcmp(tile.data(), gemv.data(), N * sizeof(float)));
+    };
+    expect_gemv_bits(/*per_group=*/true, 1.0f, 0.0f);
+    expect_gemv_bits(/*per_group=*/false, 1.0f, 0.0f);
+    expect_gemv_bits(/*per_group=*/true, 0.75f, 0.25f);
+
     clear_ggml_weight_unpack_cache();
     clear_matmul_test_caches();
-    std::vector<float> d0(static_cast<size_t>(M) * N, 0.f);
-    std::vector<float> d1(static_cast<size_t>(M) * N, 0.f);
+    constexpr int group_n = 32;
+    std::vector<float> d0(static_cast<size_t>(M) * group_n, 0.f);
+    std::vector<float> d1(static_cast<size_t>(M) * group_n, 0.f);
     std::vector<matmul_params> gparams {make_params(), make_params()};
     const std::vector<char> layout(2, 'r');
     const std::vector<bool> trans_a(2, false), trans_b(2, true),
             consts(2, true);
-    const std::vector<int> ms(2, M), ns(2, N), ks(2, K), lda(2, K), ldb(2, K),
-            ldc(2, N);
+    const std::vector<int> ms(2, M), ns(2, group_n), ks(2, K), lda(2, K),
+            ldb(2, K), ldc(2, group_n);
     const std::vector<float> alpha(2, 1.f), beta(2, 0.f);
     const std::vector<const void *> gsrc {src.data(), src.data()};
     const std::vector<const void *> gwei {blocks.data(), blocks.data()};
@@ -2262,10 +2318,13 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
             beta, gdst, ldc, consts, gparams);
     if (!native_refusal_verified()) {
         ASSERT_EQ(gst, status_t::success);
-        for (int i = 0; i < M * N; ++i) {
-            EXPECT_NEAR(d0[i], want[i], 1e-3f) << "expert0 " << i;
-            EXPECT_NEAR(d1[i], want[i], 1e-3f) << "expert1 " << i;
-        }
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < group_n; ++n) {
+                EXPECT_NEAR(d0[m * group_n + n], want[m * N + n], 1e-3f)
+                        << "expert0 row " << m << " column " << n;
+                EXPECT_NEAR(d1[m * group_n + n], want[m * N + n], 1e-3f)
+                        << "expert1 row " << m << " column " << n;
+            }
     }
     clear_ggml_weight_unpack_cache();
     clear_matmul_test_caches();
@@ -2275,7 +2334,7 @@ TEST(GgmlWeightUnpackQ4_K, OffsetMatchesAffineReference) {
 // reconstructed q=0 weight becomes 0 instead of -1/256.
 TEST(GgmlWeightUnpackQ4_K, SmallMinimumSurvivesF32Offset) {
     using zendnnl::lowoha::matmul::ggml_unpack_weight_buffer;
-    constexpr int N = 32;
+    constexpr int N = 33;
     constexpr int K = 256;
     struct block_q4_K {
         uint16_t d;
@@ -2331,6 +2390,7 @@ TEST(GgmlWeightUnpackQ4_K, SmallMinimumSurvivesF32Offset) {
     params.quant_params.src_scale.dims = {1, K / 32};
     params.packing.pack_format_b = 1;
     params.packing.ggml_type = 1;
+    params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     params.num_threads = 1;
     clear_ggml_weight_unpack_cache();
     clear_matmul_test_caches();
@@ -2342,9 +2402,30 @@ TEST(GgmlWeightUnpackQ4_K, SmallMinimumSurvivesF32Offset) {
     if (!native_refusal_verified()) {
         ASSERT_EQ(st, status_t::success);
         // q=0, a=1, src scale 1: each of 32 weights contributes -M.
-        EXPECT_NEAR(dst[0], 32.0f * (-1.0f / 256.0f), 1e-4f);
+        for (float v : dst)
+            EXPECT_NEAR(v, 32.0f * (-1.0f / 256.0f), 1e-4f);
     }
-    clear_ggml_weight_unpack_cache();
+    clear_matmul_test_caches();
+}
+
+TEST(GgmlWeightUnpackQ4_0, PaddedStrideIsRejected) {
+    constexpr int N = 32;
+    constexpr int K = 64;
+    std::vector<uint8_t> packed(static_cast<size_t>(N) * (K / 32) * 18, 0);
+    matmul_params params;
+    params.dtypes.src = data_type_t::s8;
+    params.dtypes.wei = data_type_t::s4;
+    params.dtypes.dst = data_type_t::f32;
+    params.dtypes.compute = data_type_t::s8;
+    params.packing.pack_format_b = 1;
+    params.quant_params.src_scale.dims = {1, K / 32};
+    const void *weight = packed.data();
+    EXPECT_EQ(zendnnl::lowoha::matmul::unpack_ggml_weights_and_cache(
+                      weight, N, K, K + 32, 't', params, true),
+            status_t::failure);
+    EXPECT_EQ(zendnnl::lowoha::matmul::unpack_ggml_weights_and_cache(
+                      weight, N, K, N, 'n', params, true),
+            status_t::failure);
 }
 
 TEST(GgmlWeightUnpackQ4_K, PaddedStrideIsRejected) {
@@ -2564,6 +2645,41 @@ TEST(GgmlWeightUnpackQ4_K, SuperblockMatchesPlain) {
             std::memcmp(params.quant_params.wei_zp.buff,
                     plain_out.data() + packed_bytes + scale_bytes, min_bytes));
 
+    if (zendnnl::common::zendnnl_platform_info().get_avx512_vnni_status()) {
+        // Plain and x8 Q4_K feed identical values to native GEMV.
+        std::vector<int8_t> src(K);
+        for (int k = 0; k < K; ++k)
+            src[k] = static_cast<int8_t>((k * 5 + 3) % 17 - 8);
+        std::vector<float> src_scale(K / 32, 0.5f);
+        const auto run_native = [&](const void *packed, bool superblock,
+                                        std::vector<float> &dst) {
+            matmul_params p;
+            p.dtypes.src = data_type_t::s8;
+            p.dtypes.wei = data_type_t::s4;
+            p.dtypes.dst = data_type_t::f32;
+            p.dtypes.compute = data_type_t::s8;
+            p.quant_params.src_scale.buff = src_scale.data();
+            p.quant_params.src_scale.dt = data_type_t::f32;
+            p.quant_params.src_scale.dims = {1, K / 32};
+            p.packing.pack_format_b = 1;
+            p.packing.ggml_type = 1;
+            p.packing.is_superblock = superblock;
+            p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+            p.num_threads = 1;
+            matmul_batch_params_t batch;
+            return run_matmul_direct('r', false, true, 1, N, K, 1.f, src.data(),
+                    K, packed, K, nullptr, 0.f, dst.data(), N, true, batch, p);
+        };
+        clear_matmul_test_caches();
+        std::vector<float> plain_dst(N), super_dst(N);
+        ASSERT_EQ(
+                run_native(plain.data(), false, plain_dst), status_t::success);
+        clear_matmul_test_caches();
+        ASSERT_EQ(run_native(repacked.data(), true, super_dst),
+                status_t::success);
+        EXPECT_EQ(plain_dst, super_dst);
+    }
+
     matmul_params odd;
     odd.dtypes.wei = data_type_t::s4;
     odd.packing.pack_format_b = 1;
@@ -2573,7 +2689,7 @@ TEST(GgmlWeightUnpackQ4_K, SuperblockMatchesPlain) {
     EXPECT_EQ(zendnnl::lowoha::matmul::unpack_ggml_weights_and_cache(
                       odd_weight, /*N=*/4, K, K, 't', odd, true),
             status_t::failure);
-    clear_ggml_weight_unpack_cache();
+    clear_matmul_test_caches();
 }
 
 // A multi-op chain (one source, several operations) executes through AOCL
@@ -2876,15 +2992,35 @@ TEST(GgmlPackedLlamaEntry, F32DynamicQuantUnpacksThenMatmul) {
         clear_ggml_weight_unpack_cache();
         clear_matmul_test_caches();
         matmul_batch_params_t batch;
-        const status_t st = run_matmul_direct('r', false, true, M, N, K, 1.f,
-                src.data(), K, packed.data(), K, nullptr, 0.f, dst.data(), N,
-                true, batch, params);
-        if (!native_refusal_verified()) {
-            EXPECT_EQ(st, status_t::success) << label;
+        const auto execute = [&]() {
+            std::fill(dst.begin(), dst.end(), 0.f);
+            return run_matmul_direct('r', false, true, M, N, K, 1.f, src.data(),
+                    K, packed.data(), K, nullptr, 0.f, dst.data(), N, true,
+                    batch, params);
+        };
+        const auto expect_result = [&]() {
             // Constant 0.5 source, weight codes summing to -32, scale 0.25.
             // Every output is -4 before bf16 scale rounding.
             for (float v : dst) {
                 EXPECT_NEAR(v, -4.f, 1e-2f) << label;
+            }
+        };
+        const status_t st = execute();
+        if (!native_refusal_verified()) {
+            EXPECT_EQ(st, status_t::success) << label;
+            expect_result();
+        }
+        if (wei_dt == data_type_t::s8) {
+            EXPECT_EQ(zendnnl::lowoha::matmul::ggml_weight_unpack_cache_size(),
+                    1u);
+            zendnnl::lowoha::matmul::clear_matmul_aocl_weight_caches();
+            EXPECT_EQ(zendnnl::lowoha::matmul::ggml_weight_unpack_cache_size(),
+                    0u)
+                    << "AOCL-only clear retained a Q8_0 normalization";
+            const status_t after_clear = execute();
+            if (!native_refusal_verified()) {
+                EXPECT_EQ(after_clear, status_t::success) << label;
+                expect_result();
             }
         }
         clear_ggml_weight_unpack_cache();
@@ -4195,7 +4331,7 @@ TEST_P(TestMatmul, INT8_DYNAMIC_GEMM_BF16) {
     if (sym_k == 0) { sym_k = 4; }
 
     use_LOWOHA = true;
-    neutralize_mish_quant_int8(po_types);
+    neutralize_unsupported_quant_int8_postops(po_types);
     data_type_t test_dt = data_type_t::bf16;
 
     std::mt19937 local_rng(static_cast<uint32_t>(m ^ (k << 3) ^ (n << 7)
@@ -4299,7 +4435,7 @@ TEST_P(TestMatmul, INT8_DYNAMIC_GEMM_F32) {
     if (sym_k == 0) { sym_k = 4; }
 
     use_LOWOHA = true;
-    neutralize_mish_quant_int8(po_types);
+    neutralize_unsupported_quant_int8_postops(po_types);
     data_type_t test_dt = data_type_t::f32;
 
     std::mt19937 local_rng(static_cast<uint32_t>(m ^ (k << 3) ^ (n << 7)

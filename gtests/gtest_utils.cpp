@@ -81,7 +81,8 @@ uint16_t gtest_fp32_to_fp16(float f) {
 
 void clear_matmul_test_caches() {
     // Public umbrella: AOCL + calling-thread postop + oneDNN + native
-    // + custom-kernel packs (BF16/INT8/FP16/S4) and the N-tile scale memo.
+    // + custom-kernel packs (BF16/INT8/FP16/S4), the N-tile scale memo and
+    // finally the shared GGML unpack cache.
     // Each gtest case is a fresh "model" with new weight buffers, so
     // pointer-keyed entries would otherwise outlive freed test memory.
     zendnnl::lowoha::matmul::clear_matmul_weight_caches();
@@ -120,14 +121,6 @@ void reset_grp_matmul_caches() {
     zendnnl::lowoha::matmul::custom_kernel::clear_custom_kernel_pack_cache_w4();
     zendnnl::lowoha::matmul::group_matmul_prepack::
             clear_fingerprint_cache_for_test();
-    // The GGML unpack/reorder cache is ALSO pointer-keyed (weight_ptr + shape)
-    // and process-wide, so it has the exact same heap-address-reuse hazard as
-    // the AOCL/CK/native LRUs above: a later test whose fresh weight buffer
-    // lands on a freed GGML packed-weight address would get a stale reordered
-    // weight back (silent wrong-answer bite, and the fused-MoE dispatch can even
-    // mis-route off the stale metadata).  Clear it here so every test that
-    // resets group-matmul caches starts from a clean GGML cache too.
-    zendnnl::lowoha::matmul::clear_ggml_weight_unpack_cache();
     // The memoized f32 weight-scale views (N-tile int8 CK path) are the
     // sixth pointer-keyed process-wide cache here, and carry the identical
     // hazard: a fresh scale buffer landing on a freed one's address would
@@ -1963,9 +1956,28 @@ std::string postOpTypesToStr(const std::vector<post_op_type_t> &po_types) {
 }
 
 void neutralize_mish_quant_int8(std::vector<post_op_type_t> &po_types) {
-    for (uint32_t i = 0; i < po_types.size(); ++i) {
-        if (po_types[i] == post_op_type_t::mish) {
-            po_types[i] = post_op_type_t::none;
+    for (post_op_type_t &po : po_types) {
+        if (po == post_op_type_t::mish) po = post_op_type_t::none;
+    }
+}
+
+void neutralize_unsupported_quant_int8_postops(
+        std::vector<post_op_type_t> &po_types) {
+    for (post_op_type_t &po : po_types) {
+        switch (po) {
+            case post_op_type_t::elu:
+            case post_op_type_t::square:
+            case post_op_type_t::abs:
+            case post_op_type_t::sqrt:
+            case post_op_type_t::exp:
+            case post_op_type_t::log:
+            case post_op_type_t::mish:
+            case post_op_type_t::hardswish:
+            case post_op_type_t::hardsigmoid:
+            case post_op_type_t::binary_sub:
+            case post_op_type_t::binary_div:
+            case post_op_type_t::softmax: po = post_op_type_t::none; break;
+            default: break;
         }
     }
 }
@@ -4077,7 +4089,7 @@ static float matmul_comparison_abs_bound(uint64_t k, float epsilon, float alpha,
     // scales once. Cancellation across panels leaves an absolute residual
     // per panel that a (k * eps) ULP model of the final value does not cover.
     // compare_tensor_2D_matrix multiplies this whole bound — the (k * eps)
-    // term and this panel residual — by the product of |binary_mul| operands.
+    // term and this panel residual — by the binary_mul/div amplification.
     // That factor varies per element, so it stays out of kSymQuantPanelAbs.
     constexpr float kSymQuantPanelK = 2048.f;
     constexpr float kSymQuantPanelAbs = 1.5e-3f;
@@ -4106,16 +4118,17 @@ static float matmul_comparison_abs_bound(uint64_t k, float epsilon, float alpha,
             + n_sym_quant_panels * kSymQuantPanelAbs;
 }
 
-struct mul_operand_t {
+struct scale_operand_t {
     const tensor_t *tensor;
     bool bcast_row;
     bool bcast_col;
+    bool divides;
 };
 
-static std::vector<mul_operand_t> make_mul_operands(
+static std::vector<scale_operand_t> make_scale_operands(
         const std::vector<post_op_type_t> *po_types,
         const std::vector<tensor_t> *binary_tensors) {
-    std::vector<mul_operand_t> operands;
+    std::vector<scale_operand_t> operands;
     if (po_types == nullptr || binary_tensors == nullptr) { return operands; }
 
     operands.reserve(binary_tensors->size());
@@ -4125,12 +4138,15 @@ static std::vector<mul_operand_t> make_mul_operands(
         if (binary_index >= binary_tensors->size()) { break; }
 
         const tensor_t &tensor = (*binary_tensors)[binary_index++];
-        if (po != post_op_type_t::binary_mul) { continue; }
+        if (po != post_op_type_t::binary_mul
+                && po != post_op_type_t::binary_div) {
+            continue;
+        }
 
         const auto dims = tensor.get_size();
         if (dims.size() < 2) { continue; }
         operands.push_back({&tensor, dims[dims.size() - 2] == 1,
-                dims[dims.size() - 1] == 1});
+                dims[dims.size() - 1] == 1, po == post_op_type_t::binary_div});
     }
     return operands;
 }
@@ -4158,7 +4174,7 @@ void compare_tensor_2D_matrix(tensor_t &output_tensor,
     constexpr float F32_EPS_SLACK = 9e-4f;
 
     const bool is_f32 = output_tensor.get_data_type() == data_type_t::f32;
-    const auto mul_operands = make_mul_operands(po_types, binary_tensors);
+    const auto scale_operands = make_scale_operands(po_types, binary_tensors);
 
     log_verbose("abs_bound: ", abs_bound);
 
@@ -4180,16 +4196,19 @@ void compare_tensor_2D_matrix(tensor_t &output_tensor,
             float actual_val = output_tensor.at({i, j});
             float ref_val = output_tensor_ref.at({i, j});
             float abs_err = fabs(ref_val - actual_val);
-            // Product of |binary_mul| operands at (i, j). It scales the whole
-            // abs_bound; binary_add does not. Floor at 1 so a factor below 1
-            // does not tighten the pre-post-op budget.
+            // Product of binary_mul factors and reciprocals of binary_div
+            // factors at (i, j). It scales the whole abs_bound; binary_add and
+            // binary_sub do not. Floor at 1 so a factor below 1 does not
+            // tighten the pre-post-op budget.
             float amplification = 1.0f;
-            for (const mul_operand_t &operand : mul_operands) {
-                amplification *= std::fabs(
+            for (const scale_operand_t &operand : scale_operands) {
+                const float factor = std::fabs(
                         operand.tensor->at({operand.bcast_row ? 0 : i,
                                 operand.bcast_col ? 0 : j}));
+                amplification = operand.divides ? amplification / factor
+                                                : amplification * factor;
             }
-            if (!mul_operands.empty()) {
+            if (!scale_operands.empty()) {
                 amplification = std::max(amplification, 1.0f);
             }
             const float scaled_bound = abs_bound * amplification;
