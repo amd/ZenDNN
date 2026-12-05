@@ -11,7 +11,7 @@ import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from native_conv_tuning import candidates, export, gate, problems, schema  # noqa: E402
+from native_conv_tuning import candidates, export, families, gate, problems, schema  # noqa: E402
 from native_conv_tuning.backends import benchdnn  # noqa: E402
 
 SCHEMA = schema.load()
@@ -343,6 +343,80 @@ class TestExport(unittest.TestCase):
         doc["entries"][0]["id"] = 5
         self.assertEqual(len(export.check(doc, SCHEMA)), 1)
 
+    def test_match_names_are_the_schema_tables(self):
+        self.assertIn("families", SCHEMA)
+        names = export.match_names(SCHEMA)
+        self.assertEqual({k: set(v) for k, v in names.items()},
+                         {k: set(v) for k, v in export.MATCH_NAMES.items()})
+        old = {k: v for k, v in SCHEMA.items() if k not in ("families", "routes")}
+        self.assertIs(export.match_names(old), export.MATCH_NAMES)
+        # Each benchdnn type names a family, one of its inputs and an output of its route.
+        families = {f["name"]: f for f in SCHEMA["families"]}
+        routes = {r["family"]: r for r in SCHEMA["routes"]}
+        for dt, (family, src, dst) in problems.DTYPES.items():
+            self.assertIn(src, families[family]["src"], dt)
+            self.assertIn(dst, routes[family]["dst"], dt)
+
+    def test_a_key_of_other_families_is_dropped_for_a_call(self):
+        def errors(match, schema):
+            doc = {"format": export.FORMAT, "version": export.VERSION,
+                   "entries": [{"match": match, "config": "mr=5:tiles_outer=1"}]}
+            return export.check(doc, schema)
+        keys = dict(SCHEMA["config_keys"], mr=dict(SCHEMA["config_keys"]["mr"], families=["bf16"]))
+        narrowed = dict(SCHEMA, config_keys=keys)
+        self.assertTrue(all("families" not in k for k in SCHEMA["config_keys"].values()))
+        self.assertEqual(errors({"family": "int8"}, SCHEMA), [])
+        self.assertEqual(len(errors({"family": "int8"}, narrowed)), 1)
+        self.assertEqual(errors({"family": "bf16"}, narrowed), [])
+        self.assertEqual(errors({"oc": 64}, narrowed), [])
+        # An input or an output of INT8 calls alone names the family too.
+        self.assertEqual(len(errors({"src": "u8"}, narrowed)), 1)
+        self.assertEqual(len(errors({"dst": "s8"}, narrowed)), 1)
+        self.assertEqual(errors({"src": "bf16"}, narrowed), [])
+        self.assertEqual(errors({"dst": "f32"}, narrowed), [])
+        # Names of calls of different families match no call.
+        self.assertEqual(len(errors({"family": "int8", "src": "bf16"}, SCHEMA)), 1)
+        self.assertEqual(errors({"family": "int8", "src": "s8", "dst": "bf16"}, SCHEMA), [])
+
+    def test_candidate_tiles_are_tiles_of_the_kernels(self):
+        caps = {(k["family"], k["nr"]): k["max_mr"] for k in SCHEMA["kernels"]
+                if k["kind"] == "brgemm"}
+        for family, module in families.MODULES.items():
+            for nr, mr in module.TILES:
+                self.assertLessEqual(mr, caps.get((family, nr), 0), (family, nr, mr))
+
+    def test_every_family_of_the_planner_has_a_module(self):
+        self.assertEqual(set(families.MODULES), {f["name"] for f in SCHEMA["families"]})
+        srcs = {f["name"]: f["src"] for f in SCHEMA["families"]}
+        dsts = {r["family"]: r["dst"] for r in SCHEMA["routes"]}
+        for family, module in families.MODULES.items():
+            self.assertEqual(module.FAMILY, family)
+            for dt, (src, dst) in module.DTYPES.items():
+                self.assertIs(families.of_dtype(dt), module)
+                self.assertIn(src, srcs[family], dt)
+                self.assertIn(dst, dsts[family], dt)
+
+    def test_a_family_module_changes_no_candidates_of_another(self):
+        int8 = problems.parse_line("a_x1, 1, 64, 14, 14, 128, 3, 3, 1, 1, 1, 1, u8s8u8, relu")
+        bf16 = problems.parse_line("b_x1, 1, 64, 14, 14, 128, 3, 3, 1, 1, 1, 1, bf16, relu")
+        before = (candidates.space(int8, 32, SCHEMA), candidates.space(bf16, 32, SCHEMA))
+        with unittest.mock.patch.object(families.int8, "TILES", ((32, 4),)):
+            after = (candidates.space(int8, 32, SCHEMA), candidates.space(bf16, 32, SCHEMA))
+        self.assertNotEqual(after[0], before[0])
+        self.assertEqual(after[1], before[1])
+
+    def test_a_family_of_the_schema_reaches_the_checks(self):
+        def errors(match, schema):
+            doc = {"format": export.FORMAT, "version": export.VERSION,
+                   "entries": [{"match": match, "config": "mr=5"}]}
+            return export.check(doc, schema)
+        grown = dict(SCHEMA, families=SCHEMA["families"] + [
+            dict(SCHEMA["families"][0], name="next", src=["s16"])], routes=SCHEMA["routes"] + [
+            {"name": "next", "family": "next", "dst": ["s32"], "rows": "i32"}])
+        match = {"family": "next", "src": "s16", "dst": "s32"}
+        self.assertEqual(len(errors(match, SCHEMA)), 3)
+        self.assertEqual(errors(match, grown), [])
+
     def test_the_schema_lists_the_constant_keys_and_the_machine_terms(self):
         for key in ("units_per_thread", "stage_max_ow", "tiles_outer_kib", "grid_gain_pct",
                     "chunk_src_kib"):
@@ -402,6 +476,28 @@ class TestExport(unittest.TestCase):
         self.assertEqual(refreshed["hw_match"], SCHEMA["hw_match"])
         self.assertEqual(refreshed["hardware"], SCHEMA["hardware"])
         self.assertEqual(refreshed["tuning_version"], 99)
+
+    def test_a_refresh_takes_the_terms_a_dump_adds_and_keeps_the_example_values(self):
+        accel = dict(SCHEMA["uarch"]["accel"], next_term=3)
+        dump = dict(SCHEMA, uarch=dict(SCHEMA["uarch"], ghz=4.9, accel=accel))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "dump.json")
+            with open(path, "w") as f:
+                json.dump(dump, f)
+            taken = []
+            refreshed = schema.with_machine_of(schema.load(path), schema.FIXTURE, taken)
+        self.assertEqual(refreshed["uarch"]["ghz"], SCHEMA["uarch"]["ghz"])
+        self.assertEqual(refreshed["uarch"]["accel"]["next_term"], 3)
+        self.assertEqual(list(refreshed["uarch"]["accel"]), list(accel))
+        self.assertEqual(taken, ["uarch.accel.next_term"])
+
+    def test_the_example_machine_holds_every_term_of_the_model(self):
+        uarch, keys = SCHEMA["uarch"], SCHEMA["uarch_accel_keys"]
+        self.assertEqual(set(uarch), set(SCHEMA["uarch_keys"]) | {"accel"})
+        self.assertEqual(set(uarch["accel"]["rate"]), set(keys["ops"]))
+        fields = {"lat": "latency"}
+        terms = {fields.get(t[len("accel_"):], t[len("accel_"):]) for t in keys["terms"]}
+        self.assertEqual(set(uarch["accel"]) - {"rate", "priced"}, terms)
 
     def test_check_flags_hardware_blocks_the_loader_ignores(self):
         def errors(hw, version=export.VERSION):

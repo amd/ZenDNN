@@ -15,15 +15,19 @@
  ******************************************************************************/
 
 #include "lowoha_operators/conv/conv_native/common/conv_native_pack.hpp"
+#include "lowoha_operators/conv/conv_native/common/conv_native_families.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <omp.h>
+#include <utility>
 #include "common/zendnnl_compat.hpp"
+#include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include <unordered_map>
 
 namespace zendnnl {
@@ -33,8 +37,46 @@ namespace native {
 
 namespace {
 
+namespace mn = matmul::native;
+
 constexpr int64_t kMaxCachedFilters = 1024;
 constexpr int64_t kMaxCachedBytes = int64_t {2} << 30;
+
+/// The formats' words are the native BRGEMM's words of the format each
+/// names: its type, element bits, K values and bytes of a word in one plane,
+/// column sums exactly where the format's blocks hold them, the layout's
+/// 32 columns a block; and an encode the packer writes (copy).
+constexpr bool formats_follow_their_words() {
+    if (kConvBlockN != mn::kNativeLayoutPackNr) return false;
+    for (const conv_format_desc_t &f : kConvFormats) {
+        const mn::native_format_desc_t &w = mn::native_format(f.words);
+        const mn::native_geometry_t &g = w.geometry;
+        if (w.wei_dt != f.wei_dt || g.elem_bits != 8 * f.elem_bytes
+                || g.k_per_word != f.k_per_word
+                || g.word_bytes * kConvBlockN != kConvGroupBytes
+                || g.planes != 1 || g.encode != mn::native_encode_t::copy
+                || g.col_sums
+                        != (conv_block(f.id).side(conv_side_kind_t::col_sums)
+                                != nullptr))
+            return false;
+    }
+    return true;
+}
+static_assert(formats_follow_their_words(),
+        "a format's words are not those of the native BRGEMM format it names");
+
+/// The stored element of format F, its filter's, which the copy encode
+/// writes as it is (mn::native_encode<copy>).
+template <conv_format_t F>
+struct format_elem;
+template <>
+struct format_elem<conv_format_t::bf16> {
+    using type = uint16_t;
+};
+template <>
+struct format_elem<conv_format_t::s8> {
+    using type = int8_t;
+};
 
 bool mul_fits(int64_t a, int64_t b, int64_t &out) {
     if (a < 0 || b < 0) return false;
@@ -70,11 +112,20 @@ inline void tap_position(const conv_pack_geom_t &g, int64_t t, int64_t k,
     }
 }
 
-template <typename T>
-void pack_blocks(const T *w, conv_weight_layout_t layout,
+/// Writes g's blocks of format F at base from filter, in layout: each
+/// segment's K groups of words as the copy encode stores the elements, then
+/// the sides of the format's blocks, its columns' sums at a segment's tail
+/// and their totals at the block's.
+template <conv_format_t F>
+void pack_blocks(const void *filter, conv_weight_layout_t layout,
         const conv_pack_geom_t &g, uint8_t *base, int threads) {
+    using T = typename format_elem<F>::type;
+    static_assert(sizeof(T) == static_cast<size_t>(conv_format(F).elem_bytes),
+            "a format's stored element is of its elements' bytes");
+    constexpr bool kSums
+            = conv_block(F).side(conv_side_kind_t::col_sums) != nullptr;
+    const T *w = static_cast<const T *>(filter);
     const int v = g.vnni;
-    const bool int8 = g.family == conv_family_t::int8;
 #pragma omp parallel for num_threads(threads) schedule(static)
     for (int64_t b = 0; b < g.blocks; ++b) {
         uint8_t *block = base + b * g.block_bytes;
@@ -92,25 +143,38 @@ void pack_blocks(const T *w, conv_weight_layout_t layout,
                         if (oc < g.oc && ic < g.ic && kw < g.kw)
                             val = w[filter_index(layout, g, kh, kw, ic, oc)];
                         seg[(q * kConvBlockN + n) * v + j] = val;
-                        if constexpr (sizeof(T) == 1) sums[n] += val;
+                        if constexpr (kSums) sums[n] += val;
                     }
                 }
             }
-            if (int8) {
+            if constexpr (kSums) {
                 std::memcpy(block + t * g.tap_bytes + g.sums_offset(), sums,
                         sizeof(sums));
                 for (int64_t n = 0; n < kConvBlockN; ++n)
                     total[n] += sums[n];
             }
         }
-        if (int8 && g.taps > 1)
-            std::memcpy(block + g.taps * g.tap_bytes, total, sizeof(total));
+        if constexpr (kSums)
+            if (g.taps > 1)
+                std::memcpy(block + g.taps * g.tap_bytes, total, sizeof(total));
     }
 }
 
+using pack_writer_t = void (*)(const void *, conv_weight_layout_t,
+        const conv_pack_geom_t &, uint8_t *, int);
+
+template <size_t... I>
+constexpr std::array<pack_writer_t, sizeof...(I)> pack_writers(
+        std::index_sequence<I...>) {
+    return {&pack_blocks<static_cast<conv_format_t>(I)>...};
+}
+
+/// The writer of each format, indexed by conv_format_t.
+constexpr std::array<pack_writer_t, std::size(kConvFormats)> kPackWriters
+        = pack_writers(std::make_index_sequence<std::size(kConvFormats)>());
+
 int64_t filter_bytes(const conv_pack_geom_t &g) {
-    return g.ic * g.oc * g.kh * g.kw
-            * (g.family == conv_family_t::int8 ? 1 : 2);
+    return g.ic * g.oc * g.kh * g.kw * conv_format(g.format).elem_bytes;
 }
 
 /// A hash of sampled 8-byte words of the filter's bytes.
@@ -212,11 +276,12 @@ bool conv_pack_geom(conv_family_t family, int64_t ic, int64_t oc, int64_t kh,
         return false;
     g = conv_pack_geom_t {};
     g.family = family;
+    g.format = conv_family(family).format;
     g.ic = ic;
     g.oc = oc;
     g.kh = kh;
     g.kw = kw;
-    g.vnni = family == conv_family_t::int8 ? 4 : 2;
+    g.vnni = conv_format(g.format).k_per_word;
     g.ic_pad = (ic + g.vnni - 1) / g.vnni * g.vnni;
     // A filter of few input channels reads each filter row as one run of
     // kw * ic_pad input values (the stem: 3 channels, 7 wide), K a few groups
@@ -225,16 +290,20 @@ bool conv_pack_geom(conv_family_t family, int64_t ic, int64_t oc, int64_t kh,
     g.taps = g.fold_kw ? kh : kh * kw;
     g.k_tap = g.fold_kw ? kw * g.ic_pad : g.ic_pad;
     g.k_groups = g.k_tap / g.vnni;
-    const bool int8 = family == conv_family_t::int8;
+    // A segment: its K groups of words, then its tail's sides; a block: its
+    // segments, then, past one segment, its tail's sides.
+    const conv_block_desc_t &b = conv_block(g.format);
+    const int64_t seg_side = b.side_bytes(conv_side_place_t::seg_tail) * b.cols;
+    const int64_t block_side
+            = b.side_bytes(conv_side_place_t::block_tail) * b.cols;
     constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
     int64_t seg = 0, block = 0;
-    if (!mul_fits(g.k_groups, kConvGroupBytes, seg)
-            || seg > kMax - kConvGroupBytes)
+    if (!mul_fits(g.k_groups, kConvGroupBytes, seg) || seg > kMax - seg_side)
         return false;
-    g.tap_bytes = seg + (int8 ? kConvGroupBytes : 0);
-    if (!mul_fits(g.taps, g.tap_bytes, block) || block > kMax - kConvGroupBytes)
+    g.tap_bytes = seg + seg_side;
+    if (!mul_fits(g.taps, g.tap_bytes, block) || block > kMax - block_side)
         return false;
-    g.block_bytes = block + (int8 && g.taps > 1 ? kConvGroupBytes : 0);
+    g.block_bytes = block + (g.taps > 1 ? block_side : 0);
     g.blocks = (oc + kConvBlockN - 1) / kConvBlockN;
     int64_t all = 0;
     return mul_fits(g.blocks, g.block_bytes, all)
@@ -254,14 +323,11 @@ void conv_pack_filter(const void *filter, conv_weight_layout_t layout,
     h.oc = g.oc;
     h.kh = g.kh;
     h.kw = g.kw;
+    h.format = 1 + static_cast<uint32_t>(g.format);
     std::memcpy(out, &h, sizeof(h));
     if (threads < 1) threads = 1;
-    if (g.family == conv_family_t::int8)
-        pack_blocks(static_cast<const int8_t *>(filter), layout, g,
-                out + kConvPackHeaderBytes, threads);
-    else
-        pack_blocks(static_cast<const uint16_t *>(filter), layout, g,
-                out + kConvPackHeaderBytes, threads);
+    kPackWriters[static_cast<size_t>(g.format)](
+            filter, layout, g, out + kConvPackHeaderBytes, threads);
 }
 
 bool conv_packed_view(const void *packed, conv_family_t family, int64_t ic,
@@ -274,7 +340,14 @@ bool conv_packed_view(const void *packed, conv_family_t family, int64_t ic,
             || h.oc != oc || h.kh != kh || h.kw != kw)
         return false;
     if (!conv_pack_geom(family, ic, oc, kh, kw, view.g)) return false;
-    if (view.g.fold_kw != (h.fold_kw != 0)) return false;
+    if (view.g.fold_kw != (h.fold_kw != 0)
+            || (h.format == 0 ? !conv_packed_before_the_field_as(
+                                        family, view.g.format)
+                              : h.format
+                                    != 1
+                                            + static_cast<uint32_t>(
+                                                    view.g.format)))
+        return false;
     view.base = static_cast<const uint8_t *>(packed) + kConvPackHeaderBytes;
     return true;
 }

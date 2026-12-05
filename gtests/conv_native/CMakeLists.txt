@@ -22,5 +22,6 @@ target_sources(gtests
     ${CMAKE_CURRENT_SOURCE_DIR}/conv_test_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conv_api.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conv_native.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_conv_native_families.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conv_native_tuning.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conv_quantize_input.cpp)

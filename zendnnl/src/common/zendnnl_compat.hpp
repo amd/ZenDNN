@@ -41,6 +41,7 @@
  * |                             | Clang: as ZENDNNL_TARGET_NOINLINE(isa)   |                       |
  * | ZENDNNL_ALWAYS_INLINE       | __attribute__((always_inline))           | __forceinline         |
  * | ZENDNNL_LAMBDA_ALWAYS_INLINE| __attribute__((always_inline))           | (empty)               |
+ * | ZENDNNL_LAMBDA_NOINLINE     | __attribute__((noinline))                | (empty)               |
  * | ZENDNNL_NOINLINE            | __attribute__((noinline))                | __declspec(noinline)  |
  * | ZENDNNL_HOT                 | __attribute__((hot))                     | (empty)               |
  * | ZENDNNL_FLATTEN             | __attribute__((flatten))                 | (empty)               |
@@ -59,6 +60,8 @@
  * __forceinline (MSVC's lambda spelling [[msvc::forceinline]] is a LEADING
  * attribute - an incompatible position). The MSVC expansion is therefore empty;
  * force-inline is only a hint, so behaviour is unchanged.
+ * ZENDNNL_LAMBDA_NOINLINE is the lambda-safe form of ZENDNNL_NOINLINE, empty on
+ * MSVC for the same reason: there the inliner decides.
  */
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -69,6 +72,7 @@
 #define ZENDNNL_TARGET_NOIPA(isa) __declspec(noinline)
 #define ZENDNNL_ALWAYS_INLINE __forceinline
 #define ZENDNNL_LAMBDA_ALWAYS_INLINE
+#define ZENDNNL_LAMBDA_NOINLINE
 #define ZENDNNL_NOINLINE __declspec(noinline)
 #define ZENDNNL_HOT
 #define ZENDNNL_FLATTEN
@@ -86,6 +90,7 @@
 #endif
 #define ZENDNNL_ALWAYS_INLINE __attribute__((always_inline))
 #define ZENDNNL_LAMBDA_ALWAYS_INLINE __attribute__((always_inline))
+#define ZENDNNL_LAMBDA_NOINLINE __attribute__((noinline))
 #define ZENDNNL_NOINLINE __attribute__((noinline))
 #define ZENDNNL_HOT __attribute__((hot))
 #define ZENDNNL_FLATTEN __attribute__((flatten))

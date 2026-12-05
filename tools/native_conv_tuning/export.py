@@ -27,7 +27,8 @@ HW_DEFAULT_KEYS = ("vendor", "family", "model", "isa", "l1d_kib", "l2_kib", "l3_
 # The keys of an entry, what the planner reads (its id names it in the planner's warnings): no
 # measured number, a time or a gain, which `run` prints.
 ENTRY_KEYS = ("id", "match", "config")
-# The names a call has of each named match key (the planner's name_of).
+# The names a call has of each named match key (the planner's name_of), from the schema's family
+# and route tables (these when a dump lacks them).
 MATCH_NAMES = {"family": ("int8", "bf16"), "src": ("u8", "s8", "bf16"),
                "dst": ("u8", "s8", "bf16", "f32")}
 INT64 = (-(1 << 63), (1 << 63) - 1)
@@ -228,6 +229,19 @@ def hardware_errors(hw, schema):
     return errors
 
 
+def match_names(schema):
+    """The names a call has of each named match key: the families' names and inputs and the
+    routes' outputs of the schema, or MATCH_NAMES for a dump without the tables."""
+    if "families" not in schema or "routes" not in schema:
+        return MATCH_NAMES
+
+    def unique(names):
+        return tuple(dict.fromkeys(names))
+    return {"family": unique(f["name"] for f in schema["families"]),
+            "src": unique(s for f in schema["families"] for s in f["src"]),
+            "dst": unique(d for r in schema["routes"] for d in r["dst"])}
+
+
 def check(doc, schema):
     """The problems of a tuning file's document, as the planner's loader reads it (a file it
     ignores, an entry it skips or that never applies); [] when it holds."""
@@ -248,6 +262,7 @@ def check(doc, schema):
     if _is_int(version) and version == VERSION and "hardware" in doc:
         errors += hardware_errors(doc["hardware"], schema)
     match = set(schema["match_keys"])
+    names = match_names(schema)
     for i, e in enumerate(entries):
         if not isinstance(e, dict):
             errors.append(f"entry {i}: not an object (the loader skips it)")
@@ -263,14 +278,19 @@ def check(doc, schema):
         for k, v in m.items():
             if k not in match:
                 errors.append(f"entry {i}: unknown match key {k}")
-            elif k in MATCH_NAMES and not isinstance(v, str):
+            elif k in names and not isinstance(v, str):
                 errors.append(f"entry {i}: match {k} is a name")
-            elif k in MATCH_NAMES and v not in MATCH_NAMES[k]:
+            elif k in names and v not in names[k]:
                 errors.append(f"entry {i}: match {k} {v} is no call's "
-                              f"({', '.join(MATCH_NAMES[k])}): the entry never applies")
-            elif k not in MATCH_NAMES and not _numbers(v):
+                              f"({', '.join(names[k])}): the entry never applies")
+            elif k not in names and not _numbers(v):
                 errors.append(f"entry {i}: match {k} is an integer, a list of them or a "
                               "min-max object")
+        named = {k: v for k, v in m.items() if k in names}
+        if (all(isinstance(v, str) and v in names[k] for k, v in named.items())
+                and match_families(schema, m) == set()):
+            errors.append(f"entry {i}: match {', '.join(f'{k} {v}' for k, v in named.items())} "
+                          "names no one family's calls: the entry never applies")
         if "id" in e and not isinstance(e["id"], str):
             errors.append(f"entry {i}: id is a string")
         config = e.get("config")
@@ -279,6 +299,42 @@ def check(doc, schema):
             continue
         for err in config_errors(config, schema, m.get("threads")):
             errors.append(f"entry {i}: {err}")
+        for err in family_key_errors(config, schema, m):
+            errors.append(f"entry {i}: {err}")
+    return errors
+
+
+def match_families(schema, match):
+    """The families of the calls match can match: those its family, src (the families' inputs) and
+    dst (their routes' outputs) names allow; for a dump without the tables, its family or None."""
+    if "families" not in schema or "routes" not in schema:
+        family = match.get("family")
+        return {family} if isinstance(family, str) else None
+    dsts = {}
+    for r in schema["routes"]:
+        dsts.setdefault(r["family"], set()).update(r["dst"])
+    out = set()
+    for f in schema["families"]:
+        allowed = {"family": {f["name"]}, "src": set(f["src"]), "dst": dsts.get(f["name"], set())}
+        if all(not isinstance(match.get(k), str) or match[k] in v for k, v in allowed.items()):
+            out.add(f["name"])
+    return out
+
+
+def family_key_errors(config, schema, match):
+    """The keys of config the planner drops for every call match matches: a key of the schema's
+    config_keys whose families, when it lists them, leave out each family match allows."""
+    allowed = match_families(schema, match)
+    if not allowed:
+        return []
+    keys = schema.get("config_keys", {})
+    errors = []
+    for clause in config.replace(",", ":").split(":"):
+        k = clause.partition("=")[0]
+        families = keys.get(k, {}).get("families")
+        if families is not None and not allowed & set(families):
+            errors.append(f"{k} concerns the families {', '.join(families)}: the planner drops it "
+                          f"for every call the entry matches (of {', '.join(sorted(allowed))})")
     return errors
 
 

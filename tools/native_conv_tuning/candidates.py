@@ -17,9 +17,8 @@ import itertools
 import random
 import zlib
 
-# (nr, mr) tile shapes.
-TILES_INT8 = ((64, 6), (64, 5), (64, 4), (32, 12), (32, 8))
-TILES_BF16 = ((32, 12), (32, 8), (32, 6), (64, 6))
+from . import families
+
 ROW_CHUNKS = (1, 2, 4)
 ROW_GROUPS = (1, 3, 6)
 
@@ -42,8 +41,7 @@ def _values(problem, threads):
     blocks = (problem.oc + 31) // 32
     padded = problem.padded
     pointwise = problem.kh == 1 and problem.kw == 1 and not padded
-    int8 = not problem.dt.startswith("bf16")
-    tiles = [t for t in (TILES_INT8 if int8 else TILES_BF16) if t[0] == 32 or blocks >= 2]
+    tiles = [t for t in families.of_dtype(problem.dt).TILES if t[0] == 32 or blocks >= 2]
     modes = []
     if pointwise and problem.sh == 1 and problem.sw == 1:
         modes += [("gemm", 0), ("rows", 0)]

@@ -36,11 +36,24 @@ set(lowoha_conv_private_headers
   conv_cache_key.hpp
   reference_kernel.hpp
   conv_native/native_conv.hpp
+  conv_native/conv_native_call.hpp
   conv_native/common/conv_native_epilogue.hpp
+  conv_native/common/conv_native_families.hpp
   conv_native/common/conv_native_format.hpp
+  conv_native/common/conv_native_fused.hpp
   conv_native/common/conv_native_pack.hpp
+  conv_native/families/bf16/bf16_call.hpp
+  conv_native/families/bf16/bf16_exec.hpp
+  conv_native/families/bf16/bf16_plan.hpp
+  conv_native/families/int8/int8_call.hpp
+  conv_native/families/int8/int8_exec.hpp
+  conv_native/families/int8/int8_plan.hpp
   conv_native/kernel/conv_native_kernels.hpp
+  conv_native/kernel/conv_native_registry.hpp
   conv_native/looper/conv_native_looper.hpp
+  conv_native/looper/conv_native_run.hpp
+  conv_native/looper/conv_native_session.hpp
+  conv_native/planner/conv_native_family_plan.hpp
   conv_native/planner/conv_native_planner.hpp)
 
 if(ZENDNNL_LIB_BUILD_ARCHIVE)

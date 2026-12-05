@@ -40,15 +40,36 @@ def load(path=None, gtests=None):
         return parse(f.read())
 
 
-def with_machine_of(schema, path):
-    """schema with the machine blocks of the schema at path: a refreshed fixture keeps its example
-    machine (vendor ExampleVendor, as the native BRGEMM tuner's), as nothing measured on a lab
-    machine is committed."""
+def _kept(old, new, at, taken):
+    """new's keys with old's values where old holds them (objects key by key), then the keys only
+    old holds; the path of each key whose value is new's goes to taken."""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return old
+    out = {}
+    for k, v in new.items():
+        if k in old:
+            out[k] = _kept(old[k], v, f"{at}.{k}", taken)
+        else:
+            out[k] = v
+            taken.append(f"{at}.{k}")
+    for k, v in old.items():
+        out.setdefault(k, v)
+    return out
+
+
+def with_machine_of(schema, path, taken=None):
+    """schema with the machine blocks of the schema at path, key by key: a refreshed fixture keeps
+    its example machine's values (vendor ExampleVendor, as the native BRGEMM tuner's), as nothing
+    measured on a lab machine is committed, and takes a key schema adds to a block with schema's
+    value, whose path goes to taken."""
     other = load(path)
+    taken = [] if taken is None else taken
     out = dict(schema)
     for key in MACHINE_BLOCKS:
         if key in other:
-            out[key] = other[key]
+            out[key] = _kept(other[key], schema[key], key, taken) if key in schema else other[key]
+        elif key in schema:
+            taken.append(key)
     return out
 
 

@@ -153,6 +153,36 @@ inline void int8_quad(__m512i (&acc)[MR][NV], const uint8_t *a, size_t lda,
     }
 }
 
+/// The finish of rows row0 .. row0 + MR - 1 of k's run from their int32
+/// sums acc: y = f32(acc - zp * col_sum) * scale + bias, one FMA, through
+/// k.out.
+template <int MR, int NV>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma")
+inline void int8_finish(
+        const conv_int8_kargs_t &k, int row0, const __m512i (&acc)[MR][NV]) {
+    const __m512i zp = _mm512_set1_epi32(k.zp);
+    __m512i zcs[NV];
+    __m512 scale[NV], bias[NV];
+    CONV_UNROLL(4)
+    for (int v = 0; v < NV; ++v) {
+        const int32_t *cs = v < 2 ? k.col_sum : k.col_sum2;
+        zcs[v] = _mm512_mullo_epi32(zp, _mm512_loadu_si512(cs + 16 * (v % 2)));
+        scale[v] = _mm512_loadu_ps(k.scale + 16 * v);
+        bias[v] = k.bias ? _mm512_loadu_ps(k.bias + 16 * v)
+                         : _mm512_setzero_ps();
+    }
+    CONV_UNROLL(12)
+    for (int m = 0; m < MR; ++m) {
+        __m512 y[NV];
+        CONV_UNROLL(4)
+        for (int v = 0; v < NV; ++v)
+            y[v] = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[m][v], zcs[v])),
+                    scale[v], bias[v]);
+        emit_row<NV>(k.out, row0 + m, y);
+    }
+}
+
 /// Rows row0 .. row0 + MR - 1 of k's run.
 template <int MR, int NV, bool Signed>
 ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma")
@@ -201,27 +231,7 @@ inline void int8_tile(const conv_int8_kargs_t &k, int row0) {
                 acc[0][m][v] = _mm512_add_epi32(acc[0][m][v], acc[s][m][v]);
         }
     }
-    const __m512i zp = _mm512_set1_epi32(k.zp);
-    __m512i zcs[NV];
-    __m512 scale[NV], bias[NV];
-    CONV_UNROLL(4)
-    for (int v = 0; v < NV; ++v) {
-        const int32_t *cs = v < 2 ? k.col_sum : k.col_sum2;
-        zcs[v] = _mm512_mullo_epi32(zp, _mm512_loadu_si512(cs + 16 * (v % 2)));
-        scale[v] = _mm512_loadu_ps(k.scale + 16 * v);
-        bias[v] = k.bias ? _mm512_loadu_ps(k.bias + 16 * v)
-                         : _mm512_setzero_ps();
-    }
-    CONV_UNROLL(12)
-    for (int m = 0; m < MR; ++m) {
-        __m512 y[NV];
-        CONV_UNROLL(4)
-        for (int v = 0; v < NV; ++v)
-            y[v] = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[0][m][v], zcs[v])),
-                    scale[v], bias[v]);
-        emit_row<NV>(k.out, row0 + m, y);
-    }
+    int8_finish<MR, NV>(k, row0, acc[0]);
 }
 
 template <int MR, int NV, bool Signed>
@@ -266,6 +276,27 @@ inline void bf16_pair(__m512 (&acc)[MR][NV], const uint16_t *a, size_t lda,
             acc[m][v] = _mm512_dpbf16_ps(acc[m][v], av, bv[v]);
             CONV_ACC_BARRIER(acc[m][v]);
         }
+    }
+}
+
+/// The finish of rows row0 .. row0 + MR - 1 of k's run from their f32 sums
+/// acc: y = acc + bias (bias optional), through k.out.
+template <int MR, int NV>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_finish(
+        const conv_bf16_kargs_t &k, int row0, const __m512 (&acc)[MR][NV]) {
+    __m512 bias[NV];
+    CONV_UNROLL(4)
+    for (int v = 0; v < NV; ++v)
+        bias[v] = k.bias ? _mm512_loadu_ps(k.bias + 16 * v)
+                         : _mm512_setzero_ps();
+    CONV_UNROLL(12)
+    for (int m = 0; m < MR; ++m) {
+        __m512 y[NV];
+        CONV_UNROLL(4)
+        for (int v = 0; v < NV; ++v)
+            y[v] = k.bias ? _mm512_add_ps(acc[m][v], bias[v]) : acc[m][v];
+        emit_row<NV>(k.out, row0 + m, y);
     }
 }
 
@@ -316,19 +347,7 @@ inline void bf16_tile(const conv_bf16_kargs_t &k, int row0) {
                 acc[0][m][v] = _mm512_add_ps(acc[0][m][v], acc[s][m][v]);
         }
     }
-    __m512 bias[NV];
-    CONV_UNROLL(4)
-    for (int v = 0; v < NV; ++v)
-        bias[v] = k.bias ? _mm512_loadu_ps(k.bias + 16 * v)
-                         : _mm512_setzero_ps();
-    CONV_UNROLL(12)
-    for (int m = 0; m < MR; ++m) {
-        __m512 y[NV];
-        CONV_UNROLL(4)
-        for (int v = 0; v < NV; ++v)
-            y[v] = k.bias ? _mm512_add_ps(acc[0][m][v], bias[v]) : acc[0][m][v];
-        emit_row<NV>(k.out, row0 + m, y);
-    }
+    bf16_finish<MR, NV>(k, row0, acc[0]);
 }
 
 template <int MR, int NV>
@@ -345,6 +364,36 @@ void conv_bf16_kernel(const conv_bf16_kargs_t &k) {
             bf16_tile<MR - 1, NV>(k, row);
             row += MR - 1;
         }
+    }
+}
+
+/// The finish of k's run from int32 sums, row m's at rows + m * ld, as
+/// int8_tile finishes its accumulators.
+template <int NV>
+ZENDNNL_TARGET_NOINLINE("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma")
+void int8_finish_rows(
+        const conv_int8_kargs_t &k, const int32_t *rows, int64_t ld) {
+    for (int m = 0; m < k.m; ++m) {
+        __m512i acc[1][NV];
+        CONV_UNROLL(4)
+        for (int v = 0; v < NV; ++v)
+            acc[0][v] = _mm512_loadu_si512(rows + m * ld + 16 * v);
+        int8_finish<1, NV>(k, m, acc);
+    }
+}
+
+/// The finish of k's run from f32 sums, row m's at rows + m * ld, as
+/// bf16_tile finishes its accumulators.
+template <int NV>
+ZENDNNL_TARGET_NOINLINE("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+void bf16_finish_rows(
+        const conv_bf16_kargs_t &k, const float *rows, int64_t ld) {
+    for (int m = 0; m < k.m; ++m) {
+        __m512 acc[1][NV];
+        CONV_UNROLL(4)
+        for (int v = 0; v < NV; ++v)
+            acc[0][v] = _mm512_loadu_ps(rows + m * ld + 16 * v);
+        bf16_finish<1, NV>(k, m, acc);
     }
 }
 
@@ -461,6 +510,28 @@ conv_bf16_kernel_fn_t select_conv_bf16_kernel(int mr, int nr) {
     }
     if (nr != 32 || mr < 1 || mr > kConvMaxMr) return nullptr;
     return kBf16[mr - 1];
+}
+
+bool conv_int8_finish_rows(const conv_int8_kargs_t &k, int nr,
+        const int32_t *rows, int64_t ld_rows) {
+    if (nr == 64)
+        int8_finish_rows<4>(k, rows, ld_rows);
+    else if (nr == 32)
+        int8_finish_rows<2>(k, rows, ld_rows);
+    else
+        return false;
+    return true;
+}
+
+bool conv_bf16_finish_rows(const conv_bf16_kargs_t &k, int nr,
+        const float *rows, int64_t ld_rows) {
+    if (nr == 64)
+        bf16_finish_rows<4>(k, rows, ld_rows);
+    else if (nr == 32)
+        bf16_finish_rows<2>(k, rows, ld_rows);
+    else
+        return false;
+    return true;
 }
 
 } // namespace native

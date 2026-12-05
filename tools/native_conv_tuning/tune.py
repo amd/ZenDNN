@@ -114,7 +114,11 @@ def main():
     if a.command == "schema":
         doc = schema.load(gtests=a.gtests) if a.gtests else schema.load(a.schema)
         if a.machine_of:
-            doc = schema.with_machine_of(doc, a.machine_of)
+            taken = []
+            doc = schema.with_machine_of(doc, a.machine_of, taken)
+            for path in taken:
+                print(f"schema: {path} is this machine's value, which {a.machine_of} lacks: "
+                      "check that it holds no measured figure", file=sys.stderr)
         text = json.dumps(doc, indent=2)
         if a.out:
             with open(a.out, "w") as f:

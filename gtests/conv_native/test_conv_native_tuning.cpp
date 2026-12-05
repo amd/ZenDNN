@@ -123,7 +123,7 @@ TEST(ConvNativeTuning, SchemaDump) {
                  "\"row_chunks\"", "\"chunk_pixels\"", "\"match_keys\"",
                  "\"plan_line\"", "\"hardware\"", "\"hardware_keys\"",
                  "\"isa_names\"", "\"tuning_versions\"", "\"hw_match\"",
-                 "zendnnl-native-conv-tuning"})
+                 "\"families\"", "\"routes\"", "zendnnl-native-conv-tuning"})
         EXPECT_NE(schema.find(key), std::string::npos) << key;
 }
 

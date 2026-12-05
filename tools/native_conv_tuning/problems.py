@@ -11,13 +11,10 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-# dt: (family, src, dst)
-DTYPES = {
-    "u8s8u8": ("int8", "u8", "u8"), "u8s8s8": ("int8", "u8", "s8"),
-    "u8s8f32": ("int8", "u8", "f32"), "u8s8bf16": ("int8", "u8", "bf16"),
-    "s8s8s8": ("int8", "s8", "s8"), "s8s8u8": ("int8", "s8", "u8"),
-    "bf16": ("bf16", "bf16", "bf16"), "bf16f32": ("bf16", "bf16", "f32"),
-}
+from . import families
+
+# dt: (family, src, dst), from the family modules.
+DTYPES = families.dtypes()
 # The types benchdnn runs that the native convolution has no kernels of.
 OTHER_DTYPES = ("f32",)
 ALGOS = ("native", "native_direct", "onednn", "reference")

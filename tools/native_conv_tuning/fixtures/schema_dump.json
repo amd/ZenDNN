@@ -1,4 +1,10 @@
 {
+  "a_preps": [
+    "none",
+    "quantize",
+    "stage",
+    "quantize_stage"
+  ],
   "config_keys": {
     "chunk_pixels": {
       "min": 1,
@@ -87,7 +93,81 @@
       "type": "int"
     }
   },
+  "families": [
+    {
+      "a_layout": "rows",
+      "acc": "f32",
+      "acc_home": "regs",
+      "accel_ops": [],
+      "elem_bytes": 2,
+      "engine": "vec",
+      "format": "bf16",
+      "isa": "avx512bf16",
+      "k_step": 2,
+      "max_k": 0,
+      "name": "bf16",
+      "path": "bf16",
+      "src": [
+        "bf16"
+      ],
+      "src_zp": false,
+      "wei": "bf16",
+      "wide_nr": 32
+    },
+    {
+      "a_layout": "rows",
+      "acc": "s32",
+      "acc_home": "regs",
+      "accel_ops": [],
+      "elem_bytes": 1,
+      "engine": "vec",
+      "format": "s8",
+      "isa": "avx512vnni",
+      "k_step": 4,
+      "max_k": 65793,
+      "name": "int8",
+      "path": "int8",
+      "src": [
+        "u8",
+        "s8"
+      ],
+      "src_zp": true,
+      "wei": "s8",
+      "wide_nr": 64
+    }
+  ],
   "format": "zendnnl-native-conv-schema",
+  "formats": [
+    {
+      "cols": 32,
+      "elem_bytes": 2,
+      "k_per_word": 2,
+      "name": "bf16",
+      "sides": [],
+      "wei": "bf16",
+      "words": "bf16"
+    },
+    {
+      "cols": 32,
+      "elem_bytes": 1,
+      "k_per_word": 4,
+      "name": "s8",
+      "sides": [
+        {
+          "at": "seg_tail",
+          "entry_bytes": 4,
+          "kind": "col_sums"
+        },
+        {
+          "at": "block_tail",
+          "entry_bytes": 4,
+          "kind": "col_totals"
+        }
+      ],
+      "wei": "s8",
+      "words": "s8"
+    }
+  ],
   "hardware": {
     "avx512bf16": true,
     "avx512vnni": true,
@@ -117,6 +197,62 @@
     "avx512bf16",
     "avx512vnni",
     "avx512fp16"
+  ],
+  "kernels": [
+    {
+      "engine": "vec",
+      "family": "bf16",
+      "kind": "per_tap",
+      "max_mr": 12,
+      "nr": 32,
+      "tile_mt": 0,
+      "tile_nt": 0
+    },
+    {
+      "engine": "vec",
+      "family": "bf16",
+      "kind": "brgemm",
+      "max_mr": 12,
+      "nr": 32,
+      "tile_mt": 0,
+      "tile_nt": 0
+    },
+    {
+      "engine": "vec",
+      "family": "bf16",
+      "kind": "brgemm",
+      "max_mr": 6,
+      "nr": 64,
+      "tile_mt": 0,
+      "tile_nt": 0
+    },
+    {
+      "engine": "vec",
+      "family": "int8",
+      "kind": "per_tap",
+      "max_mr": 12,
+      "nr": 32,
+      "tile_mt": 0,
+      "tile_nt": 0
+    },
+    {
+      "engine": "vec",
+      "family": "int8",
+      "kind": "brgemm",
+      "max_mr": 12,
+      "nr": 32,
+      "tile_mt": 0,
+      "tile_nt": 0
+    },
+    {
+      "engine": "vec",
+      "family": "int8",
+      "kind": "brgemm",
+      "max_mr": 6,
+      "nr": 64,
+      "tile_mt": 0,
+      "tile_nt": 0
+    }
   ],
   "match_keys": [
     "family",
@@ -158,6 +294,28 @@
     "source",
     "model_us"
   ],
+  "routes": [
+    {
+      "dst": [
+        "bf16",
+        "f32"
+      ],
+      "family": "bf16",
+      "name": "bf16",
+      "rows": "f32"
+    },
+    {
+      "dst": [
+        "u8",
+        "s8",
+        "bf16",
+        "f32"
+      ],
+      "family": "int8",
+      "name": "int8",
+      "rows": "i32"
+    }
+  ],
   "tuning_format": "zendnnl-native-conv-tuning",
   "tuning_version": 2,
   "tuning_versions": [
@@ -165,6 +323,24 @@
     2
   ],
   "uarch": {
+    "accel": {
+      "drain": 0,
+      "latency": 0,
+      "panel": 0,
+      "priced": false,
+      "rate": {
+        "bf16": 0.0,
+        "f16": 0.0,
+        "f32": 0.0,
+        "fp4": 0.0,
+        "fp8": 0.0,
+        "int4": 0.0,
+        "int8": 0.0,
+        "scaled": 0.0
+      },
+      "session": 0,
+      "smt_pct": 0
+    },
     "barrier_us": 2.0,
     "bf16_ipc": 2.0,
     "chunk_l1_kib": 48.0,
@@ -178,6 +354,49 @@
     "src_bytes_per_cycle": 16.0,
     "stage_remote": 3.0,
     "tile_cycles": 60.0
+  },
+  "uarch_accel_keys": {
+    "ops": [
+      "int8",
+      "bf16",
+      "f16",
+      "f32",
+      "int4",
+      "fp8",
+      "fp4",
+      "scaled"
+    ],
+    "rate": {
+      "above": 0,
+      "max": 64.0
+    },
+    "terms": {
+      "accel_drain": {
+        "max": 1048576,
+        "min": 1,
+        "whole": true
+      },
+      "accel_lat": {
+        "max": 64,
+        "min": 1,
+        "whole": true
+      },
+      "accel_panel": {
+        "max": 1048576,
+        "min": 1,
+        "whole": true
+      },
+      "accel_session": {
+        "max": 1048576,
+        "min": 1,
+        "whole": true
+      },
+      "accel_smt_pct": {
+        "max": 100,
+        "min": 1,
+        "whole": true
+      }
+    }
   },
   "uarch_env": "ZENDNNL_CONV_NATIVE_UARCH",
   "uarch_keys": {

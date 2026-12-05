@@ -12,12 +12,13 @@ Requirements: Python 3.8 or newer, standard library only.
 
 | File | Role |
 |---|---|
-| `schema.py` | Loads the planner's schema (`conv_native_tuning_schema`): config keys and their values, match keys, the fields of the `[CONV.NATIVE]` line, the machine's cache sizes. Reads the output of the `ConvNativeTuning.SchemaDump` gtest (between `BEGIN NATIVE CONV TUNING SCHEMA` and `END NATIVE CONV TUNING SCHEMA`), else `fixtures/schema_dump.json`. |
+| `schema.py` | Loads the planner's schema (`conv_native_tuning_schema`): config keys and their values, match keys, the fields of the `[CONV.NATIVE]` line, the family and route tables (`families`, `routes`: the names a call has of `family`, `src` and `dst`, and each family's types, instruction set, engine and widest tile), the formats and the kernels' caps (`formats`, `kernels`), the machine's cache sizes. Reads the output of the `ConvNativeTuning.SchemaDump` gtest (between `BEGIN NATIVE CONV TUNING SCHEMA` and `END NATIVE CONV TUNING SCHEMA`), else `fixtures/schema_dump.json`. |
+| `families/` | A module per family of the planner (`bf16.py`, `int8.py`, the library's `conv_native/families/<type>/`): the benchdnn types whose calls the family runs and the tiles the search tries for it. The core takes a family's facts from its module only (`MODULES`); a test holds the modules to the schema's families, and another that a module's tiles change no candidate of another family. |
 | `problems.py` | Problems: the lines of a benchdnn `--op=conv` input file (pads per side, dilation and groups among them, `benchdnn/doc/conv.md`), and the match of each (every match key). |
 | `candidates.py` | The candidate space of a problem (modes, staging, tile shapes, threads across output channels, loop order, runs per row, rows per item) and its deterministic sample: the single-key changes of the built-in plan first, then combinations. |
 | `backends/benchdnn.py` | benchdnn as the timer: one run times every problem of a list under one tuning file, each problem under its own entry; plan lines untimed (`CONV_BENCH_PLAN_ONLY=1`). |
 | `search.py` | Rounds of candidates against the heuristic (round k: every problem under its k-th candidate, one run), then the confirmation of each winner in alternating runs. |
-| `export.py` | The tuning file of the winners, its check against the schema, merging. |
+| `export.py` | The tuning file of the winners, its check against the schema (the names of a match from the schema's families and routes), merging. |
 | `ab.py` | A/B of a tuning file against the heuristic: alternating runs, per-problem medians, totals weighted by each problem's count (the `x<count>` suffix of its name). |
 | `gate.py`, `gate_corpus.txt` | Gates of a change, one build against another: `plans`, every line's native plan (or why native declined it) the same over ResNet50's convolutions and the corpus (lines of the heuristic's paths: gemm and rows, staged or not, tiles of 32 and 64 columns, the stem's fold, tiles outer, threads across output channels, row groups and chunks; pads per side, dilation, output types, declined calls) at 1, 5, 16, 32 and 64 threads, under the heuristic and under overrides of the paths it never takes on them (`mode=flat`, `kernel=per_tap`, a narrower tile); `objects`, the conv and pooling objects of the archive the same but those listed (`native_brgemm_tuning/ab/ab.py objects`). |
 | `tune.py` | Command line. |
@@ -27,8 +28,9 @@ Requirements: Python 3.8 or newer, standard library only.
 ## Use
 
 ```
-# the schema of a build (refresh the fixture after a change of the planner's keys, keeping its
-# example machine)
+# the schema of a build (refresh the fixture after a change of the planner's keys or of its family,
+# route, format or kernel tables, keeping its example machine's values; a key a machine block gains
+# takes this machine's value, which the command names)
 python3 tune.py schema --gtests build/install/gtests/gtests --machine-of fixtures/schema_dump.json \
     --out fixtures/schema_dump.json
 # the heuristic's plans
@@ -78,7 +80,8 @@ An entry's numeric match values may be an integer, a list of them or a `{"min", 
 (`run` writes integers, and each entry's problem as its `id`), and its config may set the
 heuristic's constants (`units_per_thread`, `stage_max_ow`, `tiles_outer_kib`, `grid_gain_pct`,
 `chunk_src_kib`) beside the plan fields; the cost model's machine terms are
-`ZENDNNL_CONV_NATIVE_UARCH`'s (`docs/runtime_env.md`; the schema's `uarch_keys`).
+`ZENDNNL_CONV_NATIVE_UARCH`'s (`docs/runtime_env.md`; the schema's `uarch_keys`, and the accel
+engine's `uarch_accel_keys`).
 
 The `hardware` block takes the native BRGEMM's keys and rule (`native_brgemm_tuning`): each key is
 a field of the CPU (`vendor`, `family`, `model`, `stepping`, `isa`, `l1d_kib`, `l2_kib`, `l3_kib`,

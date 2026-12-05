@@ -24,7 +24,10 @@
 #include "common/bfloat16.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_epilogue.hpp"
+#include "lowoha_operators/conv/conv_native/common/conv_native_families.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_pack.hpp"
+#include "lowoha_operators/conv/conv_native/families/bf16/bf16_call.hpp"
+#include "lowoha_operators/conv/conv_native/families/int8/int8_call.hpp"
 #include "lowoha_operators/conv/conv_native/kernel/conv_native_kernels.hpp"
 #include "lowoha_operators/conv/conv_native/looper/conv_native_looper.hpp"
 #include "lowoha_operators/conv/conv_native/planner/conv_native_planner.hpp"
@@ -69,18 +72,29 @@ data_type_t kernel_input_dt(const conv_params &params) {
                                         : params.dtypes.input;
 }
 
-/// The family of params' types: int8 over an s8 filter, bf16 over bf16.
+/// The call's steps of each family, its module's row; indexed by
+/// conv_family_t.
+constexpr conv_family_call_t kFamilyCalls[]
+        = {conv_bf16_call(), conv_int8_call()};
+
+constexpr bool calls_in_order() {
+    if (std::size(kFamilyCalls) != kConvFamilyCount) return false;
+    for (size_t i = 0; i < std::size(kFamilyCalls); ++i)
+        if (static_cast<size_t>(kFamilyCalls[i].family) != i
+                || kFamilyCalls[i].bias_dt == nullptr
+                || (kFamilyCalls[i].quantization != nullptr)
+                        != conv_family(kFamilyCalls[i].family).src_zp)
+            return false;
+    return true;
+}
+static_assert(calls_in_order(),
+        "a call row per family, in the families' order, quantizing where the "
+        "family takes a zero point");
+
+/// The family of params' types: the family whose kernels read the input
+/// (the type an f32 input is quantized to) over the filter's type.
 bool family_of(const conv_params &params, conv_family_t &f) {
-    const conv_data_types &dt = params.dtypes;
-    if (conv_is_int8(dt) || conv_quantizes_input(params)) {
-        f = conv_family_t::int8;
-        return true;
-    }
-    if (dt.input == data_type_t::bf16 && dt.filter == data_type_t::bf16) {
-        f = conv_family_t::bf16;
-        return true;
-    }
-    return false;
+    return conv_family_of(kernel_input_dt(params), params.dtypes.filter, f);
 }
 
 /// Why no packed filter serves params' filter, whatever the call around it;
@@ -91,9 +105,8 @@ const char *filter_refusal(const conv_params &params, conv_family_t family,
         return "a grouped or depthwise convolution";
     if (g.fold_kw && params.dilation_w != 1)
         return "a filter of few input channels with a width dilation";
-    if (family == conv_family_t::int8
-            && g.taps * g.k_tap > matmul::native::kMaxSafeInt8AccumK)
-        return "an INT8 reduction past the exact int32 range";
+    const conv_family_desc_t &fam = conv_family(family);
+    if (fam.max_k > 0 && g.taps * g.k_tap > fam.max_k) return fam.max_k_refusal;
     return nullptr;
 }
 
@@ -102,11 +115,12 @@ const char *refusal(const conv_params &params, conv_family_t family,
         const conv_pack_geom_t &g) {
     const conv_dims_t &d = params.dims;
     const auto &hw = matmul::native::native_hw();
+    const conv_family_desc_t &fam = conv_family(family);
     if (!hw.base_isa) return "no AVX-512 F / BW / VL / DQ or FMA";
-    if (family == conv_family_t::int8 && !hw.uarch.avx512vnni)
-        return "no AVX512-VNNI";
-    if (family == conv_family_t::bf16 && !hw.uarch.avx512bf16)
-        return "no AVX512-BF16";
+    if (fam.isa.flag != nullptr && !(hw.uarch.*fam.isa.flag))
+        return fam.isa.refusal;
+    if (!conv_family_offered(family, hw))
+        return "no engine that runs the family's kernels";
     if (const char *why = filter_refusal(params, family, g)) return why;
     if (params.stride_h < 1 || params.stride_w < 1 || params.dilation_h < 1
             || params.dilation_w < 1)
@@ -114,10 +128,11 @@ const char *refusal(const conv_params &params, conv_family_t family,
     if (d.batch < 1 || d.out_height < 1 || d.out_width < 1)
         return "an empty output";
     const data_type_t out = params.dtypes.output;
-    if (family == conv_family_t::bf16 && out != data_type_t::bf16
-            && out != data_type_t::f32)
-        return "a bf16 convolution of an output other than bf16 or f32";
-    if (family == conv_family_t::int8) {
+    const conv_route_desc_t &route = conv_route(conv_route_of(family));
+    if (route.dst_refusal != nullptr
+            && (route.dst_types & conv_type_bit(out)) == 0)
+        return route.dst_refusal;
+    if (fam.src_zp) {
         const int32_t zp = conv_zp_value(params.quant.src_zp);
         const bool s8 = kernel_input_dt(params) == data_type_t::s8;
         if (zp < (s8 ? -128 : 0) || zp > (s8 ? 127 : 255))
@@ -243,7 +258,7 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
             filter, is_weights_const, params, g, threads, view, held);
     if (got != status_t::success) return got;
 
-    const bool int8 = family == conv_family_t::int8;
+    const conv_family_call_t &calls = kFamilyCalls[static_cast<size_t>(family)];
     const int64_t oc = static_cast<int64_t>(d.out_channels);
     conv_exec_args_t args;
     args.src = input;
@@ -276,20 +291,11 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
             && conv_fuse_epilogue(epi, fused);
     conv_channels_t &ch = args.ch;
     if (fuse) conv_fold_factors(fused, ch.inv, ch.shift);
-    if (int8) {
-        const conv_quantization_params_t &q = params.quant;
-        args.src_scale = conv_scale_value(q.src_scale, 0);
-        args.src_zp = conv_zp_value(q.src_zp);
-        ch.wei_scale = q.wei_scale.buff;
-        ch.wei_scale_dt = q.wei_scale.dt;
-        ch.wei_per_channel
-                = conv_quant_per_channel(q.wei_scale, d.out_channels);
-    }
+    if (calls.quantization != nullptr) calls.quantization(params, args);
     ch.kernel_bias = bias != nullptr || fuse;
     if (bias != nullptr) {
         data_type_t bdt = params.dtypes.bias;
-        if (bdt == data_type_t::none)
-            bdt = int8 ? data_type_t::f32 : params.dtypes.input;
+        if (bdt == data_type_t::none) bdt = calls.bias_dt(params);
         ch.bias = bias;
         ch.bias_dt = bdt;
     }
@@ -297,14 +303,19 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
         conv_fold_chain(fused);
         args.fused = &fused;
     }
-    if (conv_quantizes_input(params)) {
-        // quantize_per_tensor's 1 / scale, rounded to f32.
-        const float inv
-                = static_cast<float>(1.0 / static_cast<double>(args.src_scale));
-        if (plan.staged) {
+    // quantize_per_tensor's 1 / scale, rounded to f32.
+    const auto inv_scale = [&args] {
+        return static_cast<float>(1.0 / static_cast<double>(args.src_scale));
+    };
+    switch (conv_a_prep(conv_quantizes_input(params), plan.staged)) {
+        case conv_a_prep_t::none:
+        case conv_a_prep_t::stage: break;
+        case conv_a_prep_t::quantize_stage:
             args.src_f32 = true;
-            args.src_inv_scale = inv;
-        } else {
+            args.src_inv_scale = inv_scale();
+            break;
+        case conv_a_prep_t::quantize: {
+            const float inv = inv_scale();
             const int64_t pixels
                     = static_cast<int64_t>(d.batch * d.in_height * d.in_width);
             const int ic = static_cast<int>(d.in_channels);
@@ -327,6 +338,7 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
                         inv, zp, sgn);
             }
             args.src = q;
+            break;
         }
     }
     const status_t ran = conv_native_execute(p, plan, args);

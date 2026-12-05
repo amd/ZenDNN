@@ -22,9 +22,11 @@
 #include <omp.h>
 #include <vector>
 #include "common/zendnnl_compat.hpp"
+#include "lowoha_operators/conv/conv_native/families/bf16/bf16_exec.hpp"
+#include "lowoha_operators/conv/conv_native/families/int8/int8_exec.hpp"
 #include "lowoha_operators/conv/conv_native/kernel/conv_native_kernels.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
+#include "lowoha_operators/conv/conv_native/looper/conv_native_run.hpp"
+#include "lowoha_operators/conv/conv_native/looper/conv_native_session.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -92,93 +94,6 @@ struct segment_t {
     span_t kw;
 };
 
-/// Rows [r0, r1) of p's staged input (images of ihs x iws pixels of ic_pad
-/// elements): the padding and the channels past IC hold pad.
-template <typename T>
-void stage_rows(const conv_problem_t &p, const T *src, T *dst, int64_t ihs,
-        int64_t iws, T pad, int64_t r0, int64_t r1) {
-    const int64_t cp = p.ic_pad;
-    // The staged columns of input columns 0 .. IW - 1.
-    const int64_t x0 = std::min<int64_t>(p.pl, iws);
-    const int64_t x1 = std::clamp<int64_t>(p.pl + p.iw, x0, iws);
-    for (int64_t r = r0; r < r1; ++r) {
-        const int64_t n = r / ihs;
-        const int64_t ih = r % ihs - p.pt;
-        T *row = dst + r * iws * cp;
-        if (ih < 0 || ih >= p.ih) {
-            std::fill(row, row + iws * cp, pad);
-            continue;
-        }
-        std::fill(row, row + x0 * cp, pad);
-        std::fill(row + x1 * cp, row + iws * cp, pad);
-        const T *in = src + ((n * p.ih + ih) * p.iw + (x0 - p.pl)) * p.ic;
-        T *out = row + x0 * cp;
-        if (cp == p.ic) {
-            std::memcpy(out, in, (x1 - x0) * cp * sizeof(T));
-        } else if (sizeof(T) == 1 && p.ic == 3 && cp == 4) {
-            const auto *s = reinterpret_cast<const uint8_t *>(in);
-            const uint32_t hi = static_cast<uint32_t>(pad) << 24;
-            for (int64_t x = 0; x < x1 - x0; ++x, s += 3) {
-                const uint32_t v = s[0] | (uint32_t(s[1]) << 8)
-                        | (uint32_t(s[2]) << 16) | hi;
-                std::memcpy(out + x * 4, &v, 4);
-            }
-        } else {
-            for (int64_t x = 0; x < x1 - x0; ++x) {
-                std::memcpy(out + x * cp, in + x * p.ic, p.ic * sizeof(T));
-                std::fill(out + x * cp + p.ic, out + (x + 1) * cp, pad);
-            }
-        }
-    }
-}
-
-/// stage_rows of an f32 input, quantized on the way (conv_quantize_pixels).
-void stage_rows_f32(const conv_problem_t &p, const float *src, uint8_t *dst,
-        int64_t ihs, int64_t iws, int32_t zp, float inv, int64_t r0,
-        int64_t r1) {
-    const int64_t cp = p.ic_pad;
-    const uint8_t pad = static_cast<uint8_t>(zp);
-    const int64_t x0 = std::min<int64_t>(p.pl, iws);
-    const int64_t x1 = std::clamp<int64_t>(p.pl + p.iw, x0, iws);
-    for (int64_t r = r0; r < r1; ++r) {
-        const int64_t n = r / ihs;
-        const int64_t ih = r % ihs - p.pt;
-        uint8_t *row = dst + r * iws * cp;
-        if (ih < 0 || ih >= p.ih) {
-            std::fill(row, row + iws * cp, pad);
-            continue;
-        }
-        std::fill(row, row + x0 * cp, pad);
-        std::fill(row + x1 * cp, row + iws * cp, pad);
-        conv_quantize_pixels(
-                src + ((n * p.ih + ih) * p.iw + (x0 - p.pl)) * p.ic, x1 - x0,
-                static_cast<int>(p.ic), static_cast<int>(cp), row + x0 * cp,
-                inv, zp, p.src_signed);
-    }
-}
-
-/// n per-channel values of buff (f32 or bf16) into out; per tensor (not
-/// per_channel), its one value n times.
-void read_channels(const void *buff, data_type_t dt, bool per_channel,
-        int64_t n, float *out) {
-    const auto at = [&](int64_t i) {
-        return dt == data_type_t::bf16
-                ? bfloat16_t::bf16_to_f32_val(
-                          static_cast<const int16_t *>(buff)[i])
-                : static_cast<const float *>(buff)[i];
-    };
-    if (buff == nullptr) {
-        std::fill(out, out + n, 1.0f);
-    } else if (!per_channel) {
-        std::fill(out, out + n, at(0));
-    } else if (dt == data_type_t::bf16) {
-        for (int64_t c = 0; c < n; ++c)
-            out[c] = at(c);
-    } else {
-        std::memcpy(out, buff, static_cast<size_t>(n) * sizeof(float));
-    }
-}
-
 /// One run of a unit: m pixels whose source rows are lda elements apart, in
 /// kernel tiles of mr; its taps' sources from ap[a0], the tap list of its
 /// class and its border class (-1: every tap); its outputs at elements
@@ -233,13 +148,14 @@ thread_lists_t &thread_lists() {
     return *t_lists;
 }
 
-} // namespace
-
-status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
+/// Runs p by plan with the steps of family F's module (F::kFamily, its
+/// families/<type>/<type>_exec.hpp): the core's loops over the threads'
+/// blocks, items and runs, F's staging, factors and kernel calls.
+template <typename F>
+status_t execute(const conv_problem_t &p, const conv_plan_t &plan,
         const conv_exec_args_t &a) {
-    const bool int8 = p.family == conv_family_t::int8;
     const conv_pack_geom_t &g = a.w.g;
-    const int64_t elem = int8 ? 1 : 2;
+    constexpr int64_t elem = F::kElemBytes;
     const int threads = std::max(1, plan.threads);
     const bool fuse = a.fused != nullptr;
 
@@ -296,8 +212,9 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
     const int64_t nseg = static_cast<int64_t>(segs.size());
     const int64_t ncls = static_cast<int64_t>(khs.size()) * nseg;
 
-    // Whether each class takes every tap: int8 tiles of another class take
-    // the column sums of the taps they read (class_sums, in the threads).
+    // Whether each class takes every tap: the tiles of another class of a
+    // family of column sums take the sums of the taps they read
+    // (class_sums, in the threads).
     full.resize(static_cast<size_t>(ncls));
     for (int64_t c = 0; c < ncls; ++c)
         full[c] = khs[c / nseg] == span_t {0, p.kh}
@@ -338,18 +255,7 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
         if (plan.staged) {
             const int64_t rows = p.n * sih;
             const int64_t r0 = rows * tid / T, r1 = rows * (tid + 1) / T;
-            if (int8 && a.src_f32)
-                stage_rows_f32(p, static_cast<const float *>(a.src),
-                        static_cast<uint8_t *>(stage), sih, siw, a.src_zp,
-                        a.src_inv_scale, r0, r1);
-            else if (int8)
-                stage_rows(p, static_cast<const uint8_t *>(a.src),
-                        static_cast<uint8_t *>(stage), sih, siw,
-                        static_cast<uint8_t>(a.src_zp), r0, r1);
-            else
-                stage_rows(p, static_cast<const uint16_t *>(a.src),
-                        static_cast<uint16_t *>(stage), sih, siw, uint16_t {0},
-                        r0, r1);
+            F::stage(p, a, stage, sih, siw, r0, r1);
 #pragma omp barrier
         }
         // The thread grid: oc_threads shares of the blocks by T / oc_threads
@@ -391,12 +297,14 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
         line_vector<int> &list_n = mine.list_n;
         line_vector<run_t> &runs = mine.runs;
         line_vector<int64_t> &run_pix = mine.run_pix;
-        // int8: the column sums of the taps of each class, for the blocks
-        // [cls_b0, cls_b1) of the thread's current group.
+        // A family of column sums (F::kColSums): the column sums of the taps
+        // of each class, for the blocks [cls_b0, cls_b1) of the thread's
+        // current group.
         line_vector<int32_t> &cls_sums = mine.cls_sums;
         int64_t cls_b0 = -1, cls_b1 = -1;
-        const auto class_sums = [&](int64_t cls, int64_t b, int64_t b0,
-                                        int64_t b1) -> const int32_t * {
+        [[maybe_unused]] const auto class_sums
+                = [&](int64_t cls, int64_t b, int64_t b0,
+                          int64_t b1) -> const int32_t * {
             if (cls < 0 || full[cls]) return a.w.total_sums(b);
             const int64_t nb = b1 - b0;
             if (cls_b0 != b0 || cls_b1 != b1) {
@@ -435,23 +343,15 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
                     p.oc - c0, 0, static_cast<int64_t>(nch));
             t_wscale.assign(nch, 0.0f);
             t_bias.assign(nch, 0.0f);
-            if (int8) {
-                const bool per_c = ch.wei_per_channel;
-                const size_t bytes
-                        = ch.wei_scale_dt == data_type_t::bf16 ? 2 : 4;
-                read_channels(ch.wei_scale == nullptr || !per_c
-                                ? ch.wei_scale
-                                : static_cast<const char *>(ch.wei_scale)
-                                        + c0 * bytes,
-                        ch.wei_scale_dt, per_c, n, t_wscale.data());
+            if constexpr (F::kScales) {
                 t_scale.resize(nch);
-                const float s = a.src_scale * ch.inv;
-                for (size_t c = 0; c < nch; ++c)
-                    t_scale[c] = t_wscale[c] * s;
+                F::channel_scales(a, c0, n, static_cast<int64_t>(nch),
+                        t_wscale.data(), t_scale.data());
             }
             if (ch.bias != nullptr) {
                 const size_t bytes = ch.bias_dt == data_type_t::bf16 ? 2 : 4;
-                read_channels(static_cast<const char *>(ch.bias) + c0 * bytes,
+                conv_read_channels(
+                        static_cast<const char *>(ch.bias) + c0 * bytes,
                         ch.bias_dt, true, n, t_bias.data());
             }
             for (int64_t c = 0; c < n; ++c)
@@ -517,8 +417,11 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
             }
         };
 
-        // The run r over nb blocks (1, or 2 at nr 64) from block b.
-        const auto run_call = [&](const run_t &r, int64_t b, int nb) {
+        // The run r over nb blocks (1, or 2 at nr 64) from block b; out of
+        // line, as two loops call it: inlined into both, it costs the loops
+        // over the runs registers and code.
+        const auto run_call = [&](const run_t &r, int64_t b, int nb)
+                                      ZENDNNL_LAMBDA_NOINLINE {
             const int ntaps = list_n[r.list];
             const void *const *as = &ap[r.a0];
             const void *const *bs = &bp[r.list * g.taps];
@@ -528,11 +431,11 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
                     std::min<int64_t>(width, p.oc - b * kConvBlockN));
             const int64_t tc = (b - tb0) * kConvBlockN;
             const float *bias = a.ch.kernel_bias ? &t_bias[tc] : nullptr;
-            const int32_t *csum
-                    = int8 ? class_sums(r.cls, b, unit_b0, unit_b1) : nullptr;
-            const int32_t *csum2 = int8 && nb == 2
-                    ? class_sums(r.cls, b + 1, unit_b0, unit_b1)
-                    : nullptr;
+            const int32_t *csum = nullptr, *csum2 = nullptr;
+            if constexpr (F::kColSums) {
+                csum = class_sums(r.cls, b, unit_b0, unit_b1);
+                if (nb == 2) csum2 = class_sums(r.cls, b + 1, unit_b0, unit_b1);
+            }
             const int64_t *pix = r.pix_at >= 0 ? &run_pix[r.pix_at] : nullptr;
             const int64_t b_bytes = b * g.block_bytes;
             conv_tile_out_t out;
@@ -547,78 +450,25 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
                 out.C = ctile;
                 out.ldc = width;
             }
+            // The family's kernels take the values of the call in place (no
+            // struct of them, which costs a call its stores and loads); a
+            // per-tap tile's rows are r.lda apart, as its runs are tiles of
+            // one row's pixels (the column runs are the brgemm kernels').
+            [[maybe_unused]] const float *scale = nullptr, *wscale = nullptr;
+            if constexpr (F::kScales) {
+                scale = &t_scale[tc];
+                wscale = &t_wscale[tc];
+            }
             if (plan.kernel == conv_kernel_kind_t::brgemm) {
-                if (int8) {
-                    conv_int8_kargs_t k;
-                    k.a = reinterpret_cast<const uint8_t *const *>(as);
-                    k.b = reinterpret_cast<const int8_t *const *>(bs);
-                    k.ntaps = ntaps;
-                    k.m = m;
-                    k.lda = r.lda;
-                    k.b_shift = b_bytes;
-                    k.k_quads = static_cast<int>(g.k_groups);
-                    k.b_second = g.block_bytes;
-                    k.col_sum = csum;
-                    k.col_sum2 = csum2;
-                    k.zp = zp_eff;
-                    k.scale = &t_scale[tc];
-                    k.bias = bias;
-                    k.out = out;
-                    select_conv_int8_kernel(r.mr, width, p.src_signed)(k);
-                } else {
-                    conv_bf16_kargs_t k;
-                    k.a = reinterpret_cast<const uint16_t *const *>(as);
-                    k.b = reinterpret_cast<const uint16_t *const *>(bs);
-                    k.ntaps = ntaps;
-                    k.m = m;
-                    k.lda = r.lda;
-                    k.b_shift = b_bytes / 2;
-                    k.k_pairs = static_cast<int>(g.k_groups);
-                    k.b_second = g.block_bytes / 2;
-                    k.bias = bias;
-                    k.out = out;
-                    select_conv_bf16_kernel(r.mr, width)(k);
-                }
+                F::run_brgemm(as, bs, ntaps, m, r.mr, r.lda, width, b_bytes, g,
+                        csum, csum2, zp_eff, scale, bias, p.src_signed, out);
             } else if (ntaps == 0) {
                 for (int i = 0; i < m; ++i)
                     for (int64_t n = 0; n < kConvBlockN; ++n)
                         ctile[i * kConvBlockN + n] = bias ? bias[n] : 0.0f;
-            } else if (int8) {
-                matmul::native::native_int8_ukernel_args_t k;
-                k.lda = static_cast<int>(lda);
-                k.b_second = 64;
-                k.b_stride = static_cast<int>(kConvGroupBytes);
-                k.k_quads = static_cast<int>(g.k_groups);
-                k.col_sum = csum;
-                k.zp = zps;
-                k.src_scale = sscales;
-                k.wei_scale = &t_wscale[tc];
-                k.bias = bias;
-                k.C = ctile;
-                k.ldc = kConvBlockN;
-                k.partial = ntaps > 1 ? ptile : nullptr;
-                const auto fn = matmul::native::select_native_int8_ukernel(
-                        matmul::native::native_format_t::s8, m, 2,
-                        p.src_signed);
-                for (int t = 0; t < ntaps; ++t) {
-                    k.A = static_cast<const uint8_t *>(as[t]);
-                    k.B = static_cast<const int8_t *>(bs[t]) + b_bytes;
-                    k.first_pass = t == 0;
-                    k.last_pass = t == ntaps - 1;
-                    fn(k);
-                }
             } else {
-                const auto fn
-                        = matmul::native::select_bf16_brgemm_tall_kernel(m, 32);
-                const int K = static_cast<int>(g.k_tap);
-                for (int t = 0; t < ntaps; ++t)
-                    fn(static_cast<const uint16_t *>(as[t]),
-                            static_cast<int>(lda),
-                            static_cast<const uint16_t *>(bs[t]) + b_bytes / 2,
-                            static_cast<int>(kConvBlockN * 2), ctile,
-                            kConvBlockN, K, K, t == 0 ? 0.0f : 1.0f,
-                            t == ntaps - 1 ? bias : nullptr,
-                            matmul::native::fused_postop_t::none, nullptr, 0);
+                F::run_per_tap(as, bs, ntaps, m, r.lda, b_bytes, g, csum, zps,
+                        sscales, wscale, bias, p.src_signed, ctile, ptile);
             }
             if (!fuse) {
                 if (pix == nullptr) {
@@ -636,6 +486,8 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
         const int64_t r1 = gemm ? g_items : i1;
         for (int64_t b0 = tb0; b0 < tb1; b0 += G)
             for (int64_t r = r0; r < r1; ++r) {
+                if constexpr (kConvHasAccelFamilies)
+                    conv_engine_acquire(plan.engine);
                 const int64_t b1 = std::min(tb1, b0 + G);
                 runs.clear();
                 run_pix.clear();
@@ -733,8 +585,54 @@ status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
                             run_call(u, b, nb_at(b));
                 }
             }
+        if constexpr (kConvHasAccelFamilies) conv_engine_release(plan.engine);
     }
     return status_t::success;
+}
+
+using execute_fn_t = status_t (*)(
+        const conv_problem_t &, const conv_plan_t &, const conv_exec_args_t &);
+
+/// The looper of each family, on its module's steps; indexed by
+/// conv_family_t.
+template <typename... F>
+struct execs_t {
+    static constexpr execute_fn_t fns[] = {&execute<F>...};
+    /// A module per family in the families' order, each of its family's
+    /// elements, column sums exactly where its format has them, and weight
+    /// scales exactly where its family takes a zero point.
+    static constexpr bool in_order() {
+        constexpr conv_family_t ids[] = {F::kFamily...};
+        constexpr int64_t elems[] = {F::kElemBytes...};
+        constexpr bool sums[] = {F::kColSums...};
+        constexpr bool scales[] = {F::kScales...};
+        for (size_t i = 0; i < sizeof...(F); ++i) {
+            const conv_family_desc_t &f = conv_family(ids[i]);
+            if (static_cast<size_t>(ids[i]) != i || elems[i] != f.elem_bytes
+                    || sums[i]
+                            != (conv_block(f.format).side(
+                                        conv_side_kind_t::col_sums)
+                                    != nullptr)
+                    || scales[i] != f.src_zp)
+                return false;
+        }
+        return sizeof...(F) == kConvFamilyCount;
+    }
+};
+using kExecs = execs_t<conv_bf16_exec_t, conv_int8_exec_t>;
+static_assert(kExecs::in_order(),
+        "a family module's steps per family, in the families' order, of its "
+        "family's elements, sums and scales");
+
+} // namespace
+
+status_t conv_native_execute(const conv_problem_t &p, const conv_plan_t &plan,
+        const conv_exec_args_t &a) {
+    // A call's family names its module while every family is of the vector
+    // engine; a plan of an accel engine runs its route's (conv_engine_route).
+    static_assert(!kConvHasAccelFamilies,
+            "the looper takes the module of the plan's route");
+    return kExecs::fns[static_cast<size_t>(p.family)](p, plan, a);
 }
 
 } // namespace native

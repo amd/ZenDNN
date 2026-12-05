@@ -25,10 +25,15 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include "lowoha_operators/conv/conv_native/common/conv_native_families.hpp"
+#include "lowoha_operators/conv/conv_native/families/bf16/bf16_plan.hpp"
+#include "lowoha_operators/conv/conv_native/families/int8/int8_plan.hpp"
 #include "lowoha_operators/conv/conv_native/kernel/conv_native_kernels.hpp"
+#include "lowoha_operators/conv/conv_native/planner/conv_native_family_plan.hpp"
 #include "lowoha_operators/conv/lowoha_conv_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "nlohmann/json.hpp"
 #include <unordered_map>
@@ -119,6 +124,9 @@ int64_t param(int64_t v, int64_t d) {
 /// index), 0 or 1, one of values, or an integer of lo to hi (hi 0: none).
 enum class conv_key_kind_t : uint8_t { names, flag, values, range };
 
+/// The families of a key that concerns the plans of every family.
+constexpr uint32_t kKeyEveryFamily = ~uint32_t {0};
+
 /// A key of ZENDNNL_CONV_NATIVE_CONFIG and of tuning entries. The parser
 /// and the schema dump read this table.
 struct conv_config_key_t {
@@ -133,16 +141,38 @@ struct conv_config_key_t {
     const char *fallback_name; ///< names: the heuristic's, when it has one
     int64_t max_at_nr64; ///< range: the bound at nr 64; 0 for none
     bool divides_threads; ///< range: a divisor of the threads
+    /// The families whose plans the key concerns, a mask of bits 1 << family;
+    /// the planner drops the key for the calls of the other families, as the
+    /// native BRGEMM's drops a key an INT8 call's scheme does not apply
+    /// (native_config_for_scheme).
+    uint32_t families = kKeyEveryFamily;
+
+    constexpr bool concerns(conv_family_t f) const {
+        return ((families >> static_cast<unsigned>(f)) & 1u) != 0;
+    }
 };
 
-constexpr const char *kKernelNames[] = {"per_tap", "brgemm"};
 constexpr const char *kModeNames[] = {"rows", "flat", "gemm"};
+
+// The tile keys take the vector engine's tiles (kConvKernels): nr their
+// widths, mr up to their rows at each.  An accel engine's kernels have no nr
+// (conv_kernels_agree), their tiles are its grid.
+static_assert(conv_kernels_max_mr(32) == kConvMaxMr
+                && conv_kernels_max_mr(64) == kConvMaxMrWide &&
+                [] {
+                    for (const conv_kernel_caps_t &c : kConvKernels)
+                        if (c.engine == matmul::native::native_engine_t::vec
+                                && c.nr != 32 && c.nr != 64)
+                            return false;
+                    return true;
+                }(),
+        "the tile keys disagree with the kernels");
 
 using ck = conv_key_kind_t;
 using co = conv_override_t;
 constexpr conv_config_key_t kConfigKeys[] = {
-        {"kernel", &co::kernel, ck::names, kKernelNames, 2, {}, 0, 0, -1,
-                "brgemm", 0, false},
+        {"kernel", &co::kernel, ck::names, kConvKernelKindNames, 2, {}, 0, 0,
+                -1, "brgemm", 0, false},
         {"mode", &co::mode, ck::names, kModeNames, 3, {}, 0, 0, -1, nullptr, 0,
                 false},
         {"staged", &co::staged, ck::flag, nullptr, 0, {}, 0, 1, -1, nullptr, 0,
@@ -174,6 +204,17 @@ constexpr conv_config_key_t kConfigKeys[] = {
         {"chunk_src_kib", &co::chunk_src_kib, ck::range, nullptr, 0, {}, 1,
                 kMaxConstant, kChunkSrcKib, nullptr, 0, false},
 };
+
+/// Every key concerns a family of the tables at least.
+constexpr bool keys_name_families() {
+    constexpr uint32_t all = (uint32_t {1} << kConvFamilyCount) - 1;
+    for (const conv_config_key_t &k : kConfigKeys)
+        if (k.families != kKeyEveryFamily
+                && ((k.families & all) == 0 || (k.families & ~all) != 0))
+            return false;
+    return true;
+}
+static_assert(keys_name_families(), "a key concerns a family of the tables");
 
 bool conv_override_t::any() const {
     for (const conv_config_key_t &k : kConfigKeys)
@@ -242,6 +283,8 @@ conv_override_t parse_override(
 constexpr const char *kConfigEnv = "ZENDNNL_CONV_NATIVE_CONFIG";
 constexpr const char *kTuningEnv = "ZENDNNL_CONV_NATIVE_TUNING_FILE";
 constexpr const char *kUarchEnv = "ZENDNNL_CONV_NATIVE_UARCH";
+/// The items of the accel terms begin so (kNativeUarchAccelKeys).
+constexpr const char *kAccelItemPrefix = "accel_";
 
 /// The machine terms of the cost model: by default those of Zen 4 and Zen 5
 /// class cores, the figures the heuristic's grid rule was ranked with; the
@@ -262,7 +305,43 @@ struct conv_terms_t {
     double stage_remote = 3.0; ///< a staged row read in another domain
     double chunk_l1_kib = 48.0; ///< a chunk of blocks past it reads L2
     double filter_l1_kib = 32.0; ///< a thread's filter up to it stays in L1
+    /// The accel engine's terms: the native BRGEMM's machine model's
+    /// (native_plan_accel, items of ZENDNNL_MATMUL_NATIVE_UARCH), each accel
+    /// item of ZENDNNL_CONV_NATIVE_UARCH over them.  Zero unless a machine's
+    /// own probe sets them; while they are not priced, no plan of the accel
+    /// engine is taken.
+    matmul::native::native_accel_terms_t accel;
 };
+
+/// The dot products a cycle of each family, parallel to kConvFamilies.
+struct conv_family_ipc_t {
+    conv_family_t id;
+    double conv_terms_t::*ipc;
+};
+constexpr conv_family_ipc_t kFamilyIpc[]
+        = {{conv_family_t::bf16, &conv_terms_t::bf16_ipc},
+                {conv_family_t::int8, &conv_terms_t::int8_ipc}};
+static_assert(std::size(kFamilyIpc) == kConvFamilyCount && [] {
+    for (size_t i = 0; i < std::size(kFamilyIpc); ++i)
+        if (static_cast<size_t>(kFamilyIpc[i].id) != i) return false;
+    return true;
+}(), "every family has its dot products a cycle, at its index");
+
+/// The planning steps of each family, its module's row; indexed by
+/// conv_family_t.
+constexpr conv_family_plan_t kFamilyPlans[]
+        = {conv_bf16_family_plan(), conv_int8_family_plan()};
+
+constexpr bool plans_in_order() {
+    if (std::size(kFamilyPlans) != kConvFamilyCount) return false;
+    for (size_t i = 0; i < std::size(kFamilyPlans); ++i)
+        if (static_cast<size_t>(kFamilyPlans[i].family) != i
+                || kFamilyPlans[i].tile_nr == nullptr)
+            return false;
+    return true;
+}
+static_assert(
+        plans_in_order(), "a planning row per family, in the families' order");
 
 /// An item of ZENDNNL_CONV_NATIVE_UARCH: the term it sets, above 0 (or at
 /// least 0 where zero is) and at most max.
@@ -290,23 +369,36 @@ constexpr conv_term_t kTerms[] = {{"ghz", &conv_terms_t::ghz, false, 10},
         {"filter_l1_kib", &conv_terms_t::filter_l1_kib, false, 1 << 20}};
 
 /// The terms of this machine and text (ZENDNNL_CONV_NATIVE_UARCH items,
-/// comma separated); an item of another name or value out of range is
+/// comma separated; an accel item as the native BRGEMM's model reads it,
+/// apply_native_uarch); an item of another name or value out of range is
 /// ignored with a warning.
 conv_terms_t parse_terms(const char *text) {
     conv_terms_t t;
     namespace mn = matmul::native;
     const mn::UarchParams &m = mn::native_plan_uarch();
-    if (mn::native_dot_prices(m)) {
-        t.int8_ipc = m.dot[static_cast<int>(mn::native_dot_path_t::int8)].ipc;
-        t.bf16_ipc = m.dot[static_cast<int>(mn::native_dot_path_t::bf16)].ipc;
-    }
+    if (mn::native_dot_prices(m))
+        for (size_t f = 0; f < kConvFamilyCount; ++f)
+            t.*kFamilyIpc[f].ipc
+                    = m.dot[static_cast<int>(kConvFamilies[f].path)].ipc;
+    t.accel = mn::native_plan_accel();
     if (text == nullptr) return t;
     std::istringstream in(text);
     std::string item;
     while (std::getline(in, item, ',')) {
-        if (item.empty()) continue;
+        // Spaces and tabs around an item are dropped, as apply_native_uarch
+        // drops them.
+        const size_t first = item.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        item = item.substr(first, item.find_last_not_of(" \t") + 1 - first);
         const size_t eq = item.find('=');
         const std::string key = item.substr(0, eq);
+        if (key.rfind(kAccelItemPrefix, 0) == 0) {
+            mn::UarchParams unused = m;
+            std::string why;
+            if (!mn::apply_native_uarch(unused, t.accel, item, why))
+                log_warning(kUarchEnv, ": ignoring item '", item, "'");
+            continue;
+        }
         const std::string val
                 = eq == std::string::npos ? "" : item.substr(eq + 1);
         char *end = nullptr;
@@ -399,7 +491,7 @@ void plan_grid(const conv_problem_t &p, const conv_override_t &o, int64_t tg,
             // A thread's own pixels in chunks of about chunk_src_kib.
             const int64_t share = ceil_div(m_all, tp);
             const int64_t px_bytes
-                    = p.ic_pad * (p.family == conv_family_t::int8 ? 1 : 2);
+                    = p.ic_pad * conv_family(p.family).elem_bytes;
             const int64_t chunks = std::max<int64_t>(1,
                     ceil_div(share * px_bytes,
                             param(o.chunk_src_kib, kChunkSrcKib) * 1024));
@@ -452,8 +544,7 @@ void plan_grid(const conv_problem_t &p, const conv_override_t &o, int64_t tg,
 /// Whether p's input must be staged: the stem's folded rows, or channels not
 /// a multiple of the kernels' dot product.
 bool must_stage_of(const conv_problem_t &p) {
-    const int v = p.family == conv_family_t::int8 ? 4 : 2;
-    return p.fold_kw || p.ic % v != 0;
+    return p.fold_kw || p.ic % conv_family(p.family).k_step != 0;
 }
 
 /// Whether p may run as one GEMM: a 1x1 filter of stride 1, no padding, an
@@ -498,15 +589,21 @@ conv_plan_t make_plan(const conv_problem_t &p, const conv_override_t &o) {
         plan.kernel = o.kernel == 0 ? conv_kernel_kind_t::per_tap
                                     : conv_kernel_kind_t::brgemm;
     const int64_t ocb_all = ceil_div(p.oc, kConvBlockN);
-    // INT8: 64-column tiles, half the broadcasts per dot product and whole
-    // 64-byte output rows, over two blocks. BF16 keeps 32: its filter has
-    // twice the bytes per product, which the wider tile doubles again per
-    // broadcast.
-    plan.nr = ocb_all >= 2 && p.family == conv_family_t::int8 ? 64 : 32;
+    // The family's tile (its module's row), where the plan's kernels have
+    // it; one block's otherwise.  The tile's rows are at most its kernels'.
+    plan.nr = kFamilyPlans[static_cast<size_t>(p.family)].tile_nr(p, ocb_all);
     if (o.nr >= 0) plan.nr = static_cast<int>(o.nr);
-    if (plan.kernel != conv_kernel_kind_t::brgemm || ocb_all < 2) plan.nr = 32;
-    const int64_t mr_cap = plan.nr == 64 ? kConvMaxMrWide : kConvMaxMr;
+    if (ocb_all < 2 || !conv_kernel_caps(p.family, plan.kernel, plan.nr))
+        plan.nr = 32;
+    // Each vec family has kernels of 32 columns of each kind
+    // (conv_kernels_agree); an accel family's are found by its grid.
+    static_assert(!kConvHasAccelFamilies,
+            "the planner takes an accel family's kernels by its grid");
+    const conv_kernel_caps_t &caps
+            = *conv_kernel_caps(p.family, plan.kernel, plan.nr);
+    const int64_t mr_cap = caps.max_mr;
     plan.mr = static_cast<int>(std::min(o.mr >= 0 ? o.mr : mr_cap, mr_cap));
+    plan.engine = {caps.engine, caps.tile_mt, caps.tile_nt};
 
     const int64_t T = plan.threads;
     const int64_t ocb = ceil_div(p.oc, kConvBlockN);
@@ -686,28 +783,30 @@ bool name_of(const conv_problem_t &p, const std::string &key, std::string &v) {
         return true;
     }
     if (key == "src") {
-        v = p.family == conv_family_t::int8 ? (p.src_signed ? "s8" : "u8")
-                                            : "bf16";
+        v = conv_src_name(p.family, p.src_signed);
         return true;
     }
     if (key == "dst") {
-        switch (p.dst_dt) {
-            case data_type_t::u8: v = "u8"; break;
-            case data_type_t::s8: v = "s8"; break;
-            case data_type_t::bf16: v = "bf16"; break;
-            default: v = "f32"; break;
-        }
+        v = conv_type_name(p.dst_dt);
         return true;
     }
     return false;
 }
 
-/// Whether a call's named match field key can be v: a name name_of gives.
+/// Whether a call's named match field key can be v: a name name_of gives,
+/// of a family, an input of one, or an output of a route.
 bool name_of_a_call(const std::string &key, const std::string &v) {
-    if (key == "family") return v == "int8" || v == "bf16";
-    if (key == "src") return v == "u8" || v == "s8" || v == "bf16";
+    for (const conv_family_desc_t &f : kConvFamilies)
+        if ((key == "family" && v == f.name)
+                || (key == "src"
+                        && (v == f.src_names[0] || v == f.src_names[1])))
+            return true;
     if (key == "dst")
-        return v == "u8" || v == "s8" || v == "bf16" || v == "f32";
+        for (const conv_route_desc_t &r : kConvRoutes)
+            for (const data_type_t t : kConvTableTypes)
+                if ((r.dst_types & conv_type_bit(t)) != 0
+                        && v == conv_type_name(t))
+                    return true;
     return false;
 }
 
@@ -883,6 +982,131 @@ conv_override_t tuned_override(const conv_problem_t &p) {
     return conv_override_t {};
 }
 
+/// The names of the types of set, a mask of conv_type_bit.
+std::vector<std::string> type_names(uint32_t set) {
+    std::vector<std::string> names;
+    for (const data_type_t t : kConvTableTypes)
+        if ((set & conv_type_bit(t)) != 0)
+            names.emplace_back(conv_type_name(t));
+    return names;
+}
+
+/// The families of the schema dump, in kConvFamilies' order.
+nlohmann::json families_json() {
+    namespace mn = matmul::native;
+    nlohmann::json out = nlohmann::json::array();
+    for (size_t i = 0; i < kConvFamilyCount; ++i) {
+        const conv_family_desc_t &f = kConvFamilies[i];
+        const conv_family_engine_t &e = kConvFamilyEngines[i];
+        std::vector<std::string> ops;
+        for (int op = 0; op < mn::kNativeAccelOps; ++op)
+            if ((e.accel_ops
+                        & mn::native_accel_op_bit(
+                                static_cast<mn::native_accel_op_t>(op)))
+                    != 0)
+                ops.emplace_back(mn::kNativeAccelOpNames[op]);
+        out.push_back({{"name", f.name}, {"src", type_names(f.src_types)},
+                {"wei", conv_type_name(conv_format(f.format).wei_dt)},
+                {"acc", conv_type_name(f.acc_dt)}, {"elem_bytes", f.elem_bytes},
+                {"k_step", f.k_step}, {"format", conv_format(f.format).name},
+                {"src_zp", f.src_zp},
+                {"isa",
+                        f.isa.name != nullptr ? nlohmann::json(f.isa.name)
+                                              : nlohmann::json()},
+                {"path", mn::kNativeDotPathNames[static_cast<int>(f.path)]},
+                {"max_k", f.max_k}, {"wide_nr", f.wide_nr},
+                {"engine", mn::kNativeEngineNames[static_cast<int>(e.engine)]},
+                {"acc_home", mn::kNativeAccHomeNames[static_cast<int>(e.acc)]},
+                {"a_layout",
+                        mn::kNativeALayoutNames[static_cast<int>(e.a_layout)]},
+                {"accel_ops", ops}});
+    }
+    return out;
+}
+
+/// The formats of the schema dump, in kConvFormats' order: a block's
+/// columns and words, the native BRGEMM format whose words they are, and
+/// its sides in order.
+nlohmann::json formats_json() {
+    nlohmann::json out = nlohmann::json::array();
+    for (const conv_format_desc_t &f : kConvFormats) {
+        const conv_block_desc_t &b = conv_block(f.id);
+        nlohmann::json sides = nlohmann::json::array();
+        for (int i = 0; i < b.side_count; ++i)
+            sides.push_back({{"kind",
+                                     kConvSideKindNames[static_cast<int>(
+                                             b.sides[i].kind)]},
+                    {"at",
+                            kConvSidePlaceNames[static_cast<int>(
+                                    b.sides[i].at)]},
+                    {"entry_bytes", b.sides[i].entry_bytes}});
+        out.push_back({{"name", f.name}, {"wei", conv_type_name(f.wei_dt)},
+                {"elem_bytes", f.elem_bytes}, {"k_per_word", f.k_per_word},
+                {"cols", b.cols},
+                {"words", matmul::native::native_format(f.words).name},
+                {"sides", sides}});
+    }
+    return out;
+}
+
+/// The kernels of the schema dump, in kConvKernels' order.
+nlohmann::json kernels_json() {
+    nlohmann::json out = nlohmann::json::array();
+    for (const conv_kernel_caps_t &c : kConvKernels)
+        out.push_back({{"family", conv_family_name(c.family)},
+                {"kind", conv_kernel_name(c.kind)},
+                {"engine",
+                        matmul::native::kNativeEngineNames[static_cast<int>(
+                                c.engine)]},
+                {"nr", c.nr}, {"max_mr", c.max_mr}, {"tile_mt", c.tile_mt},
+                {"tile_nt", c.tile_nt}});
+    return out;
+}
+
+/// The accel terms a of the schema dump's uarch block, as the native
+/// BRGEMM's dump gives them: a rate per op, the other terms, and whether
+/// they price a plan.
+nlohmann::json accel_json(const matmul::native::native_accel_terms_t &a) {
+    namespace mn = matmul::native;
+    nlohmann::json rate = nlohmann::json::object();
+    for (int i = 0; i < mn::kNativeAccelOps; ++i)
+        rate[mn::kNativeAccelOpNames[i]] = a.rate[i];
+    return {{"rate", rate}, {"latency", a.latency}, {"drain", a.drain},
+            {"panel", a.panel}, {"session", a.session}, {"smt_pct", a.smt_pct},
+            {"priced", a.priced()}};
+}
+
+/// The accel items of ZENDNNL_CONV_NATIVE_UARCH: a rate per op
+/// ("accel_<op>_rate"), then the other terms, each with its bounds.
+nlohmann::json accel_keys_json() {
+    namespace mn = matmul::native;
+    nlohmann::json terms = nlohmann::json::object();
+    for (size_t i = 0; i < std::size(mn::kNativeUarchAccelKeys); ++i)
+        terms[std::string(kAccelItemPrefix) + mn::kNativeUarchAccelKeys[i]]
+                = {{"min", 1}, {"max", mn::kNativeUarchAccelMax[i]},
+                        {"whole", true}};
+    return {{"ops",
+                    std::vector<std::string>(
+                            std::begin(mn::kNativeAccelOpNames),
+                            std::end(mn::kNativeAccelOpNames))},
+            {"rate", {{"above", 0}, {"max", mn::kNativeUarchMaxIpc}}},
+            {"terms", terms}};
+}
+
+/// The routes of the schema dump, in kConvRoutes' order.
+nlohmann::json routes_json() {
+    nlohmann::json out = nlohmann::json::array();
+    for (size_t i = 0; i < std::size(kConvRoutes); ++i) {
+        const conv_route_desc_t &r = kConvRoutes[i];
+        out.push_back({{"name", r.name}, {"family", conv_family_name(r.family)},
+                {"dst", type_names(r.dst_types)},
+                {"rows",
+                        matmul::native::kNativeRowsNames[static_cast<int>(
+                                kConvRouteRows[i])]}});
+    }
+    return out;
+}
+
 } // namespace
 
 int64_t conv_staged_rows(const conv_problem_t &p) {
@@ -910,7 +1134,10 @@ conv_plan_t conv_native_plan(const conv_problem_t &p, bool *created) {
     // threads, and a mode p's shape and the layered staged do not take, are
     // ignored before, as a clause out of range is: the file's stand.
     conv_override_t env = current_override();
-    const conv_override_t file = tuned_override(p);
+    conv_override_t file = tuned_override(p);
+    // A key of other families than p's concerns none of its plans.
+    for (const conv_config_key_t &k : kConfigKeys)
+        if (!k.concerns(p.family)) env.*k.field = file.*k.field = -1;
     const int threads = std::max(1, p.threads);
     if (env.oc_threads > 0 && threads % env.oc_threads != 0) {
         log_warning(kConfigEnv, ": ignoring oc_threads=", env.oc_threads,
@@ -948,7 +1175,7 @@ void conv_native_reload_config() {
 double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan) {
     const conv_terms_t t = current_terms();
     const double dots_per_cycle
-            = p.family == conv_family_t::int8 ? t.int8_ipc : t.bf16_ipc;
+            = t.*kFamilyIpc[static_cast<size_t>(p.family)].ipc;
     conv_pack_geom_t g;
     if (!conv_pack_geom(p.family, p.ic, p.oc, p.kh, p.kw, g)) return 0.0;
     const int64_t T = std::max(1, plan.threads);
@@ -995,7 +1222,7 @@ double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan) {
     // The source a thread reads, once per chunk of its blocks: each of its
     // pixels the input rows its taps cover (oc_threads threads read each).
     const double src_px = static_cast<double>(p.ic_pad)
-            * (p.family == conv_family_t::int8 ? 1 : 2)
+            * conv_family(p.family).elem_bytes
             * (plan.mode == conv_mode_t::gemm ? 1 : p.kh * p.sw);
     const double passes = static_cast<double>(ceil_div(
             ceil_div(g.blocks, tg), std::max<int64_t>(1, plan.oc_blocks)));
@@ -1013,7 +1240,7 @@ double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan) {
     if (plan.staged) {
         const double bytes = static_cast<double>(p.n * conv_staged_rows(p)
                 * conv_staged_cols(p) * p.ic_pad
-                * (p.family == conv_family_t::int8 ? 1 : 2));
+                * conv_family(p.family).elem_bytes);
         us += t.barrier_us
                 + t.stage_remote * bytes / T / t.copy_bytes_per_cycle
                         / (t.ghz * 1e3);
@@ -1031,9 +1258,20 @@ std::string conv_native_tuning_schema() {
     doc["tuning_versions"] = {kConvTuningUncheckedVersion, kConvTuningVersion};
     doc["hardware_keys"] = matmul::native::kNativeHardwareKeys;
     doc["isa_names"] = matmul::native::kNativeIsaNames;
+    doc["families"] = families_json();
+    doc["formats"] = formats_json();
+    doc["kernels"] = kernels_json();
+    doc["routes"] = routes_json();
+    doc["a_preps"] = kConvAPrepNames;
     nlohmann::json keys = nlohmann::json::object();
     for (const conv_config_key_t &k : kConfigKeys) {
         nlohmann::json &j = keys[k.name];
+        if (k.families != kKeyEveryFamily) {
+            std::vector<std::string> names;
+            for (const conv_family_desc_t &f : kConvFamilies)
+                if (k.concerns(f.id)) names.emplace_back(f.name);
+            j["families"] = names;
+        }
         switch (k.kind) {
             case conv_key_kind_t::names:
                 j["type"] = "enum";
@@ -1064,10 +1302,12 @@ std::string conv_native_tuning_schema() {
         terms[k.name] = {{"min", 0}, {"min_inclusive", k.zero}, {"max", k.max},
                 {"default", defaults.*k.field}};
     doc["uarch_keys"] = terms;
+    doc["uarch_accel_keys"] = accel_keys_json();
     doc["uarch_env"] = kUarchEnv;
     nlohmann::json uarch = nlohmann::json::object();
     for (const conv_term_t &k : kTerms)
         uarch[k.name] = current.*k.field;
+    uarch["accel"] = accel_json(current.accel);
     doc["uarch"] = uarch;
     doc["match_keys"] = {"family", "src", "dst", "n", "ih", "iw", "ic", "oh",
             "ow", "oc", "kh", "kw", "sh", "sw", "dh", "dw", "pt", "pl", "pb",
@@ -1088,14 +1328,12 @@ std::string conv_native_tuning_schema() {
 std::string conv_native_plan_line(
         const conv_problem_t &p, const conv_plan_t &plan) {
     std::ostringstream os;
-    os << "[CONV.NATIVE] " << conv_family_name(p.family) << " src="
-       << (p.family == conv_family_t::int8 ? (p.src_signed ? "s8" : "u8")
-                                           : "bf16")
-       << " n=" << p.n << " in=" << p.ih << 'x' << p.iw << 'x' << p.ic
-       << " out=" << p.oh << 'x' << p.ow << 'x' << p.oc << " k=" << p.kh << 'x'
-       << p.kw << " s=" << p.sh << 'x' << p.sw << " d=" << p.dh << 'x' << p.dw
-       << " pad=" << p.pt << ',' << p.pl << ',' << p.pb << ',' << p.pr
-       << " fold_kw=" << p.fold_kw
+    os << "[CONV.NATIVE] " << conv_family_name(p.family)
+       << " src=" << conv_src_name(p.family, p.src_signed) << " n=" << p.n
+       << " in=" << p.ih << 'x' << p.iw << 'x' << p.ic << " out=" << p.oh << 'x'
+       << p.ow << 'x' << p.oc << " k=" << p.kh << 'x' << p.kw << " s=" << p.sh
+       << 'x' << p.sw << " d=" << p.dh << 'x' << p.dw << " pad=" << p.pt << ','
+       << p.pl << ',' << p.pb << ',' << p.pr << " fold_kw=" << p.fold_kw
        << " kernel=" << conv_kernel_name(plan.kernel)
        << " mode=" << conv_mode_name(plan.mode) << " staged=" << plan.staged
        << " tiles_outer=" << plan.tiles_outer << " nr=" << plan.nr

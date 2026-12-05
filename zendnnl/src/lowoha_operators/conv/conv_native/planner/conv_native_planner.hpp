@@ -17,10 +17,12 @@
 #ifndef LOWOHA_CONV_NATIVE_PLANNER_HPP
 #define LOWOHA_CONV_NATIVE_PLANNER_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include "common/data_types.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_format.hpp"
+#include "lowoha_operators/conv/conv_native/kernel/conv_native_registry.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -28,19 +30,6 @@ namespace conv {
 namespace native {
 
 using zendnnl::common::data_type_t;
-
-/// How a tile sums its filter taps.
-enum class conv_kernel_kind_t : uint8_t {
-    /// One call of the native matmul kernel per tap, the sums carried through
-    /// memory between them.
-    per_tap,
-    /// One batch-reduce call over every tap, the sums in registers.
-    brgemm,
-};
-
-inline const char *conv_kernel_name(conv_kernel_kind_t k) {
-    return k == conv_kernel_kind_t::per_tap ? "per_tap" : "brgemm";
-}
 
 /// A native convolution, as the plan sees it.
 struct conv_problem_t {
@@ -101,6 +90,11 @@ struct conv_plan_t {
     /// Columns per tile: 32 (one block) or 64 (two; kernel brgemm only).
     int nr = 32;
     int mr = 12;
+    /// The engine of the plan's kernels and, on the accel engine, their grid
+    /// of accumulators per call (conv_kernel_caps_t): in the bytes the
+    /// alignment leaves after mr, so that the fields the looper reads keep
+    /// their offsets.
+    matmul::native::native_plan_engine_t engine {};
     int64_t oc_threads = 1;
     int64_t oc_blocks = 1;
     int64_t row_group = 1;
@@ -110,6 +104,14 @@ struct conv_plan_t {
     int threads = 1;
     const char *source = "heuristic";
 };
+static_assert(
+        offsetof(conv_plan_t, engine) == offsetof(conv_plan_t, mr) + sizeof(int)
+                && offsetof(conv_plan_t, oc_threads)
+                        == (offsetof(conv_plan_t, mr) + sizeof(int)
+                                   + alignof(int64_t) - 1)
+                                / alignof(int64_t) * alignof(int64_t),
+        "the plan's engine lies in the bytes after mr, the other fields at "
+        "their offsets");
 
 /// Rows and columns of p's staged input, and the pixels of one image a flat
 /// plan runs: (OH - 1) * staged columns + OW.
@@ -167,7 +169,8 @@ conv_plan_t conv_native_plan(const conv_problem_t &p, bool *created = nullptr);
 
 /// Reads ZENDNNL_CONV_NATIVE_CONFIG, ZENDNNL_CONV_NATIVE_UARCH and
 /// ZENDNNL_CONV_NATIVE_TUNING_FILE again (each is read once, by the first
-/// plan) and drops the cached plans.
+/// plan) and drops the cached plans.  ZENDNNL_MATMUL_NATIVE_UARCH, under
+/// them, is read once a process.
 void conv_native_reload_config();
 
 /// The modeled microseconds of plan over p: the busiest thread's tiles (dot
@@ -180,7 +183,9 @@ void conv_native_reload_config();
 /// barrier_us, stage_remote, chunk_l1_kib, filter_l1_kib), over the dot
 /// products a cycle of ZENDNNL_MATMUL_NATIVE_UARCH's int8 and bf16 paths,
 /// over defaults of Zen 4 and Zen 5 class cores; it is calibrated to no
-/// machine by default.
+/// machine by default.  Its accel_* items set the accel engine's terms over
+/// ZENDNNL_MATMUL_NATIVE_UARCH's (the schema's uarch_accel_keys), which no
+/// plan of today reads.
 double conv_native_plan_cost(const conv_problem_t &p, const conv_plan_t &plan);
 
 /// The planner's tuning schema as JSON: the config keys and their values,

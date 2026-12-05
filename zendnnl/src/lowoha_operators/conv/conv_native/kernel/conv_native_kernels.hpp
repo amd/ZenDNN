@@ -20,16 +20,12 @@
 #include <cstddef>
 #include <cstdint>
 #include "lowoha_operators/conv/conv_native/common/conv_native_fused.hpp"
+#include "lowoha_operators/conv/conv_native/kernel/conv_native_registry.hpp"
 
 namespace zendnnl {
 namespace lowoha {
 namespace conv {
 namespace native {
-
-/// Pixels of the largest tile of the batch-reduce kernels: of 32 channels,
-/// and of 64 (two blocks).
-inline constexpr int kConvMaxMr = 12;
-inline constexpr int kConvMaxMrWide = 6;
 
 /// Where a run's results go: with fused, row m through its chain to output
 /// element (pix ? pix[m] : pix0 + m) * ldd + col0, columns below ncols (at
@@ -112,6 +108,25 @@ conv_int8_kernel_fn_t select_conv_int8_kernel(int mr, int nr, bool src_signed);
 /// The BF16 kernel of runs in tiles of mr rows by nr columns, as
 /// select_conv_int8_kernel.
 conv_bf16_kernel_fn_t select_conv_bf16_kernel(int mr, int nr);
+
+/// The finish of k's run of k.m rows by nr columns (32 or 64) from int32
+/// sums instead of its taps: row i's sums at rows + i * ld_rows, those an
+/// INT8 kernel of the run sums over its taps (of u(a) * w, u(a) = a + 128
+/// for a signed source), finished as the kernel finishes them, to the same
+/// bits through k.out.  The kernels of every engine of the INT8 route leave
+/// these rows (kConvRouteRows), so that the finish, and with it the result
+/// bits, is the route's.  k's taps, a and b, are not read.  False, writing
+/// nothing, for an nr other than 32 or 64, as the kernels' selection has
+/// none.
+bool conv_int8_finish_rows(const conv_int8_kargs_t &k, int nr,
+        const int32_t *rows, int64_t ld_rows);
+
+/// The finish of k's run of k.m rows by nr columns from f32 sums, row i's
+/// at rows + i * ld_rows, as conv_int8_finish_rows: bias added, through
+/// k.out, as the BF16 kernel finishes its sums; false, writing nothing,
+/// for an nr other than 32 or 64.
+bool conv_bf16_finish_rows(
+        const conv_bf16_kargs_t &k, int nr, const float *rows, int64_t ld_rows);
 
 /// pixels pixels of ic f32 channels from src, quantized as
 /// quantize_per_tensor: saturate(round_half_even(x * inv) + zp) to s8 with
