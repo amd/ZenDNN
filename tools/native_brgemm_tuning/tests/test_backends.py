@@ -29,14 +29,14 @@ import warnings
 from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from helpers import ISA_UNSUPPORTED, SCHEMA, UARCH  # noqa: E402
+from helpers import ISA_UNSUPPORTED, SCHEMA, UARCH, fake_cpu_tree  # noqa: E402
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import results as R  # noqa: E402
 from native_brgemm_tuning.backends import BenchdnnBackend, ReplayBackend  # noqa: E402
 from native_brgemm_tuning.backends import common, jobs  # noqa: E402
 from native_brgemm_tuning.backends.benchdnn import bd_line, parse_result_line  # noqa: E402
-from native_brgemm_tuning.backends.replay import PASS_FLOPS  # noqa: E402
+from native_brgemm_tuning.backends.replay import PASS_FLOPS_PER_THREAD  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 
 LINE = ("[API    ][verbose][12.5]:[MATMUL.NATIVE_BRGEMM] M=8 N=6144 K=4096 pack_nr=32 nr=32 mb=8 "
@@ -359,12 +359,17 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(be.describe()["cold_mb"], 256.0)
 
     def test_a_pass_stops_at_its_work(self):
-        # 256 KB of weight at 100352 rows: 26.3 GFLOP a call, so 304 layers make a pass of
-        # PASS_FLOPS, where 2048 MB of distinct weights would take 7813.
+        # 256 KB of weight at 100352 rows: 26.3 GFLOP a call, so 304 layers make a pass of the
+        # 32-thread team's work, where 2048 MB of distinct weights would take 7813.
         be = ReplayBackend(layers=4, cold_mb=2048.0)
+        PASS_FLOPS = 32 * PASS_FLOPS_PER_THREAD
         tall = [Problem("bf16", 100352, 128, 1024)]
         self.assertEqual(be.timed_layers(tall), int(PASS_FLOPS / (2.0 * 100352 * 128 * 1024)))
         self.assertIn("--layers 304 ", be.command(0, tall, False))
+        # A team of 8 takes a quarter of that work a pass.
+        eight = ReplayBackend(threads=8, layers=4, cold_mb=2048.0)
+        tall8 = [Problem("bf16", 100352, 128, 1024, threads=8)]
+        self.assertEqual(eight.timed_layers(tall8), 76)
         # Never fewer than --layers, and a pass under the cap keeps the cold floor.
         self.assertEqual(be.timed_layers([Problem("bf16", 1 << 22, 4096, 4096)]), 4)
         self.assertEqual(be.timed_layers([Problem("bf16", 8, 4096, 4096)]),
@@ -388,14 +393,6 @@ class TestReplay(unittest.TestCase):
         self.assertEqual([be.timed_layers(g) for g in groups], [489] * 7 + [465])
         self.assertEqual(be.groups(probs[:-1]), [probs[:-1]])
         self.assertEqual(be.timed_layers(probs[:-1]), 489)
-
-    def test_preamble_binds_the_first_cpus(self):
-        lines = ReplayBackend(threads=4).preamble()
-        trim = [line for line in lines if "head -n" in line]
-        self.assertEqual(len(trim), 1)
-        out = subprocess.check_output(["bash", "-c", "LIST=8,9,10,11,12,13; %s; echo $LIST" % trim[0]])
-        self.assertEqual(out.decode().strip(), "8,9,10,11")
-        self.assertIn('OMP_NUM_THREADS=4 KMP_AFFINITY="granularity=fine,explicit,proclist=[$LIST]"', lines[4])
 
     def test_supports(self):
         be = ReplayBackend()
@@ -452,6 +449,116 @@ class TestReplay(unittest.TestCase):
                 self.assertEqual("--gated silu_and_mul" in be.command(0, g, probe), g[0].epilogue == "gated")
         with self.assertRaises(ValueError):
             be.command(0, [gated[1], store[1]], False)
+
+
+@unittest.skipIf(shutil.which("bash") is None, "no bash")
+class TestPlacement(unittest.TestCase):
+    """The CPUs a pod job's team takes (place_cpus) on fake sysfs trees, and the placement it records."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nbt_place_")
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def tree(self, name, domains, cores, smt=1, adjacent=False):
+        root = os.path.join(self.tmp, name)
+        fake_cpu_tree(root, domains, cores, smt, adjacent)
+        return root
+
+    def place(self, root, cpus, team):
+        script = "%s\nplace_cpus %s %d" % (common.PLACE_CPUS, ",".join(map(str, cpus)), team)
+        out = subprocess.run(["bash", "-c", script], env=dict(os.environ, SYS_CPU=root), capture_output=True,
+                             text=True, check=True).stdout.splitlines()
+        return [int(c) for c in out[0].split(",")], out[1], out[2:]
+
+    def test_a_core_each_by_domain_then_the_siblings(self):
+        # Two L3 domains of 4 cores, SMT 2 (core k on CPUs k and k + 8): a team of 6 takes a CPU of 6 cores over
+        # both domains; the siblings follow the cores' order.
+        root = self.tree("two", 2, 4, 2)
+        order, line, warn = self.place(root, range(16), 6)
+        self.assertEqual(order, list(range(16)))
+        self.assertEqual((line, warn), ("cpus=16 cores=8 team_cores=6 team_domains=2", []))
+        # A cpuset from the middle of a domain: the domain of the most of its cores first, so a team of 4 fills one.
+        order, line, warn = self.place(root, [2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15], 4)
+        self.assertEqual(order, [4, 5, 6, 7, 2, 3, 12, 13, 14, 15, 10, 11])
+        self.assertEqual(line, "cpus=12 cores=6 team_cores=4 team_domains=1")
+        # Siblings numbered next to each other (core k on CPUs 2k and 2k + 1), domains of 3 cores (an odd domain).
+        order, line, _ = self.place(self.tree("adjacent", 2, 3, 2, adjacent=True), range(12), 5)
+        self.assertEqual(order, [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11])
+        self.assertEqual(line, "cpus=12 cores=6 team_cores=5 team_domains=2")
+
+    def test_siblings_rank_within_the_cpuset(self):
+        # A core whose first sibling the cpuset leaves out gives its sibling in the cpuset before any core gives a
+        # second CPU, so a team of at most the cpuset's cores takes a core a thread.  One domain of 4 cores (core k
+        # on CPUs k and k + 4), cpuset 0,4,5: a team of 2 takes cores 0 and 1.
+        root = self.tree("one", 1, 4, 2)
+        self.assertEqual(self.place(root, [0, 4, 5], 2), ([0, 5, 4], "cpus=3 cores=2 team_cores=2 team_domains=1", []))
+        self.assertEqual(self.place(root, [0, 4, 5], 3)[2],
+                         ["warning: a team of 3 threads on 2 cores: SMT siblings share cores"])
+        # Two domains of 4 cores (core k on CPUs k and k + 8), cpuset 0,1,8,9,12,13: cores 0 and 1 whole, and the
+        # second siblings of cores 4 and 5, which a team of 4 takes before the siblings of 0 and 1.
+        root = self.tree("two", 2, 4, 2)
+        self.assertEqual(self.place(root, [0, 1, 8, 9, 12, 13], 4),
+                         ([0, 1, 12, 13, 8, 9], "cpus=6 cores=4 team_cores=4 team_domains=2", []))
+        self.assertEqual(self.place(root, [0, 1, 8, 9, 12, 13], 5)[1:],
+                         ("cpus=6 cores=4 team_cores=4 team_domains=2",
+                          ["warning: a team of 5 threads on 4 cores: SMT siblings share cores"]))
+
+    def test_warnings(self):
+        root = self.tree("two", 2, 4, 2)
+        self.assertEqual(self.place(root, range(16), 10)[2],
+                         ["warning: a team of 10 threads on 8 cores: SMT siblings share cores"])
+        self.assertEqual(self.place(root, range(16), 17)[2],
+                         ["warning: a team of 17 threads on 16 CPUs: threads share CPUs"])
+        self.assertEqual(self.place(self.tree("one", 2, 4), range(8), 8)[2], [])
+
+    def test_without_the_topology(self):
+        # The cpuset's own order, cores unknown.
+        order, line, warn = self.place(os.path.join(self.tmp, "none"), [5, 3, 4], 4)
+        self.assertEqual((order, line), ([5, 3, 4], "cpus=3 cores=0 team_cores=0 team_domains=0"))
+        self.assertEqual(warn, ["warning: a team of 4 threads on 3 CPUs: threads share CPUs"])
+        # A CPU whose L3 names no CPUs of it (its shared_cpu_list unreadable) gives no topology either, so no
+        # domain is taken for another.
+        root = self.tree("two", 2, 4, 2)
+        os.remove(os.path.join(root, "cpu4", "cache", "index2", "shared_cpu_list"))
+        self.assertEqual(self.place(root, [0, 4, 8, 12], 2)[:2],
+                         ([0, 4, 8, 12], "cpus=4 cores=0 team_cores=0 team_domains=0"))
+
+    def test_jobs_bind_the_team_in_that_order(self):
+        # The replay proclist, the probe places and the benchdnn places of a team of 6 on a cpuset of two domains
+        # of 4 cores from the middle of the first, and the placement each job keeps.
+        root = self.tree("two", 2, 4, 2)
+        cpus = "2,3,4,5,6,7,10,11,12,13,14,15"
+        for be, show in ((ReplayBackend(threads=6), 'echo "$KMP_AFFINITY"'),
+                         (BenchdnnBackend(threads=6), 'echo "$OMP_PLACES"'),
+                         (ReplayBackend(threads=6), None)):
+            lines = be.probe_env() if show is None else be.preamble()
+            lines = ["LIST=%s" % cpus if line == common.CPU_LIST else line for line in lines]
+            out = subprocess.run(["bash", "-c", "\n".join(["S=%s" % self.tmp] + lines + [
+                show or 'echo "$OMP_NUM_THREADS $OMP_PLACES"'])], env=dict(os.environ, SYS_CPU=root),
+                capture_output=True, text=True, check=True).stdout.splitlines()
+            self.assertEqual(out[0], "placement: threads=6 cpus=12 cores=6 team_cores=6 team_domains=2", be.name)
+            want = {"replay": "granularity=fine,explicit,proclist=[4,5,6,7,2,3]",
+                    "benchdnn": "{4},{5},{6},{7},{2},{3}"}[be.name] if show else "6 {4},{5},{6},{7},{2},{3}"
+            self.assertEqual(out[-1], want, be.name)
+        self.assertEqual(common.read_placement(self.tmp),
+                         {"threads": 6, "cpus": 12, "cores": 6, "team_cores": 6, "team_domains": 2, "warnings": []})
+        self.assertIsNone(common.read_placement(os.path.join(self.tmp, "none")))
+
+    def test_collect_keeps_the_placement(self):
+        sdir = os.path.join(self.tmp, "s")
+        s = jobs.Session(sdir, ReplayBackend(binary="/opt/replay", threads=4),
+                         [Problem("bf16", 8, 4096, 4096, threads=4)], {}, "s001")
+        s.write()
+        with open(s.script) as f:
+            self.assertIn("place_cpus() {", f.read())
+        with open(os.path.join(sdir, common.PLACEMENT), "w") as f:
+            f.write("placement: threads=4 cpus=2 cores=2 team_cores=2 team_domains=1\n"
+                    "warning: a team of 4 threads on 2 CPUs: threads share CPUs\n")
+        jobs.collect(sdir)
+        with open(os.path.join(sdir, jobs.MANIFEST)) as f:
+            placement = json.load(f)["placement"]
+        self.assertEqual((placement["team_domains"], placement["warnings"]),
+                         (1, ["warning: a team of 4 threads on 2 CPUs: threads share CPUs"]))
 
 
 class TestReplayBuild(unittest.TestCase):
@@ -1067,6 +1174,12 @@ class TestSession(unittest.TestCase):
         probs = [Problem("bf16", m, 4096, 4096) for m in (1, 8, 32, 64)] + [Problem("bf16", 4096, 28672, 4096)]
         self.assertGreater(be.cost(probs[-1]), 10 * be.cost(probs[0]))
         self.assertGreater(be.cost(Problem("bf16", 4096, 4096, 4096)), be.cost(Problem("s8", 4096, 4096, 4096)))
+        # A call on a team of 8 takes four times as long as on 32, until the timed iterations shrink.
+        small = ReplayBackend(binary="/opt/replay", threads=8)
+        for p in probs:
+            q = Problem(p.dtype, p.m, p.n, p.k, threads=8)
+            self.assertGreater(small.cost(q), be.cost(p), p.label())
+        self.assertAlmostEqual(small.cost(Problem("bf16", 1, 4096, 4096, threads=8)) / be.cost(probs[0]), 4.0)
         ev = jobs.PodEvaluator(be, self.tmp, {p.key(): p for p in probs}, {}, parallel=2)
         keys = [p.key() for p in probs]
         parts = ev._parts(keys, {k: [None] * 4 for k in keys})
@@ -1080,14 +1193,19 @@ if __name__ == "__main__":
 class TestVerify(unittest.TestCase):
     """tune.py verify: a tuning file's plans and output bits against the built-in plan."""
 
-    def run_verify(self, file_line, epilogue="store", paired=True, config=None, pairing=None, n=4096):
+    def run_verify(self, file_line, epilogue="store", paired=True, config=None, pairing=None, n=4096, be=None,
+                   end=None, older=False):
         """collect_verify of a file with one entry (config, nr=16 by default) for M 8 of a weight of N
         n; a gated call's lines pair as the model pairs them (at 64, or staged for n not whole 32-column
-        blocks), the M 8 line under the file at pairing when given (a width, or staged)."""
+        blocks), the M 8 line under the file at pairing when given (a width, or staged); on the replay
+        backend unless be.  Each run's output ends as a completed run's (benchdnn's result lines, exit
+        status 0), or with end(kind, problems)'s lines; older: of a job written before its runs kept their
+        exit status (a manifest without status_line)."""
         from native_brgemm_tuning import export as E
         from native_brgemm_tuning import plan as PL
+        from native_brgemm_tuning.backends.benchdnn import bd_line
 
-        be = ReplayBackend()
+        be = be or ReplayBackend()
         probs = [Problem("bf16", 8, n, 4096, epilogue=epilogue), Problem("bf16", 16, n, 4096, epilogue=epilogue)]
         config = config or {"nr": 16}
         entries = [{"id": "e", "match": E.match_block(probs[0], 8, 8), "config": config}]
@@ -1105,6 +1223,10 @@ class TestVerify(unittest.TestCase):
         with open(os.path.join(d, jobs.VERIFY_MANIFEST)) as f:
             man = json.load(f)
         self.assertEqual([r["kind"] for r in man["runs"]], ["builtin", "file"])
+        self.assertIs(man.pop("status_line"), True)
+        if older:
+            with open(os.path.join(d, jobs.VERIFY_MANIFEST), "w") as f:
+                json.dump(man, f)
         with open(os.path.join(d, jobs.SCRIPT)) as f:
             self.assertIn("ZENDNNL_MATMUL_NATIVE_TUNING_FILE=", f.read())
         for r in man["runs"]:
@@ -1122,6 +1244,13 @@ class TestVerify(unittest.TestCase):
                     fields = dict(PL.plan_log_fields(ran, p), pairing=w)
                 lines.append(log_line(p, fields, source, cfg))
                 lines.append("CHECK shape=x N=%d K=%d M=%d hash=%s" % (p.n, p.k, p.m, digest))
+            probs_of_run = [Problem.parse(k) for k in r["pkeys"]]
+            if end is not None:
+                lines += end(r["kind"], probs_of_run)
+            else:
+                if isinstance(be, BenchdnnBackend):
+                    lines += [bd_line(p, 1, 1) + ", 0.5" for p in probs_of_run]
+                lines.append(jobs.VERIFY_STATUS + "0")
             with open(os.path.join(d, "out", r["id"] + ".txt"), "w") as f:
                 f.write("\n".join(lines) + "\n")
         with warnings.catch_warnings(record=True) as caught:
@@ -1148,6 +1277,94 @@ class TestVerify(unittest.TestCase):
         rep = self.run_verify(named, "gated", paired=False)
         self.assertEqual(rep["failed"], 1)
         self.assertIn("nr: model 16, log 64", [r for r in rep["rows"] if not r["ok"]][0]["why"])
+
+    def test_a_backend_without_output_hashes(self):
+        # benchdnn prints no output hash: the plans are checked, the output bits are not, and the report says so.
+        from native_brgemm_tuning import plan as PL
+
+        def named(p, q, digest):
+            if p.m != 8:
+                return "heuristic", "-", q, digest
+            return "table", "nr=16", PL.resolve(p, {"nr": 16}, UARCH, SCHEMA).plan, digest
+
+        rep = self.run_verify(named, be=BenchdnnBackend(binary="/opt/benchdnn"))
+        self.assertEqual((rep["problems"], rep["named"], rep["failed"], rep["bits"]),
+                         (2, 1, 0, "not checked: the benchdnn backend prints no output hash"))
+        self.assertEqual([r["same_bits"] for r in rep["rows"]], [None, None])
+        self.assertNotIn("bits", self.run_verify(named))
+
+        def other_cfg(p, q, digest):
+            return ("table", "nr=32", q, digest) if p.m == 8 else ("heuristic", "-", q, digest)
+
+        self.assertEqual(self.run_verify(other_cfg, be=BenchdnnBackend(binary="/opt/benchdnn"))["failed"], 1)
+
+    def test_runs_that_did_not_complete(self):
+        # A run passes only once it completed: an exit status other than 0 fails its problems; on benchdnn, whose
+        # plan lines come before the call ends and which prints no hash, so do a failed process of one problem
+        # (bdl goes on after it) and a problem without its result, whatever plan they logged.
+        from native_brgemm_tuning import plan as PL
+        from native_brgemm_tuning.backends.benchdnn import bd_line
+
+        def named(p, q, digest):
+            if p.m != 8:
+                return "heuristic", "-", q, digest
+            return "table", "nr=16", PL.resolve(p, {"nr": 16}, UARCH, SCHEMA).plan, digest
+
+        bd = BenchdnnBackend(binary="/opt/benchdnn")
+
+        def end(status=0, failed=(), unfinished=()):
+            def lines(kind, probs):
+                out = []
+                for p in probs:
+                    if kind == "file" and p.m in failed:
+                        out.append("benchdnn rc=1 input=%s" % bd.input_name(p, True))
+                    elif not (kind == "file" and p.m in unfinished):
+                        out.append(bd_line(p, 1, 1) + ", 0.5")
+                return out + [jobs.VERIFY_STATUS + str(status if kind == "file" else 0)]
+            return lines
+
+        def whys(rep):
+            return {Problem.parse(r["problem"]).m: r["why"] for r in rep["rows"]}
+
+        self.assertEqual(whys(self.run_verify(named, be=bd, end=end())), {8: [], 16: []})
+        self.assertEqual(whys(self.run_verify(named, be=bd, end=end(failed=(8,)))),
+                         {8: ["the file run: benchdnn exited with 1"], 16: []})
+        self.assertEqual(whys(self.run_verify(named, be=bd, end=end(unfinished=(16,)))),
+                         {8: [], 16: ["the file run printed no result"]})
+        self.assertEqual(whys(self.run_verify(named, be=bd, end=end(status=2))),
+                         {8: ["the file run exited with 2"], 16: ["the file run exited with 2"]})
+
+        # Output that does not end its line (a process failing after its result) takes the marker of the failed
+        # process and the run's exit status onto that line.
+        def unterminated(kind, probs):
+            out = []
+            for p in probs:
+                out.append(bd_line(p, 1, 1) + ", 0.5")
+                if kind == "file" and p.m == 8:
+                    out.append("double free detected" + "benchdnn rc=134 input=%s" % bd.input_name(p, True))
+            return out + ["exiting" + jobs.VERIFY_STATUS + "0"]
+
+        self.assertEqual(whys(self.run_verify(named, be=bd, end=unterminated)),
+                         {8: ["the file run: benchdnn exited with 134"], 16: []})
+        self.assertEqual(jobs.run_status("result\nexiting" + jobs.VERIFY_STATUS + "3\n"), 3)
+
+        # A run cut off before its end writes no exit status: its problems did not complete either; a job written
+        # before its runs kept their status is read as before.
+        def cut(kind, probs):
+            return [] if kind == "file" else [jobs.VERIFY_STATUS + "0"]
+
+        unfinished = "the file run did not finish (no exit status)"
+        self.assertEqual(whys(self.run_verify(named, end=cut)), {8: [unfinished], 16: [unfinished]})
+        self.assertEqual(whys(self.run_verify(named, end=lambda kind, probs: [], older=True)), {8: [], 16: []})
+        rep = self.run_verify(named, end=lambda kind, probs: [jobs.VERIFY_STATUS + ("3" if kind == "file" else "0")])
+        self.assertEqual((rep["failed"], whys(rep)), (2, {8: ["the file run exited with 3"],
+                                                          16: ["the file run exited with 3"]}))
+        # The job writes each run's exit status where collect_verify reads it.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        jobs.write_verify(d, bd, [Problem("bf16", 8, 4096, 4096)], os.path.join(d, "t.json"))
+        with open(os.path.join(d, jobs.SCRIPT)) as f:
+            self.assertIn('echo "%s$rc" >> "$S/out/$i.txt"' % jobs.VERIFY_STATUS, f.read())
 
     def test_a_gated_line_at_another_pairing_fails(self):
         # The file's plans for the gated call at M 8 (tiles of 16 columns, or of 32 in M blocks of 4)

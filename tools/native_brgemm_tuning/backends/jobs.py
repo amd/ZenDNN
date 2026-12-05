@@ -52,7 +52,7 @@ from ..candidates import Candidate, format_override, problem_filters
 from ..plan import compare_fields, compare_pairing, log_pairing, paired_log_fields, plan_log_fields
 from ..problems import Problem
 from ..results import utc_now
-from .common import Backend, applied_status, parse_warnings
+from .common import Backend, applied_status, parse_warnings, read_placement
 
 MANIFEST = "manifest.json"
 SCRIPT = "job.sh"
@@ -275,8 +275,26 @@ def launch_job(sdir: str, script: str, launcher: str, threads: int, timeout_s: i
                                 stderr=subprocess.STDOUT)
 
 
+def record_placement(sdir: str, manifest: str) -> Optional[Dict[str, Any]]:
+    """The placement the job of sdir recorded (common.read_placement), kept in its manifest file as
+    "placement": the team's CPUs, cores and L3 domains, and the warnings of a team above its cpuset's
+    CPUs or cores; None where the job recorded none."""
+    placement = read_placement(sdir)
+    path = os.path.join(sdir, manifest)
+    if placement is None or not os.path.exists(path):
+        return placement
+    with open(path, encoding="utf-8") as f:
+        man = json.load(f)
+    if man.get("placement") != placement:
+        man["placement"] = placement
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(man, f, indent=1, sort_keys=True)
+    return placement
+
+
 def collect(sdir: str, backend: Optional[Backend] = None) -> List[Dict[str, Any]]:
-    """Result records of a session directory whose job has run."""
+    """Result records of a session directory whose job has run (its placement kept in the manifest)."""
+    record_placement(sdir, MANIFEST)
     with open(os.path.join(sdir, MANIFEST), encoding="utf-8") as f:
         man = json.load(f)
     backend = backend or make_backend(man["backend"])
@@ -362,6 +380,15 @@ def pending_sessions(workdir: str) -> List[str]:
                   and not os.path.exists(os.path.join(root, d, COLLECTED)))
 
 
+def session_placements(workdir: str) -> Dict[str, Dict[str, Any]]:
+    """The placement each session of a campaign recorded (read_placement), by session id (its directory)."""
+    root = os.path.join(workdir, "sessions")
+    if not os.path.isdir(root):
+        return {}
+    found = {d: read_placement(os.path.join(root, d)) for d in sorted(os.listdir(root))}
+    return {d: p for d, p in found.items() if p is not None}
+
+
 class DryRun(Exception):
     """Sessions were written and not launched."""
 
@@ -438,6 +465,8 @@ class PodEvaluator:
             recs = collect(s.dir, self.backend)
             mark_collected(s.dir, len(recs))
             self.log("session %s: launcher exit %d, %d records" % (s.session_id, rc, len(recs)))
+            for w in (read_placement(s.dir) or {}).get("warnings", []):
+                self.log("session %s: %s" % (s.session_id, w))
             records += recs
         return records
 
@@ -488,7 +517,8 @@ def write_probe(sdir: str, backend: Backend, probe_bin: str, pod: str = "", quic
 
 def collect_probe(sdir: str) -> Tuple[Optional[str], str]:
     """The ceilings file a probe job wrote (None when it wrote none) and the last line the
-    probe printed."""
+    probe printed; the job's placement kept in its manifest."""
+    record_placement(sdir, PROBE_MANIFEST)
     tail = ""
     out = os.path.join(sdir, "probe.txt")
     if os.path.exists(out):
@@ -510,6 +540,8 @@ def pending_probes(workdir: str) -> List[str]:
 
 
 VERIFY_MANIFEST = "verify.json"
+# The last line of a verification run's output: its exit status.
+VERIFY_STATUS = "verify rc="
 
 
 def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tuning_file: str,
@@ -530,7 +562,7 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
     lines = ["#!/bin/bash", "# native_brgemm_tuning verification of %s" % tuning_file, "set -uo pipefail",
              'S=$(cd "$(dirname "$0")" && pwd)', 'mkdir -p "$S/out"'] + backend.preamble() + [
         "run() {",
-        "    local i=$1 file=$2 ua=$3",
+        "    local i=$1 file=$2 ua=$3 rc",
         "    shift 3",
         "    (",
         "        export ZENDNNL_MATMUL_ALGO=3 ZENDNNL_API_LOG_LEVEL=4",
@@ -538,7 +570,9 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
         '        [ "$ua" = - ] || export ZENDNNL_MATMUL_NATIVE_UARCH="$ua"',
         '        "$@"',
         '    ) > "$S/out/$i.txt" 2>&1',
-        "    echo \"run $i rc=$? $(date -u '+%T')\"",
+        "    rc=$?",
+        '    echo "%s$rc" >> "$S/out/$i.txt"' % VERIFY_STATUS,
+        "    echo \"run $i rc=$rc $(date -u '+%T')\"",
         "}",
     ]
     runs = []
@@ -556,37 +590,69 @@ def write_verify(sdir: str, backend: Backend, problems: Sequence[Problem], tunin
     os.chmod(script, 0o755)
     with open(os.path.join(sdir, VERIFY_MANIFEST), "w", encoding="utf-8") as f:
         json.dump({"file": os.path.abspath(tuning_file), "backend": backend.describe(), "runs": runs,
-                   "uarch": uarch, "problems": {p.key(): p.to_dict() for p in problems}, "created": utc_now()},
-                  f, indent=1)
+                   "uarch": uarch, "problems": {p.key(): p.to_dict() for p in problems}, "status_line": True,
+                   "created": utc_now()}, f, indent=1)
     return script
+
+
+def run_status(text: str) -> Optional[int]:
+    """The exit status a verification run's output ends with (VERIFY_STATUS, on the line of the run's last
+    output where that did not end its line); None without one."""
+    for line in reversed(text.splitlines()):
+        i = line.rfind(VERIFY_STATUS)
+        if i >= 0:
+            v = line[i + len(VERIFY_STATUS):].strip()
+            return int(v) if v.isdigit() else None
+    return None
 
 
 def collect_verify(sdir: str, plans: Sequence[Dict[str, Any]], backend: Optional[Backend] = None) -> Dict[str, Any]:
     """Per problem: the logged plan and output hash with the built-in plan and with the file, and the
-    checks: the file's line names the layers, config and plan (and a gated call's pairing=) the file
-    names for it (plans: the export's meta.plans, for the problems of its entries and those its rules
-    alone give a config), a problem it names nothing for keeps the built-in plan, and the output bits
-    are the built-in plan's."""
+    checks: both runs completed (an exit status of 0 at the end of the output, no failed process of the
+    problem, and its result where the backend prints no hash), the file's line names the layers, config and
+    plan (and a gated call's pairing=) the file names for it (plans: the export's meta.plans, for the
+    problems of its entries and those its rules alone give a config), a problem it names nothing for keeps
+    the built-in plan, and the output bits are the built-in plan's where the backend prints an output hash
+    (its rows' same_bits None and the report's bits note where it prints none); the job's placement kept
+    in its manifest and the report."""
+    placement = record_placement(sdir, VERIFY_MANIFEST)
     with open(os.path.join(sdir, VERIFY_MANIFEST), encoding="utf-8") as f:
         man = json.load(f)
     backend = backend or make_backend(man["backend"])
     problems = {k: Problem.from_dict(d) for k, d in man["problems"].items()}
     named = {r["problem"]: r for r in plans}
     got: Dict[str, Dict[str, Any]] = {k: {} for k in problems}
+    # Per problem, how a run of it did not complete: no exit status (the run was cut off; a job written before
+    # its runs kept their status, without status_line, has none), another than 0, its own process's failure, or
+    # (a backend without output hashes, whose plan lines precede the call's end) no result.
+    broke: Dict[str, List[str]] = {k: [] for k in problems}
+    status_line = bool(man.get("status_line"))
     for r in man["runs"]:
         path = os.path.join(sdir, "out", r["id"] + ".txt")
         text = ""
         if os.path.exists(path):
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-        info = backend.parse_probe(text, [problems[k] for k in r["pkeys"]]) if text else {}
+        probs = [problems[k] for k in r["pkeys"]]
+        info = backend.parse_probe(text, probs) if text else {}
+        status = run_status(text)
+        failures = backend.process_failures(text, probs, True) if text else {}
+        timed = backend.parse_timed(text, probs) if text and not backend.hashes else {}
         for k in r["pkeys"]:
             got[k][r["kind"]] = info.get(k, {})
+            if text and status is None and status_line:
+                broke[k].append("the %s run did not finish (no exit status)" % r["kind"])
+            elif status:
+                broke[k].append("the %s run exited with %d" % (r["kind"], status))
+            elif k in failures:
+                broke[k].append("the %s run: %s" % (r["kind"], failures[k]))
+            elif text and not backend.hashes and k not in timed:
+                broke[k].append("the %s run printed no result" % r["kind"])
     rows, bad = [], 0
     for k, p in sorted(problems.items()):
         b, f = got[k].get("builtin", {}), got[k].get("file", {})
         lb, lf = b.get("logged") or {}, f.get("logged") or {}
-        why = []
+        why = list(broke[k])
         want = named.get(k)
         if not lb or not lf:
             why.append("no plan line")
@@ -602,15 +668,22 @@ def collect_verify(sdir: str, plans: Sequence[Dict[str, Any]], backend: Optional
             if lf.get("source") != lb.get("source") or lf.get("cfg") != lb.get("cfg"):
                 why.append("no entry names it, yet source=%s cfg=%s" % (lf.get("source"), lf.get("cfg")))
             why += compare_fields(lb, lf)
-        same_bits = b.get("hash") is not None and b.get("hash") == f.get("hash")
-        if not same_bits:
-            why.append("output hash %s, built-in %s" % (f.get("hash"), b.get("hash")))
+        same_bits = None
+        if backend.hashes:
+            same_bits = b.get("hash") is not None and b.get("hash") == f.get("hash")
+            if not same_bits:
+                why.append("output hash %s, built-in %s" % (f.get("hash"), b.get("hash")))
         bad += bool(why)
         ruled = want is not None and want["source"] == "rules"
         rows.append({"problem": k, "entry": want["id"] if want and not ruled else None, "rules": ruled,
                      "builtin_plan": bool(want["builtin"]) if want else True, "hash": f.get("hash"),
                      "same_bits": same_bits, "ok": not why, "why": why})
-    return {"file": man["file"], "problems": len(rows), "failed": bad,
-            "named": sum(r["entry"] is not None for r in rows),
-            "named_builtin": sum(r["entry"] is not None and r["builtin_plan"] for r in rows),
-            "ruled": sum(r["rules"] for r in rows), "rows": rows}
+    out = {"file": man["file"], "problems": len(rows), "failed": bad,
+           "named": sum(r["entry"] is not None for r in rows),
+           "named_builtin": sum(r["entry"] is not None and r["builtin_plan"] for r in rows),
+           "ruled": sum(r["rules"] for r in rows), "rows": rows}
+    if not backend.hashes:
+        out["bits"] = "not checked: the %s backend prints no output hash" % backend.name
+    if placement is not None:
+        out["placement"] = placement
+    return out

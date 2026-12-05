@@ -39,6 +39,7 @@ from native_brgemm_tuning import op_perf, tune  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import problems as problems_mod  # noqa: E402
 from native_brgemm_tuning.backends.benchdnn import BenchdnnBackend  # noqa: E402
+from native_brgemm_tuning.backends.common import read_placement as op_perf_placement  # noqa: E402
 from native_brgemm_tuning.backends.replay import ReplayBackend  # noqa: E402
 from native_brgemm_tuning.candidates import MODEL_TEXT, Candidate, Space  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
@@ -283,7 +284,7 @@ class TestHeadroom(unittest.TestCase):
                     "m\tqkv\t4096\t4096\tbf16\t5\t17\t0\n")
         wd = os.path.join(tmp, "syn")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "2-16:16,17-64:64",
-                             "--backend", "synthetic")[0], 0)
+                             "--threads", 32, "--backend", "synthetic")[0], 0)
         with open(os.path.join(wd, "campaign.json")) as f:
             weights = json.load(f)["weights"]
         # A model trace's rows give each problem the calls at its M, not the shape's 105.
@@ -293,18 +294,18 @@ class TestHeadroom(unittest.TestCase):
         from native_brgemm_tuning.candidates import builtin_plan
         from native_brgemm_tuning.problems import rule_features
 
-        p = Problem.parse("dtype=s8,m=8,n=4096,k=4096,int8_scheme=per_group,group=128")
+        p = Problem.parse("dtype=s8,m=8,n=4096,k=4096,threads=32,int8_scheme=per_group,group=128")
         self.assertEqual((p.group, p.scale_bytes), (128, 4))
         self.assertEqual((Problem.parse(p.key()), Problem.from_dict(p.to_dict())), (p, p))
         self.assertIn("s8 g128", p.label())
         # The library's group feature, and its plan, are an s4 weight's only.
-        plain = Problem.parse("dtype=s8,m=8,n=4096,k=4096,int8_scheme=per_group")
+        plain = Problem.parse("dtype=s8,m=8,n=4096,k=4096,int8_scheme=per_group", threads=32)
         self.assertEqual(rule_features(p, UARCH, SCHEMA.hw), rule_features(plain, UARCH, SCHEMA.hw))
         self.assertEqual(builtin_plan(p, UARCH, SCHEMA), builtin_plan(plain, UARCH, SCHEMA))
         with self.assertRaises(ValueError):
-            Problem.parse("dtype=s8,m=8,n=4096,k=4096,group=128")  # a per-channel s8 weight has no group
+            Problem.parse("dtype=s8,m=8,n=4096,k=4096,group=128", threads=32)  # a per-channel s8 weight has no group
         with self.assertRaises(ValueError):
-            Problem.parse("dtype=s8,m=8,n=4096,k=4096,int8_scheme=per_group,group=100")
+            Problem.parse("dtype=s8,m=8,n=4096,k=4096,int8_scheme=per_group,group=100", threads=32)
         # The bound prices its scales per group of 128 rows.
         bnd = op_perf.bounds([p, plain], Ceilings(ceilings_doc()), cold=True)
         self.assertEqual(bnd[p.key()].work.wei_scale_bytes, 4096 * 32 * 4)
@@ -317,7 +318,7 @@ class TestHeadroom(unittest.TestCase):
         with open(shapes, "w") as f:
             f.write(SHAPES.replace("\t100\t", "\t250\t", 1))
         wd = os.path.join(tmp, "syn")
-        self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "1,2-16:16",
+        self.assertEqual(run("init", "--threads", 32, "--workdir", wd, "--shapes", shapes, "--m-classes", "1,2-16:16",
                              "--backend", "synthetic")[0], 0)
         with open(os.path.join(wd, "campaign.json")) as f:
             weights = json.load(f)["weights"]
@@ -334,7 +335,7 @@ class TestHeadroom(unittest.TestCase):
         self.assertIn("round 1 (random): 4 candidates over 4 problems", out)
 
 
-# cm_* values of the utility's synthetic machine for a 32-thread campaign (op_perf_utility.matmul.calibrate).
+# cm_* values a calibration kept: the base of the candidates of the tests' spaces.
 CAL = {"cm_l2_bytes": 32, "cm_l3_cycles": 64, "cm_mem_cycles": 683, "cm_stream_cycles": 128}
 # The tests' machine (helpers.UARCH) for a campaign, whatever machine the schema describes.
 UARCH_TEXT = "l1d_bytes=49152,l2_bytes=1048576,l3_bytes=33554432,family_l3_cores=8,num_cores=32,l3_domain_cores=8"
@@ -586,6 +587,7 @@ class TestCalibration(unittest.TestCase):
                     lines.append("[MATMUL.NATIVE_BRGEMM] M=%d N=%d K=%d source=%s cfg=%s %s" % (
                         p.m, p.n, p.k, source, cfg, " ".join("%s=%s" % kv for kv in fields.items())))
                     lines.append("CHECK shape=x N=%d K=%d M=%d hash=ab" % (p.n, p.k, p.m))
+                lines.append(jobs.VERIFY_STATUS + "0")
                 with open(os.path.join(d, "out", r["id"] + ".txt"), "w") as f:
                     f.write("\n".join(lines) + "\n")
             return jobs.collect_verify(d, plans, be)
@@ -602,10 +604,21 @@ class TestCalibration(unittest.TestCase):
             f.write(SHAPES.replace("14336\t4096\ts8", "4096\t14336\tbf16"))
         wd = os.path.join(tmp, "syn")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "8,16", "--uarch", UARCH_TEXT,
-                             "--backend", "synthetic", "--noise", "0.001")[0], 0)
+                             "--threads", 32, "--backend", "synthetic", "--noise", "0.001")[0], 0)
         with self.assertRaises(SystemExit):
             run("calibrate", "--workdir", wd)  # no ceilings yet
         src = os.path.join(tmp, "c.json")
+        # A probe whose point of one L3 domain's threads ran on two domains gives no memory terms: refused, saying why.
+        split = half_bf16_doc()
+        for b in split["bandwidth"]:
+            b["domains"] = 1 if b["threads"] == 1 else 2
+        with open(src, "w") as f:
+            json.dump(split, f)
+        self.assertEqual(run("probe", "--workdir", wd, "--ceilings", src, "--force")[0], 0)
+        with self.assertRaises(SystemExit) as cm:
+            run("calibrate", "--workdir", wd)
+        self.assertIn("has no mem_cycles or stream_cycles", str(cm.exception))
+        self.assertIn("ran on 8 cores of 2 L3 domains of 8 cores, more than one of them in part", str(cm.exception))
         with open(src, "w") as f:
             json.dump(half_bf16_doc(), f)
         self.assertEqual(run("probe", "--workdir", wd, "--ceilings", src, "--force")[0], 0)
@@ -731,7 +744,7 @@ class TestModelRuns(unittest.TestCase):
             f.write(SHAPES.replace("14336\t4096\ts8", "4096\t14336\tbf16"))
         wd = os.path.join(tmp, "rp")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "8,16", "--uarch", UARCH_TEXT,
-                             "--backend", "replay", "--replay-bin", "/opt/replay", *MACHINE)[0], 0)
+                             "--threads", 32, "--backend", "replay", "--replay-bin", "/opt/replay", *MACHINE)[0], 0)
         src = os.path.join(tmp, "c.json")
         with open(src, "w") as f:
             json.dump(half_bf16_doc(), f)
@@ -800,14 +813,21 @@ def eval_rules_of(doc, p):
 
 class TestProbeJobs(unittest.TestCase):
     def test_pinning_of_the_timed_runs(self):
-        self.assertIn("export OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores",
-                      BenchdnnBackend(threads=8).probe_env())
+        # benchdnn's timed runs and the probe take one place per CPU of the team, in place_cpus's order.
+        bd = BenchdnnBackend(threads=8)
+        places = [line for line in bd.probe_env() if line.startswith("export OMP_NUM_THREADS=8 OMP_PROC_BIND=close")]
+        self.assertEqual(len(places), 1)
+        self.assertIn(places[0], bd.preamble())
         if shutil.which("bash") is None:
             self.skipTest("no bash")
-        lines = ReplayBackend(threads=2).probe_env() + ['echo "$OMP_NUM_THREADS $OMP_PROC_BIND $OMP_PLACES"']
+        tmp = tempfile.mkdtemp(prefix="nbt_pin_")
+        self.addCleanup(shutil.rmtree, tmp)
+        lines = ["S=%s" % tmp] + ReplayBackend(threads=2).probe_env() + [
+            'echo "$OMP_NUM_THREADS $OMP_PROC_BIND $OMP_PLACES"']
         out = subprocess.run(["bash", "-c", "\n".join(lines)], capture_output=True, text=True, check=True).stdout
-        # The first two CPUs of this process's cpuset, one place each (one if it has one CPU).
-        self.assertRegex(out.strip(), r"^2 close \{\d+\}(,\{\d+\})?$")
+        # Two CPUs of this process's cpuset, one place each (one if it has one CPU), and the placement kept.
+        self.assertRegex(out.strip().splitlines()[-1], r"^2 close \{\d+\}(,\{\d+\})?$")
+        self.assertEqual(op_perf_placement(tmp)["threads"], 2)
 
 
 class TestProbeCli(unittest.TestCase):
@@ -830,7 +850,7 @@ class TestProbeCli(unittest.TestCase):
     def test_local_probe_status_and_export(self):
         wd = os.path.join(self.tmp, "syn")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:8/16",
-                             "--backend", "synthetic", "--noise", "0.002")[0], 0)
+                             "--threads", 32, "--backend", "synthetic", "--noise", "0.002")[0], 0)
         self.measured(ceilings_doc())
         rc, out = run("probe", "--workdir", wd, "--probe-bin", self.probe)
         self.assertEqual(rc, 0, out)
@@ -862,7 +882,7 @@ class TestProbeCli(unittest.TestCase):
 
     def test_refuses_another_machine_or_team(self):
         wd = os.path.join(self.tmp, "syn")
-        self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1",
+        self.assertEqual(run("init", "--threads", 32, "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1",
                              "--backend", "synthetic")[0], 0)
         self.measured(ceilings_doc(16))
         rc, out = run("probe", "--workdir", wd, "--probe-bin", self.probe)
@@ -883,7 +903,7 @@ class TestProbeCli(unittest.TestCase):
 
     def test_pods_dry_run_then_collect(self):
         wd = os.path.join(self.tmp, "rp")
-        rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:16",
+        rc, out = run("init", "--threads", 32, "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:16",
                       "--backend", "replay", "--replay-bin", "/opt/replay", "--pods", "pod-a,pod-b",
                       "--launcher", "/tools/run_one.sh --pod {pod} --cmd {dir} -- bash {script}", *MACHINE)
         self.assertEqual(rc, 0, out)
@@ -917,7 +937,7 @@ class TestProbeCli(unittest.TestCase):
 
     def test_launched_through_the_launcher(self):
         wd = os.path.join(self.tmp, "launch")
-        self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1",
+        self.assertEqual(run("init", "--threads", 32, "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1",
                              "--backend", "benchdnn", "--benchdnn", "/opt/benchdnn",
                              "--launcher", "bash {script}", *MACHINE)[0], 0)
         self.measured(ceilings_doc())

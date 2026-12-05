@@ -10,7 +10,10 @@
   "l1d_kib": 48,
   "l2_kib": 1024,
   "l3_kib": 32768,
-  "l3_cores": 8
+  "l3_cores": 8,
+  "cores": {
+   "min": 32
+  }
  },
  "meta": {
   "tool": "native_brgemm_tuning",

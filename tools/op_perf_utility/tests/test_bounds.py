@@ -225,6 +225,29 @@ class BoundTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 cli.main(["bound", "--ceilings", EXAMPLE, "--shape", "m=4,n=4096,k=4096", "--instances", "0"])
 
+    def test_every_extrapolated_level_is_noted(self):
+        # 32 threads above the probe's 16: a warm L3 call scales L3 per core, an L2 call L2, each noted; a call
+        # within the probe's team is not.
+        for shape, level, how in (("m=4,n=4096,k=4096", "L3", "per core"), ("m=4,n=1024,k=1024", "L2", "per core")):
+            b = matmul_bound(MatmulShape.parse(shape), self.c, threads=32)
+            self.assertEqual(b.extrapolated, (level.lower(),), shape)
+            self.assertEqual(matmul_bound(MatmulShape.parse(shape), self.c, threads=16).extrapolated, (), shape)
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                cli.main(["bound", "--ceilings", EXAMPLE, "--shape", shape, "--threads", "32"])
+            self.assertIn("note: %s at 32 threads (1 bound) scaled %s from the probe's 16 threads" % (level, how),
+                          err.getvalue(), shape)
+
+    def test_the_team_of_a_shape_without_one(self):
+        # No silent team: a shape without threads takes the team of the ceilings its bound reads.
+        s = MatmulShape(m=4096, n=4096, k=4096)
+        self.assertEqual(s.threads, 0)
+        self.assertEqual(matmul_bound(s, self.c).team, self.c.threads)
+        self.assertEqual(matmul_bound(s, example(run=dict(example_doc()["run"], threads=8))).team, 8)
+        self.assertEqual(matmul_bound(s, self.c, threads=4).team, 4)
+        with self.assertRaises(ValueError):
+            MatmulShape(m=1, n=1, k=1, threads=-1)
+
 
 if __name__ == "__main__":
     unittest.main()

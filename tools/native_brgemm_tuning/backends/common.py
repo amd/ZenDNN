@@ -18,6 +18,7 @@ applied / dropped decision, and the interface jobs.Session drives."""
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -27,6 +28,16 @@ from ..plan import LOG_PLAN_FIELDS, sets_gemv_keys
 from ..problems import LAYOUT_PACK_NR, Problem
 
 LOG_TAG = "[MATMUL.NATIVE_BRGEMM]"
+# The job's cpuset as a comma-separated list of CPUs, in LIST (cpuset_cpus of place.sh).
+CPU_LIST = "LIST=$(cpuset_cpus)"
+# The functions of place.sh from place_cpus on, which a pod job carries: place_cpus, the order a team takes a
+# cpuset's CPUs; cpuset_cpus; place_team, the CPUs of a team and its placement lines.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "place.sh"), encoding="utf-8") as _f:
+    _text = _f.read()
+PLACE_CPUS = _text[_text.index("place_cpus() {"):].rstrip("\n")
+# The file a job records its placement in, in its directory: the line of place_cpus with the team, and
+# its warnings.
+PLACEMENT = "placement.txt"
 # The fields of an M = 1 call's line that give its schedule on the GEMV kernels: the kernels, their
 # threads and the most blocks one of their calls reads.
 GEMV_SCHEDULE_FIELDS = ("gemv", "gemv_threads", "gemv_blocks")
@@ -140,6 +151,36 @@ def filter_parts(problems: Sequence[Problem]) -> List[List[Problem]]:
     return out
 
 
+def place_lines(threads: int) -> List[str]:
+    """Shell lines of a job (its directory in S) that set LIST to the CPUs of its cpuset a team of threads
+    takes (place_team) and print the placement and its warnings, which $S/PLACEMENT keeps."""
+    return [PLACE_CPUS, CPU_LIST, 'place_team %d > "$S/%s"' % (threads, PLACEMENT), 'cat "$S/%s"' % PLACEMENT]
+
+
+def omp_places(threads: int) -> str:
+    """The OpenMP setup of a team of threads, one place per CPU of LIST (place_lines()), in order."""
+    return "export OMP_NUM_THREADS=%d OMP_PROC_BIND=close OMP_PLACES=\"$(echo \"$LIST\" | sed -E 's/[0-9]+/{&}/g')\"" \
+        % threads
+
+
+def read_placement(sdir: str) -> Optional[Dict[str, Any]]:
+    """The placement a job of sdir recorded (PLACEMENT): its counts (threads, cpus, cores, team_cores,
+    team_domains) and warnings; None where it recorded none."""
+    path = os.path.join(sdir, PLACEMENT)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    out: Dict[str, Any] = {"warnings": [line for line in lines if line.startswith("warning:")]}
+    for line in lines:
+        if line.startswith("placement:"):
+            for tok in line.split()[1:]:
+                k, eq, v = tok.partition("=")
+                if eq and v.isdigit():
+                    out[k] = int(v)
+    return out
+
+
 def consistent(lines: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
     """The first line when every line of one problem agrees on the plan, else None."""
     if not lines:
@@ -163,6 +204,8 @@ class Backend:
 
     name = "base"
     runs_on_pod = True
+    # Its probe runs print an output hash per call (parse_probe's "hash").
+    hashes = False
 
     def __init__(self, threads: int = 32):
         self.threads = threads
@@ -198,12 +241,12 @@ class Backend:
 
     def probe_env(self) -> List[str]:
         """Shell lines that give an OpenMP program of GCC's runtime (the op performance
-        utility's probe) the team and pinning of this backend's timed runs."""
+        utility's probe) the team and pinning of this backend's timed runs: one place per CPU
+        of place_lines()."""
         return [
             "for v in $(compgen -e | grep -E '^(ZENDNNL_|KMP_|GOMP_)'); do unset \"$v\"; done",
             "unset OMP_WAIT_POLICY",
-            "export OMP_NUM_THREADS=%d OMP_PROC_BIND=close OMP_PLACES=cores" % self.threads,
-        ]
+        ] + place_lines(self.threads) + [omp_places(self.threads)]
 
     def write_inputs(self, sdir: str, gid: int, problems: Sequence[Problem]) -> None:
         pass
@@ -224,6 +267,11 @@ class Backend:
             out[p.key()] = {"logged": consistent(lines) if lines else None,
                             "inconsistent": bool(lines) and consistent(lines) is None, "hash": None}
         return out
+
+    def process_failures(self, text: str, problems: Sequence[Problem], probe: bool) -> Dict[str, str]:
+        """pkey -> why, for the problems of a run whose process failed while the run went on (a backend
+        that runs a process per problem); a failed run of one process is its exit status."""
+        return {}
 
     def describe(self) -> Dict[str, Any]:
         return {"backend": self.name, "threads": self.threads}

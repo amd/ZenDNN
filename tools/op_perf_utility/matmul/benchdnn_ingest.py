@@ -183,8 +183,9 @@ def _from_lines(text: str, threads: int, source: str) -> List[Measured]:
     return out
 
 
-def read_benchdnn(path_or_text: str, threads: int = 32) -> List[Measured]:
-    """The matmul results of a benchdnn output file (or its text)."""
+def read_benchdnn(path_or_text: str, threads: int = 0) -> List[Measured]:
+    """The matmul results of a benchdnn output file (or its text), each a call of a team of threads (0:
+    the team of the ceilings its bound reads)."""
     if os.path.exists(path_or_text):
         with open(path_or_text, encoding="utf-8", errors="replace") as f:
             text, source = f.read(), path_or_text

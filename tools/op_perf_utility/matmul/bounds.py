@@ -42,7 +42,8 @@ Instances: with n copies of the call running at once over the same memory, one c
 DRAM bandwidth is the DRAM bandwidth of n x its threads, over n.  Above the largest
 thread count the probe measured, DRAM keeps that point's bandwidth; probe the copies'
 CPUs together for a measured share.  L2 and L3 belong to the cores and domains of each
-copy and are not shared.
+copy and are not shared; above the probe's last point of them L1, L2 and L3 scale per
+core, a partly filled L3 domain by its cores (the bound's extrapolated levels).
 
 SMT: a team with two threads on the siblings of a core (run.team_cores) takes half as
 many cores, and its compute, L1 and L2 are those of the cores.
@@ -51,7 +52,7 @@ many cores, and its compute, L1 and L2 are those of the cores.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from op_perf_utility.common.ceilings import Ceilings
 from op_perf_utility.matmul.work import INT_WEIGHTS, MatmulShape, MatmulWork, work
@@ -106,6 +107,9 @@ class MatmulBound:
     team: int = 0
     instances: int = 1
     dram_measured: bool = True
+    # The cache levels (l1, l2, l3) whose bandwidth the bound takes above the probe's last thread count
+    # of them, scaled (Ceilings.bandwidth_gbps).
+    extrapolated: Tuple[str, ...] = ()
     write_gbps: float = 0.0  # 0: stores priced at bandwidth_gbps
     # Cold weights from DRAM while the other operands live at level: "dram", and its read
     # bandwidth; "" when the weights live at level with the rest.
@@ -174,13 +178,14 @@ class MatmulBound:
 
 def matmul_bound(s: MatmulShape, c: Ceilings, cold: bool = False, threads: Optional[int] = None,
                  instances: int = 1, resident_bytes: float = 0.0) -> MatmulBound:
-    """The bound of s on the machine of c for a team of threads (default: the shape's), with
-    instances copies of the call sharing the machine's DRAM.  With cold weights, resident_bytes
-    are the operand bytes the timing process keeps in the caches with the call's (a replay
-    process holds every shape's source and output) when more than the call's own."""
+    """The bound of s on the machine of c for a team of threads (default: the shape's, else the
+    probe's team), with instances copies of the call sharing the machine's DRAM.  With cold
+    weights, resident_bytes are the operand bytes the timing process keeps in the caches with
+    the call's (a replay process holds every shape's source and output) when more than the
+    call's own."""
     if instances < 1:
         raise ValueError("instances must be positive, not %r" % (instances,))
-    team = threads or s.threads
+    team = threads or s.threads or c.threads
     t = usable_threads(s, team)
     w = work(s)
     path = compute_path(s, c)
@@ -190,12 +195,15 @@ def matmul_bound(s: MatmulShape, c: Ceilings, cold: bool = False, threads: Optio
     # A warm call at a cache level reads no DRAM: its ceilings need no DRAM point.
     dram = c.bandwidth_gbps("dram", instances * t) / instances if level == "dram" or weight_level else 0.0
     measured = (level != "dram" and not cold) or instances * t <= c.measured_threads("dram")
+    scaled: Tuple[str, ...] = ()
     if level == "dram":
         bw = dram
         wbw = c.bandwidth_gbps("dram", instances * t, write=True) / instances if stores else 0.0
     else:
         bw = c.bandwidth_gbps(level, t)
         wbw = c.bandwidth_gbps(level, t, write=True) if stores else 0.0
+        if c.extrapolated(level, t) or (stores and c.extrapolated(level, t, write=True)):
+            scaled = (level,)
     return MatmulBound(s, w, path, level, t, c.compute_gflops(path, t), bw, team=team, instances=instances,
-                       dram_measured=measured, write_gbps=wbw, weight_level=weight_level,
+                       dram_measured=measured, extrapolated=scaled, write_gbps=wbw, weight_level=weight_level,
                        weight_gbps=dram if weight_level else 0.0)

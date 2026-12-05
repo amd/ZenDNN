@@ -32,16 +32,20 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..problems import Problem
 from ..results import median
-from .common import Backend
+from .common import Backend, omp_places, place_lines
 
 BF16_LINE = ("{m}, {k}, {n}, {iters}, bf16:bf16:{dst}, {bias}, f32, , , none, true, {ta}, "
              "false, 1.0, 0.0, per-channel, , f32, {warmup}")
 S8_LINE = ("{m}, {k}, {n}, {iters}, {src}:s8:{dst}, {bias}, f32, , , none, true, {ta}, "
            "false, 1.0, 0.0, per-channel, , f32, {warmup}, true, per-token, 0, f32")
+# The line bdl() prints for a benchdnn process that failed, and goes on: on the line of the process's last
+# output where that did not end its line.
+FAILED_RE = re.compile(r"benchdnn rc=(?P<rc>\d+) input=(?P<input>\S+)$")
 
 
 def default_iters(m: int) -> Tuple[int, int]:
@@ -119,7 +123,8 @@ class BenchdnnBackend(Backend):
         return [
             "for v in $(compgen -e | grep -E '^(ZENDNNL_|KMP_)'); do unset \"$v\"; done",
             "unset OMP_WAIT_POLICY",
-            "export OMP_NUM_THREADS=%d OMP_PROC_BIND=close OMP_PLACES=cores" % self.threads,
+        ] + place_lines(self.threads) + [
+            omp_places(self.threads),
             "BD=%s" % self.binary,
             'mkdir -p "$S/work" && cd "$S/work"',
             "# bdl: one benchdnn process per line; bdw: all lines in one process",
@@ -144,6 +149,16 @@ class BenchdnnBackend(Backend):
             ts = found.get((p.dtype, p.m, p.n, p.k))
             if ts:
                 out[p.key()] = {"time_ms": median(ts), "stats": {"lines": len(ts)}}
+        return out
+
+    def process_failures(self, text: str, problems: Sequence[Problem], probe: bool) -> Dict[str, str]:
+        """The problems whose benchdnn process bdl() saw fail ("benchdnn rc=N input=F")."""
+        of = {self.input_name(p, probe): p.key() for p in problems}
+        out = {}
+        for line in text.splitlines():
+            m = FAILED_RE.search(line.strip())
+            if m and m["input"] in of:
+                out[of[m["input"]]] = "benchdnn exited with %s" % m["rc"]
         return out
 
     def describe(self) -> Dict[str, Any]:

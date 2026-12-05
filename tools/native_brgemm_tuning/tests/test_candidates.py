@@ -27,6 +27,7 @@ from helpers import DESIGN, NEWER, NO_BLOCKS, NO_NB, OLDER, RULES_OFF, SCHEMA, U
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
+from native_brgemm_tuning import schema as schema_mod  # noqa: E402
 from native_brgemm_tuning.plan import slab_tile_width, validate_plan  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 
@@ -341,6 +342,103 @@ class TestBlocksSpace(unittest.TestCase):
                 self.assertIsNone(validate_plan(c.plan, p, SCHEMA), c)
                 blocks += c.plan.unit_tiles > 0
             self.assertGreater(blocks, 10, p)
+
+
+class TestTeamValues(unittest.TestCase):
+    """The values of the schedule keys come from the team and the L3 domain of the machine the plan uses."""
+
+    TEAMS = (1, 2, 7, 24, 30, 31, 32, 33, 64, 256)
+    DOMAINS = (4, 6, 7, 8, 12, 16, 32)
+    KEYS = ("col_groups", "threads_cap", "domain_threads", "mb")
+
+    @staticmethod
+    def machine(domain):
+        return schema_mod.Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                                num_cores=256, l3_domain_cores=domain)
+
+    def test_values_of_any_team_and_domain(self):
+        for t, dt in itertools.product(self.TEAMS, self.DOMAINS):
+            u = self.machine(dt)
+            for dtype in ("bf16", "s8"):
+                p = Problem(dtype, 64, 4096, 4096, threads=t)
+                v = {k: C.value_choices(k, p, SCHEMA, u) for k in self.KEYS}
+                where = (dtype, t, dt)
+                for k, vals in v.items():
+                    self.assertEqual(vals, sorted(vals), where + (k,))
+                    self.assertLessEqual(len(vals), C.MAX_TEAM_VALUES + 1, where + (k,))
+                groups = v["col_groups"]
+                self.assertEqual(groups[0], 0, where)
+                self.assertTrue(all(1 <= g <= t for g in groups[1:]), where)
+                self.assertLessEqual({1, t} | ({dt, t // dt} if t % dt == 0 else set()), set(groups), where)
+                uneven = [g for g in groups[1:] if t % g]
+                if dtype == "s8":
+                    self.assertEqual(uneven, [], where)
+                else:
+                    # The BF16 row groups of any team: whole numbers next to the domain, the team's domains
+                    # and its half.
+                    near = {g for x in (dt, t / dt, t / 2) for g in range(1, t + 1) if abs(g - x) <= 1 and t % g}
+                    self.assertEqual(set(uneven), near, where)
+                self.assertTrue(all(1 <= c < t for c in v["threads_cap"]), where)
+                self.assertLessEqual({c for c in (t // 4, t // 2, 3 * t // 4, (t - 1) // dt * dt) if 1 <= c < t},
+                                     set(v["threads_cap"]), where)
+                self.assertTrue(all(c in (t // 4, t // 2, 3 * t // 4) or c % dt == 0 for c in v["threads_cap"]),
+                                where)
+                self.assertEqual(v["domain_threads"], sorted({x for x in (dt // 2, dt, 2 * dt, t) if 1 <= x <= t}),
+                                 where)
+                self.assertTrue(all(1 <= mb <= p.m for mb in v["mb"]), where)
+
+    def test_32_threads_on_8_core_domains(self):
+        # The values of a team of 32 on L3 domains of 8 cores, but the BF16 row groups next to the domain, the
+        # team's domains and its half, and the M blocks of whole rounds of column tiles not a multiple of the team.
+        u = self.machine(8)
+        s8, bf16 = Problem("s8", 64, 4096, 4096), Problem("bf16", 64, 4096, 4096)
+        for p in (s8, bf16):
+            self.assertEqual(C.value_choices("threads_cap", p, SCHEMA, u), [8, 16, 24])
+            self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, u), [4, 8, 16, 32])
+            self.assertEqual(C.value_choices("mb", p, SCHEMA, u), [6, 12, 18, 24, 36, 48, 64])
+        self.assertEqual(C.value_choices("col_groups", s8, SCHEMA, u), [0, 1, 2, 4, 8, 16, 32])
+        self.assertEqual(C.value_choices("col_groups", bf16, SCHEMA, u), [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32])
+        # 48 column tiles: 2, 4 and 8 M blocks give 32 threads 3, 6 and 12 whole rounds.
+        self.assertEqual(C.value_choices("mb", Problem("s8", 64, 1536, 4096), SCHEMA, u),
+                         [6, 8, 12, 16, 18, 24, 32, 36, 48, 64])
+
+    def test_values_on_the_domain_the_plans_use(self):
+        # A team of 24 on L3 domains of 6 cores: the domain, its half and double, and the team's 4 domains.
+        u = self.machine(6)
+        p = Problem("s8", 256, 6144, 4096, threads=24)
+        self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, u), [3, 6, 12, 24])
+        self.assertEqual(C.value_choices("threads_cap", p, SCHEMA, u), [6, 12, 18])
+        self.assertEqual(C.value_choices("col_groups", p, SCHEMA, u), [0, 1, 2, 3, 4, 6, 8, 12, 24])
+        # A prime team: its own divisors, and for BF16 the uneven groups next to the domain and its half.
+        prime = Problem("bf16", 256, 4096, 4096, threads=31)
+        self.assertEqual(C.value_choices("col_groups", prime, SCHEMA, self.machine(8)),
+                         [0, 1, 3, 4, 7, 8, 9, 15, 16, 31])
+        self.assertEqual(C.value_choices("col_groups", Problem("s8", 256, 4096, 4096, threads=31), SCHEMA,
+                                         self.machine(8)), [0, 1, 31])
+        # Space takes the machine of its plans.
+        self.assertEqual(C.Space(p, SCHEMA, u, ["domain_threads"]).choices["domain_threads"], [3, 6, 12, 24])
+
+    def test_values_stay_bounded(self):
+        u = self.machine(8)
+        for t in (240, 256, 720, 1024):
+            for dtype in ("bf16", "s8"):
+                for k in self.KEYS:
+                    vals = C.value_choices(k, Problem(dtype, 4096, 4096, 4096, threads=t), SCHEMA, u)
+                    self.assertLessEqual(len(vals), C.MAX_TEAM_VALUES + 1, (t, dtype, k))
+        # A team of many divisors keeps its anchors: 1, the team, the domain, the team's domains and its half.
+        groups = C.value_choices("col_groups", Problem("s8", 4096, 4096, 4096, threads=720), SCHEMA, u)
+        self.assertLessEqual({1, 8, 90, 360, 720}, set(groups))
+
+    def test_every_candidate_is_legal(self):
+        for t, dt in itertools.product((7, 24, 31, 33), (6, 7, 12)):
+            u = self.machine(dt)
+            for p in (Problem("bf16", 256, 4096, 4096, threads=t), Problem("s8", 256, 6144, 4096, threads=t)):
+                sp = C.Space(p, SCHEMA, u, list(self.KEYS))
+                n = 0
+                for c in sp.iter_grid(1):
+                    self.assertIsNone(validate_plan(c.plan, p, SCHEMA), (t, dt, c))
+                    n += 1
+                self.assertGreater(n, 5, (t, dt, p.dtype))
 
 
 class TestUnmirroredKeys(unittest.TestCase):

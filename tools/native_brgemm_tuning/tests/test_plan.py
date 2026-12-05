@@ -31,7 +31,7 @@ from helpers import (ACCEL, ACCEL_INT8, ACCEL_ROW_BYTES, ACCEL_ROWS, BF16_SLABS,
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import problems as P  # noqa: E402
 from native_brgemm_tuning.backends import synthetic  # noqa: E402
-from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
+from native_brgemm_tuning.candidates import parse_settings, value_choices  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 from native_brgemm_tuning.schema import Schema, Uarch  # noqa: E402
 
@@ -959,6 +959,35 @@ class TestLibraryPlans(unittest.TestCase):
                 totals[kind] = totals.get(kind, 0) + n
         self.assertEqual(totals, plan_cases.case_counts(plan_cases.cases()))
         self.assertGreater(min(totals.values()), 1000)
+
+    def test_cases_of_other_domains(self):
+        # The set of L3 domains of 4, 6, 7 and 12 cores, which no fixture holds: the same draw each time, at teams of
+        # whole domains, one thread either side of them, odd and prime teams; the mirror plans every case.
+        cs = plan_cases.domain_cases(plan_cases.DOMAINS_SEED, 400)
+        self.assertEqual(cs, plan_cases.domain_cases(plan_cases.DOMAINS_SEED, 400))
+        self.assertEqual({c.dom for c in cs}, set(plan_cases.DOMAINS))
+        teams = [(c.threads, c.dom) for c in cs]
+        for kind, holds in (("whole domains", lambda t, d: t % d == 0), ("one more", lambda t, d: t % d == 1),
+                            ("one fewer", lambda t, d: t % d == d - 1), ("odd", lambda t, d: t % 2),
+                            ("prime", lambda t, d: t in plan_cases.PRIMES and t > 2),
+                            ("over 128", lambda t, d: t > 128)):
+            self.assertGreater(sum(holds(t, d) for t, d in teams), 10, kind)
+        self.assertEqual({len(c.line().split()) for c in cs}, {15})
+        lines = [plan_cases.tuner_line(c, SCHEMA) for c in cs]
+        self.assertGreater(sum(x.endswith("valid=1") for x in lines), len(cs) // 2)
+
+        # A share of them also sets keys to the values the search offers on the case's team and domain, beyond the
+        # main set's pins: among them the domain's own domain_threads and the team's whole-domain threads_cap.
+        def searched(c, key):
+            v = c.settings().get(key)
+            return v is not None and int(v) in value_choices(key, c.problem(), SCHEMA, c.uarch())
+
+        for key in plan_cases.SEARCH_KEYS:
+            self.assertGreater(sum(searched(c, key) for c in cs), len(cs) // 20, key)
+        self.assertGreater(sum(searched(c, "domain_threads") and c.settings()["domain_threads"] == str(c.dom)
+                               for c in cs), 5)
+        self.assertGreater(sum(searched(c, "threads_cap") and int(c.settings()["threads_cap"]) % c.dom == 0
+                               for c in cs), 5)
 
 
 class TestSignature(unittest.TestCase):

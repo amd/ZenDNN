@@ -39,7 +39,7 @@ from .candidates import MODEL_TEXT, Candidate, Space, builtin_value, parse_value
 from .export import merge_config
 from .problems import FORMATS, Problem, format_families
 from .results import ProblemSummary
-from .rules import MIN_RULE_M, OPS
+from .rules import MIN_RULE_M, OPS, at_team, on_team
 
 # The keys of op_perf_utility.matmul.calibrate (its KEYS) a calibration sets as settings, for the
 # calls of the campaign's team: cm_fma_pipes, cm_mem_cycles and cm_stream_cycles are terms of the
@@ -255,21 +255,15 @@ def type_tree(cfgs: Dict[str, Dict[str, Any]], over: Optional[Dict[str, Any]] = 
     return node(TYPE_SPLITS)
 
 
-def _on_team(threads: int, inside: Dict[str, Any], outside: Dict[str, Any]) -> Dict[str, Any]:
-    """A rule subtree that is inside for calls on threads threads and outside for the others."""
-    return {"feature": "threads", "le": threads - 1, "then": outside,
-            "else": {"feature": "threads", "le": threads, "then": inside, "else": outside}}
-
-
 def with_rules(rules: Optional[Dict[str, Any]], cfgs: Dict[str, Dict[str, Any]], threads: int) -> Dict[str, Any]:
     """rules that give every call of the campaign's team (threads) from M = MIN_RULE_M its
     weight type's calibrated values, which hold for that team only: a tree of them alone, or
-    the trained rules with them under every leaf's (tree) or rule's config (ordered: each
-    calibrated type's variant of a rule ahead of the rule, which the other types and teams
-    keep, then one rule per weight type for the calls no rule takes)."""
+    the trained rules with them under every leaf's (tree: of the trained tree at that team) or
+    rule's config (ordered: each calibrated type's variant of a rule ahead of the rule, which
+    the other types and teams keep, then one rule per weight type for the calls no rule takes)."""
     if rules is None:
         return {"kind": "tree", "root": {"feature": "m", "le": MIN_RULE_M - 1, "then": {"config": {}},
-                                         "else": _on_team(threads, type_tree(cfgs), {"config": {}})}}
+                                         "else": on_team(threads, type_tree(cfgs), {"config": {}})}}
     if rules["kind"] == "tree":
         def graft(n: Dict[str, Any]) -> Dict[str, Any]:
             if "feature" in n:
@@ -277,21 +271,26 @@ def with_rules(rules: Optional[Dict[str, Any]], cfgs: Dict[str, Dict[str, Any]],
             return type_tree(cfgs, n.get("config", {}), n.get("id"))
 
         root = rules["root"]
-        return dict(rules, root=dict(root, **{"else": _on_team(threads, graft(root["else"]), root["else"])}))
-    team = [["threads", "==", threads]]
+        inside = graft(at_team(root["else"], threads))
+        return dict(rules, root=dict(root, **{"else": on_team(threads, inside, root["else"])}))
+    team = ["threads", "==", threads]
     out = []
     for r in rules["list"]:
         # The first rule that holds wins: a calibrated type's variant, then the rule itself for
-        # every other type and team.
+        # every other type and team; a rule of other teams takes no variant.
         own = r.get("config", {})
+        when = r.get("when", [])
+        if not all(OPS[op](threads, v) for f, op, v in when if f == "threads"):
+            out.append(r)
+            continue
         for d, cal in sorted(cfgs.items()):
             cfg = merge_config(cal, own)
             if cal and cfg != own:
                 out.append(dict(r, id="%s_%s" % (r.get("id", "rule"), d),
-                                when=r.get("when", []) + _type_when(d) + team, config=cfg))
+                                when=when + _type_when(d) + ([] if team in when else [team]), config=cfg))
         out.append(r)
     for d, cfg in sorted(cfgs.items()):
         if cfg:
-            out.append({"id": "calibration_%s" % d, "when": [["m", ">=", MIN_RULE_M]] + _type_when(d) + team,
+            out.append({"id": "calibration_%s" % d, "when": [["m", ">=", MIN_RULE_M]] + _type_when(d) + [team],
                         "config": dict(cfg)})
     return {"kind": "ordered", "list": out}

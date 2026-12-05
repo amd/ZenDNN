@@ -32,8 +32,11 @@ The entry's config is the full knob set the measurement fixed (DESIGN section
 5: table entries set every knob, rules fill only what they leave open): the
 winner's settings; the built-in value of every other searched key that has
 one (the rule switches among them, so no lower layer turns a measured rule on
-or off); threads_cap = the problem's threads and domain_threads = the plan's L3
-domain (l3_domain_cores, else family_l3_cores; equal to "none" / auto); and an
+or off); threads_cap = the problem's threads (equal to "none"); domain_threads =
+the plan's L3 domain (l3_domain_cores, else family_l3_cores; equal to auto) only
+where the hardware block's l3_cores admits that one domain, else unset, and a
+winner that sets domain_threads under such a block is refused (it was measured
+on the campaign's domain), and the learned rules leave it out; and an
 auto pin's resolved value where it is legal for every M of the class and
 reproduces the measured plan (nr, mr, kc; the unit of a blocks plan as the key
 of nb and unit_tiles the winner sets, else as nb, nr times its unit tiles, or
@@ -42,8 +45,9 @@ when 0; mb only for a single-M class).
 
 The file is version 2: its hardware block matches CPU fields (the vendor,
 family and model, the ISA, the caches and the plan's L3 domain of the
-machine the schema was dumped on, not its core count or SMT setting), each
-key a value, a list or a {"min", "max"} range.  A campaign whose calibration
+machine the schema was dumped on, not its core count or SMT setting; tune.py
+export adds at least the cores the campaign's team ran on), each key a value,
+a list or a {"min", "max"} range.  A campaign whose calibration
 kept the probe's machine model (tune.py calibrate) exports version 3: the
 same file with the model as a uarch block (the ZENDNNL_MATMUL_NATIVE_UARCH
 items, each a JSON number, both memory terms among them, a path's chains where
@@ -65,7 +69,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import TOOL_NAME
-from .candidates import Candidate, Space, builtin_value, check_config
+from .candidates import Candidate, Space, builtin_value, check_config, parse_settings
 from .plan import gemv_schedule
 from .problems import MClass, Problem, class_of, rule_features
 from .results import measured_texts, summarize, utc_now
@@ -324,7 +328,6 @@ def class_ms(c: MClass, unbounded_to: int = 16384) -> List[int]:
 def legal_over_class(text: str, p: Problem, c: MClass, schema: Schema, uarch: Any) -> bool:
     """True when the candidate resolves to a legal plan at every M class_ms(c) holds,
     so the loader never drops the entry for part of its range."""
-    from .candidates import parse_settings
     from .plan import resolve
 
     cfg = parse_settings(text, schema) if text else {}
@@ -555,8 +558,37 @@ def cross_batch(records: List[Dict[str, Any]], problems: Sequence[Problem], clas
     return out
 
 
-def full_config(w: Winner, spaces: Dict[str, Space], schema: Schema, uarch: Any) -> Dict[str, Any]:
-    """The full knob set of a winner (see the module text)."""
+def block_domain(hw: Dict[str, Any]) -> Optional[int]:
+    """The one L3 domain (l3_cores) a hardware block admits; None where it admits several, a range of
+    several or any (no l3_cores)."""
+    v = hw.get("l3_cores")
+    if isinstance(v, list) and len(set(v)) == 1:
+        v = v[0]
+    if isinstance(v, dict) and v.get("min") is not None and v.get("min") == v.get("max"):
+        v = v["min"]
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def pins_domain(hw: Dict[str, Any], uarch: Any) -> bool:
+    """Whether a file of hardware block hw may set domain_threads: the block admits the plan's L3 domain
+    alone (block_domain), on whose domains the campaign measured it."""
+    return bool(uarch.plan_domain) and block_domain(hw) == uarch.plan_domain
+
+
+def block_domains(hw: Dict[str, Any]) -> str:
+    """The L3 domains a hardware block admits, as text."""
+    return "l3_cores %s" % json.dumps(hw["l3_cores"]) if hw.get("l3_cores") is not None else "any L3 domain"
+
+
+def campaign_domains(uarch: Any) -> str:
+    """The L3 domains the campaign measured on (the plan's), as text; the schema may not know them."""
+    return "L3 domains of %d cores" % uarch.plan_domain if uarch.plan_domain else "an unknown L3 domain"
+
+
+def full_config(w: Winner, spaces: Dict[str, Space], schema: Schema, uarch: Any,
+                pin_domain: bool = True) -> Dict[str, Any]:
+    """The full knob set of a winner (see the module text); without pin_domain, domain_threads
+    stays unset unless the winner sets it."""
     sps = [spaces[p.key()] for p in w.problems]
     cands = [sp.from_text(w.text) for sp in sps]
     if any(c is None for c in cands):
@@ -575,7 +607,7 @@ def full_config(w: Winner, spaces: Dict[str, Space], schema: Schema, uarch: Any)
             cfg[key] = builtin_value(spec)
         elif key == "threads_cap":
             cfg[key] = w.problems[0].threads
-        elif key == "domain_threads" and uarch.plan_domain:
+        elif key == "domain_threads" and uarch.plan_domain and pin_domain:
             cfg[key] = uarch.plan_domain
         elif key in ("nr", "mr", "kc", "col_groups", "mb", unit_key):
             vals = {c.plan.nr * c.plan.unit_tiles if key == "nb" else getattr(c.plan, key) for c in cands}
@@ -606,10 +638,16 @@ def _moves_gemv(w: Winner, spaces: Dict[str, Space]) -> bool:
 
 
 def build_entries(winners: List[Winner], spaces: Dict[str, Space], schema: Schema, uarch: Any,
-                  allow_bit_changing: bool = False,
-                  require_confirm: bool = True) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
-    """(entries, skipped classes with the reason)."""
-    entries, skipped = [], []
+                  allow_bit_changing: bool = False, require_confirm: bool = True,
+                  hardware: Optional[Dict[str, Any]] = None,
+                  exclude: Sequence[str] = ()) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """(entries, skipped classes with the reason) for a file of the hardware block hardware (default:
+    the machine's l3_cores alone).  domain_threads is pinned to the plan's L3 domain only where the
+    block admits that one domain; ValueError for a winner that sets domain_threads under any other,
+    but of the entry ids exclude names (which the caller leaves out)."""
+    hw = hardware if hardware is not None else {"l3_cores": schema.hw_match.get("l3_cores")}
+    pin_domain = pins_domain(hw, uarch)
+    entries, skipped, pinned = [], [], []
     for w in winners:
         why = w.reason
         # An M = 1 call runs on the GEMV kernels, which take none of an entry's tiles: an entry
@@ -623,16 +661,24 @@ def build_entries(winners: List[Winner], spaces: Dict[str, Space], schema: Schem
         if w.text and w.significant and not w.confirmed and require_confirm and not why:
             why = "no confirmation run yet (tune.py confirm)"
         if w.text and w.significant and (w.confirmed or not require_confirm):
-            cfg = full_config(w, spaces, schema, uarch)
+            cfg = full_config(w, spaces, schema, uarch, pin_domain)
             bad = [k for k in cfg if not schema.key(k).same_bits(w.problems[0].dtype)]
             if bad and not allow_bit_changing:
                 why = "changes output bits (%s): needs a model-level accuracy check" % ",".join(bad)
             else:
+                own = parse_settings(w.text, schema)
+                if not pin_domain and "domain_threads" in own and w.entry_id() not in exclude:
+                    pinned.append("%s (domain_threads=%d)" % (w.entry_id(), own["domain_threads"]))
                 p = w.problems[0]
                 entries.append({"id": w.entry_id(), "match": match_block(p, m_lo, w.mclass.hi, schema.match_keys),
                                 "config": config_json(cfg, schema)})
                 continue
         skipped.append({"id": w.entry_id(), "reason": why or "no winner"})
+    if pinned:
+        alone = "write l3_cores=%d alone (--hw-set), or " % uarch.plan_domain if uarch.plan_domain else ""
+        raise ValueError("the winners of %s pin domain_threads, measured on %s, and the hardware block admits %s: "
+                         "%sleave those entries out (--exclude)"
+                         % (", ".join(pinned), campaign_domains(uarch), block_domains(hw), alone))
     entries.sort(key=lambda e: (e["match"]["dtype"], e["match"]["n"], e["match"]["k"], e["match"]["m"]["min"]))
     return entries, skipped
 
@@ -709,10 +755,9 @@ def entry_plans(entries: List[Dict[str, Any]], problems: Sequence[Problem], sche
     return out
 
 
-def exclude_entries(entries: List[Dict[str, Any]],
-                    items: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
-    """(kept entries, skipped records) without the entry ids items name: comma-separated
-    ids, or "@file" with one id per line (first word; "#" lines ignored)."""
+def excluded_ids(items: Sequence[str]) -> List[str]:
+    """The entry ids items name: comma-separated ids, or "@file" with one id per line (first word;
+    "#" lines ignored)."""
     drop = set()
     for item in items:
         if item.startswith("@"):
@@ -720,6 +765,13 @@ def exclude_entries(entries: List[Dict[str, Any]],
                 drop |= {t.split()[0] for t in f if t.strip() and not t.startswith("#")}
         else:
             drop |= {t.strip() for t in item.split(",") if t.strip()}
+    return sorted(drop)
+
+
+def exclude_entries(entries: List[Dict[str, Any]],
+                    items: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """(kept entries, skipped records) without the entry ids items name (excluded_ids)."""
+    drop = set(excluded_ids(items))
     return ([e for e in entries if e["id"] not in drop],
             [{"id": e["id"], "reason": "excluded (--exclude)"} for e in entries if e["id"] in drop])
 

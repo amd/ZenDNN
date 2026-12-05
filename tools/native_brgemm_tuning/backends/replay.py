@@ -22,12 +22,14 @@ silu_and_mul over a [gate | up] weight, of all but f16 weights) and visits
 --layers weight sets per shape in layer order, so every weight is cold when it
 comes back, as in a model.  A process whose shapes are small takes more
 layers, so that it cycles through at least cold_mb of distinct weights
-whichever problems share it, up to PASS_FLOPS of work a pass: a call of very
+whichever problems share it, up to pass_flops of work a pass (PASS_FLOPS_PER_THREAD
+of the team): a call of very
 many rows reads little weight beside its activations, and its pass would take
 seconds.  The job preamble reproduces the model server's
 CPU worker: the preload libraries (tcmalloc and the worker's libiomp5), a
-KMP_AFFINITY proclist of the first `threads` CPUs of the pod's cpuset,
-KMP_BLOCKTIME=5, KMP_TPAUSE=0 and 32 threads.  One process times its
+KMP_AFFINITY proclist of `threads` CPUs of the pod's cpuset (one a core by L3
+domain and core first, then their SMT siblings: common.PLACE_CPUS),
+KMP_BLOCKTIME=5, KMP_TPAUSE=0 and the backend's team.  One process times its
 problems as shapes x Ms; probe runs use one layer, few iterations and
 --check 1, whose output hash shows whether a candidate kept the built-in
 plan's bits.
@@ -42,7 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..candidates import MAX_CLAUSES
 from ..problems import Problem
-from .common import Backend, filter_parts
+from .common import Backend, filter_parts, place_lines
 
 RESULT_RE = re.compile(
     r"^RESULT shape=(?P<shape>\S+) N=(?P<N>\d+) K=(?P<K>\d+) M=(?P<M>\d+) calls=(?P<calls>\d+) "
@@ -50,11 +52,11 @@ RESULT_RE = re.compile(
     r"p90_ms=(?P<p90>[\d.eE+-]+)")
 CHECK_RE = re.compile(r"^CHECK shape=\S+ N=(?P<N>\d+) K=(?P<K>\d+) M=(?P<M>\d+) hash=(?P<hash>[0-9a-fA-F]+)")
 # Most FLOPs of one pass over a timed process's layers that raising its layers for cold_mb
-# may reach: under a second on a 32-thread team.
-PASS_FLOPS = 8e12
-CPU_LIST = ("LIST=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status | tr ',' '\\n' | "
-            "awk -F- '{ if (NF == 2) for (i = $1; i <= $2; i++) printf \"%d,\", i; "
-            "else printf \"%d,\", $1 }' | sed 's/,$//')")
+# may reach, per thread of the team: under a second.
+PASS_FLOPS_PER_THREAD = 2.5e11
+# The cost estimate's rates per thread of the team: FLOPs a second of an INT8 call and of
+# another call, and weight bytes a second.
+COST_INT8_FLOPS, COST_FLOPS, COST_BYTES = 2.5e11, 1.25e11, 6.25e9
 
 
 def replay_group(p: Problem) -> int:
@@ -67,6 +69,7 @@ def replay_group(p: Problem) -> int:
 
 class ReplayBackend(Backend):
     name = "replay"
+    hashes = True
 
     def __init__(self, binary: str = "replay", threads: int = 32, preload: str = "", layers: int = 4,
                  iters: int = 30, warmup: int = 2, budget_ms: int = 1500, scale_dt: str = "bf16",
@@ -109,11 +112,18 @@ class ReplayBackend(Backend):
                     "group_gb %g" % (self.process_gb([p]), self.timed_layers([p]), self.group_gb))
         return None
 
+    @property
+    def pass_flops(self) -> float:
+        """Most FLOPs of one pass over a timed process's layers (PASS_FLOPS_PER_THREAD of the team)."""
+        return PASS_FLOPS_PER_THREAD * self.threads
+
     def cost(self, p: Problem, layers: int = 0) -> float:
         """Seconds of one timed run on p over layers weight sets (default --layers): the
-        warm-up, sizing and timed passes at a roofline estimate of one call."""
+        warm-up, sizing and timed passes at a roofline estimate of one call on the team."""
         layers = layers or self.layers
-        call = max(2.0 * p.m * p.n * p.k / (8e12 if p.int8 else 4e12), float(p.n) * p.k * p.wei_esz / 2e11)
+        t = self.threads
+        call = max(2.0 * p.m * p.n * p.k / ((COST_INT8_FLOPS if p.int8 else COST_FLOPS) * t),
+                   float(p.n) * p.k * p.wei_esz / (COST_BYTES * t))
         iters = min(self.iters, max(3, int(self.budget_ms / 1000.0 / (layers * call))))
         return layers * call * (self.warmup + 1 + iters)
 
@@ -139,11 +149,11 @@ class ReplayBackend(Backend):
 
     def timed_layers(self, problems: Sequence[Problem]) -> int:
         """--layers of a timed process over problems: _cold_layers(), but no more than its
-        largest pass of PASS_FLOPS takes, and never fewer than --layers."""
+        largest pass of pass_flops takes, and never fewer than --layers."""
         cold = self._cold_layers(problems)
         if self.cold_mb <= 0:
             return cold
-        return max(self.layers, min(cold, int(PASS_FLOPS / self._pass_flops(problems))))
+        return max(self.layers, min(cold, int(self.pass_flops / self._pass_flops(problems))))
 
     def process_gb(self, problems: Sequence[Problem]) -> float:
         """GB of the weights a timed process over problems allocates: every layer it times."""
@@ -205,28 +215,17 @@ class ReplayBackend(Backend):
         return out
 
     def preamble(self) -> List[str]:
-        # On a pod with more CPUs than the team, the team takes the first L3 domains.
+        # The probe (Backend.probe_env) takes this proclist as one place per CPU: GCC's runtime does not
+        # read KMP_AFFINITY.
         return [
             "unset OMP_PROC_BIND OMP_PLACES OMP_WAIT_POLICY",
             "for v in $(compgen -e | grep -E '^(ZENDNNL_|KMP_)'); do unset \"$v\"; done",
-            CPU_LIST,
-            "LIST=$(echo \"$LIST\" | tr ',' '\\n' | head -n %d | paste -sd, -)" % self.threads,
+        ] + place_lines(self.threads) + [
             'export OMP_NUM_THREADS=%d KMP_AFFINITY="granularity=fine,explicit,proclist=[$LIST]"' % self.threads,
             "export KMP_BLOCKTIME=5 KMP_TPAUSE=0",
             "REPLAY=%s" % self.binary,
             "PRE=%s" % self.preload,
             'rp() { if [ -n "$PRE" ]; then env LD_PRELOAD="$PRE" "$REPLAY" "$@"; else "$REPLAY" "$@"; fi; }',
-        ]
-
-    def probe_env(self) -> List[str]:
-        # preamble()'s proclist as one place per CPU: GCC's runtime does not read KMP_AFFINITY.
-        return [
-            "for v in $(compgen -e | grep -E '^(ZENDNNL_|KMP_|GOMP_)'); do unset \"$v\"; done",
-            "unset OMP_WAIT_POLICY",
-            CPU_LIST,
-            "LIST=$(echo \"$LIST\" | tr ',' '\\n' | head -n %d | paste -sd, -)" % self.threads,
-            "export OMP_NUM_THREADS=%d OMP_PROC_BIND=close "
-            "OMP_PLACES=\"$(echo \"$LIST\" | sed -E 's/[0-9]+/{&}/g')\"" % self.threads,
         ]
 
     def command(self, gid: int, problems: Sequence[Problem], probe: bool) -> str:

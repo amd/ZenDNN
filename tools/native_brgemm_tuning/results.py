@@ -37,7 +37,7 @@ import math
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 APPLIED = "applied"
 BAD_STATUSES = ("dropped", "mismatch", "no_log", "gemv", "failed", "bits_changed")
@@ -111,8 +111,12 @@ class ProblemSummary:
         self.bound = ""
         self.attainable_ms = float("nan")
 
-    def best(self, min_gain: float = 0.0, significant_only: bool = False) -> Optional[CandStat]:
-        pool = [c for c in self.cands.values() if c.ratios and (not significant_only or c.significant(min_gain))]
+    def best(self, min_gain: float = 0.0, significant_only: bool = False,
+             keep: Optional[Callable[[str], bool]] = None) -> Optional[CandStat]:
+        """The measured candidate of the lowest ratio (beyond the noise only, with significant_only; of
+        the texts keep admits, with keep)."""
+        pool = [c for c in self.cands.values() if c.ratios and (not significant_only or c.significant(min_gain))
+                and (keep is None or keep(c.text))]
         return min(pool, key=lambda c: c.ratio) if pool else None
 
     def efficiency(self, ms: float) -> float:

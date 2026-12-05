@@ -55,7 +55,8 @@ class MatmulShape:
     of a source the call quantizes or of an integer one; bias the bias type ("" for none);
     binary the binary post-ops, each reading an M x N tensor of binary_dt (the
     pre-activation of a gated call).  The bias and the binary operands are one copy the
-    batch shares, as BenchDNN gives them, unless per_batch_operands."""
+    batch shares, as BenchDNN gives them, unless per_batch_operands.  threads is the team of the
+    call, 0 for the team of the ceilings its bound reads."""
 
     m: int
     n: int
@@ -71,7 +72,7 @@ class MatmulShape:
     gated: bool = False
     binary: int = 0
     binary_dt: str = "f32"
-    threads: int = 32
+    threads: int = 0
     name: str = field(default="", compare=False)
     wei_scale_tensor: bool = False
     src_group: int = 0
@@ -79,9 +80,11 @@ class MatmulShape:
     per_batch_operands: bool = False
 
     def __post_init__(self) -> None:
-        for f in ("m", "n", "k", "batch", "threads"):
+        for f in ("m", "n", "k", "batch"):
             if int(getattr(self, f)) < 1:
                 raise ValueError("%s must be positive: %r" % (f, self))
+        if int(self.threads) < 0:
+            raise ValueError("threads must not be negative: %r" % (self,))
         for f in ("src", "wei", "dst"):
             if getattr(self, f) not in TYPE_BYTES:
                 raise ValueError("%s type %r is not one of %s" % (f, getattr(self, f), ", ".join(TYPE_BYTES)))

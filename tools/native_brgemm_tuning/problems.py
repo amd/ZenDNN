@@ -216,9 +216,11 @@ class Problem:
             rest += ",group=%d,scale_bytes=%d" % (self.group, self.scale_bytes)
         return rest
 
-    def label(self) -> str:
+    def label(self, team: bool = False) -> str:
+        """The weight type and M, N, K, and with team the threads."""
         wei = "%s g%d" % (self.dtype, self.group) if self.group else self.dtype
-        return "%s%s M=%d N=%d K=%d" % (self.name + " " if self.name else "", wei, self.m, self.n, self.k)
+        return "%s%s M=%d N=%d K=%d%s" % (self.name + " " if self.name else "", wei, self.m, self.n, self.k,
+                                          " threads=%d" % self.threads if team else "")
 
     def with_m(self, m: int) -> "Problem":
         return replace(self, m=m)
@@ -245,8 +247,9 @@ class Problem:
         return cls(name=str(d.get("name", "")), **kw)
 
     @classmethod
-    def parse(cls, text: str) -> "Problem":
-        """"dtype=s8,m=1,n=6144,k=4096[,threads=32,...]" (',' or ':' separated)."""
+    def parse(cls, text: str, threads: Optional[int] = None) -> "Problem":
+        """"dtype=s8,m=1,n=6144,k=4096,threads=T[,...]" (',' or ':' separated); threads is the team of
+        a text without threads=, which needs one."""
         d: Dict[str, Any] = {}
         for item in filter(None, (t.strip() for t in text.replace(":", ",").split(","))):
             k, eq, v = item.partition("=")
@@ -256,6 +259,10 @@ class Problem:
         unknown = set(d) - set(cls.FIELDS) - {"name"}
         if unknown:
             raise ValueError("unknown problem fields: %s" % ", ".join(sorted(unknown)))
+        if "threads" not in d:
+            if threads is None:
+                raise ValueError("problem %r gives no threads=: its team is needed" % text)
+            d["threads"] = threads
         return cls.from_dict(d)
 
 
@@ -405,9 +412,10 @@ def class_of(m: int, classes: List[MClass]) -> Optional[MClass]:
     return None
 
 
-def problems_from_shapes(shapes: Iterable[Shape], classes: List[MClass], threads: int = 32,
+def problems_from_shapes(shapes: Iterable[Shape], classes: List[MClass], threads: int,
                          pack_nr: int = 32, **attrs: Any) -> List[Problem]:
-    """One problem per shape and representative M of every class the shape's M range meets."""
+    """One problem per shape and representative M of every class the shape's M range meets, on a team of
+    threads."""
     out: List[Problem] = []
     seen = set()
     for s in shapes:

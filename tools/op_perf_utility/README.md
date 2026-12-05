@@ -24,11 +24,13 @@ built against a ZenDNN build.
 ## Measuring the ceilings
 
     bash tools/op_perf_utility/probe/build.sh <worktree or build dir> <out>/probe
-    OMP_NUM_THREADS=32 OMP_PROC_BIND=close OMP_PLACES=cores <out>/probe --out ceilings.json
+    OMP_NUM_THREADS=<team> OMP_PROC_BIND=close OMP_PLACES=cores <out>/probe --out ceilings.json
     cd tools && python3 -m op_perf_utility show ceilings.json
 
 Run the probe the way the measured work runs: on the same machine, with the same
-cpuset, thread count and pinning (the tuner's `tune.py probe` does this for a campaign).
+cpuset, thread count (`<team>`, 32 in the examples) and pinning (the tuner's `tune.py probe` does this for a campaign).
+A bound, report or calibration takes the probe's team unless given `--threads` (a shape's
+`threads=`, a `MatmulShape` or `read_benchdnn` without a team: the ceilings' team).
 It takes about 40 s (`--quick`: a few seconds, for a smoke test; `--seconds`,
 `--repeats` per measurement; `--threads`, `--domain-threads` to override the team and
 the L3 domain). One binary runs on every AVX-512 machine: each kernel carries its ISA
@@ -53,8 +55,9 @@ as a function attribute and runs only where the CPU has it. It measures
   about ipc x latency chains in flight, which sizes a kernel's accumulators to the machine;
 - the read and the write bandwidth of 1 thread, of one L3 domain's threads and of the
   team, each streaming its own first-touched buffer sized for L1, L2, its share of its
-  domain's L3, and DRAM; the writes are whole-line stores, as an output tile's, which
-  read their lines first. The buffers get the pages a plain allocation gets, as the buffers of
+  domain's L3, and DRAM, with the L3 domains (probe 1.3) and the physical cores, in all
+  and in each domain (probe 1.4), each point's threads ran on; the
+  writes are whole-line stores, as an output tile's, which read their lines first. The buffers get the pages a plain allocation gets, as the buffers of
   the calls it bounds do (neither the tuner's replay nor benchdnn advises huge pages).
   `--hugepages` advises huge pages where a first fault gets one; on fragmented memory
   the faults of a full team can still take minutes to compact it. `run.hugepages`
@@ -62,7 +65,8 @@ as a function attribute and runs only where the CPU has it. It measures
 
 The CPU and caches come from the library's own detection (`native_hw()`,
 `native_plan_uarch()`), named as the tuner's schema names them, and the cores of the
-team from sysfs: two threads on the siblings of one core count once. So does the
+team from sysfs: two threads on the siblings of one core count once, with the L3 domains
+its CPUs are in (`run.team_domains`, probe 1.3). So does the
 library's machine model (`uarch.dot`: per path the dot products a cycle, the latency and
 the chains, the model's count where it gives one, else what those two imply, and where the
 model comes from; `uarch.mem_cycles` and
@@ -84,15 +88,17 @@ directory: it is probe output.
 |---|---|
 | `cpu` | vendor, family, model, stepping, the ISA features the tuning files match on, `avx512fp16`, cache sizes, logical CPUs, SMT, physical cores, threads per L3 domain |
 | `uarch` | the planner's view: L1d, L2 and L3-domain bytes, cores per L3 domain, FMA ports, vector width, and (probe 1.2) the compute model per path `dot` with its `dot_source`, the memory terms `mem_cycles` and `stream_cycles`, and `priced` |
-| `run` | threads, threads per L3 domain, the process's cpuset, the team's CPUs and cores, `OMP_PROC_BIND`, `OMP_PLACES`, repeats, seconds per measurement, whether the buffers were advised huge pages |
+| `run` | threads, threads per L3 domain, the process's cpuset, the team's CPUs, cores and (probe 1.3) L3 domains, `OMP_PROC_BIND`, `OMP_PLACES`, repeats, seconds per measurement, whether the buffers were advised huge pages |
 | `clock` | GHz on one core and on the team, with their spread |
 | `compute` | per path (`fp32`, `bf16`, `int8`, `fp16`, `int4`, `f16_widen`): FLOPs per instruction, instructions per cycle (one core, team), latency, GFLOP/s (one core, team), spread |
 | `chain_sweep` | (probe 1.2) the chain counts, and per path one core's instructions per cycle at each |
-| `bandwidth` | per level (`l1`, `l2`, `l3`, `dram`) and thread count: bytes per thread, GB/s, spread |
+| `bandwidth` | per level (`l1`, `l2`, `l3`, `dram`) and thread count: (probe 1.3) the L3 domains its threads ran on, (probe 1.4) their physical cores and those in each domain (`cores_per_domain`, most first), bytes per thread, GB/s, spread |
 | `write_bandwidth` | the same for stores |
 
-Between the measured thread counts a bandwidth is interpolated; above the last, L1 and
-L2 scale per core, L3 per domain and DRAM stays at its last value. A team whose threads
+Between the measured thread counts a bandwidth is interpolated; above the last, L1, L2
+and L3 scale per core (an L3 domain the team fills in part counts by the team's cores in
+it, so a bound does not depend on the probe's team), and DRAM stays at its last
+value; `bound` and `report` print a note for each level they take so. A team whose threads
 share cores (`run.team_cores` below its threads) takes that share at any thread count.
 Probe 1.0 files have no `team_cores`, `int4`, `f16_widen` or `write_bandwidth`: their
 teams take a core a thread, s4 and f16 calls the INT8 and FP32 dot products, and stores
@@ -174,7 +180,7 @@ runs with:
 | `cm_fma_lat` | least cycles of a K step, whatever the kernel's accumulator sets (0: the path's latency over the sets) | none: its built-in 6 is fitted to timed plans; the latency goes into `--format uarch` |
 | `cm_l2_bytes` | bytes per cycle of a slab re-read from L2 | L2 bytes per cycle per thread, the team reading |
 | `cm_l3_cycles` | cycles per KiB read from L3 | L3, one domain's threads reading |
-| `cm_mem_cycles` | cycles per KiB a thread streams while its domain streams | DRAM, the team streaming |
+| `cm_mem_cycles` | cycles per KiB a thread streams while its domain streams | DRAM, one L3 domain's threads streaming (the same for every probe team that fills a domain; a smaller team's bandwidth over the domain's threads, noted; each point it is read from, the domain's threads or the two around them, checked against the cores and domains its own threads ran on: none, with a note, where more than one of a point's domains holds only part of a domain's cores (by its cores in each domain, else by its cores and domains), as on a cpuset without a whole domain, or where the probe could not tell its domains; a point whose threads shared cores gives its bandwidth, noted; a domain's cores are the topology's, else the family's) |
 | `cm_stream_cycles` | cycles per KiB one core streams alone | DRAM, one thread |
 
 `cm_fma_pipes` is per path (BF16, INT8, the s4 tile's int4, FP16 or the F16 kernels'
@@ -187,7 +193,7 @@ latency as the step floor made f16 calls of 16 rows slower. `--format settings` 
 `ZENDNNL_MATMUL_NATIVE_UARCH` of the measured model, each path's rate and latency, its
 chains where the probe swept them (`<path>_chains`, the fewest swept chains at which one
 core reaches 95% of the sweep's best rate, which the library's chain count reads) and,
-where the probe measured DRAM, the memory terms in the library's form (`mem_cycles`,
+where the probe measured DRAM in one domain, the memory terms in the library's form (`mem_cycles`,
 `cm_mem_cycles` times the square root of the L3 domain's cores; `stream_cycles`),
 within the ranges the library takes: the model for every call of the process. The values
 are inputs to try: the probe streams with every prefetcher helping and nothing else

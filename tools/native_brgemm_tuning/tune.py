@@ -17,14 +17,14 @@
 """Native BRGEMM tuner CLI: shapes and M classes -> problems -> search ->
 results store -> confirmation -> tuning file.  See README.md.
 
-  tune.py init     --workdir D --schema G --shapes S.tsv --backend replay --replay-bin B ...
+  tune.py init     --workdir D --schema G --shapes S.tsv --threads T --backend replay --replay-bin B ...
   tune.py probe    --workdir D --probe-bin P [--local]   (the machine's ceilings: bounds, efficiency)
   tune.py calibrate --workdir D   (A/B the cost model's inputs from the ceilings; before the search)
   tune.py search   --workdir D [--strategy guided --budget 32 --batch 8] [--dry-run]
   tune.py collect  --workdir D            (sessions run by hand after --dry-run)
   tune.py confirm  --workdir D
   tune.py export   --workdir D -o tuning.json
-  tune.py check    tuning.json [--workdir D | --problem dtype=s8,m=1,n=4096,k=4096]
+  tune.py check    tuning.json [--workdir D | --problem dtype=s8,m=1,n=4096,k=4096,threads=T]
   tune.py verify   tuning.json --workdir D   (the file against the built-in plan on a pod)
   tune.py merge    -o tuning.json a.json b.json ...   (the entries of several campaigns' files)
   tune.py status   --workdir D
@@ -213,21 +213,37 @@ def cmd_schema(a: argparse.Namespace) -> int:
     return 0
 
 
-def _read_problems(a: argparse.Namespace, threads: int) -> List[Problem]:
+def _team(threads: Optional[int], what: str) -> int:
+    if threads is None:
+        sys.exit("%s gives no team: pass --threads" % what)
+    return threads
+
+
+def _parse_problem(text: str, threads: Optional[int]) -> Problem:
+    """The problem of a --problem text, on its threads= or else on --threads."""
+    try:
+        return Problem.parse(text, threads)
+    except ValueError as e:
+        sys.exit("--problem: %s%s" % (e, " (threads=, or --threads)" if threads is None else ""))
+
+
+def _read_problems(a: argparse.Namespace, threads: Optional[int]) -> List[Problem]:
+    """The problems of the shapes (on a team of threads), of the problems file and of the --problem texts (each on
+    its own threads, else on threads)."""
     out: List[Problem] = []
     if a.shapes:
         dtypes = a.dtypes.split(",") if a.dtypes else None
         shapes = prob_mod.read_shapes_tsv(a.shapes, dtypes, min_calls=a.min_calls, group=a.s4_group)
         # An s4 weight's scales take the bytes of the backend's scale type.
         scale_bytes = 4 if getattr(a, "scale_dt", "bf16") == "f32" else 2
-        out += prob_mod.problems_from_shapes(shapes, prob_mod.parse_m_classes(a.m_classes), threads=threads,
-                                             pack_nr=a.pack_nr, scale_bytes=scale_bytes)
+        out += prob_mod.problems_from_shapes(shapes, prob_mod.parse_m_classes(a.m_classes),
+                                             threads=_team(threads, "--shapes"), pack_nr=a.pack_nr,
+                                             scale_bytes=scale_bytes)
     if a.problems_file:
         with open(a.problems_file, encoding="utf-8") as f:
-            out += [Problem.from_dict(d) for d in json.load(f)]
-    for text in a.problem or []:
-        p = Problem.parse(text)
-        out.append(p if "threads=" in text else Problem.from_dict(dict(p.to_dict(), threads=threads)))
+            out += [Problem.from_dict(d if "threads" in d else dict(d, threads=_team(threads, a.problems_file)))
+                    for d in json.load(f)]
+    out += [_parse_problem(text, threads) for text in a.problem or []]
     return out
 
 
@@ -243,11 +259,11 @@ def cmd_problems(a: argparse.Namespace) -> int:
 
 def cmd_space(a: argparse.Namespace) -> int:
     s = schema_mod.load_schema(a.schema, a.uarch)
-    p = Problem.parse(a.problem)
+    p = _parse_problem(a.problem, a.threads)
     keys = cand_mod.search_keys(s, p.dtype, a.allow_bit_changing, a.keys.split(",") if a.keys else None, m=p.m)
     sp = cand_mod.Space(p, s, s.uarch, keys, cand_mod.parse_values(a.values or [], s), a.allow_bit_changing,
                         a.keep_threads)
-    log("problem %s\nbuilt-in plan: %s" % (p.label(), plan_log_fields(sp.default.plan, p)))
+    log("problem %s\nbuilt-in plan: %s" % (p.label(team=True), plan_log_fields(sp.default.plan, p)))
     for k in sp.keys:
         log("  %-20s %s" % (k, "/".join(s.key(k).format(v) for v in sp.choices[k])))
     log("grid size before legality and de-duplication: %.3g" % sp.size())
@@ -409,7 +425,14 @@ def cmd_collect(a: argparse.Namespace) -> int:
         jobs.mark_collected(d, len(recs))
         bad = sum(1 for r in recs if r["kind"] == "probe" and res_mod.probe_verdict(r)[0] != res_mod.APPLIED)
         log("collected %s: %d records, %d probes not applied" % (d, len(recs), bad))
+        _log_placement(d)
     return 0
+
+
+def _log_placement(sdir: str) -> None:
+    """The warnings of the placement a job of sdir recorded (a team above its cpuset's CPUs or cores)."""
+    for w in (jobs.read_placement(sdir) or {}).get("warnings", []):
+        log("%s: %s" % (os.path.basename(os.path.normpath(sdir)), w))
 
 
 def _winners(camp: Campaign) -> List[exp.Winner]:
@@ -466,6 +489,28 @@ def cmd_confirm(a: argparse.Namespace) -> int:
     return 0
 
 
+def _team_cores(camp: Campaign, records: List[Dict[str, Any]]) -> int:
+    """The cores the campaign's team ran on: per session of records the export reads (search and confirm, and
+    those of a kept calibration, whose model and values it writes), the team_cores its placement recorded, else
+    its team, a core a thread (a synthetic campaign, a session that recorded no placement or no CPU topology);
+    sessions of different counts give none, and the export stops."""
+    team = int(camp.c["backend"]["threads"])
+    placed = jobs.session_placements(camp.workdir)
+    phases = ("search", "confirm") + (("calibrate",) if (camp.c.get("calibration") or {}).get("accepted") else ())
+    used = sorted({r["session"] for r in records if r.get("phase") in phases and r.get("session")})
+    counts = {s: (placed.get(s) or {}).get("team_cores") or team for s in used}
+    seen = sorted(set(counts.values()))
+    if len(seen) > 1:
+        sys.exit("export: the sessions' teams ran on %s cores (a session without its placement counts a core a "
+                 "thread), so the entries were measured on no one count: write the cores the file requires "
+                 "(--hw-set cores=<n>-), or none (--no-cores)" % ", ".join(map(str, seen)))
+    unplaced = [s for s in used if not (placed.get(s) or {}).get("team_cores")]
+    if unplaced and camp.backend().runs_on_pod:
+        log("%d of the sessions recorded no placement: the hardware block counts a core a thread for them (%d)"
+            % (len(unplaced), team))
+    return seen[0] if seen else team
+
+
 def cmd_export(a: argparse.Namespace) -> int:
     camp = Campaign(a.workdir)
     if a.hw_match != "none" and not camp.c.get("schema") and camp.c["backend"]["backend"] != "synthetic":
@@ -474,8 +519,20 @@ def cmd_export(a: argparse.Namespace) -> int:
     recs = camp.db.load()
     winners = _winners(camp)
     exp.attach_confirmation(winners, recs, camp.spaces, camp.c["min_gain"], camp.c["z"])
-    entries, skipped = exp.build_entries(winners, camp.spaces, camp.schema, camp.uarch,
-                                         a.allow_bit_changing, not a.no_confirm)
+    hw_keys = [k.strip() for k in a.hw_keys.split(",") if k.strip()] if a.hw_keys is not None else None
+    try:
+        hw_values = exp.parse_hw_set(a.hw_set or [])
+        if a.hw_match != "none" and not a.no_cores and "cores" not in hw_values and "cores" not in (hw_keys or ()):
+            n = _team_cores(camp, recs)
+            hw_values["cores"] = {"min": n}
+            if n < int(camp.c["backend"]["threads"]):
+                log("the team ran on %d cores, its threads sharing them: the minimum admits it as well where it has "
+                    "a core a thread (--hw-set cores=%d for %d cores alone)" % (n, n, n))
+        hw = exp.hardware_block(camp.schema, a.hw_match, hw_keys, hw_values, model=bool(camp.model))
+        entries, skipped = exp.build_entries(winners, camp.spaces, camp.schema, camp.uarch, a.allow_bit_changing,
+                                             not a.no_confirm, hw, exp.excluded_ids(a.exclude or []))
+    except ValueError as e:
+        sys.exit("export: %s" % e)
     unread = sorted({k for p in camp.problems for k in exp.match_block(p, 1, None)
                      if camp.schema.match_keys and k not in camp.schema.match_keys})
     if unread:
@@ -495,10 +552,19 @@ def cmd_export(a: argparse.Namespace) -> int:
         def config_of(text: str) -> Dict[str, Any]:
             return exp.config_json(cand_mod.parse_settings(text, camp.schema), camp.schema) if text else {}
 
+        # The rules give no config the table refuses: domain_threads under a block of other L3 domains.
+        def keep(text: str) -> bool:
+            return "domain_threads" not in cand_mod.parse_settings(text, camp.schema)
+
         rules, rules_report = train_rules(camp.problems, summ, feats,
                                           lambda p: rule_features(p, camp.uarch, camp.schema.hw), config_of,
                                           kind=a.rules, max_depth=a.max_depth, min_leaf=a.min_leaf, folds=a.folds,
-                                          min_gain=camp.c["min_gain"])
+                                          min_gain=camp.c["min_gain"],
+                                          keep=None if exp.pins_domain(hw, camp.uarch) else keep)
+        if rules_report.get("left_out"):
+            log("rules: left out the winners that set domain_threads (%s), measured on %s: the hardware block "
+                "admits %s" % (", ".join(rules_report["left_out"]), exp.campaign_domains(camp.uarch),
+                               exp.block_domains(hw)))
         if rules is not None and not a.allow_bit_changing:
             texts = [t for t in rules_report["classes"] if t]
             bad = [t for t in texts if any(not camp.schema.key(k).same_bits(d)
@@ -510,7 +576,6 @@ def cmd_export(a: argparse.Namespace) -> int:
     if cal_cfgs and not a.no_calibration_rule:
         rules = calib_mod.with_rules(rules, cal_cfgs, int(camp.c["backend"]["threads"]))
         rules_report["calibration"] = "the calibrated values of each weight type in the rules, from M = 2"
-    hw_keys = [k.strip() for k in a.hw_keys.split(",") if k.strip()] if a.hw_keys is not None else None
     meta = {"backend": camp.c["backend"]["backend"], "m_classes": camp.c["m_classes"],
             "min_gain": camp.c["min_gain"], "z": camp.c["z"], "rules_report": rules_report}
     ceil, op_rows = camp.ceilings, []
@@ -524,7 +589,6 @@ def cmd_export(a: argparse.Namespace) -> int:
             k: cal[k] for k in ("accepted", "geomean_ratio", "geomean_changed", "problems", "changed",
                                 "calib_min_gain", "configs") if k in cal and (k != "configs" or cal.get("accepted"))})
     try:
-        hw_values = exp.parse_hw_set(a.hw_set or [])
         # The plans the file names, which tune.py verify checks against the library's lines.
         meta["plans"] = exp.entry_plans(entries, camp.problems, camp.schema, camp.uarch, rules)
         doc = exp.build_doc(entries, rules, camp.schema, a.hw_match, meta, hw_keys, hw_values, model=camp.model)
@@ -571,7 +635,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     if mism:
         log("hardware key %s does not hold on this machine (%s): the loader ignores the file there" % (
             mism, json.dumps(s.hw_match[mism]) if mism in s.hw_match else "not reported"))
-    probs = (camp.problems if camp else []) + [Problem.parse(t) for t in a.problem or []]
+    probs = (camp.problems if camp else []) + [_parse_problem(t, a.threads) for t in a.problem or []]
     # The library plans a version 3 file under its model, any other under the class default; the
     # explicit items (--uarch, or the campaign's uarch) win over the file's, as the items of
     # ZENDNNL_MATMUL_NATIVE_UARCH do.
@@ -585,11 +649,12 @@ def cmd_check(a: argparse.Namespace) -> int:
     for p in probs:
         cfg, layers = exp.resolve_config(doc, p, s, uarch)
         if cfg is None:
-            log("%s: hardware mismatch" % p.label())
+            log("%s: hardware mismatch" % p.label(team=True))
             continue
         conf = exp.config_from_json(cfg, s)
         r = resolve(p, conf, uarch, s)
-        log("%s: %s -> %s%s" % (p.label(), "+".join(layers) or "built-in", cand_mod.format_settings(conf, s) or "-",
+        log("%s: %s -> %s%s" % (p.label(team=True), "+".join(layers) or "built-in",
+                                cand_mod.format_settings(conf, s) or "-",
                                 "" if r.applied else "  (illegal plan, merged layers dropped: %s)" % r.reason))
     return 1 if errs else 0
 
@@ -608,6 +673,9 @@ def cmd_verify(a: argparse.Namespace) -> int:
         sys.exit("%s: %s" % (a.file, e))
     sdir = os.path.abspath(a.dir or os.path.join(camp.workdir, "verify"))
     be = camp.backend()
+    if not be.runs_on_pod:
+        sys.exit("verify runs the file through the library on a pod: the %s backend runs nothing there (tune.py "
+                 "check %s --workdir %s shows what the file gives each problem)" % (be.name, a.file, camp.workdir))
     if not os.path.exists(os.path.join(sdir, jobs.VERIFY_MANIFEST)):
         probs = [p for p in camp.problems if not a.ms or p.m in {int(m) for m in a.ms.split(",")}]
         script = jobs.write_verify(sdir, be, probs, a.file, uarch=model)
@@ -628,6 +696,9 @@ def cmd_verify(a: argparse.Namespace) -> int:
     for r in report["rows"]:
         if not r["ok"]:
             log("  %s: %s" % (r["problem"], "; ".join(r["why"])))
+    if "bits" in report:
+        log("output bits %s" % report["bits"])
+    _log_placement(sdir)
     log("%d problems, %d named by entries (%d of them the built-in plan), %d by rules alone, %d failed: %s" % (
         report["problems"], report["named"], report["named_builtin"], report["ruled"], report["failed"],
         os.path.join(sdir, "verify_report.json")))
@@ -668,7 +739,8 @@ def cmd_calibrate(a: argparse.Namespace) -> int:
     lacks = [k for k in schema_mod.MODEL_MEMORY_KEYS if k + "=" not in model]
     if lacks:
         sys.exit("the probe's model has no %s: a machine model gives both memory terms, which the probe derives "
-                 "from its DRAM streams (run tune.py probe again)" % " or ".join(lacks))
+                 "from its DRAM streams (%s)" % (" or ".join(lacks), "; ".join(cal.missing.values())
+                                                 or "run tune.py probe again"))
     cfgs = calib_mod.configs(cal, [p.dtype for p in camp.problems], keys)
 
     def spaces(uarch: Any) -> Dict[str, cand_mod.Space]:
@@ -786,6 +858,7 @@ def _collect_probes(camp: Campaign, dirs: List[str], force: bool = False) -> boo
     for d in dirs:
         path, tail = jobs.collect_probe(d)
         jobs.mark_collected(d, 1 if path else 0)
+        _log_placement(d)
         if path is None:
             log("probe %s wrote no ceilings%s" % (d, ": " + tail if tail else ""))
         else:
@@ -909,17 +982,19 @@ def _common_schema(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--uarch", help="UarchParams overrides, e.g. family_l3_cores=8,l2_bytes=1048576")
 
 
-def _common_problems(sp: argparse.ArgumentParser) -> None:
+def _common_problems(sp: argparse.ArgumentParser, require_threads: bool = False) -> None:
     sp.add_argument("--shapes", help="TSV with model, name, N, K, wei, calls, m_lo, m_hi")
     sp.add_argument("--problems-file", help="JSON list of problems")
-    sp.add_argument("--problem", action="append", help="dtype=s8,m=1,n=4096,k=4096[,...] (repeatable)")
+    sp.add_argument("--problem", action="append", help="dtype=s8,m=1,n=4096,k=4096[,threads=T,...] (repeatable)")
     sp.add_argument("--dtypes", help="weight types to keep, e.g. s8 or bf16,s8,s4,f16")
     sp.add_argument("--s4-group", type=int, default=128,
                     help="group size along K of the s4 shapes whose TSV row names none (-1: one group over K)")
     sp.add_argument("--m-classes", default=prob_mod.DEFAULT_M_CLASSES, help="lo[-[hi]][:rep/rep],...")
     sp.add_argument("--min-calls", type=int, default=0)
     sp.add_argument("--pack-nr", type=int, default=32)
-    sp.add_argument("--threads", type=int, default=32)
+    sp.add_argument("--threads", type=int, required=require_threads,
+                    help="the team: of the shapes, and of a problem that gives no threads=%s" % (
+                        " (the backend's)" if require_threads else ""))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -942,7 +1017,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("space", help="show one problem's candidate space")
     _common_schema(sp)
-    sp.add_argument("--problem", required=True)
+    sp.add_argument("--problem", required=True, help="dtype=s8,m=8,n=4096,k=4096[,threads=T,...]")
+    sp.add_argument("--threads", type=int, help="the team of a problem that gives no threads=")
     sp.add_argument("--keys")
     sp.add_argument("--values", action="append", help="key=a|b (repeatable)")
     sp.add_argument("--allow-bit-changing", action="store_true")
@@ -955,7 +1031,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--workdir", required=True)
     sp.add_argument("--force", action="store_true")
     _common_schema(sp)
-    _common_problems(sp)
+    _common_problems(sp, require_threads=True)
     sp.add_argument("--backend", choices=sorted(BACKENDS), required=True)
     sp.add_argument("--replay-bin")
     sp.add_argument("--preload", help="replay: colon-separated libraries to preload (tcmalloc, libiomp5)")
@@ -1069,6 +1145,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hw-set", action="append",
                     help="key=value written instead of the machine's value, e.g. model=0-15, "
                          "l3_kib=16384|32768, cores=64-, vendor=A|B, isa=avx512bf16+avx512vnni (repeatable)")
+    sp.add_argument("--no-cores", action="store_true",
+                    help="no cores requirement in the hardware block (default: at least the cores the campaign's "
+                         "team ran on, so the entries apply only where they were measured)")
     sp.add_argument("--no-confirm", action="store_true", help="export winners without a confirmation run")
     sp.add_argument("--allow-bit-changing", action="store_true")
     sp.add_argument("--exclude", action="append",
@@ -1098,7 +1177,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("file")
     sp.add_argument("--workdir")
     _common_schema(sp)
-    sp.add_argument("--problem", action="append")
+    sp.add_argument("--problem", action="append", help="dtype=s8,m=1,n=4096,k=4096[,threads=T,...] (repeatable)")
+    sp.add_argument("--threads", type=int, help="the team of a problem that gives no threads=")
     sp.set_defaults(fn=cmd_check)
 
     sp = sub.add_parser("verify", help="run a tuning file against the built-in plan on a pod and check its plans")

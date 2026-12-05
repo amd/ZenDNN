@@ -28,13 +28,14 @@ first is measured.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from . import cost as cm
 from .plan import (
-    FAMILY_MODULES, GEMV_KEYS, Plan, builtin_plan, ceil_div, effective_signature, mirrored, resolve, slab_tile_width,
-    worker_threads)
+    FAMILY, FAMILY_MODULES, GEMV_KEYS, Plan, any_team_build, builtin_plan, ceil_div, effective_signature, mirrored,
+    resolve, slab_tile_width, worker_threads)
 from .problems import Problem
 from .schema import Schema
 
@@ -42,6 +43,8 @@ MAX_CLAUSES = 64
 # The values the search tries for the keys of the family modules (their SEARCH_VALUES): a list, or a rule of
 # the problem and the schema.
 FAMILY_VALUES: Dict[str, Any] = {k: v for m in FAMILY_MODULES for k, v in m.SEARCH_VALUES.items()}
+# The most values a rule of the team and the L3 domain gives a key: its anchors, then the others in order.
+MAX_TEAM_VALUES = 16
 FILTER_KEYS = ("m", "n", "k", "threads", "pack_nr", "group", "dtype", "src", "dst", "epilogue",
                "int8_scheme", "trans_a", "dynamic", "has_bias")
 
@@ -177,13 +180,35 @@ def search_keys(schema: Schema, dtype: str, allow_bit_changing: bool = False,
     return out
 
 
-def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
+def _divisors(n: int) -> List[int]:
+    small = [d for d in range(1, math.isqrt(n) + 1) if n % d == 0]
+    return sorted(set(small + [n // d for d in small]))
+
+
+def _near(x: float) -> List[int]:
+    """The whole numbers within 1 of x."""
+    return [v for v in range(math.floor(x) - 1, math.ceil(x) + 2) if abs(v - x) <= 1]
+
+
+def _bounded(first: Sequence[int], rest: Sequence[int], limit: int = MAX_TEAM_VALUES) -> List[int]:
+    """first, then rest, each value once and at most limit of them, in ascending order."""
+    out: List[int] = []
+    for v in list(first) + list(rest):
+        if v not in out and len(out) < limit:
+            out.append(v)
+    return sorted(out)
+
+
+def _value_rule(key: str, p: Problem, schema: Schema, uarch: Any = None, plan: Optional[Plan] = None) -> List[Any]:
     family = FAMILY_VALUES.get(key)
     if family is not None:
         return family(p, schema) if callable(family) else family
     route = schema.route(p)
     kind = route.family
     t = p.threads
+    uarch = uarch if uarch is not None else schema.uarch
+    # The L3 domain the plan takes when domain_threads is unset.
+    dt = cm.domain_cores(uarch) if uarch is not None else t
     if key == "nr":
         # The widths of the route's kernels: 16 and 32 within a block, tiles of slabs where the
         # build has them (every kind, or BF16 only in an older one), and a slab of two blocks
@@ -198,15 +223,38 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
     if key == "mb":
         vals = {p.m, 6, 12, 24, 48, 96, 192, 384, 768, 1536}
         vals |= {ceil_div(ceil_div(p.m, d), 6) * 6 for d in (2, 4, 8)}
+        # M blocks whose tiles give the plan's threads whole rounds where one block row does not: the
+        # fewest of them, twice and four times as many.
+        if plan is None and uarch is not None:
+            plan = builtin_plan(p, uarch, schema)
+        if plan is not None and plan.n_tiles > 0 and plan.threads > 0:
+            first = plan.threads // math.gcd(plan.threads, plan.n_tiles)
+            for blocks in (first, 2 * first, 4 * first) if first > 1 else ():
+                mb = ceil_div(p.m, blocks)
+                if ceil_div(p.m, mb) == blocks:
+                    vals.add(mb)
         return sorted(v for v in vals if 1 <= v <= p.m)
     if key == "kc":
         return [p.k] + [v for v in (256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192) if v < p.k]
     if key == "col_groups":
-        return [0] + [g for g in (1, 2, 4, 8, 16, 32) if g <= t and t % g == 0]
+        # The divisors of the team, among them its L3 domains and their threads where those divide it, and
+        # its half; for a family of row groups of any team also the values next to those that do not.
+        divs = _divisors(t)
+        anchors = [1, t] + ([dt, t // dt] if t % dt == 0 else []) + ([t // 2] if t % 2 == 0 else [])
+        powers = [g for g in divs if g & (g - 1) == 0]
+        fam = FAMILY.get(kind)
+        near: List[int] = []
+        if fam is not None and fam.row_groups_any_team and any_team_build(schema):
+            near = sorted({v for x in (dt, t / dt, t / 2) for v in _near(x) if 1 <= v <= t and t % v})
+        return [0] + _bounded(anchors + powers + near, divs)
     if key == "threads_cap":
-        return sorted({v for v in (t // 4, t // 2, 3 * t // 4, 8, 16, 24) if 1 <= v < t})
+        # Quarters of the team, the threads of one, two, four ... L3 domains and of the whole domains below it.
+        whole = (t - 1) // dt
+        domains = [k * dt for k in [1 << i for i in range(max(1, whole).bit_length())] + [whole] if k >= 1]
+        return sorted({v for v in [t // 4, t // 2, 3 * t // 4] + domains if 1 <= v < t})
     if key == "domain_threads":
-        return [v for v in (4, 8, 16, 32) if v <= t]
+        # Half, one and two L3 domains, and the whole team.
+        return sorted({v for v in (dt // 2, dt, 2 * dt, t) if 1 <= v <= t})
     if key == "kc_split":
         return ["equal"]
     if key == "decode_m":
@@ -252,12 +300,13 @@ def _value_rule(key: str, p: Problem, schema: Schema) -> List[Any]:
     return list(spec.values or [])
 
 
-def value_choices(key: str, p: Problem, schema: Schema) -> List[Any]:
-    """Values (other than the built-in one) the search tries for key on p."""
+def value_choices(key: str, p: Problem, schema: Schema, uarch: Any = None, plan: Optional[Plan] = None) -> List[Any]:
+    """Values (other than the built-in one) the search tries for key on p, on the machine of uarch (default: the
+    schema's), whose built-in plan for p is plan (default: planned here where a rule needs it)."""
     spec = schema.key(key)
     builtin = builtin_value(spec)
     out = []
-    for v in _value_rule(key, p, schema):
+    for v in _value_rule(key, p, schema, uarch, plan):
         if spec.type == "list":
             v = sorted(set(v), reverse=True)
         if spec.check(v) is None and v != builtin and v not in out:
@@ -329,6 +378,7 @@ class Space:
         self.keep_threads = keep_threads
         keys = list(keys) if keys is not None else search_keys(schema, problem.dtype, allow_bit_changing,
                                                                m=problem.m)
+        plan = builtin_plan(problem, uarch, schema)
         self.choices: Dict[str, List[Any]] = {}
         for k in keys:
             spec = schema.key(k)
@@ -339,11 +389,10 @@ class Space:
                 continue
             if not spec.same_bits(problem.dtype) and not allow_bit_changing:
                 raise ValueError("key %s changes %s output bits; it needs --allow-bit-changing" % (k, problem.dtype))
-            vals = list(values[k]) if values and k in values else value_choices(k, problem, schema)
+            vals = list(values[k]) if values and k in values else value_choices(k, problem, schema, uarch, plan)
             if vals:
                 self.choices[k] = vals
         self.keys = list(self.choices)
-        plan = builtin_plan(problem, uarch, schema)
         self.default = Candidate({}, "", plan, effective_signature(plan, problem))
         made = self.make({}) if self.base else None
         self.base_candidate = made if made is not None and made.sig != self.default.sig else None

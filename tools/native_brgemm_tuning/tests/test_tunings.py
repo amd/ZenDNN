@@ -65,8 +65,13 @@ class TestTuningFiles(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 doc = json.load(f)
             self.assertEqual(E.validate_doc(doc, SCHEMA)[0], [], path)
-            # Matched by what the planner reads of the machine.
-            self.assertEqual(sorted(doc["hardware"]), ["isa", "l1d_kib", "l2_kib", "l3_cores", "l3_kib"], path)
+            # Matched by what the planner reads of the machine, and on machines of at least as many physical cores
+            # as the entries' team, whose plans were timed one thread a core.
+            self.assertEqual(sorted(doc["hardware"]), ["cores", "isa", "l1d_kib", "l2_kib", "l3_cores", "l3_kib"],
+                             path)
+            cores = doc["hardware"]["cores"]
+            self.assertEqual(set(cores), {"min"}, path)
+            self.assertGreaterEqual(cores["min"], max(e["match"]["threads"] for e in doc["entries"]), path)
             # tune.py verify checks the plan each entry names.
             self.assertEqual({pl["id"] for pl in doc["meta"]["plans"]}, {e["id"] for e in doc["entries"]}, path)
             # An M = 1 call runs on the GEMV kernels, which take none of an entry's tiles.

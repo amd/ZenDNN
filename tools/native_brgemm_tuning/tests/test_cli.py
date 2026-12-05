@@ -55,7 +55,7 @@ class TestCli(unittest.TestCase):
     def test_synthetic_campaign(self):
         wd = os.path.join(self.tmp, "syn")
         rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:8/16,129-512:256",
-                      "--backend", "synthetic", "--noise", "0.002")
+                      "--threads", 32, "--backend", "synthetic", "--noise", "0.002")
         self.assertEqual(rc, 0)
         self.assertIn("16 problems", out)  # lm_head left out
         strategy = "guided" if HAVE_NUMPY else "random"
@@ -69,7 +69,15 @@ class TestCli(unittest.TestCase):
             doc = json.load(f)
         self.assertEqual(E.validate_doc(doc, SCHEMA)[0], [])
         self.assertEqual(doc["version"], 2)
-        self.assertEqual(doc["hardware"], E.hardware_block(SCHEMA))
+        # The machine's fields and the cores of the team (a synthetic campaign's: a core a thread), so the
+        # entries apply only where they were measured.
+        self.assertEqual(doc["hardware"], dict(E.hardware_block(SCHEMA), cores={"min": 32}))
+        for extra, cores in ((["--no-cores"], None), (["--hw-set", "cores=64-"], {"min": 64}),
+                             (["--hw-keys", "l3_cores,cores"], HW["cores"])):
+            other = os.path.join(wd, "cores.json")
+            self.assertEqual(run("export", "--workdir", wd, "-o", other, "--rules", "none", *extra)[0], 0, extra)
+            with open(other) as f:
+                self.assertEqual(json.load(f)["hardware"].get("cores"), cores, extra)
         with open(os.path.join(wd, "export_report.json")) as f:
             report = json.load(f)
         self.assertEqual(report["entries"], len(doc.get("entries", [])))
@@ -77,6 +85,10 @@ class TestCli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(out.strip().splitlines()), 16)
         self.assertEqual(run("status", "--workdir", wd)[0], 0)
+        # The synthetic backend runs nothing on a pod: verify says so and points to check.
+        with self.assertRaises(SystemExit) as cm:
+            run("verify", out_file, "--workdir", wd)
+        self.assertIn("the synthetic backend runs nothing there (tune.py check", str(cm.exception))
         # A widened block, and one for another model.
         wide_file, other_file = (os.path.join(wd, n) for n in ("wide.json", "other.json"))
         lo = HW["model"] - HW["model"] % 16
@@ -86,7 +98,7 @@ class TestCli(unittest.TestCase):
         with open(wide_file) as f:
             self.assertEqual(json.load(f)["hardware"],
                              {"family": HW["family"], "model": {"min": lo, "max": lo + 15}, "l3_cores": [8, 16],
-                              "smt": HW["smt"]})
+                              "smt": HW["smt"], "cores": {"min": 32}})
         self.assertEqual(run("export", "--workdir", wd, "-o", other_file, "--rules", "none", "--hw-set",
                              "model=%d" % (HW["model"] + 1))[0], 0)
         rc, out = run("check", other_file, "--workdir", wd)
@@ -133,6 +145,76 @@ class TestCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             E.merge_docs([("a", dict(table, entries=[entries[0]])), ("b", dict(table, entries=[moved]))])
 
+    def test_synthetic_campaigns_of_other_teams(self):
+        # Campaigns of 7 and 24 threads end to end: their entries and rules hold on their own team only, their
+        # files on machines of at least the team's cores, check names the team, and merge takes the tables of
+        # both once they leave the cores out.
+        from native_brgemm_tuning.problems import Problem, rule_features
+        from native_brgemm_tuning.rules import eval_rules
+
+        tables, any_cores = [], []
+        for t in (7, 24):
+            wd = os.path.join(self.tmp, "t%d" % t)
+            rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--threads", t, "--dtypes", "bf16,s8",
+                          "--m-classes", "2-16:8/16,129-512:256/512", "--backend", "synthetic", "--noise", "0.002")
+            self.assertEqual(rc, 0, out)
+            for argv in (["search", "--strategy", "grid", "--max-keys", 1, "--budget", 6, "--batch", 6], ["confirm"]):
+                self.assertEqual(run(argv[0], "--workdir", wd, *argv[1:])[0], 0, argv)
+            for name, rules, extra in (("table", "none", []), ("tree", "tree" if HAVE_NUMPY else "none", []),
+                                       ("any_cores", "none", ["--no-cores"])):
+                rc, out = run("export", "--workdir", wd, "-o", os.path.join(wd, name + ".json"), "--rules", rules,
+                              "--min-leaf", 2, *extra)
+                self.assertEqual(rc, 0, out)
+            with open(os.path.join(wd, "tree.json")) as f:
+                doc = json.load(f)
+            self.assertTrue(doc.get("entries"), t)
+            self.assertEqual({e["match"]["threads"] for e in doc["entries"]}, {t})
+            self.assertEqual(doc["hardware"]["cores"], {"min": t})
+            with open(os.path.join(wd, "campaign.json")) as f:
+                probs = [Problem.from_dict(d) for d in json.load(f)["problems"]]
+            for p in probs if doc.get("rules") else []:
+                for other in (t - 1, t + 1, 32):
+                    q = Problem.from_dict(dict(p.to_dict(), threads=other))
+                    self.assertIn(eval_rules(doc["rules"], rule_features(q, SCHEMA.uarch, SCHEMA.hw)), ({}, None))
+            rc, out = run("check", os.path.join(wd, "tree.json"), "--workdir", wd)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(out.strip().splitlines()), len(probs))
+            self.assertTrue(all(" threads=%d: " % t in line for line in out.strip().splitlines()))
+            tables.append(os.path.join(wd, "table.json"))
+            any_cores.append(os.path.join(wd, "any_cores.json"))
+        merged = os.path.join(self.tmp, "merged.json")
+        with self.assertRaises(SystemExit) as cm:
+            run("merge", "-o", merged, *tables)
+        self.assertIn("has another hardware block", str(cm.exception))
+        self.assertEqual(run("merge", "-o", merged, *any_cores)[0], 0)
+        with open(merged) as f:
+            self.assertEqual({e["match"]["threads"] for e in json.load(f)["entries"]}, {7, 24})
+
+    def test_no_command_takes_a_team_it_was_not_given(self):
+        # init needs its team; space, check and problems take a problem's threads=, else --threads, and refuse
+        # a problem of neither; check and space name each problem's team.
+        with self.assertRaises(SystemExit):
+            run("init", "--workdir", os.path.join(self.tmp, "t"), "--shapes", self.shapes, "--backend", "synthetic")
+        text = "dtype=s8,m=64,n=4096,k=4096"
+        path = os.path.join(self.tmp, "empty.json")
+        with open(path, "wb") as f:
+            f.write(E.file_bytes(E.build_doc([], None, SCHEMA)))
+        for argv in (["space", "--problem", text], ["problems", "--problem", text],
+                     ["problems", "--shapes", self.shapes], ["check", path, "--problem", text]):
+            with self.assertRaises(SystemExit, msg=argv) as cm:
+                run(*argv)
+            self.assertIn("--threads", str(cm.exception), argv)
+        rc, out = run("space", "--problem", text, "--threads", 7)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("problem s8 M=64 N=4096 K=4096 threads=7", out)
+        rc, out = run("space", "--problem", text + ",threads=24", "--threads", 7)
+        self.assertIn("problem s8 M=64 N=4096 K=4096 threads=24", out)
+        self.assertIn("threads=7,", run("problems", "--problem", text, "--threads", 7)[1])
+        rc, out = run("check", path, "--problem", text, "--problem", text + ",threads=24", "--threads", 7)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), ["s8 M=64 N=4096 K=4096 threads=7: built-in -> -",
+                                            "s8 M=64 N=4096 K=4096 threads=24: built-in -> -"])
+
     def test_check_plans_a_model_file_under_the_explicit_items(self):
         # The explicit items (--uarch, or the campaign's uarch) win over a version 3 file's model, as the
         # library takes the items of ZENDNNL_MATMUL_NATIVE_UARCH over the file's.
@@ -148,7 +230,7 @@ class TestCli(unittest.TestCase):
         explicit = "int8_ipc=%r" % (block["int8_ipc"] / 2)
         wd = os.path.join(self.tmp, "explicit")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--dtypes", "s8", "--m-classes", "8",
-                             "--backend", "synthetic", "--uarch", explicit)[0], 0)
+                             "--threads", 32, "--backend", "synthetic", "--uarch", explicit)[0], 0)
         seen = []
         real = tune.resolve
 
@@ -156,7 +238,7 @@ class TestCli(unittest.TestCase):
             seen.append(uarch)
             return real(p, conf, uarch, schema)
 
-        for where in (["--uarch", explicit, "--problem", "dtype=s8,m=8,n=4096,k=4096"], ["--workdir", wd]):
+        for where in (["--uarch", explicit, "--problem", "dtype=s8,m=8,n=4096,k=4096,threads=32"], ["--workdir", wd]):
             seen.clear()
             with unittest.mock.patch.object(tune, "resolve", spy):
                 rc, out = run("check", path, *where)
@@ -174,7 +256,7 @@ class TestCli(unittest.TestCase):
         with open(shapes, "w") as f:
             f.write("\n".join(SHAPES.splitlines()[:2]) + "\n")
         wd = os.path.join(self.tmp, "one")
-        self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes",
+        self.assertEqual(run("init", "--threads", 32, "--workdir", wd, "--shapes", shapes, "--m-classes",
                              "2-16:4/8/16,129-512:256/512", "--backend", "synthetic", "--noise", "0.002")[0], 0)
         self.assertEqual(run("search", "--workdir", wd, "--strategy", "guided", "--budget", 12, "--batch", 6)[0], 0)
         self.assertEqual(run("confirm", "--workdir", wd)[0], 0)
@@ -192,10 +274,51 @@ class TestCli(unittest.TestCase):
         with open(os.path.join(wd, "export_report.json"), encoding="utf-8") as f:
             self.assertEqual(strict_json(f.read())["rules"]["heldout"], held_out)
 
+    @unittest.skipUnless(HAVE_NUMPY, "numpy is not installed")
+    def test_rules_of_a_block_of_other_l3_domains(self):
+        # The family export of the README before confirm, on a bf16 campaign whose search won with domain_threads=4:
+        # under the campaign's l3_cores the rules give it; under l3_cores 8|16, which the table refuses it for,
+        # neither the tree nor the ordered rules do, and the export names what they left out.
+        shapes = os.path.join(self.tmp, "decode.tsv")
+        rows = ["m\tw%d\t%d\t%d\tbf16\t100\t2\t4096\n" % (i, n, k)
+                for i, (n, k) in enumerate([(4096, 4096), (4096, 14336), (1024, 4096), (2048, 4096)])]
+        with open(shapes, "w") as f:
+            f.write(SHAPES.splitlines()[0] + "\n" + "".join(rows))
+        wd = os.path.join(self.tmp, "dom")
+        self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--threads", 32, "--dtypes", "bf16",
+                             "--m-classes", "2-16:4/8/12/16", "--backend", "synthetic", "--noise", "0.002")[0], 0)
+        self.assertEqual(run("search", "--workdir", wd, "--strategy", "grid", "--max-keys", 1, "--budget", 4,
+                             "--batch", 4, "--keys", "domain_threads")[0], 0)
+
+        def configs(rules):
+            if rules.get("kind") == "ordered":
+                return [r["config"] for r in rules["list"]]
+            out, todo = [], [rules["root"]]
+            while todo:
+                n = todo.pop()
+                if "feature" in n:
+                    todo += [n["then"], n["else"]]
+                else:
+                    out.append(n["config"])
+            return out
+
+        for kind in ("tree", "ordered"):
+            for block, pinned in (([], True), (["--hw-set", "l3_cores=8|16"], False)):
+                out_file = os.path.join(wd, "%s.json" % kind)
+                rc, out = run("export", "--workdir", wd, "-o", out_file, "--rules", kind, "--min-leaf", 2, *block)
+                self.assertEqual(rc, 0, out)
+                with open(out_file) as f:
+                    doc = json.load(f)
+                rules = doc.get("rules") or {"kind": "ordered", "list": []}
+                self.assertEqual(any("domain_threads" in c for c in configs(rules)), pinned, (kind, block))
+                self.assertEqual(doc["meta"]["rules_report"].get("left_out"), None if pinned else ["domain_threads=4"])
+                self.assertEqual("rules: left out the winners that set domain_threads (domain_threads=4)" in out,
+                                 not pinned, out)
+
     def test_search_overrides_and_exclude(self):
         wd = os.path.join(self.tmp, "ov")
         self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:8/16",
-                             "--backend", "synthetic", "--noise", "0.001")[0], 0)
+                             "--threads", 32, "--backend", "synthetic", "--noise", "0.001")[0], 0)
         rc, out = run("search", "--workdir", wd, "--strategy", "grid", "--max-keys", 1, "--budget", 3, "--batch", 3,
                       "--ms", 8, "--keys", "kc,int8_kc,nr", "--values", "kc=512|1024")
         self.assertEqual(rc, 0, out)
@@ -217,11 +340,12 @@ class TestCli(unittest.TestCase):
     def test_replay_dry_run(self):
         wd = os.path.join(self.tmp, "rp")
         with self.assertRaises(SystemExit) as cm:
-            run("init", "--workdir", wd, "--shapes", self.shapes, "--backend", "replay", "--replay-bin", "/opt/replay")
+            run("init", "--workdir", wd, "--shapes", self.shapes, "--threads", 32, "--backend", "replay",
+                "--replay-bin", "/opt/replay")
         self.assertIn("a replay campaign needs its machine's schema", str(cm.exception))
-        rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--dtypes", "s8", "--m-classes", "1,2-16:16",
-                      "--backend", "replay", "--replay-bin", "/opt/replay", "--preload", "/opt/a.so:/opt/b.so",
-                      *MACHINE)
+        rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--threads", 32, "--dtypes", "s8",
+                      "--m-classes", "1,2-16:16", "--backend", "replay", "--replay-bin", "/opt/replay",
+                      "--preload", "/opt/a.so:/opt/b.so", *MACHINE)
         self.assertEqual(rc, 0)
         with open(os.path.join(wd, "campaign.json")) as f:
             cold = json.load(f)["backend"]["cold_mb"]
@@ -236,8 +360,47 @@ class TestCli(unittest.TestCase):
         self.assertIn("probes not applied", out)
         rc, out = run("search", "--workdir", wd, "--strategy", "grid", "--budget", 2, "--batch", 2)
         self.assertIn("round 2", out)  # failed candidates are proposed again
+        # The cores of the export's hardware block are those the team of each session with results ran on: a core
+        # a thread where a session recorded no placement, half the team on two threads a core; sessions of two
+        # counts give no one requirement, so the export asks for it.  s001_0 has results; s002_0 none until
+        # collected.
+        cores_file = os.path.join(self.tmp, "rp_cores.json")
+
+        def place(sid, n):
+            with open(os.path.join(wd, "sessions", sid, "placement.txt"), "w") as f:
+                f.write("placement: threads=32 cpus=32 cores=%d team_cores=%d team_domains=4\n" % (n, n))
+
+        def export(*extra):
+            rc, out = run("export", "--workdir", wd, "-o", cores_file, "--rules", "none", "--no-confirm", *extra)
+            self.assertEqual(rc, 0, out)
+            with open(cores_file) as f:
+                return json.load(f)["hardware"].get("cores"), out
+
+        cores, out = export()
+        self.assertEqual(cores, {"min": 32})
+        self.assertIn("1 of the sessions recorded no placement: the hardware block counts a core a thread for them "
+                      "(32)", out)
+        self.assertNotIn("its threads sharing them", out)
+        place("s001_0", 16)
+        cores, out = export()
+        # A minimum admits the team on a core a thread too, and the export says so.
+        self.assertEqual(cores, {"min": 16})
+        self.assertIn("the team ran on 16 cores, its threads sharing them: the minimum admits it as well where it has "
+                      "a core a thread (--hw-set cores=16 for 16 cores alone)", out)
+        self.assertEqual(export("--hw-set", "cores=16")[0], 16)
+        run("collect", "--workdir", wd, "--force")
+        for n in (None, 32):
+            if n:
+                place("s002_0", n)
+            with self.assertRaises(SystemExit) as cm:
+                export()
+            self.assertIn("the sessions' teams ran on 16, 32 cores", str(cm.exception))
+        place("s002_0", 16)
+        self.assertEqual(export()[0], {"min": 16})
+        place("s002_0", 32)
+        self.assertEqual((export("--hw-set", "cores=32-")[0], export("--no-cores")[0]), ({"min": 32}, None))
         with self.assertRaises(SystemExit):
-            run("init", "--workdir", wd, "--shapes", self.shapes, "--backend", "synthetic")
+            run("init", "--threads", 32, "--workdir", wd, "--shapes", self.shapes, "--backend", "synthetic")
         # A campaign made without its machine's schema has no hardware block to export.
         with open(os.path.join(wd, "campaign.json")) as f:
             c = json.load(f)
@@ -254,11 +417,33 @@ class TestCli(unittest.TestCase):
         with open(out_file) as f:
             self.assertNotIn("hardware", json.load(f))
 
+    def test_the_cores_of_a_kept_calibration(self):
+        # A kept calibration's model and values go into the file: the sessions that measured them count for its
+        # cores as the search's do, and a calibration not kept does not.
+        wd = os.path.join(self.tmp, "cal")
+        self.assertEqual(run("init", "--workdir", wd, "--shapes", self.shapes, "--threads", 32, "--dtypes", "s8",
+                             "--m-classes", "1,2-16:16", "--backend", "replay", "--replay-bin", "/opt/replay",
+                             *MACHINE)[0], 0)
+        for sid, n in (("s001_0", 32), ("c001_0", 16)):
+            os.makedirs(os.path.join(wd, "sessions", sid))
+            with open(os.path.join(wd, "sessions", sid, "placement.txt"), "w") as f:
+                f.write("placement: threads=32 cpus=32 cores=%d team_cores=%d team_domains=4\n" % (n, n))
+        records = [{"phase": "search", "session": "s001_0"}, {"phase": "calibrate", "session": "c001_0"}]
+        self.assertEqual(tune._team_cores(tune.Campaign(wd), records), 32)
+        with open(os.path.join(wd, "campaign.json")) as f:
+            c = json.load(f)
+        c["calibration"] = {"accepted": True}
+        with open(os.path.join(wd, "campaign.json"), "w") as f:
+            json.dump(c, f)
+        with self.assertRaises(SystemExit) as cm:
+            tune._team_cores(tune.Campaign(wd), records)
+        self.assertIn("the sessions' teams ran on 16, 32 cores", str(cm.exception))
+
     def test_replay_memory_cap_at_the_timed_layers(self):
         # bf16 4096 x 4096 (33.6 MB) takes 8 layers (268 MB) of a 256 MB floor, 6144 x 4096 6 (302 MB).
         args = ["init", "--workdir", os.path.join(self.tmp, "cap"), "--shapes", self.shapes, "--dtypes", "bf16",
-                "--m-classes", "1", "--backend", "replay", "--replay-bin", "/opt/replay", "--layers", 1,
-                "--cold-mb", 256, *MACHINE]
+                "--threads", 32, "--m-classes", "1", "--backend", "replay", "--replay-bin", "/opt/replay",
+                "--layers", 1, "--cold-mb", 256, *MACHINE]
         with self.assertRaises(SystemExit) as cm:
             run(*args, "--group-gb", 0.1)
         self.assertIn("cold_mb=256 MB", str(cm.exception))
@@ -275,11 +460,11 @@ class TestCli(unittest.TestCase):
                         ["--backend", "benchdnn", "--benchdnn", "/opt/benchdnn"]):
             with self.assertRaises(SystemExit) as cm:
                 run("init", "--workdir", os.path.join(self.tmp, "p64"), "--shapes", self.shapes, "--dtypes", "bf16",
-                    "--m-classes", "2-16:16", "--pack-nr", 64, *backend, *MACHINE)
+                    "--threads", 32, "--m-classes", "2-16:16", "--pack-nr", 64, *backend, *MACHINE)
             self.assertIn("pack_nr 64: the library's calls pack every weight in blocks of 32 columns",
                           str(cm.exception))
         rc, out = run("init", "--workdir", os.path.join(self.tmp, "p64"), "--shapes", self.shapes, "--dtypes", "bf16",
-                      "--m-classes", "2-16:16", "--pack-nr", 64, "--backend", "synthetic")
+                      "--threads", 32, "--m-classes", "2-16:16", "--pack-nr", 64, "--backend", "synthetic")
         self.assertEqual(rc, 0, out)
 
     def test_benchdnn_keeps_the_problems_its_lines_run(self):
@@ -288,7 +473,7 @@ class TestCli(unittest.TestCase):
             f.write("model\tname\tN\tK\twei\tcalls\tm_lo\tm_hi\n" + "".join(
                 "m\t%s\t4096\t4096\t%s\t100\t1\t16\n" % (w, w) for w in ("bf16", "s8", "s4", "f16")))
         wd = os.path.join(self.tmp, "bd")
-        rc, out = run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "1,2-16:16",
+        rc, out = run("init", "--threads", 32, "--workdir", wd, "--shapes", shapes, "--m-classes", "1,2-16:16",
                       "--backend", "benchdnn", "--benchdnn", "/opt/benchdnn", *MACHINE)
         self.assertEqual(rc, 0, out)
         with open(os.path.join(wd, "campaign.json")) as f:
@@ -298,7 +483,7 @@ class TestCli(unittest.TestCase):
 
     def test_pods(self):
         wd = os.path.join(self.tmp, "pods")
-        rc, out = run("init", "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:16",
+        rc, out = run("init", "--threads", 32, "--workdir", wd, "--shapes", self.shapes, "--m-classes", "1,2-16:16",
                       "--backend", "replay", "--replay-bin", "/opt/replay", "--parallel", 3, "--pods", "pod-a,pod-b",
                       "--launcher", "/tools/run_one.sh --pod {pod} --cmd {dir} -- bash {script}", *MACHINE)
         self.assertEqual(rc, 0, out)

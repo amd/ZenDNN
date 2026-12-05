@@ -34,7 +34,9 @@
 ///   4, 8, 12, 16 and 24 independent chains (the chain sweep, one core);
 /// - the read bandwidth of 1 thread, one L3 domain's threads and the team,
 ///   each streaming a private buffer it touched first, sized for L1, L2, its
-///   share of its domain's L3 and DRAM.  The buffers get the pages a plain
+///   share of its domain's L3 and DRAM, with the L3 domains and the physical
+///   cores (in all, and in each domain) each point's threads ran on.  The
+///   buffers get the pages a plain
 ///   allocation gets, as the measured calls' buffers do; --hugepages advises
 ///   huge pages (MADV_HUGEPAGE) for them.
 /// The CPU identity and caches come from the library's own detection
@@ -70,7 +72,7 @@ namespace {
 
 namespace nat = zendnnl::lowoha::matmul::native;
 
-constexpr const char *kProbeVersion = "1.2";
+constexpr const char *kProbeVersion = "1.4";
 constexpr int kAcc = 16; // accumulators of a throughput kernel (PROBE_TPUT16)
 
 // Operands the compiler cannot fold.
@@ -739,6 +741,12 @@ size_t stagger(int t, size_t bytes) {
 struct bw_t {
     std::string level;
     int threads = 0;
+    // The L3 domains the threads ran on; 0 when not known.
+    int domains = 0;
+    // The physical cores the threads ran on; 0 when not known.
+    int cores = 0;
+    // Those cores in each L3 domain, most first; empty when not known.
+    std::vector<int> cores_per_domain;
     size_t bytes_per_thread = 0;
     stat_t gbps;
 };
@@ -908,10 +916,9 @@ long core_of(int cpu) {
     return core < 0 || pkg < 0 ? -1 : (pkg << 20) + core;
 }
 
-/// The physical cores a team of `threads` runs on, two threads on the siblings
-/// of one core counting once; 0 when it is not known (unbound threads, a place
-/// of several cores, no topology).
-int team_cores(int threads) {
+/// The CPUs of the place of each thread of a team of `threads`, none for an
+/// unbound thread.
+std::vector<std::vector<int>> team_places(int threads) {
     std::vector<std::vector<int>> places(static_cast<size_t>(threads));
 #pragma omp parallel num_threads(threads)
     {
@@ -919,6 +926,52 @@ int team_cores(int threads) {
         if (place >= 0)
             add_place(place, places[static_cast<size_t>(omp_get_thread_num())]);
     }
+    return places;
+}
+
+/// The first CPU of the L3 cache sysfs lists a CPU in, or -1.
+long l3_of(int cpu) {
+    const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu)
+            + "/cache/index";
+    for (int i = 0;; ++i) {
+        long level = -1, first = -1;
+        FILE *f = std::fopen((dir + std::to_string(i) + "/level").c_str(), "r");
+        if (f == nullptr) return -1;
+        if (std::fscanf(f, "%ld", &level) != 1) level = -1;
+        std::fclose(f);
+        if (level != 3) continue;
+        f = std::fopen(
+                (dir + std::to_string(i) + "/shared_cpu_list").c_str(), "r");
+        if (f != nullptr) {
+            if (std::fscanf(f, "%ld", &first) != 1) first = -1;
+            std::fclose(f);
+        }
+        return first;
+    }
+}
+
+/// The L3 domains a team of `threads` runs on; 0 when it is not known (unbound
+/// threads, no topology).
+int team_domains(int threads) {
+    std::vector<long> domains;
+    for (const std::vector<int> &cpus : team_places(threads)) {
+        if (cpus.empty()) return 0;
+        for (int cpu : cpus) {
+            const long d = l3_of(cpu);
+            if (d < 0) return 0;
+            domains.push_back(d);
+        }
+    }
+    std::sort(domains.begin(), domains.end());
+    return static_cast<int>(
+            std::unique(domains.begin(), domains.end()) - domains.begin());
+}
+
+/// The physical cores a team of `threads` runs on, two threads on the siblings
+/// of one core counting once; 0 when it is not known (unbound threads, a place
+/// of several cores, no topology).
+int team_cores(int threads) {
+    const std::vector<std::vector<int>> places = team_places(threads);
     std::vector<long> cores;
     for (const std::vector<int> &cpus : places) {
         long core = -1;
@@ -933,6 +986,42 @@ int team_cores(int threads) {
     std::sort(cores.begin(), cores.end());
     return static_cast<int>(
             std::unique(cores.begin(), cores.end()) - cores.begin());
+}
+
+/// The physical cores a team of `threads` runs on in each L3 domain it runs
+/// on, most first; empty when they are not known (unbound threads, a place of
+/// several cores, no topology).
+std::vector<int> team_domain_cores(int threads) {
+    std::vector<std::pair<long, long>> cores; // (domain, core)
+    for (const std::vector<int> &cpus : team_places(threads)) {
+        long core = -1, domain = -1;
+        for (int cpu : cpus) {
+            const long c = core_of(cpu), d = l3_of(cpu);
+            if (c < 0 || d < 0 || (core >= 0 && c != core)) return {};
+            core = c;
+            domain = d;
+        }
+        if (core < 0) return {};
+        cores.emplace_back(domain, core);
+    }
+    std::sort(cores.begin(), cores.end());
+    cores.erase(std::unique(cores.begin(), cores.end()), cores.end());
+    std::vector<int> counts;
+    for (size_t i = 0; i < cores.size(); ++i) {
+        if (i == 0 || cores[i].first != cores[i - 1].first)
+            counts.push_back(0);
+        ++counts.back();
+    }
+    std::sort(counts.rbegin(), counts.rend());
+    return counts;
+}
+
+/// "a, b, ..." of `v`.
+std::string int_list(const std::vector<int> &v) {
+    std::string s;
+    for (int x : v)
+        s += (s.empty() ? "" : ", ") + std::to_string(x);
+    return s;
 }
 
 std::string env_or(const char *name, const char *fallback) {
@@ -1141,6 +1230,9 @@ int main(int argc, char **argv) {
             bw_t b;
             b.level = lv;
             b.threads = t;
+            b.domains = team_domains(t);
+            b.cores = team_cores(t);
+            b.cores_per_domain = team_domain_cores(t);
             b.bytes_per_thread = bytes;
             b.gbps = stream_bandwidth(t, bytes, secs, o.repeats, huge, false);
             if (b.gbps.median > 0) bws.push_back(b);
@@ -1209,14 +1301,15 @@ int main(int argc, char **argv) {
             " \"run\": {\"threads\": %d, \"domain_threads\": %d, \"cpuset\": "
             "%s, "
             "\"team_cpus\": %s, \"omp_proc_bind\": %s, \"omp_places\": %s, "
-            "\"team_cores\": %d, \"repeats\": %d, \"seconds\": %.3f, "
+            "\"team_cores\": %d, \"team_domains\": %d, \"repeats\": %d, "
+            "\"seconds\": %.3f, "
             "\"quick\": %s, \"hugepages\": %s},\n",
             threads, domain, json_str(cpus).c_str(),
             json_str(team_cpus(threads)).c_str(),
             json_str(env_or("OMP_PROC_BIND", "unset")).c_str(),
             json_str(env_or("OMP_PLACES", "unset")).c_str(),
-            team_cores(threads), o.repeats, secs, o.quick ? "true" : "false",
-            huge ? "true" : "false");
+            team_cores(threads), team_domains(threads), o.repeats, secs,
+            o.quick ? "true" : "false", huge ? "true" : "false");
     std::fprintf(f,
             " \"clock\": {\"ghz_1core\": %.4f, \"ghz_team\": %.4f, "
             "\"spread_1core\": %.4f, "
@@ -1235,10 +1328,12 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < list->size(); ++i) {
             const bw_t &b = (*list)[i];
             std::fprintf(f,
-                    "  {\"level\": \"%s\", \"threads\": %d, "
-                    "\"bytes_per_thread\": %zu, \"gbps\": %.3f, \"spread\": "
-                    "%.4f}%s\n",
-                    b.level.c_str(), b.threads, b.bytes_per_thread,
+                    "  {\"level\": \"%s\", \"threads\": %d, \"domains\": %d, "
+                    "\"cores\": %d, \"cores_per_domain\": [%s], "
+                    "\"bytes_per_thread\": %zu, \"gbps\": %.3f, "
+                    "\"spread\": %.4f}%s\n",
+                    b.level.c_str(), b.threads, b.domains, b.cores,
+                    int_list(b.cores_per_domain).c_str(), b.bytes_per_thread,
                     b.gbps.median, b.gbps.rel_mad,
                     i + 1 < list->size() ? "," : "");
         }

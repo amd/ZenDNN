@@ -105,6 +105,51 @@ class TestEntries(unittest.TestCase):
             self.assertEqual(layers, [layer])
         self.assertEqual(E.resolve_config(doc, PROBLEMS[0].with_m(100), SCHEMA, UARCH), ({}, []))
 
+    def test_domain_pin_follows_the_hardware_block(self):
+        # The plan's L3 domain is pinned only where the block admits that one domain (a value, a list of it, a
+        # range of it); under l3_cores of several sizes, a range of several, another size or none the key stays
+        # unset, and the team's threads_cap stays.
+        fx = Fixture()
+        w = fx.winners()
+        fx.confirm(w)
+        dom = UARCH.plan_domain
+        for hw, pinned in (({"l3_cores": dom}, True), ({"l3_cores": [dom]}, True),
+                           ({"l3_cores": {"min": dom, "max": dom}}, True), ({"l3_cores": [dom, 2 * dom]}, False),
+                           ({"l3_cores": {"min": dom}}, False), ({"l3_cores": 2 * dom}, False), ({}, False)):
+            entries, _ = E.build_entries(w, fx.spaces, SCHEMA, UARCH, hardware=hw)
+            self.assertEqual(len(entries), 4, hw)
+            self.assertEqual({e["config"].get("domain_threads") for e in entries}, {dom} if pinned else {None}, hw)
+            self.assertEqual({e["config"]["threads_cap"] for e in entries}, {32}, hw)
+        # The default block is the machine's l3_cores.
+        self.assertEqual(E.build_entries(w, fx.spaces, SCHEMA, UARCH)[0][0]["config"]["domain_threads"], dom)
+        # A winner of its own domain_threads (BF16 blocks dealt per 4 threads, at M 2048 and 4096) keeps it under
+        # a block of the campaign's domain; under one of other domains the export refuses it unless excluded.
+        probs = [Problem("bf16", m, 4096, 14336) for m in (2048, 4096)]
+        dfx = Fixture(probs, texts=("domain_threads=4",), ratio=lambda p, c: 0.8 if c.text else 1.0)
+        dw = dfx.winners(parse_m_classes("1025-4096:2048/4096"))
+        self.assertEqual([x.text for x in dw], ["domain_threads=4"])
+        dfx.confirm(dw)
+        entries, _ = E.build_entries(dw, dfx.spaces, SCHEMA, UARCH, hardware={"l3_cores": dom})
+        self.assertEqual(entries[0]["config"]["domain_threads"], 4)
+        for hw in ({"l3_cores": [dom, 2 * dom]}, {"l3_cores": {"min": dom}}, {}):
+            with self.assertRaises(ValueError) as cm:
+                E.build_entries(dw, dfx.spaces, SCHEMA, UARCH, hardware=hw)
+            self.assertIn("bf16-n4096-k14336-m1025-4096-t32 (domain_threads=4)", str(cm.exception))
+            self.assertIn("write l3_cores=%d alone" % dom, str(cm.exception))
+        entries, _ = E.build_entries(dw, dfx.spaces, SCHEMA, UARCH, hardware={},
+                                     exclude=["bf16-n4096-k14336-m1025-4096-t32"])
+        self.assertEqual(len(entries), 1)
+        # A machine whose schema knows no L3 domain: the refusal names none to write.
+        unknown = copy.copy(UARCH)
+        unknown.l3_domain_cores, unknown.family_l3_cores = 0, None
+        self.assertEqual((E.campaign_domains(unknown), E.campaign_domains(UARCH)),
+                         ("an unknown L3 domain", "L3 domains of %d cores" % dom))
+        with self.assertRaises(ValueError) as cm:
+            E.build_entries(dw, dfx.spaces, SCHEMA, unknown, hardware={"l3_cores": dom})
+        self.assertIn("measured on an unknown L3 domain, and the hardware block admits l3_cores %d: leave those "
+                      "entries out (--exclude)" % dom, str(cm.exception))
+        self.assertNotIn("None", str(cm.exception))
+
     def test_full_config_reproduces_the_measured_plan(self):
         for schema, auto in ((SCHEMA, {"mb", "kc", "nb"}), (DESIGN, {"mb"})):
             fx = Fixture(schema=schema)
@@ -275,7 +320,7 @@ class TestEntries(unittest.TestCase):
         # keys gets an entry at M 1, never one over M 2-16, which runs on the tiles; a problem at M 8 of
         # the same shape keeps the class, from M 2.
         classes = parse_m_classes("1-16:8")
-        probs = problems_from_shapes([Shape("bf16", 4096, 4096, m_lo=1, m_hi=1)], classes)
+        probs = problems_from_shapes([Shape("bf16", 4096, 4096, m_lo=1, m_hi=1)], classes, threads=32)
         self.assertEqual([p.m for p in probs], [1])
 
         def ratio(p, c):
@@ -890,6 +935,166 @@ class TestRules(unittest.TestCase):
             for m in (1, 2):
                 cfg, layers = E.resolve_config(doc, probs[0].with_m(m), SCHEMA, UARCH)
                 self.assertEqual((cfg, layers), ({}, []) if m == 1 else ({"nr": 16}, ["rules"]), (kind, m))
+
+    def test_rules_hold_on_the_measured_team_only(self):
+        from native_brgemm_tuning import calibration
+        from native_brgemm_tuning.rules import eval_rules, train_rules
+
+        # A campaign of 24 threads: its rules, and the calibrated values over them, give its team's calls
+        # their configs and calls on 7, 32 or 64 threads none.
+        probs = [Problem("bf16", m, n, 4096, threads=24) for n in (2048, 4096, 6144, 8192) for m in (8, 16, 256, 512)]
+        fx = Fixture(probs, texts=("nr=16", "block_rows=96"))
+
+        def fn(p):
+            return rule_features(p, UARCH, SCHEMA.hw)
+
+        def config_of(t):
+            return E.config_json(C.parse_settings(t, SCHEMA), SCHEMA) if t else {}
+
+        for kind in ("tree", "ordered"):
+            rules, rep = train_rules(probs, R.summarize(fx.records), SCHEMA.features, fn, config_of, kind=kind,
+                                     min_leaf=2, folds=4)
+            self.assertEqual((rep["teams"], rep["problems"]), ([24], 16), kind)
+            calibrated = calibration.with_rules(rules, {"bf16": {"cm_l3_cycles": 20}}, 24)
+            for r in (rules, calibrated):
+                self.assertEqual(E._check_rules(r, SCHEMA), [], kind)
+                for p in probs:
+                    want = {"nr": 16} if p.m <= 16 else {"block_rows": 96}
+                    if r is calibrated:
+                        want = dict(want, cm_l3_cycles=20)
+                    self.assertEqual(eval_rules(r, fn(p)), want, (kind, p.label()))
+                    for t in (7, 32, 64):
+                        self.assertIn(eval_rules(r, fn(Problem("bf16", p.m, p.n, p.k, threads=t))), ({}, None),
+                                      (kind, t, p.label()))
+            if kind == "ordered":
+                self.assertTrue(all(rule["when"][:2] == [["m", ">=", 2], ["threads", "==", 24]]
+                                    for rule in rules["list"]))
+                self.assertTrue(all(rule["when"].count(["threads", "==", 24]) == 1 for rule in calibrated["list"]))
+            else:
+                # The calibrated tree holds the trained tree once: the other teams' sides are empty.
+                gate = calibrated["root"]["else"]
+                self.assertEqual((gate["le"], gate["then"], gate["else"]["le"], gate["else"]["else"]),
+                                 (23, {"config": {}}, 24, {"config": {}}))
+
+    def test_rules_of_several_teams(self):
+        from native_brgemm_tuning.rules import eval_rules, train_rules
+
+        # Each team's tree learns from its own problems and holds on its team: nr=16 wins at 24 threads,
+        # block_rows=96 at 48; a team of neither takes nothing.
+        probs = [Problem("bf16", m, n, 4096, threads=t) for t in (24, 48) for n in (2048, 4096, 6144) for m in (8, 16)]
+
+        def ratio(p, c):
+            return 0.8 if (c.text == "nr=16") == (p.threads == 24) else 1.05
+
+        fx = Fixture(probs, texts=("nr=16", "block_rows=96"), ratio=ratio)
+
+        def fn(p):
+            return rule_features(p, UARCH, SCHEMA.hw)
+
+        for kind in ("tree", "ordered"):
+            rules, rep = train_rules(probs, R.summarize(fx.records), SCHEMA.features, fn,
+                                     lambda t: E.config_json(C.parse_settings(t, SCHEMA), SCHEMA) if t else {},
+                                     kind=kind, min_leaf=2, folds=3)
+            self.assertEqual((rep["teams"], sorted(rep["per_team"]), rep["classes"]),
+                             ([24, 48], ["24", "48"], ["", "block_rows=96", "nr=16"]), kind)
+            self.assertEqual(E._check_rules(rules, SCHEMA), [], kind)
+            for p in probs:
+                self.assertEqual(eval_rules(rules, fn(p)), {"nr": 16} if p.threads == 24 else {"block_rows": 96},
+                                 (kind, p.label(), p.threads))
+                self.assertIn(eval_rules(rules, fn(Problem("bf16", p.m, p.n, p.k, threads=32))), ({}, None), kind)
+
+    def test_the_rules_of_many_teams_grow_linearly(self):
+        from native_brgemm_tuning import calibration
+        from native_brgemm_tuning.rules import at_team, eval_rules, team_tree, train_rules
+
+        def nodes(n):
+            return 1 + nodes(n["then"]) + nodes(n["else"]) if "feature" in n else 1
+
+        def full(depth):
+            if depth == 0:
+                return {"id": "c1", "config": {"nr": 16}}
+            return {"feature": "n", "le": 1024 * depth, "then": full(depth - 1), "else": full(depth - 1)}
+
+        def depth(n):
+            return 1 + max(depth(n["then"]), depth(n["else"])) if "feature" in n else 1
+
+        # Trees of depth 4 (31 nodes) for 11 teams: two splits and an empty leaf a team besides its tree, under
+        # the split on m, well below the loader's limit.
+        teams = [8 * (i + 1) for i in range(11)]
+        root = {"feature": "m", "le": 1, "then": {"config": {}}, "else": team_tree([(t, full(4)) for t in teams])}
+        self.assertEqual(nodes(root), 3 + 11 * (3 + 31))
+        self.assertLess(nodes(root), E.MAX_TREE_NODES)
+        self.assertEqual(E._check_rules({"kind": "tree", "root": root}, SCHEMA), [])
+        # The teams' splits are balanced: 30 teams four threads apart stay far within the loader's 64 levels, and
+        # each team's calls reach its tree, the calls on the threads between the teams none.
+        sweep = [4 * (i + 1) for i in range(30)]
+        root = {"feature": "m", "le": 1, "then": {"config": {}}, "else": team_tree([(t, full(4)) for t in sweep])}
+        self.assertLessEqual(depth(root), 2 + 2 * 5 + 5)
+        self.assertEqual(E._check_rules({"kind": "tree", "root": root}, SCHEMA), [])
+        feats = rule_features(Problem("bf16", 8, 4096, 4096), UARCH, SCHEMA.hw)
+        for t in range(1, 125):
+            self.assertEqual(eval_rules({"kind": "tree", "root": root}, dict(feats, threads=t)),
+                             {"nr": 16} if t in sweep else {}, t)
+        # Trained on 11 teams: each team's calls take its tree, the calls on any other team none; calibrated at
+        # one team, only that team's part changes.
+        probs = [Problem("bf16", m, n, 4096, threads=t) for t in teams for n in (2048, 4096, 6144) for m in (8, 256)]
+        fx = Fixture(probs, texts=("nr=16", "block_rows=96"))
+
+        def fn(p):
+            return rule_features(p, UARCH, SCHEMA.hw)
+
+        rules, rep = train_rules(probs, R.summarize(fx.records), SCHEMA.features, fn,
+                                 lambda t: E.config_json(C.parse_settings(t, SCHEMA), SCHEMA) if t else {},
+                                 min_leaf=1, folds=3)
+        self.assertEqual(rep["teams"], teams)
+        self.assertEqual(nodes(rules["root"]), 3 + sum(3 + rep["per_team"][str(t)]["nodes"] for t in teams))
+        self.assertEqual(E._check_rules(rules, SCHEMA), [])
+        for p in probs:
+            self.assertEqual(eval_rules(rules, fn(p)), {"nr": 16} if p.m <= 16 else {"block_rows": 96}, p.label())
+            for t in (p.threads - 1, p.threads + 1):
+                self.assertEqual(eval_rules(rules, fn(Problem("bf16", p.m, p.n, p.k, threads=t))), {}, t)
+        calibrated = calibration.with_rules(rules, {"bf16": {"cm_l3_cycles": 20}}, 24)
+        self.assertEqual(nodes(calibrated["root"]) - nodes(rules["root"]),
+                         nodes(at_team(calibrated["root"], 24)) - nodes(at_team(rules["root"], 24)))
+        # Ordered rules of 60 teams, 16 a team, calibrated at one team for four weight types: the rules of the
+        # other teams take no variant, so the list stays within the loader's limit.
+        listed = {"kind": "ordered", "list": [
+            {"id": "r%d_%d" % (t, i), "when": [["m", ">=", 2], ["threads", "==", t], ["n", "<=", 1024 * (i + 1)]],
+             "config": {"nr": 16}} for t in range(1, 61) for i in range(16)]}
+        types = {d: {"cm_l3_cycles": 20} for d in ("bf16", "s8", "s4", "f16")}
+        ordered = calibration.with_rules(listed, types, 24)
+        self.assertEqual(len(ordered["list"]), 960 + 16 * 4 + 4)
+        self.assertLessEqual(len(ordered["list"]), E.MAX_ORDERED)
+        self.assertEqual(E._check_rules(ordered, SCHEMA), [])
+        for p in probs:
+            want = {"nr": 16} if p.m <= 16 else {"block_rows": 96}
+            self.assertEqual(eval_rules(calibrated, fn(p)), dict(want, cm_l3_cycles=20) if p.threads == 24 else want)
+
+    def test_rules_leave_out_what_the_table_refuses(self):
+        from native_brgemm_tuning.rules import eval_rules, train_rules
+
+        # domain_threads=4 wins every problem, nr=16 is next: a file whose block admits other L3 domains refuses
+        # the first in its table, and its rules learn the second instead and name the first as left out.
+        probs = [Problem("bf16", m, n, 14336) for n in (4096, 6144, 8192) for m in (1024, 2048, 4096)]
+        fx = Fixture(probs, texts=("domain_threads=4", "nr=16"),
+                     ratio=lambda p, c: 0.8 if c.text == "domain_threads=4" else 0.9 if c.text else 1.0)
+
+        def fn(p):
+            return rule_features(p, UARCH, SCHEMA.hw)
+
+        def keep(text):
+            return "domain_threads" not in C.parse_settings(text, SCHEMA)
+
+        self.assertFalse(E.pins_domain({"l3_cores": [8, 16]}, UARCH))
+        self.assertTrue(E.pins_domain({"l3_cores": UARCH.plan_domain}, UARCH))
+        for kind in ("tree", "ordered"):
+            for allowed, want in ((None, {"domain_threads": 4}), (keep, {"nr": 16})):
+                rules, rep = train_rules(probs, R.summarize(fx.records), SCHEMA.features, fn,
+                                         lambda t: E.config_json(C.parse_settings(t, SCHEMA), SCHEMA) if t else {},
+                                         kind=kind, min_leaf=2, folds=3, keep=allowed)
+                self.assertEqual({json.dumps(eval_rules(rules, fn(p))) for p in probs}, {json.dumps(want)},
+                                 (kind, allowed))
+                self.assertEqual(rep.get("left_out"), ["domain_threads=4"] if allowed else None, kind)
 
     def test_nothing_to_learn(self):
         from native_brgemm_tuning.rules import train_rules

@@ -105,6 +105,15 @@ class LookupTest(unittest.TestCase):
         uarch = dict(example_doc()["uarch"], l3_domain_cores=0)
         self.assertEqual(example(run=run, uarch=uarch).domain_threads, 8)
 
+    def test_domain_cores_of_the_family(self):
+        # Without an L3 domain from the topology a domain has the family's cores, which the plan takes, before the
+        # cores of the run's domain threads (8 threads of a team of 16 on 8 cores: 4).
+        run = dict(example_doc()["run"], team_cores=8)
+        uarch = dict(example_doc()["uarch"], l3_domain_cores=0)
+        self.assertEqual(example(run=run, uarch=uarch).domain_cores, 8)
+        self.assertEqual(example(run=run, uarch=dict(uarch, family_l3_cores=0)).domain_cores, 4)
+        self.assertEqual(example(run=run).domain_cores, 8)
+
     def test_compute(self):
         c = self.c
         self.assertEqual(c.compute_gflops("bf16", 16), 5120.0)
@@ -122,9 +131,35 @@ class LookupTest(unittest.TestCase):
         self.assertAlmostEqual(c.bandwidth_gbps("dram", 4), 24.0 + (80.0 - 24.0) * 3 / 7)
         self.assertEqual(c.bandwidth_gbps("dram", 32), 120.0)  # saturated
         self.assertEqual(c.bandwidth_gbps("l2", 32), 2560.0)  # private: per thread
-        self.assertEqual(c.bandwidth_gbps("l3", 32), 1280.0)  # per domain
+        self.assertEqual(c.bandwidth_gbps("l3", 32), 1280.0)  # per core: twice the cores
         with self.assertRaises(CeilingsError):
             example(bandwidth=[{"level": "l1", "threads": 1, "gbps": 1.0}]).bandwidth_gbps("dram", 1)
+
+    def test_bandwidth_above_a_team_of_part_of_a_domain(self):
+        # A probe of 4 threads on L3 domains of 8 cores: L1, L2 and L3 scale per core, a team that ends inside a
+        # domain taking that domain's cores alone; DRAM stays at its last point. Each level is extrapolated above
+        # its last point.
+        run = dict(example_doc()["run"], threads=4, domain_threads=4)
+        c = example(run=run, bandwidth=[{"level": "l1", "threads": 4, "gbps": 640.0},
+                                        {"level": "l2", "threads": 4, "gbps": 320.0},
+                                        {"level": "l3", "threads": 1, "gbps": 60.0},
+                                        {"level": "l3", "threads": 4, "gbps": 200.0},
+                                        {"level": "dram", "threads": 4, "gbps": 60.0}])
+        self.assertEqual([c.bandwidth_gbps("l3", t) for t in (4, 6, 8, 9, 16, 24)],
+                         [200.0, 300.0, 400.0, 450.0, 800.0, 1200.0])
+        self.assertEqual(c.bandwidth_gbps("l3", 9) / c.bandwidth_gbps("l3", 8), 1.125)
+        self.assertEqual((c.bandwidth_gbps("l2", 16), c.bandwidth_gbps("l1", 8), c.bandwidth_gbps("dram", 16)),
+                         (1280.0, 1280.0, 60.0))
+        self.assertEqual([c.extrapolated("l3", t) for t in (1, 4, 5)], [False, False, True])
+        # Probes of 8, 12 and 16 threads of the same per-core L3 bandwidth (two, one and a half, and one domain
+        # below the teams) give each team what the probe of 4 does, extrapolated or measured between points: the
+        # bound does not depend on the probe's team.
+        for n in (8, 12, 16):
+            cn = example(run=dict(example_doc()["run"], threads=n, domain_threads=8),
+                         bandwidth=[{"level": "l3", "threads": n, "gbps": 50.0 * n}])
+            self.assertEqual([cn.bandwidth_gbps("l3", t) for t in (9, 12, 16, 24)],
+                             [c.bandwidth_gbps("l3", t) for t in (9, 12, 16, 24)], n)
+        self.assertEqual(self.c.bandwidth_gbps("l3", 24), 640.0 * 3 / 2)
 
     def test_rates(self):
         c = self.c
@@ -143,6 +178,33 @@ class LookupTest(unittest.TestCase):
         self.assertEqual(c.bandwidth_gbps("dram", 16), 120.0)  # reads unchanged
         with self.assertRaises(CeilingsError):
             c.bandwidth_gbps("l2", 1, write=True)
+
+    def test_team_domains(self):
+        # Probe 1.3 records the L3 domains of the team's CPUs; an older file, none.
+        c = example(run=dict(example_doc()["run"], team_domains=2))
+        self.assertEqual((c.team_domains, self.c.team_domains), (2, 0))
+        self.assertIn("in 2 L3 domains", c.summary())
+        self.assertNotIn("L3 domains", self.c.summary().splitlines()[0])
+        with self.assertRaises(CeilingsError):
+            example(run=dict(example_doc()["run"], team_domains=-1))
+        # And each bandwidth point's domains (probe 1.3) and cores (probe 1.4), next to the points a bandwidth is
+        # taken from: that count's, else the two around it, else the nearest.
+        bw = [dict(b, domains={1: 1, 8: 2, 16: 3}[b["threads"]], cores={1: 1, 8: 4, 16: 0}[b["threads"]],
+                   cores_per_domain={1: [1], 8: [3, 1], 16: []}[b["threads"]]) for b in example_doc()["bandwidth"]]
+        c = example(bandwidth=bw)
+        self.assertEqual([c.read_points("dram", t) for t in (1, 4, 8, 12, 16, 32)],
+                         [[1], [1, 8], [8], [8, 16], [16], [16]])
+        self.assertEqual(c.read_points("dram", 4, write=True), [])
+        self.assertEqual([(c.point_domains("dram", t), c.point_cores("dram", t), c.point_cores_per_domain("dram", t))
+                          for t in (1, 8, 16)], [(1, 1, [1]), (2, 4, [3, 1]), (3, 0, [])])
+        # None, 0 and empty where a point records none of them (a file before 1.3, or no write points).
+        self.assertEqual((self.c.point_domains("dram", 8), self.c.point_cores("dram", 8),
+                          self.c.point_cores_per_domain("dram", 8), c.point_domains("dram", 8, write=True),
+                          c.point_cores("dram", 8, write=True)), (None, 0, [], None, 0))
+        for k, v in (("domains", -1), ("domains", "2"), ("cores", -1), ("cores", "2"), ("cores_per_domain", 4),
+                     ("cores_per_domain", [4, 0]), ("cores_per_domain", ["4"])):
+            with self.assertRaises(CeilingsError, msg=(k, v)):
+                example(bandwidth=[dict(example_doc()["bandwidth"][0], **{k: v})])
 
     def test_smt_team(self):
         # 16 threads on 8 cores: two siblings a core share its pipes, L1 and L2.

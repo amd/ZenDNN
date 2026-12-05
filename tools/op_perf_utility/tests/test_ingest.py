@@ -99,6 +99,8 @@ class IngestTest(unittest.TestCase):
         self.assertAlmostEqual(m.time_ms, 0.4)
 
     def test_lines(self):
+        # Without a team the calls take the team of the ceilings their bounds read.
+        self.assertEqual({x.shape.threads for x in read_benchdnn(LINES_TEXT)}, {0})
         m, m4 = read_benchdnn(LINES_TEXT, threads=32)
         s = m.shape
         self.assertEqual((s.m, s.k, s.n, s.wei, s.bias, s.wei_scale_bytes, s.src_scale_bytes),

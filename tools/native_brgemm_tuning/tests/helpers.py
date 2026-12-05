@@ -308,6 +308,38 @@ class LibraryPlans:
         self.check_digests(fx, lines, " --nb")
 
 
+def fake_cpu_tree(root: str, domains: int, cores: int, smt: int = 1, adjacent: bool = False) -> None:
+    """A sysfs CPU tree (root: its /sys/devices/system/cpu) of domains L3 domains of cores cores each, smt
+    siblings a core: the siblings of core k are k, k + all cores, ... or, adjacent, k * smt to k * smt + smt - 1."""
+    total = domains * cores
+
+    def cpus_of(k: int) -> List[int]:
+        return [k * smt + s for s in range(smt)] if adjacent else [k + s * total for s in range(smt)]
+
+    def text(cpus: List[int]) -> str:
+        cpus = sorted(cpus)
+        runs, start = [], cpus[0]
+        for a, b in zip(cpus, cpus[1:] + [None]):
+            if b != a + 1:
+                runs.append("%d" % start if start == a else "%d-%d" % (start, a))
+                start = b
+        return ",".join(runs) + "\n"
+
+    for k in range(total):
+        domain = [c for j in range(k - k % cores, k - k % cores + cores) for c in cpus_of(j)]
+        for c in cpus_of(k):
+            d = os.path.join(root, "cpu%d" % c)
+            os.makedirs(os.path.join(d, "topology"), exist_ok=True)
+            with open(os.path.join(d, "topology", "thread_siblings_list"), "w") as f:
+                f.write(text(cpus_of(k)))
+            for i, (level, shared) in enumerate(((1, cpus_of(k)), (2, cpus_of(k)), (3, domain))):
+                os.makedirs(os.path.join(d, "cache", "index%d" % i), exist_ok=True)
+                with open(os.path.join(d, "cache", "index%d" % i, "level"), "w") as f:
+                    f.write("%d\n" % level)
+                with open(os.path.join(d, "cache", "index%d" % i, "shared_cpu_list"), "w") as f:
+                    f.write(text(shared))
+
+
 def strict_json(text: str) -> Any:
     """text parsed as the library's loader parses a tuning file: NaN and infinities are not JSON."""
     def refuse(name: str) -> Any:

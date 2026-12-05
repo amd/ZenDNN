@@ -31,7 +31,7 @@ cycles of its busiest worker from hardware inputs it otherwise assumes:
                     the slab, and the second reads of a weight tile in one domain
   cm_mem_cycles     cycles per KiB a thread streams from memory while its L3 domain streams:
                     the weights' memory time (0: the machine's uarch.mem_cycles, 2400 where
-                    not measured, over sqrt(domain threads))
+                    not measured, over sqrt(domain threads)), the term every team takes
   cm_stream_cycles  cycles per KiB one core streams from memory alone: the domain's link
                     bounds the stream where cm_mem_cycles is above it (-1: the machine's
                     uarch.stream_cycles, 600 where not measured)
@@ -46,7 +46,15 @@ probe's uarch.dot, at 2 a cycle where uarch.priced is false; every path for a pr
   cm_fma_pipes      the path's instructions per cycle on one core, rounded
   cm_l2_bytes       L2 read bytes per cycle per thread, the whole team reading
   cm_l3_cycles      1024 / L3 read bytes per cycle per thread, one domain's threads reading
-  cm_mem_cycles     1024 / DRAM read bytes per cycle per thread, the whole team reading
+  cm_mem_cycles     1024 / DRAM read bytes per cycle per thread, one L3 domain's threads reading
+                    (the term the library divides over the square root of the domain's threads,
+                    whatever team the probe took), from the probe's DRAM point of that many
+                    threads, or the two around it, each checked against the cores and domains
+                    its threads ran on: a point with more than one L3 domain in part (by its
+                    cores in each domain, else by its cores and domains), or of domains the
+                    probe could not tell, gives none; a probe whose team fills no domain gives
+                    its last point's bandwidth over the domain's threads, and a point whose
+                    threads shared cores its own, each noted
   cm_stream_cycles  1024 / DRAM read bytes per cycle of one thread alone
 
 each an integer within the key's range.  cm_fma_lat is not derived: its built-in 6 is a floor
@@ -117,6 +125,8 @@ class Calibration:
     common: Dict[str, int] = field(default_factory=dict)
     paths: Dict[str, Dict[str, int]] = field(default_factory=dict)
     sources: Dict[str, str] = field(default_factory=dict)
+    # The keys the measurements give no value of, and why.
+    missing: Dict[str, str] = field(default_factory=dict)
     # Per path the probe measured: its instructions per cycle, latency and chains (where it swept
     # them), and the library's model of it ({ipc, latency}) where the probe printed one.
     measured: Dict[str, Dict[str, float]] = field(default_factory=dict)
@@ -203,7 +213,8 @@ def calibrate(c: Ceilings, threads: Optional[int] = None, domain_threads: Option
     its schema's)."""
     t = max(1, threads or c.threads)
     dt = max(1, min(t, domain_threads or c.domain_threads))
-    plan_domain = domain_threads or int(c.uarch.get("l3_domain_cores") or 0) or c.domain_threads
+    plan_domain = (domain_threads or int(c.uarch.get("l3_domain_cores") or 0)
+                   or int(c.uarch.get("family_l3_cores") or 0) or c.domain_threads)
     cal = Calibration(threads=t, domain_threads=dt, plan_domain=max(1, plan_domain))
     model = c.model if model is None else model
     for path in PATHS:
@@ -231,9 +242,44 @@ def calibrate(c: Ceilings, threads: Optional[int] = None, domain_threads: Option
         cal.common["cm_l3_cycles"] = _clamp("cm_l3_cycles", 1024.0 / b)
         cal.sources["cm_l3_cycles"] = "L3 %.1f B/cycle per thread at %d threads (one domain)" % (b, dt)
     if c.has_level("dram"):
-        b = c.bytes_per_cycle_per_thread("dram", t)
-        cal.common["cm_mem_cycles"] = _clamp("cm_mem_cycles", 1024.0 / b)
-        cal.sources["cm_mem_cycles"] = "DRAM %.2f B/cycle per thread at %d threads" % (b, t)
+        # One L3 domain's threads streaming, as the library divides the memory term over them: a point
+        # of the machine whatever team the probe took, which measures it where every point the value is
+        # read from filled all of its domains but one, by its cores in each domain, else by its cores and
+        # domains. A point that records no cores takes the probe team's threads to a core.
+        d = cal.plan_domain
+        last = c.measured_threads("dram")
+        dc = max(1, c.domain_cores)
+
+        def apart(n: int, k: int, m: Optional[int], per: List[int]) -> str:
+            """The cores and domains of the point at n threads where more than one domain holds part of a
+            domain's cores; "" otherwise."""
+            if per:
+                return ("%s cores of %d L3 domains" % (" + ".join(map(str, per)), len(per))
+                        if sum(1 for x in per if x < dc) > 1 else "")
+            cores = k or c.cores(n)
+            return "%d cores of %d L3 domains" % (cores, m) if m and m > -(-cores // dc) else ""
+
+        pts = []
+        for n in c.read_points("dram", min(d, last)):
+            k, m = c.point_cores("dram", n), c.point_domains("dram", n)
+            pts.append((n, k, m, apart(n, k, m, c.point_cores_per_domain("dram", n))))
+        unknown = [n for n, _, m, _ in pts if m == 0]
+        spread = [(n, why, dc) for n, _, _, why in pts if why]
+        if unknown:
+            cal.missing["cm_mem_cycles"] = (
+                "the probe could not tell the L3 domains of its DRAM point at %d threads (threads not bound to "
+                "CPUs, or no cache topology): probe with its team bound (OMP_PLACES)" % unknown[0])
+        elif spread:
+            cal.missing["cm_mem_cycles"] = (
+                "the probe's DRAM point at %d threads ran on %s of %d cores, more than one of them in part (a "
+                "cpuset without a whole domain): probe on a cpuset that holds one" % spread[0])
+        else:
+            b = c.bytes_per_cycle_per_thread("dram", d)
+            cal.common["cm_mem_cycles"] = _clamp("cm_mem_cycles", 1024.0 / b)
+            notes = (["taken as at the probe's %d threads, which fill no domain" % last] if d > last else []) + [
+                "taken as at %d threads sharing %d cores" % (n, k) for n, k, _, _ in pts if 0 < k < n]
+            cal.sources["cm_mem_cycles"] = "DRAM %.2f B/cycle per thread, one L3 domain's %d threads streaming%s" % (
+                b, d, "".join(" (%s)" % x for x in notes))
         b1 = c.bytes_per_cycle_per_thread("dram", 1)
         cal.common["cm_stream_cycles"] = _clamp("cm_stream_cycles", 1024.0 / b1)
         cal.sources["cm_stream_cycles"] = "DRAM %.2f B/cycle of one thread alone" % b1

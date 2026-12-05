@@ -18,31 +18,33 @@
 # Pod side: runs replay binaries one after another with the OpenMP setup of a
 # model server's CPU worker: the libraries of REPLAY_PRELOAD preloaded (the
 # worker's tcmalloc and libiomp5), KMP_AFFINITY with an explicit proclist of
-# the first REPLAY_THREADS CPUs of this pod's cpuset (on a pod with more CPUs,
-# the threads of its first L3 domains), KMP_BLOCKTIME=5, KMP_TPAUSE=0,
+# REPLAY_THREADS CPUs of this pod's cpuset (place_cpus of ../backends/place.sh:
+# a CPU of each core by L3 domain and core, then their SMT siblings; a warning
+# where the team exceeds the cpuset's CPUs or cores), KMP_BLOCKTIME=5, KMP_TPAUSE=0,
 # OMP_NUM_THREADS=REPLAY_THREADS, and no OMP_PROC_BIND / OMP_PLACES /
-# OMP_WAIT_POLICY.  The caller's ZENDNNL_* and
-# KMP_* variables are cleared first.  Use it for A/B checks, e.g. the built-in
-# plan against a tuning file:
-#   run_replay.sh out/check base:./replay:3,tuned:./replay:3:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=/path/t.json \
+# OMP_WAIT_POLICY.  The caller's ZENDNNL_* and KMP_* variables are cleared first.
+# Use it for A/B checks, e.g. the built-in plan against a tuning file at 32 threads:
+#   REPLAY_THREADS=32 run_replay.sh out/check \
+#       base:./replay:3,tuned:./replay:3:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=/path/t.json \
 #       -- --wei s8 --shapes qkv:6144:4096 --ms 1,8,32 --check 1
 # Usage: run_replay.sh <out_prefix> <item>[,<item>...] -- <replay args>
 #   item: <label>:<binary>:<algo>[:<NAME=VALUE>[+<NAME=VALUE>...]]  (empty algo: ZENDNNL_MATMUL_ALGO unset)
-#   env:  REPLAY_PRELOAD (colon-separated libraries), REPLAY_THREADS (32)
+#   env:  REPLAY_PRELOAD (colon-separated libraries), REPLAY_THREADS (the team, required)
 set -uo pipefail
-[ "$#" -ge 2 ] || { sed -n '29,31p' "$0" >&2; exit 2; }
+[ "$#" -ge 2 ] && [ -n "${REPLAY_THREADS:-}" ] || { sed -n '/^# Usage:/,/^#   env:/p' "$0" >&2; exit 2; }
+[[ $REPLAY_THREADS =~ ^[1-9][0-9]*$ ]] || { echo "run_replay.sh: REPLAY_THREADS must be a positive integer" >&2; exit 2; }
 OUT=$1
 ITEMS=$2
 shift 2
 [ "${1:-}" = -- ] && shift
 PRE=${REPLAY_PRELOAD:-}
+source "$(dirname "$0")/../backends/place.sh" || { echo "run_replay.sh: no ../backends/place.sh beside it" >&2; exit 2; }
 CPUS=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status)
-LIST=$(echo "$CPUS" | tr ',' '\n' |
-    awk -F- '{ if (NF == 2) for (i = $1; i <= $2; i++) printf "%d\n", i; else printf "%d\n", $1 }' |
-    head -n "${REPLAY_THREADS:-32}" | paste -sd, -)
+LIST=$(cpuset_cpus)
+place_team "$REPLAY_THREADS"
 unset OMP_PROC_BIND OMP_PLACES OMP_WAIT_POLICY
 for v in $(compgen -e | grep -E '^(ZENDNNL_|KMP_)'); do unset "$v"; done
-export OMP_NUM_THREADS=${REPLAY_THREADS:-32} KMP_AFFINITY="granularity=fine,explicit,proclist=[$LIST]"
+export OMP_NUM_THREADS=$REPLAY_THREADS KMP_AFFINITY="granularity=fine,explicit,proclist=[$LIST]"
 export KMP_BLOCKTIME=5 KMP_TPAUSE=0
 echo "host=$(hostname) cpus=$CPUS preload=${PRE:-none} items=$ITEMS args=$* date=$(date -u '+%F %T UTC')"
 i=0

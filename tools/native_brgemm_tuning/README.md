@@ -306,8 +306,12 @@ The checks that hold the families apart:
    set the measurement
    fixed (the winner's keys, the built-in value of every other searched
    key, the rule switches among
-   them (1 unless the winner sets one to 0), equivalent explicit values for
-   `threads_cap` / `domain_threads`, and auto pins that reproduce the
+   them (1 unless the winner sets one to 0), `threads_cap` at the team (no
+   cap), `domain_threads` at the plan's L3 domain only where the hardware
+   block's `l3_cores` is that one domain (under a block of several domain
+   sizes, a range of them or no `l3_cores` it stays unset, so each machine
+   takes its own, and a winner that sets `domain_threads` is refused: write
+   the campaign's `l3_cores` alone, or `--exclude` its entry), and auto pins that reproduce the
    measured plan over the whole class, `nb` of a blocks plan among them,
    `nr` times its unit tiles, or `unit_tiles` where the search took it and
    not `nb` (`--keys`, or the schema of a build without `nb`); a winner that
@@ -319,8 +323,21 @@ The checks that hold the families apart:
    machine's `vendor`, `family`, `model`, `isa` (the features the CPU must all
    have: `avx512f`, `avx512bf16`, `avx512vnni`, `avx512fp16`, the last one
    telling the machines of the F16_PH kernels apart), `l1d_kib`, `l2_kib`, `l3_kib` and `l3_cores` (the plan's L3 domain),
-   but not its core count or SMT setting, so the file also applies to the same
-   part with other core counts or SMT on. `--hw-keys` picks the keys (for
+   and `cores` at least the physical cores the campaign's team ran on (the
+   placement its sessions recorded: the team at one thread a core, half of it
+   at two; a synthetic campaign's team), but not the machine's own core count
+   or SMT setting: the entries apply only where their team has at least the
+   cores it was measured on, and every other setup takes the library's
+   built-in plan, which adapts to its team and machine. A minimum does not say
+   how the team shares its cores: the entries of a campaign at two threads a
+   core apply as well where the team has a core a thread (the export says
+   so), and `--hw-set cores=<n>`, one value, limits them to n cores. The
+   loader reads `cores` as the machine's physical cores (as the cores of the
+   process's CPU set once #997 is in). `--no-cores` leaves
+   the key out and `--hw-set cores=...` writes another value; sessions whose
+   teams ran on different counts give no one requirement, and the export
+   stops until one of those says it. `merge` takes the files of one block,
+   so of one team's cores. `--hw-keys` picks the keys (for
    example add `smt` or `cores`), and `--hw-set key=value` writes a value
    instead of the machine's: `model=0-15`, `l3_kib=16384|32768`, `cores=64-`,
    `vendor=A|B`, `isa=avx512bf16+avx512vnni`, so one file can serve several
@@ -353,9 +370,15 @@ The checks that hold the families apart:
    The `rules` section is a decision tree over the rule features, trained to
    minimize time relative to the built-in plan, with the config of a leaf
    taken from the most frequent winners. It learns from and applies to the
-   problems from M 2: the loader applies rules to every call, so the tree
-   starts with a split `m <= 1` of no config, and each ordered rule with
-   `["m", ">=", 2]`. `export_report.json` and the file's
+   problems from M 2, on the campaign's team only: the loader applies rules
+   to every call, so the tree starts with a split `m <= 1` of no config and
+   splits on `threads` that give every other team none, and each ordered
+   rule with `["m", ">=", 2]` and `["threads", "==", <team>]` (problems of
+   several teams train a tree per team, each on its team, linked by two
+   splits a team). The rules learn no config the table refuses: under a
+   hardware block of other or several L3 domains, the winners that set
+   `domain_threads` are left out of them (`left_out` in the report, and a
+   line of the export). `export_report.json` and the file's
    `meta.rules_report` report it on held-out shapes (K folds over dtype, N,
    K) next to the best measured configs, with null ratios when no held-out
    problem is measured (a campaign of one shape). The file is validated
@@ -378,9 +401,9 @@ is optional: a campaign without ceilings tunes as before.
 - `tune.py probe --workdir D --probe-bin <probe>` (built with
   `tools/op_perf_utility/probe/build.sh`, kept in `campaign.json`) writes one
   probe job per pod of the campaign (`--pods` names others) and runs it through
-  the launcher, with the team and pinning of the backend's timed runs (replay:
-  one OpenMP place per CPU of its `KMP_AFFINITY` proclist; benchdnn:
-  `OMP_PROC_BIND=close OMP_PLACES=cores`). `--local` runs it on this host (as
+  the launcher, with the team and pinning of the backend's timed runs (one
+  OpenMP place per CPU in the order of Placement below, as replay's
+  `KMP_AFFINITY` proclist and benchdnn's places take them). `--local` runs it on this host (as
   for the synthetic backend), `--dry-run` writes the jobs for `tune.py
   collect`, and `--ceilings F` installs a file measured by hand. A file is
   installed as `<workdir>/ceilings.json` only when its CPU (vendor, family,
@@ -423,9 +446,13 @@ is optional: a campaign without ceilings tunes as before.
 - `tune.py calibrate --workdir D` takes the probe's machine model from the
   ceilings (the op performance utility's `Calibration.uarch_override()`:
   each path the probe measured at its dot products a cycle and latency, and
-  the memory terms in the machine's cycles from its DRAM streams, as
-  `ZENDNNL_MATMUL_NATIVE_UARCH` items; a probe without the DRAM streams gives
-  no memory terms and is refused), and the cost model's other inputs
+  the memory terms in the machine's cycles from its DRAM streams (one thread
+  alone, and one L3 domain's threads: the same for any probe team that fills a domain), as
+  `ZENDNNL_MATMUL_NATIVE_UARCH` items; a probe without the DRAM streams, or
+  whose point of one domain's threads (or one of the two around it) ran on
+  more than one L3 domain in part (a cpuset without a whole domain) or on
+  domains it could not tell, gives no memory terms and is refused, saying
+  why), and the cost model's other inputs
   `--keys` names (`cm_l3_cycles`, and `cm_l2_bytes` when named: at the
   probe's L2 streaming rate it made BF16 plans slower on every machine it
   was tried on; `--keys none` for the model alone). `cm_fma_pipes`,
@@ -530,18 +557,18 @@ after a search with skip and stop.
   times the L3 of the domains the team spans) whichever problems share it: a
   confirmation run of a few small shapes measures them cold too. The layers
   stop where the process's largest pass (its largest M over every shape)
-  reaches 8 TFLOP (`PASS_FLOPS`): a call of very many rows reads little weight
+  reaches 250 GFLOP a thread of the team (`PASS_FLOPS_PER_THREAD`, 8 TFLOP at 32 threads; the session's
+  cost estimate scales with the team the same way): a call of very many rows reads little weight
   beside its activations, and its pass would take seconds (at 100352 rows a
   256 KB weight takes 304 layers, not 8192). Ms that would share a process
   where that stops the layers short of the cold floor get a process each, so
   a decode M keeps its cold floor beside a prefill M. Below that,
   a weight may come back from the L3 or with its pages still mapped warm: a
   decode call's time grows with the distinct weights between its visits up
-  to about a gigabyte on a 32-thread team. 32
-  threads, and the model server's OpenMP setup in the job: `--preload` (the
-  worker's tcmalloc and libiomp5), a `KMP_AFFINITY` proclist of the first
-  `--threads` CPUs of the pod's cpuset (on a pod with more CPUs, the threads
-  of its first L3 domains), `KMP_BLOCKTIME=5`, `KMP_TPAUSE=0`. Build it on the host against the
+  to about a gigabyte on a 32-thread team. `--threads` threads (32 in the
+  examples), and the model server's OpenMP setup in the job: `--preload` (the
+  worker's tcmalloc and libiomp5), a `KMP_AFFINITY` proclist of
+  `--threads` CPUs of the pod's cpuset (see Placement below), `KMP_BLOCKTIME=5`, `KMP_TPAUSE=0`. Build it on the host against the
   ZenDNN build being tuned: `replay/build.sh <worktree or build dir> <out>`
   (it links the optional dependencies the build installed, so a build with
   the default dependencies, without oneDNN or with ParLooper works too).
@@ -551,9 +578,23 @@ after a search with skip and stop.
   scales under a bf16 source quantized per token; `init` skips the problems
   of other weight types and schemes. One benchdnn process per line by
   default (`--whole-file` for one process per run); benchdnn's warm-weight
-  timing, `OMP_PROC_BIND=close OMP_PLACES=cores`.
+  timing, `OMP_PROC_BIND=close` with one OpenMP place per CPU of the team (Placement).
 - **synthetic**: no measurement; a cost model of the resolved plan with
   noise, for tests and dry runs on the host.
+
+**Placement.** Every pod job (sessions, verification, probe) takes its team's
+`--threads` CPUs from its cpuset in the order of `place_cpus`
+(`backends/place.sh`, which the jobs carry and `replay/run_replay.sh` sources):
+a CPU of each core first, the L3 domains holding the most cores of the cpuset
+first (so a cpuset that starts inside a domain puts the team in whole domains)
+and each domain's cores in order, then the cores' further SMT siblings in the
+same order; from the sysfs topology of the cpuset's CPUs, or the cpuset's own
+order where it has none. The job prints `placement: threads= cpus= cores=
+team_cores= team_domains=` and a warning where the team exceeds the cpuset's
+CPUs or its cores (threads then share CPUs or SMT siblings share cores), keeps
+them in its directory's `placement.txt`, and `collect` records them in its
+manifest (`placement`) and logs the warnings. The probe's ceilings record the
+L3 domains its team ran on (`run.team_domains`).
 
 The replay and benchdnn calls pack every weight in blocks of 32 columns, as
 the library does, so those backends skip a problem of another `--pack-nr`
@@ -564,11 +605,11 @@ the library does, so those backends skip a problem of another `--pack-nr`
 ```
 T=tools/native_brgemm_tuning/tune.py
 tools/native_brgemm_tuning/replay/build.sh <zendnn worktree> <data>/replay_tune
-python3 $T init --workdir <data>/camp1 --schema schema.json --shapes shapes.tsv --dtypes s8 \
+python3 $T init --workdir <data>/camp1 --schema schema.json --shapes shapes.tsv --dtypes s8 --threads 32 \
     --backend replay --replay-bin <data>/replay_tune --preload <tcmalloc.so>:<libiomp5.so> \
     --launcher '<tools>/run_one.sh --cmd {dir} -- bash {script}' --parallel 2
 # sessions on named pods: the launcher reads POD (or takes {pod})
-python3 $T init --workdir <data>/camp2 ... --launcher '<tools>/run_one_named.sh --cmd {dir} -- bash {script}' \
+python3 $T init --workdir <data>/camp2 ... --threads 32 --launcher '<tools>/run_one_named.sh --cmd {dir} -- bash {script}' \
     --pods <pod a>,<pod b> --parallel 2
 python3 $T search  --workdir <data>/camp1 --strategy guided --budget 32 --batch 8
 # the machine's ceilings first: bounds and efficiency, then the cost model's inputs and a search by headroom
@@ -585,13 +626,18 @@ python3 $T check   <data>/camp1/tuning.json --workdir <data>/camp1
 python3 $T status  --workdir <data>/camp1
 # one file of two campaigns' tables (e.g. decode and prefill Ms timed with other backend settings)
 python3 $T merge   -o <data>/tuning.json <data>/camp1/tuning.json <data>/camp2/tuning.json --schema schema.json
-# a file for two models of one family, with their L3 sizes and domains
+# a file for two models of one family, with their L3 sizes and domains (its entries leave domain_threads
+# to each machine's domain, a winner that sets domain_threads is refused, and the rules leave it out)
 python3 $T export  --workdir <data>/camp1 -o <data>/camp1/family.json \
     --hw-set 'model=2|3' --hw-set l3_kib=16384-32768 --hw-set 'l3_cores=8|16'
 ```
 
-`tune.py space --problem dtype=s8,m=8,n=4096,k=4096` shows one problem's
-values and candidates. The session directory, its job script and outputs live
+`tune.py space --problem dtype=s8,m=8,n=4096,k=4096 --threads 32` shows one problem's
+values and candidates. `init` takes the campaign's team from `--threads` (no
+default: the team of the shapes and of the backend's runs), and `space`, `check`
+and `problems` take a `--problem`'s team from its `threads=`, else from
+`--threads`, and refuse one of neither; `check` and `space` name each
+problem's team. The session directory, its job script and outputs live
 under the workdir (`sessions/<id>/`), which must be visible from the pods.
 
 `tune.py merge` writes one file of the entries of several version 2 files (a
@@ -614,7 +660,13 @@ file names, and the result is validated against the schema.
   `meta.plans` (a gated call's `pairing=`, `pairing`, and its paired plan,
   `paired`, at the width its tiles pair at), every other problem keeps the
   built-in plan, and every output keeps the built-in plan's bits (the replay
-  backend's `--check 1` hashes; the benchdnn backend prints none). For a
+  backend's `--check 1` hashes; the benchdnn backend prints none, so its
+  report checks the plans and says the bits were not checked; a synthetic
+  campaign runs nothing on a pod, and `verify` points to `tune.py check`).
+  A problem passes only where both its runs completed: an exit status of 0
+  at the end of the run's output (a run cut off has none) and, on benchdnn,
+  whose plan lines come before the call ends, its own process and its
+  result line. For a
   version 3 file the built-in run takes the file's model from
   `ZENDNNL_MATMUL_NATIVE_UARCH` and the file's run from the file alone, so a
   problem the file names nothing for shows that the library read the model.
@@ -626,7 +678,7 @@ file names, and the result is validated against the schema.
   block does not hold on the schema's machine, it names the first key that
   fails (and, for version 2, the machine's value).
 - At op level, `replay/run_replay.sh` runs the built-in plan and the table in
-  one pod session, e.g. items
+  one pod session on a team of `REPLAY_THREADS` threads, e.g. items
   `base:<replay>:3,tuned:<replay>:3:ZENDNNL_MATMUL_NATIVE_TUNING_FILE=<file>`
   with `--check 1`: the times compare the two, the hashes show that the
   default bits are kept.
@@ -738,7 +790,11 @@ small shape (a float weight's call does not depend on `--src`), and with
 verdicts a filter selects, weight scale groups that do not split K, the fields of a case).
 `test_op_perf.py` covers the probe jobs, the machine check, the efficiencies,
 the search by headroom and the calibration, on the op performance utility's
-synthetic machine. `test_sync.py` checks the tuner against the planner's schema: every key is
+synthetic machine. `test_backends.py` places teams on fake sysfs trees (the
+order of `place_cpus`, its warnings, the placement a manifest keeps),
+`test_candidates.py` checks the search values of teams of 1 to 256 threads on
+L3 domains of 4 to 32 cores, and `test_cli.py` runs synthetic campaigns of 7, 24
+and 32 threads end to end. `test_sync.py` checks the tuner against the planner's schema: every key is
 mirrored at its built-in value and has search values, the match keys and
 their names, the rule features and comparisons, the tuning-file names, the
 items of a machine model and their ranges (each path's fields, the memory
@@ -888,6 +944,16 @@ fixture byte for byte. A larger check, on one machine description
     python3 $P cases --seed 11 --count 200000 --machine $M | /tmp/plan_dump > /tmp/dump.txt
     python3 $P compare /tmp/dump.txt --seed 11 --count 200000 --machine $M --schema schema.json
 
+The cases of other L3 domains (`--domains`: machines of L3 domains of 4, 6, 7
+and 12 cores at teams of whole domains, one thread either side of them, primes
+and any team up to 256, half of those from M 2 with one or two of the values
+the search derives on the case's team and domain for `col_groups`,
+`threads_cap`, `domain_threads` and `mb`) are in no fixture; CI compares them
+against its build's plan dump, as here:
+
+    python3 $P cases --domains | /tmp/plan_dump > /tmp/domains.txt
+    python3 $P compare /tmp/domains.txt --domains --schema schema.json
+
 The N block's cases (`--nb`: every case sets `nb`, half of them the blocks
 schedule, a quarter `unit_tiles` too, and a share the keys of an M = 1 call,
 most of them at M 1, whose GEMV fields the dump then adds) are the set `nb`
@@ -977,8 +1043,10 @@ CI MoE models, at M 2 to 4096 (M = 1 runs on the GEMV kernels), as
 `ZENDNNL_MATMUL_NATIVE_TUNING_FILE` reads it. Each file's hardware block
 matches its machine type by what the planner
 reads (the ISA, the L1d, L2 and L3 sizes and the cores of an L3 domain:
-`export --hw-keys isa,l1d_kib,l2_kib,l3_kib,l3_cores`), so the loader ignores
-it on other machines. A file holds only entries whose gain over the built-in
+`export --hw-keys isa,l1d_kib,l2_kib,l3_kib,l3_cores`) and by at least as many
+physical cores as its entries' team (the export's `cores`: the entries were timed
+one thread a core), so the loader ignores it on other machines and on machines of
+fewer physical cores than the team. A file holds only entries whose gain over the built-in
 plan was confirmed beyond the noise in separate sessions with cold weights;
 the classes without one keep the built-in plan. Its `meta.plans` names the
 plan of every problem an entry matches, which `tune.py verify` checks on the
@@ -1007,7 +1075,7 @@ iterations).
 
 | File | Machine type | Teams | Entries |
 |---|---|---|---|
-| `l3_domain_8_cores_32mib.json` | L3 domains of 8 cores and 32 MiB, L2 1 MiB, L1d 48 KiB; AVX512-BF16 and VNNI, no AVX512-FP16 | 32 threads (four L3 domains) | 249: bf16 79, s8 48, s4 55, f16 67 |
+| `l3_domain_8_cores_32mib.json` | L3 domains of 8 cores and 32 MiB, L2 1 MiB, L1d 48 KiB; AVX512-BF16 and VNNI, no AVX512-FP16; 32 physical cores or more | 32 threads, one per core (four L3 domains) | 249: bf16 79, s8 48, s4 55, f16 67 |
 
 Its entries start at M 2: M = 1 calls keep the built-in plan. A hardware block cannot name
 AVX512-FP16: a file made on a machine with it also loads on one of the same caches without it, where an
@@ -1022,7 +1090,7 @@ never loads one by itself: a run names it, with the native BRGEMM selected:
     ZENDNNL_MATMUL_NATIVE_TUNING_FILE=tools/native_brgemm_tuning/tunings/models/<model>/l3_domain_8_cores_32mib.json \
         <the model's run>
 
-The entries of both are for 32 threads, in the classes decode M 5-8 and 17-32 and prefill
+The entries of both are for 32 threads, one per core (their hardware blocks require 32 physical cores or more), in the classes decode M 5-8 and 17-32 and prefill
 M 513-2048 and from 2049 (timed at 8, 32, 1024, 3077 and 4096, with cold
 weights). Every other call keeps the built-in plan, the gated gate_up_proj
 among them.

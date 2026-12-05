@@ -24,14 +24,15 @@ version 1), and the lookups the per-op bounds read.
                dot: {fp32 | bf16 | int8 | int4 | fp16 | f16_widen: {ipc, latency, chains}},
                dot_source,                                     # its compute model per path
                mem_cycles, stream_cycles, priced},             # its memory terms (0: not set)
-     "run":   {threads, domain_threads, cpuset, team_cpus, team_cores, omp_proc_bind, omp_places,
-               repeats, quick, hugepages},
+     "run":   {threads, domain_threads, cpuset, team_cpus, team_cores, team_domains, omp_proc_bind,
+               omp_places, repeats, quick, hugepages},
      "clock": {ghz_1core, ghz_team, ...},                      # sustained clock, 1 and all threads
      "compute": {fp32 | bf16 | int8 | fp16 | int4 | f16_widen:
                      {flops_per_instr, instr_per_cycle, latency_cycles, gflops_core, gflops_team, ...}},
      "chain_sweep": {chains: [4, 8, 12, 16, 24],              # one core, each path's rate
                      instr_per_cycle: {path: [one per chain count]}},
-     "bandwidth": [{level: l1 | l2 | l3 | dram, threads, bytes_per_thread, gbps, ...}],
+     "bandwidth": [{level: l1 | l2 | l3 | dram, threads, domains, cores, cores_per_domain,
+                    bytes_per_thread, gbps, ...}],
      "write_bandwidth": [...]}                                  # as bandwidth, for stores
 
 int4 and f16_widen are the inner loops of the INT4 tile and of the F16 kernels (where the
@@ -40,7 +41,12 @@ write_bandwidth come with probe 1.1; without them a team takes one core a thread
 stores are priced as reads.  uarch.dot and chain_sweep come with probe 1.2: the library's
 model next to what the probe measures, and how many independent accumulator chains each path
 needs; the library prices kernels at uarch.dot's rates only where uarch.priced (a model the
-environment sets), else at 2 a cycle on every path.
+environment sets), else at 2 a cycle on every path.  run.team_domains (probe 1.3) is the L3
+domains the team's CPUs are in, and a bandwidth point's domains those its threads ran on (0:
+the probe could not tell; absent: a probe before 1.3).  A bandwidth point's cores (probe 1.4)
+are the physical cores its threads ran on, two threads on the siblings of one core counting
+once (0: the probe could not tell), and its cores_per_domain those of each L3 domain, most
+first (empty: the probe could not tell).
 
 The file belongs to the run that measured it: it describes one machine at one
 thread count and pinning, and is never committed.
@@ -108,8 +114,10 @@ def validate(doc: Any) -> List[str]:
     run = doc.get("run")
     if not isinstance(run, dict) or not isinstance(run.get("threads"), int) or run["threads"] < 1:
         errs.append("run.threads must be a positive integer")
-    elif "team_cores" in run and not (isinstance(run["team_cores"], int) and run["team_cores"] >= 0):
-        errs.append("run.team_cores must be an integer >= 0")
+    else:
+        for k in ("team_cores", "team_domains"):
+            if k in run and not (isinstance(run[k], int) and run[k] >= 0):
+                errs.append("run.%s must be an integer >= 0" % k)
     clock = doc.get("clock")
     if not isinstance(clock, dict) or not (_pos(clock.get("ghz_1core")) and _pos(clock.get("ghz_team"))):
         errs.append("clock must give positive ghz_1core and ghz_team")
@@ -139,6 +147,12 @@ def validate(doc: Any) -> List[str]:
                 errs.append("%s[%d]: level must be one of %s" % (name, i, ", ".join(LEVELS)))
             elif not isinstance(b.get("threads"), int) or b["threads"] < 1 or not _pos(b.get("gbps")):
                 errs.append("%s[%d]: needs integer threads >= 1 and positive gbps" % (name, i))
+            else:
+                errs += ["%s[%d]: %s must be an integer >= 0" % (name, i, k) for k in ("domains", "cores")
+                         if k in b and not (isinstance(b[k], int) and b[k] >= 0)]
+                per = b.get("cores_per_domain", [])
+                if not (isinstance(per, list) and all(isinstance(n, int) and n > 0 for n in per)):
+                    errs.append("%s[%d]: cores_per_domain must be a list of positive integers" % (name, i))
     return errs
 
 
@@ -158,9 +172,16 @@ class Ceilings:
         self.compute: Dict[str, Dict[str, Any]] = doc["compute"]
         self._bw: Dict[str, List[Tuple[int, float]]] = {}
         self._wbw: Dict[str, List[Tuple[int, float]]] = {}
+        # (write, level, threads) -> what the probe recorded of the threads of that point: the L3 domains they ran
+        # on (probe 1.3), their physical cores, and those in each domain (probe 1.4), each 0 or empty where it
+        # could not tell.
+        self._placed: Dict[Tuple[bool, str, int], Dict[str, Any]] = {}
         for name, table in (("bandwidth", self._bw), ("write_bandwidth", self._wbw)):
             for b in doc.get(name, []):
                 table.setdefault(b["level"], []).append((int(b["threads"]), float(b["gbps"])))
+                placed = {k: b[k] for k in ("domains", "cores", "cores_per_domain") if k in b}
+                if placed:
+                    self._placed[(table is self._wbw, b["level"], int(b["threads"]))] = placed
             for pts in table.values():
                 pts.sort()
 
@@ -195,6 +216,12 @@ class Ceilings:
         v = self.run.get("team_cores")
         return int(v) if isinstance(v, int) and v > 0 else self.threads
 
+    @property
+    def team_domains(self) -> int:
+        """The L3 domains the probe's team ran on (run.team_domains); 0 when unknown."""
+        v = self.run.get("team_domains")
+        return v if isinstance(v, int) and v > 0 else 0
+
     def cores(self, threads: int) -> int:
         """The cores a team of threads takes, as many threads to a core as the probe's team:
         two threads on the siblings of one core share its pipes, L1 and L2."""
@@ -210,10 +237,14 @@ class Ceilings:
 
     @property
     def domain_cores(self) -> int:
-        """Physical cores of one L3 domain: the plan's (uarch.l3_domain_cores), else those the
-        run's domain threads take."""
-        v = self.uarch.get("l3_domain_cores")
-        return v if isinstance(v, int) and v > 0 else self.cores(self.domain_threads)
+        """Physical cores of one L3 domain: the plan's (uarch.l3_domain_cores), else the family's,
+        which the plan takes without one (uarch.family_l3_cores), else those the run's domain
+        threads take."""
+        for k in ("l3_domain_cores", "family_l3_cores"):
+            v = self.uarch.get(k)
+            if isinstance(v, int) and v > 0:
+                return v
+        return self.cores(self.domain_threads)
 
     def domains(self, threads: int) -> int:
         """The L3 domains the cores of a team of threads span."""
@@ -269,12 +300,44 @@ class Ceilings:
         """The largest thread count the probe measured level's bandwidth at (0: none)."""
         return max((n for n, _ in (self._wbw if write else self._bw).get(level, [])), default=0)
 
+    def read_points(self, level: str, threads: int, write: bool = False) -> List[int]:
+        """The thread counts of the points bandwidth_gbps() takes level's bandwidth at threads
+        threads from: that count's, else the two around it, else the nearest; none without a
+        point."""
+        pts = [n for n, _ in (self._wbw if write else self._bw).get(level, [])]
+        t = max(1, threads)
+        if not pts or t in pts:
+            return [t] if pts else []
+        if t < pts[0] or t > pts[-1]:
+            return [pts[0] if t < pts[0] else pts[-1]]
+        return [max(n for n in pts if n < t), min(n for n in pts if n > t)]
+
+    def point_domains(self, level: str, threads: int, write: bool = False) -> Optional[int]:
+        """The L3 domains the threads of level's point at threads threads ran on: 0 where the
+        probe could not tell, None where the point records none (a probe before 1.3)."""
+        return self._placed.get((write, level, threads), {}).get("domains")
+
+    def point_cores(self, level: str, threads: int, write: bool = False) -> int:
+        """The physical cores the threads of level's point at threads threads ran on: 0 where the
+        probe could not tell or the point records none (a probe before 1.4)."""
+        return self._placed.get((write, level, threads), {}).get("cores", 0)
+
+    def point_cores_per_domain(self, level: str, threads: int, write: bool = False) -> List[int]:
+        """Those cores in each L3 domain, most first: empty where the probe could not tell or the
+        point records none (a probe before 1.4)."""
+        return list(self._placed.get((write, level, threads), {}).get("cores_per_domain", []))
+
+    def extrapolated(self, level: str, threads: int, write: bool = False) -> bool:
+        """Whether level's bandwidth at threads threads is above the last thread count the probe
+        measured it at, so bandwidth_gbps() scales it."""
+        return max(1, threads) > self.measured_threads(level, write)
+
     def bandwidth_gbps(self, level: str, threads: int, write: bool = False) -> float:
         """The read (or write) bandwidth of threads threads streaming from level: the
         measured value at that thread count, else linear between the measured counts; below
-        the first, that point's per-thread share; above the last, its per-core share for the
-        private L1 and L2, its per-domain share for L3, and the last value for DRAM, which
-        saturates."""
+        the first, that point's per-thread share; above the last, its per-core share for L1,
+        L2 and L3 (a core of a partly filled L3 domain takes one core's share, as a core of a
+        whole one does), and the last value for DRAM, which saturates."""
         pts = (self._wbw if write else self._bw).get(level)
         if not pts:
             raise CeilingsError("%s: no %s %s bandwidth" % (self.source, level, "write" if write else "read"))
@@ -288,10 +351,8 @@ class Ceilings:
             if n0 < t < n1:
                 return g0 + (g1 - g0) * (t - n0) / (n1 - n0)
         n, g = pts[-1]
-        if level in ("l1", "l2"):
+        if level in ("l1", "l2", "l3"):
             return g * self.cores(t) / self.cores(n)
-        if level == "l3":
-            return g * self.domains(t) / self.domains(n)
         return g
 
     def bytes_per_cycle_per_thread(self, level: str, threads: int) -> float:
@@ -332,6 +393,7 @@ class Ceilings:
             self.source, cpu.get("vendor", "?"), cpu.get("family", "?"), cpu.get("model", "?"), self.threads,
             self.run.get("team_cpus") or self.run.get("cpuset", "?"), self.domain_threads)
             + (", on %d cores" % self.team_cores if self.team_cores != self.threads else "")
+            + (" in %d L3 domains" % self.team_domains if self.team_domains else "")
             + (", buffers advised huge pages" if self.run.get("hugepages") else ""),
             "clock: %.2f GHz one core, %.2f GHz all threads" % (self.clock["ghz_1core"], self.clock["ghz_team"])]
         model = self.model

@@ -50,6 +50,13 @@ dump and schema made under ZENDNNL_MATMUL_NATIVE_F16_ACCUM=f32, or on a
 machine without the F16_PH kernels), while the set "main" holds the F16_PH
 kernels' plans: one set per f16 kernel family.
 
+--domains draws the cases of other L3 domains instead (domain_cases: their own
+seed and count): machines of L3 domains of 4, 6, 7 and 12 cores at teams of
+whole domains, one thread either side of them, primes and any team up to 256,
+half of those from M 2 with one or two of the values the search derives there
+(col_groups, threads_cap, domain_threads, mb: value_choices).  No fixture holds
+them: compare them against a plan dump of the library.
+
 The keys the cases set and their values are the generic ones here and each
 family's in its module (CASE_KEYS), each with its place in the draw; a key a
 family adds later draws from the family's own stream, for the cases of the
@@ -61,8 +68,8 @@ the files of a family it builds on, changed too, unless a file of the core
 did.  A change of the schema fixture counts for the families whose keys it
 adds, removes or changes alone, else for the core.
 
-  plan_cases.py cases   [--nb] [--seed S] [--count N] [--machine M]       the dump's input
-  plan_cases.py compare DUMP [--nb] [--seed S] [--count N] [--machine M] [--schema]
+  plan_cases.py cases   [--nb | --domains] [--seed S] [--count N] [--machine M]       the dump's input
+  plan_cases.py compare DUMP [--nb | --domains] [--seed S] [--count N] [--machine M] [--schema]
                                                     the mirror against a dump, field by field
   plan_cases.py fixture DUMP [--nb] [--seed S] [--count N] [--schema] [--out DIR]
                                                     the set of a dump in every family's fixture
@@ -83,7 +90,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from native_brgemm_tuning import schema as schema_mod  # noqa: E402
-from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
+from native_brgemm_tuning.candidates import parse_settings, value_choices  # noqa: E402
 from native_brgemm_tuning.plan import (  # noqa: E402
     FAMILY_MODULES, RULE_SWITCHES, Plan, any_team_build, gemv_kind, heuristic_plan, params_from_config, validate_plan)
 from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
@@ -99,6 +106,17 @@ NB_SEED = 20261121
 NB_COUNT = 20000
 CHUNK = 1000
 MASK64 = (1 << 64) - 1
+# The cases of other L3 domains (--domains), which no fixture holds: their seed and count, the domains, and the
+# primes among their teams.
+DOMAINS_SEED = 20261204
+DOMAINS_COUNT = 20000
+DOMAINS = (4, 6, 7, 12)
+PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 127,
+          131, 191, 251)
+# The keys whose values the search derives from the team and the L3 domain, which SEARCH_PCT percent of the cases
+# of other L3 domains from M 2 set (one, or two in a third of them) to a value it offers on the case's machine.
+SEARCH_KEYS = ("col_groups", "threads_cap", "domain_threads", "mb")
+SEARCH_PCT = 50
 
 
 def case_keys(table: str) -> Tuple[Tuple[str, List[str]], ...]:
@@ -379,6 +397,51 @@ def _draw(seed: int, count: int, machine: Optional[Tuple[int, int, int, int, int
     return tuple(random_case(rng, machine, nb, streams) for _ in range(count))
 
 
+def searched_config(c: Case, rng: Rng, schema: Any) -> Case:
+    """c, or in SEARCH_PCT percent of the cases from M 2 c with one or two keys of SEARCH_KEYS set to a value the
+    search offers on its team and machine (value_choices, on schema), drawn from rng; a col_groups drawn replaces
+    the case's schedule, and half the time names the one it takes."""
+    if c.m < 2 or not rng.percent(SEARCH_PCT):
+        return c
+    cfg = c.settings() if c.cfg != "-" else {}
+    keys = [rng.choice(SEARCH_KEYS)]
+    if rng.percent(33):
+        keys.append(rng.choice(SEARCH_KEYS))
+    p, u = c.problem(), c.uarch()
+    for key in dict.fromkeys(keys):
+        values = value_choices(key, p, schema, u)
+        if not values:
+            continue
+        v = rng.choice(values)
+        cfg[key] = schema.key(key).format(v)
+        if key == "col_groups":
+            cfg.pop("schedule", None)
+            if rng.percent(50):
+                cfg["schedule"] = "row_groups" if v else "slice"
+    return c._replace(cfg=",".join("%s=%s" % kv for kv in cfg.items()) or "-")
+
+
+def domain_cases(seed: int = DOMAINS_SEED, count: int = DOMAINS_COUNT) -> List[Case]:
+    """Cases of machines of L3 domains of DOMAINS cores (those of cases() have 8, 16 or 32, or the family's), each
+    at a team of whole domains or one thread either side of them, a prime, or any team up to 256; the problem and
+    config of each are drawn as cases() draws them, and then in a share of them (searched_config, from a stream of
+    its own, on the fixture's schema) the values the search derives on the case's team and domain."""
+    rng = Rng(seed)
+    streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
+    searched = Rng(family_seed(seed, "search"))
+    schema = schema_mod.load_schema()
+    out = []
+    for _ in range(count):
+        dom = rng.choice(DOMAINS)
+        machine = (rng.choice([32768, 49152]), rng.choice([512 << 10, 1 << 20, 2 << 20]),
+                   rng.choice([16 << 20, 32 << 20, 128 << 20]) if rng.percent(95) else 0, rng.choice([1, 8]), dom)
+        team = rng.choice([dom * rng.randint(1, 16) + rng.choice([-1, 0, 1]), rng.choice(PRIMES),
+                           rng.randint(1, 256)])
+        out.append(searched_config(random_case(rng, machine, False, streams)._replace(threads=max(1, team)),
+                                   searched, schema))
+    return out
+
+
 def family_of(dtype: str) -> str:
     """The family whose fixture holds the cases of weight type dtype: the kernels of its format's first route
     (an f16 weight's F16 and F16_PH kernels are one family)."""
@@ -645,8 +708,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("command", choices=("cases", "compare", "fixture", "isolation"))
     ap.add_argument("dump", nargs="?", help="the plan dump's output for the cases")
     ap.add_argument("--nb", action="store_true", help="the N block's cases")
-    ap.add_argument("--seed", type=int, help="default %d, %d with --nb" % (SEED, NB_SEED))
-    ap.add_argument("--count", type=int, help="default %d, %d with --nb" % (COUNT, NB_COUNT))
+    ap.add_argument("--domains", action="store_true",
+                    help="the cases of L3 domains of %s cores (domain_cases), which no fixture holds"
+                    % ", ".join(map(str, DOMAINS)))
+    ap.add_argument("--seed", type=int, help="default %d, %d with --nb, %d with --domains" % (
+        SEED, NB_SEED, DOMAINS_SEED))
+    ap.add_argument("--count", type=int, help="default %d, %d with --nb, %d with --domains" % (
+        COUNT, NB_COUNT, DOMAINS_COUNT))
     ap.add_argument("--chunk", type=int, default=CHUNK)
     ap.add_argument("--schema", help="schema of the library (default: the fixture)")
     ap.add_argument("--machine", help="l1d,l2,l3,family_l3,dom of every case (default: drawn per case)")
@@ -658,6 +726,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = ap.parse_args(argv)
     if a.machine and a.command == "fixture":
         ap.error("the fixture's cases draw their machines")
+    if a.domains and (a.nb or a.machine or a.command not in ("cases", "compare")):
+        ap.error("--domains draws machines of its own, without nb, for cases and compare")
     if a.uarch and a.command != "compare":
         ap.error("--uarch is compare's")
     if a.out and a.command != "fixture":
@@ -681,9 +751,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 os.path.basename(fixture_path(f)), f))
         print("fixture isolation %s" % ("broken" if breaks else "holds"))
         return 1 if breaks else 0
-    seed = a.seed if a.seed is not None else (NB_SEED if a.nb else SEED)
-    count = a.count if a.count is not None else (NB_COUNT if a.nb else COUNT)
-    cs = cases(seed, count, parse_machine(a.machine) if a.machine else None, a.nb)
+    seed = a.seed if a.seed is not None else (NB_SEED if a.nb else DOMAINS_SEED if a.domains else SEED)
+    count = a.count if a.count is not None else (NB_COUNT if a.nb else DOMAINS_COUNT if a.domains else COUNT)
+    cs = domain_cases(seed, count) if a.domains else cases(seed, count, parse_machine(a.machine) if a.machine else None,
+                                                           a.nb)
     if a.command == "cases":
         sys.stdout.write("".join(c.line() + "\n" for c in cs))
         return 0

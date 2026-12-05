@@ -76,13 +76,24 @@ def cmd_bound(a: argparse.Namespace) -> int:
         b = matmul_bound(s, c, cold=a.cold, instances=a.instances)
     except ValueError as e:
         sys.exit("bound: %s" % e)
-    _dram_note([b], c)
+    _notes([b], c)
     _write(report.render([b.row(a.measured_ms)], a.format), a.output)
     return 0
 
 
-def _dram_note(bounds: List[Any], c: Ceilings) -> None:
-    """Say when a DRAM share is taken beyond the probe's largest measured thread count."""
+# How Ceilings.bandwidth_gbps takes a cache level above the probe's last thread count of it.
+SCALED = {"l1": "per core", "l2": "per core", "l3": "per core"}
+
+
+def _notes(bounds: List[Any], c: Ceilings) -> None:
+    """Say for each memory level whose bandwidth a bound takes beyond the probe's largest measured
+    thread count of it how it was taken."""
+    for level, how in SCALED.items():
+        over = [b for b in bounds if level in b.extrapolated]
+        if over:
+            print("note: %s at %d threads (%d bound%s) scaled %s from the probe's %d threads" % (
+                level.upper(), max(b.threads for b in over), len(over), "" if len(over) == 1 else "s", how,
+                c.measured_threads(level)), file=sys.stderr)
     over = [b for b in bounds if not b.dram_measured]
     if over:
         t = max(b.instances * b.threads for b in over)
@@ -105,7 +116,7 @@ def cmd_report(a: argparse.Namespace) -> int:
             rows.append(bounds[-1].row(meas.time_ms))
     if not rows:
         sys.exit("no matmul result in %s" % ", ".join(a.benchdnn))
-    _dram_note(bounds, c)
+    _notes(bounds, c)
     _write(report.render(rows, a.format), a.output)
     return 0
 
@@ -115,6 +126,8 @@ def cmd_calibrate(a: argparse.Namespace) -> int:
 
     c = _ceilings(a.ceilings)
     cal = calibrate(c, threads=a.threads or c.threads, domain_threads=a.domain_threads or None)
+    for key, why in cal.missing.items():
+        print("note: no %s: %s" % (key, why), file=sys.stderr)
     if a.format == "settings":
         _write(cal.override(), a.output)
     elif a.format == "uarch":
