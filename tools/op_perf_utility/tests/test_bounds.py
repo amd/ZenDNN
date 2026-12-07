@@ -50,6 +50,16 @@ class BoundTest(unittest.TestCase):
         self.assertEqual((cold.weight_level, cold.level, cold.bound), ("dram", "l2", "dram"))
         self.assertAlmostEqual(cold.memory_ms, 4096 * 4096 * 2 / 120e6)
 
+    def test_from_memory_reads_every_operand_from_dram(self):
+        # A call that fits the L2 still reads its compulsory bytes from DRAM when it starts with
+        # nothing of it cached; the weights share that level.
+        s = MatmulShape(m=8, n=256, k=256, threads=16)
+        self.assertEqual(matmul_bound(s, self.c).level, "l2")
+        b = matmul_bound(s, self.c, from_memory=True)
+        self.assertEqual((b.level, b.weight_level, b.row()["weights"]), ("dram", "", "dram"))
+        self.assertAlmostEqual(b.memory_ms, b.work.total_bytes / 120e6)
+        self.assertEqual(matmul_bound(s, self.c, cold=True, from_memory=True).level, "dram")
+
     def test_cold_weights_with_warm_operands(self):
         # 32 MiB of cold weights from DRAM; the 32 MiB of source and output fit 80 % of the
         # team's 64 MiB of L3: each level bounds the call on its own.
@@ -130,6 +140,23 @@ class BoundTest(unittest.TestCase):
         self.assertLessEqual(b.work.footprint_bytes, 8 << 20)
         self.assertGreater(b.work.total_bytes, 8 << 20)
         self.assertEqual(b.level, "l2")
+
+    def test_from_memory_prices_the_quantized_copy_where_it_fits(self):
+        # Starting from memory, the operands come from DRAM, but the 1.25 MiB u8 copy the call
+        # makes fits the L2: its store and read-back are priced there, not at DRAM.
+        s = MatmulShape(m=640, n=1024, k=2048, wei="s8", wei_scale_bytes=4, src_scale_bytes=4, threads=16)
+        b = matmul_bound(s, self.c, from_memory=True)
+        w, q = b.work, b.work.src_quant_bytes
+        self.assertEqual((b.level, b.scratch_level), ("dram", "l2"))
+        self.assertGreater(b.scratch_ms, 0.0)
+        stored = w.dst_bytes if b.write_gbps else 0.0
+        expected = (w.total_bytes - 2 * q - stored) / 120e6 + (stored / (b.write_gbps * 1e6) if stored else 0.0)
+        self.assertAlmostEqual(b.operand_ms, expected)
+        self.assertLess(b.operand_ms, w.total_bytes / 120e6)
+        self.assertAlmostEqual(b.memory_ms, max(b.operand_ms, b.scratch_ms))
+        # Without a quantized source nothing is priced apart.
+        plain = matmul_bound(MatmulShape(m=640, n=1024, k=2048, threads=16), self.c, from_memory=True)
+        self.assertEqual((plain.scratch_level, plain.scratch_ms), ("", 0.0))
 
     def test_smt_team_spans_its_cores_domains(self):
         # 16 threads on 8 cores of one 8-core domain: one domain's 32 MiB, not two.

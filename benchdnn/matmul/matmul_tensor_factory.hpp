@@ -105,6 +105,44 @@ int create_binary_post_ops_tensors(tensor_factory_t &tensor_factory,
         const MatmulConfig &cfg,
         std::vector<std::vector<tensor_t>> &binary_post_ops_tensors);
 
+/**
+ * @brief Bytes a set of weight tensors occupies, with their quantization
+ *        scales and zero points.
+ */
+size_t weight_set_bytes(const std::vector<tensor_t> &weights);
+
+/**
+ * @brief Fills a warm-mode weight pool up to @p sets weight sets.
+ *
+ * @p pool holds set 0 on entry. The other sets are copies of it: the factory
+ * fills every tensor from the same seed, so a copy holds the same values at
+ * memcpy cost. A set holding a tensor with a blocked, broadcast or oblique
+ * layout is created through create_weights_tensor() instead.
+ *
+ * @return int OK (0) on success, NOT_OK (1) on failure.
+ */
+int fill_weight_pool(tensor_factory_t &tensor_factory, const MatmulConfig &cfg,
+        std::vector<std::vector<tensor_t>> &pool, int sets,
+        const global_options &options, bool isLOWOHA);
+
+/**
+ * @brief Appends the memory of @p tensor to @p ranges: its buffer and, when
+ *        quantized, its scales and zero points.
+ */
+void add_tensor_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
+        const tensor_t &tensor);
+
+/**
+ * @brief The memory layer @p layer of a pipeline touches besides its
+ *        weights: its source (the input, or the previous layer's output),
+ *        its output, its bias and its binary post-op tensors.
+ */
+std::vector<std::pair<const void *, size_t>> layer_operand_ranges(
+        const tensor_t &input, const std::vector<tensor_t> &output,
+        const std::vector<tensor_t> &bias,
+        const std::vector<std::vector<tensor_t>> &binary_post_ops,
+        size_t layer);
+
 } // namespace matmul
 } // namespace benchdnn
 } // namespace zendnnl

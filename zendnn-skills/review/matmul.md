@@ -146,6 +146,29 @@ in order. Dropping or reordering one entry changes the result.
 - Ask for before/after evidence when the diff touches the default
   `aocl_dlp_blocked` path, AUTO routing, or a per-tile loop.
 
+## Performance evidence
+
+- Before/after numbers come from BenchDNN binaries of the merge base and the
+  head, built alike and run with the same CPUs, thread pinning, allocator,
+  iterations and cache mode (the [benchmark](../benchmark/SUBSKILL.md)
+  sub-skill). They report medians, not averages.
+- Every matmul PR carries the A/B report of `scripts/benchdnn_ab_compare.py`
+  (`--tier smoke`; `--tier full` when it changes a kernel, a default, routing or
+  packing), warm and hot, at least 3 rounds. Each regression it lists is
+  explained or fixed; a missing or noisy report (busy socket, large noise) is
+  a finding.
+- A claim about calls with small M (decode) gives `warm` results. `hot` keeps
+  the weights cached between iterations, which a model's layers do not, so it
+  can show a gain, or hide a loss, that the model will not see; `cold`
+  re-reads one weight set that the L3 partly keeps. A claim about large-M
+  compute may use `hot`.
+- A claim tied to a model says how the BenchDNN mode was checked against it
+  (`scripts/benchdnn_model_replay.py`), or shows the model run.
+- A change to BenchDNN's cache modes or matmul result columns updates
+  `scripts/analyze_benchmark.py`, `scripts/benchdnn_model_replay.py` and the
+  op performance utility's reader in the same PR, and keeps the cold-mode
+  flush outside the timer and the `--perf-counters` window.
+
 ## Routing into group matmul
 
 The hand-off is `matmul_direct` calling `group_matmul_direct` for one op when

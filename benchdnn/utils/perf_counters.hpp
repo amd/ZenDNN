@@ -17,6 +17,7 @@
 #ifndef BENCHDNN_PERF_COUNTERS_HPP
 #define BENCHDNN_PERF_COUNTERS_HPP
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -56,6 +57,7 @@ enum class PerfProfile : int {
     CACHE = 0, // L1/L2 hit-miss + L2 prefetcher (current default)
     TLB = 1, // DTLB misses + IPC (retired insn / cycles)
     STALLS = 2, // Backend dispatch stalls + IPC
+    MEM = 3, // Where L2 fills come from: own L3, other CCDs, DRAM
 };
 
 PerfProfile parse_perf_profile(const char *str);
@@ -90,6 +92,14 @@ struct PerfCounterDerived {
     double fp_sched_stall_pct; // FP scheduler full stall cycles %
     double lq_stall_pct; // load queue full stall cycles %
     double retire_stall_pct; // retire token stall cycles %
+
+    // ── mem profile (GB over the counted iterations) ──
+    double l1_from_l2_gb; // L1 fills served by the core's L2
+    double l2_from_l3_gb; // L2 fills from the core's own L3 (CCD)
+    double l2_from_ccd_gb; // L2 fills from another CCD's cache, same socket
+    double l2_from_socket_gb; // L2 fills from a cache on the other socket
+    double l2_from_dram_gb; // L2 fills from DRAM (near and far)
+    double dram_gbs; // DRAM fill bandwidth over the counted time
 };
 
 class PerfCounterGroup {
@@ -124,15 +134,23 @@ private:
         std::string name;
         uint32_t type;
         uint64_t config;
-        int fd;
     };
 
     PerfProfile profile_;
     ZenArch arch_;
     std::vector<Counter> counters_;
+    // One fd per event for every CPU the OpenMP team may run on, or, without
+    // the right to count CPUs, for every thread of the team (opened by that
+    // thread), so the counts cover the whole team.
+    std::vector<std::vector<int>> fds_;
+    // Time enabled and running of each fd at the last reset(), which clears
+    // the count only.
+    std::vector<std::vector<std::array<uint64_t, 2>>> time_base_;
     std::vector<PerfCounterResult> results_;
     bool available_;
     bool opened_;
+
+    void close_fds();
 };
 
 } // namespace benchdnn

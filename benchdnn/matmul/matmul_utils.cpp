@@ -1064,8 +1064,8 @@ void inputCommandLineParser(std::vector<MatmulConfig> &configs,
                                           : matmul_config.get_algo();
         matmul_algo_t algo = static_cast<matmul_algo_t>(algo_);
         if (algo == matmul_algo_t::none) {
-            cfg.kernel_name = options.ndims > 2 && options.kernel_name.empty()
-                    ? "none"
+            cfg.kernel_name = options.kernel_name.empty()
+                    ? (options.ndims > 2 ? "none" : "aocl_dlp_blocked")
                     : options.kernel_name;
             if (cfg.kernel_name != "none"
                     && !validateMatmulKernelName(cfg.kernel_name)) {
@@ -1424,17 +1424,6 @@ static std::vector<size_t> parse_sweep_dtype_indices(const std::string &s) {
     return out;
 }
 
-// Human-readable cache mode used in the expansion table, dedup signature and
-// per-config results output.
-static const char *cache_mode_to_str(CacheMode mode) {
-    switch (mode) {
-        case CacheMode::COLD: return "cold";
-        case CacheMode::WARM: return "warm";
-        case CacheMode::HOT: return "hot";
-    }
-    return "hot";
-}
-
 // Parse the --cache_sweep list (comma-separated hot/cold/warm). An empty string
 // means "no cache sweep": the returned vector is empty and callers keep each
 // config's inherited cache_mode (the global --cache_mode). Duplicates collapse.
@@ -1670,6 +1659,103 @@ static std::vector<MatmulConfig> expand_cache_sweep(
 
 } // namespace
 
+// Human-readable cache mode used in the expansion table, dedup signature and
+// per-config results output.
+const char *cache_mode_to_str(CacheMode mode) {
+    switch (mode) {
+        case CacheMode::COLD: return "cold";
+        case CacheMode::WARM: return "warm";
+        case CacheMode::HOT: return "hot";
+    }
+    return "hot";
+}
+
+// First value of a cgroup file, or 0 where it is missing or "max".
+static size_t read_cgroup_value(const std::string &path) {
+    std::ifstream file(path);
+    std::string value;
+    if (!(file >> value) || value.empty() || !std::isdigit(value[0])) {
+        return 0;
+    }
+    return static_cast<size_t>(std::stoull(value));
+}
+
+// Memory the process's cgroups still allow (the tightest limit minus usage
+// over the cgroup and its ancestors), or 0 where no limit applies.
+static size_t cgroup_memory_headroom() {
+    size_t headroom = 0;
+    const auto consider = [&](size_t limit, size_t usage) {
+        if (limit == 0) { return; }
+        const size_t left = limit > usage ? limit - usage : 1;
+        headroom = headroom == 0 ? left : std::min(headroom, left);
+    };
+    std::ifstream cgroups("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(cgroups, line)) {
+        // v2: "0::<path>"
+        if (line.rfind("0::", 0) != 0) { continue; }
+        std::string dir = line.substr(3);
+        while (true) {
+            const std::string base = "/sys/fs/cgroup" + dir;
+            consider(read_cgroup_value(base + "/memory.max"),
+                    read_cgroup_value(base + "/memory.current"));
+            if (dir.empty() || dir == "/") { break; }
+            dir = dir.substr(0, dir.find_last_of('/'));
+        }
+    }
+    // v1, as seen from inside a container
+    const size_t v1_limit
+            = read_cgroup_value("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+    if (v1_limit < (size_t(1) << 60)) {
+        consider(v1_limit,
+                read_cgroup_value(
+                        "/sys/fs/cgroup/memory/memory.usage_in_bytes"));
+    }
+    return headroom;
+}
+
+// Memory the process may still use: MemAvailable from /proc/meminfo, bounded
+// by its cgroup headroom; 0 where neither can be read.
+static size_t available_memory_bytes() {
+    size_t available = 0;
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    size_t kib = 0;
+    std::string unit;
+    while (meminfo >> key >> kib >> unit) {
+        if (key == "MemAvailable:") {
+            available = kib * 1024;
+            break;
+        }
+    }
+    const size_t headroom = cgroup_memory_headroom();
+    if (headroom > 0) {
+        available = available == 0 ? headroom : std::min(available, headroom);
+    }
+    return available;
+}
+
+int warm_weight_sets(size_t set_bytes, const global_options &options) {
+    size_t sets = options.num_weight_buffers > 0
+            ? static_cast<size_t>(options.num_weight_buffers)
+            : WARM_WEIGHT_SETS;
+    // Read once: memory the process keeps mapped after a config does not
+    // count as available later, and the cap must not depend on config order.
+    static const size_t memory = available_memory_bytes();
+    if (set_bytes > 0 && memory > 0) {
+        const size_t fit = std::max<size_t>(memory / 4 / set_bytes, 1);
+        if (fit < sets) {
+            commonlog_warning("--cache_mode=warm: ", sets, " weight sets of ",
+                    set_bytes,
+                    " bytes exceed a quarter of the available memory; using ",
+                    fit,
+                    ", so a call may read weights the previous call read.");
+            sets = fit;
+        }
+    }
+    return static_cast<int>(sets);
+}
+
 // Display helpers (defined further below) reused for the sweep expansion table.
 static std::string disp_wei_group_size(const MatmulConfig &c);
 static std::string disp_wei_scale_dt(const MatmulConfig &c);
@@ -1761,7 +1847,10 @@ static void print_sweep_expansion_table(
 std::vector<MatmulConfig> expand_matmul_sweep(
         const std::vector<MatmulConfig> &base, const global_options &options,
         bool is_lowoha) {
-    const auto m_values = parse_m_sweep_values(options.m_sweep_str);
+    // --m_sweep=keep sweeps the other axes at each row's own M.
+    const bool keep_m = to_lower(options.m_sweep_str) == "keep";
+    const auto m_values = keep_m ? std::vector<size_t> {1}
+                                 : parse_m_sweep_values(options.m_sweep_str);
     const auto dtype_indices
             = parse_sweep_dtype_indices(options.dtype_sweep_str);
     const auto cache_modes = parse_cache_sweep_modes(options.cache_sweep_str);
@@ -1837,7 +1926,10 @@ std::vector<MatmulConfig> expand_matmul_sweep(
         // Log incompatible dtype/quant drops once per base row (first M), not
         // once per expanded M, so a long M list does not spam the log.
         bool log_dtype_skips = true;
-        for (const MatmulConfig &m_cfg : expand_m_sweep(base_cfg, m_values)) {
+        const std::vector<MatmulConfig> m_cfgs = keep_m
+                ? std::vector<MatmulConfig> {base_cfg}
+                : expand_m_sweep(base_cfg, m_values);
+        for (const MatmulConfig &m_cfg : m_cfgs) {
             for (MatmulConfig &d_cfg : expand_dtype_sweep(m_cfg, dtype_indices,
                          options, force_profile, is_lowoha, log_dtype_skips,
                          log_dtype_skips ? &incompatible_configs : nullptr)) {
@@ -1973,7 +2065,40 @@ void print_matmul_execution_summary(const MatmulConfig &cfg,
               << ", " << cfg.warmup_iters << ", " << cfg.src_dynamic_quant
               << ", " << disp_src_scale_granularity(cfg) << ", "
               << disp_src_group_size(cfg) << ", " << disp_src_scale_dt(cfg)
-              << ", " << total_time << std::endl;
+              << ", " << cache_mode_to_str(cfg.cache_mode) << ", "
+              << time_stats_layer[0].pipeline_samples.median << ", "
+              << total_time << std::endl;
+}
+
+// The columns before the total time: the cache mode, then the median,
+// fastest, 90th-percentile and standard deviation of one iteration.
+static void append_sample_cells(std::vector<std::string> &row, CacheMode mode,
+        const SampleStats &samples) {
+    row.push_back(cache_mode_to_str(mode));
+    for (const double value :
+            {samples.median, samples.min, samples.p90, samples.stddev}) {
+        std::ostringstream cell;
+        cell << std::fixed << std::setprecision(6) << value;
+        row.push_back(cell.str());
+    }
+}
+
+static void write_sample_fields(
+        std::ostream &out, CacheMode mode, const SampleStats &samples) {
+    const auto precision = out.precision(6);
+    out << cache_mode_to_str(mode) << ", " << samples.median << ", "
+        << samples.min << ", " << samples.p90 << ", " << samples.stddev << ", ";
+    out.precision(precision);
+}
+
+static void widen_sample_columns(std::vector<size_t> &col_widths, int &col,
+        CacheMode mode, const SampleStats &samples) {
+    std::vector<std::string> cells;
+    append_sample_cells(cells, mode, samples);
+    for (const auto &cell : cells) {
+        col_widths[col] = std::max(col_widths[col], cell.size() + 2);
+        ++col;
+    }
 }
 
 void write_each_config_result(const MatmulConfig &config,
@@ -2014,7 +2139,9 @@ void write_each_config_result(const MatmulConfig &config,
             << ", " << config.src_dynamic_quant << ", "
             << disp_src_scale_granularity(config) << ", "
             << disp_src_group_size(config) << ", " << disp_src_scale_dt(config)
-            << ", " << stat[layer_num].total_time_ms << ", "
+            << ", ";
+    write_sample_fields(outfile, config.cache_mode, stat[layer_num].samples);
+    outfile << stat[layer_num].total_time_ms << ", "
             << (stat[layer_num].total_time_ms / config.iters) << ", "
             << gflops_val;
     if (isPipeline) { outfile << ", " << percentage; }
@@ -2107,6 +2234,8 @@ void cal_column_width(const MatmulConfig &config,
             = std::max(col_widths[col], disp_src_group_size(config).size() + 2);
     col_widths[col++]
             = std::max(col_widths[col], disp_src_scale_dt(config).size() + 2);
+    widen_sample_columns(
+            col_widths, col, config.cache_mode, stat[layer_num].samples);
     col_widths[col++] = std::max(col_widths[col],
             std::to_string((int)stat[0].total_time_ms).size() + 2);
     col_widths[col++] = std::max(col_widths[col],
@@ -2190,6 +2319,7 @@ void fill_row(const MatmulConfig &config, const std::vector<TimingStats> &stat,
     row.push_back(disp_src_scale_granularity(config));
     row.push_back(disp_src_group_size(config));
     row.push_back(disp_src_scale_dt(config));
+    append_sample_cells(row, config.cache_mode, stat[layer_num].samples);
     std::ostringstream total_time_ss;
     total_time_ss << std::fixed << std::setprecision(2)
                   << stat[layer_num].total_time_ms;
@@ -2253,6 +2383,8 @@ void log_pipeline_results(
                "Weight Scale Data type, Warmup iterations, "
             << "Src Dynamic Quant, Src Scale Granularity, Src Group Size, Src "
                "Scale Data type, "
+            << "Cache mode, Median time (ms), Min time (ms), P90 time (ms), "
+               "Stddev time (ms), "
             << "Total time (ms) (all iters), Avg time (ms), GFLOPS, % of Total";
 #if MEASURE_INDIVIDUAL_TIMINGS
     outfile << ", Context Creation (ms & %), Operator Creation (ms & %), "
@@ -2307,7 +2439,10 @@ void log_pipeline_results(
                 << ", " << config.src_dynamic_quant << ", "
                 << disp_src_scale_granularity(config) << ", "
                 << disp_src_group_size(config) << ", "
-                << disp_src_scale_dt(config) << ", " << total_time;
+                << disp_src_scale_dt(config) << ", ";
+        write_sample_fields(
+                outfile, config.cache_mode, stat[0].pipeline_samples);
+        outfile << total_time;
         outfile << std::endl;
 
         for (auto i = 0; i < stat.size(); i++) {
@@ -2340,8 +2475,9 @@ void print_pipeline_results(
                     "Weight_Scale_Granularity", "Weight_Group_Size",
                     "Weight_Scale_dt", "Warmup_iters", "Src_Dynamic_Quant",
                     "Src_Scale_Granularity", "Src_Group_Size", "Src_Scale_dt",
-                    "Total_time(ms, all iters)", "Avg_time(ms)", "GFLOPS",
-                    "%_of_Total"});
+                    "Cache_mode", "Median(ms)", "Min(ms)", "P90(ms)",
+                    "Stddev(ms)", "Total_time(ms, all iters)", "Avg_time(ms)",
+                    "GFLOPS", "%_of_Total"});
 #if MEASURE_INDIVIDUAL_TIMINGS
     headers.push_back("Ctx_Creation(ms_%)");
     headers.push_back("Op_Creation(ms_%)");
@@ -2436,6 +2572,8 @@ void print_pipeline_results(
                 col_widths[col], disp_src_group_size(config).size() + 2);
         col_widths[col++] = std::max(
                 col_widths[col], disp_src_scale_dt(config).size() + 2);
+        widen_sample_columns(
+                col_widths, col, config.cache_mode, stat[0].pipeline_samples);
         col_widths[col++] = std::max(
                 col_widths[col], std::to_string((int)total_time).size() + 2);
         col_widths[col++] = std::max(col_widths[col],
@@ -2549,6 +2687,8 @@ void print_pipeline_results(
         summary_row.push_back(disp_src_scale_granularity(config));
         summary_row.push_back(disp_src_group_size(config));
         summary_row.push_back(disp_src_scale_dt(config));
+        append_sample_cells(
+                summary_row, config.cache_mode, stat[0].pipeline_samples);
         std::ostringstream total_time_oss;
         total_time_oss << std::fixed << std::setprecision(2) << total_time;
         summary_row.push_back(total_time_oss.str());
@@ -2597,6 +2737,8 @@ void log_results(std::vector<std::pair<MatmulConfig, std::vector<TimingStats>>>
                "type, Warmup iterations, "
             << "Src Dynamic Quant, Src Scale Granularity, Src Group Size, Src "
                "Scale Data type, "
+            << "Cache mode, Median time (ms), Min time (ms), P90 time (ms), "
+               "Stddev time (ms), "
             << "Total time (ms) (all iters),  Avg time (ms), GFLOPS";
 #if MEASURE_INDIVIDUAL_TIMINGS
     if (!isLOWOHA) {
@@ -2637,7 +2779,9 @@ void print_results(
                     "Weight_Scale_Granularity", "Weight_Group_Size",
                     "Weight_Scale_dt", "Warmup_iters", "Src_Dynamic_Quant",
                     "Src_Scale_Granularity", "Src_Group_Size", "Src_Scale_dt",
-                    "Total_time(ms, all iters)", "Avg_time(ms)", "GFLOPS"});
+                    "Cache_mode", "Median(ms)", "Min(ms)", "P90(ms)",
+                    "Stddev(ms)", "Total_time(ms, all iters)", "Avg_time(ms)",
+                    "GFLOPS"});
 #if MEASURE_INDIVIDUAL_TIMINGS
     if (!isLOWOHA) {
         headers.push_back("Ctx_Creation(ms_%)");

@@ -94,7 +94,8 @@ target_link_libraries(benchdnn
   gdn_benchdnn
   conv_benchdnn
   benchdnn_utils
-  tensor_helper)
+  tensor_helper
+  ${CMAKE_DL_LIBS})
 
 # Link to whichever zendnnl library variant was built
 if(TARGET zendnnl::zendnnl_archive)

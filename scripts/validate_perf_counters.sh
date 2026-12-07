@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════════════
 # validate_perf_counters.sh — Production readiness test for benchdnn perf
-# counter support (Zen4/Zen5, cache/tlb/stalls profiles).
+# counter support (Zen4/Zen5, cache/tlb/stalls/mem profiles).
 #
-# Tests (T1-T9: Core, A-E: Advanced):
+# Tests (T1-T10: Core, A-E: Advanced):
 #
 #   T1. Architecture detection (CPUID → Zen4 or Zen5)
 #   T2. All 3 profiles collect non-zero counters
@@ -11,9 +11,11 @@
 #   T4. Sanity bounds: L1miss% ∈ [0,100], IPC ∈ [0.05,12]
 #   T5. Known-behavior shapes (L1/L2/L3/DRAM cache residency)
 #   T6. Internal (-P) vs external (-p) consistency
-#   T7. Multi-thread counter aggregation (inherit=1)
+#   T7. Multi-thread counter aggregation (per-thread counters, summed)
 #   T8. Default profile fallback and invalid profile handling
 #   T9. Formula verification: L2BW%m = L1miss*64/t/peak matches output
+#   T10. mem profile: hot reads an L3-resident weight from the L3, warm
+#        reads it from DRAM on every call
 #
 #   A.  Cache-deterministic shapes (pure L1/L2/L3/DRAM + INT8/FP32 dtypes)
 #   B.  Ratio invariants (PF conservation, L2 request balance, data volume)
@@ -324,8 +326,9 @@ else FAIL=$((FAIL+1)); fi
 echo ""
 echo "══════════ T7: Multi-Thread Counter Aggregation ══════════"
 
+# N wide enough that the library gives each of four threads columns.
 cat > "$TMPDIR/t7_shape.txt" <<'EOF'
-1, 1024, 1024, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 200
+1, 1024, 8192, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 200
 EOF
 
 run_perf 1 1 cache "$TMPDIR/t7_shape.txt" "$TMPDIR/t7_1t.txt"
@@ -337,13 +340,15 @@ MT_L1MISS=$(get_raw "$TMPDIR/t7_4t.txt" "L1-dcache-load-misses")
 echo "  1-thread L1_misses: $ST_L1MISS"
 echo "  4-thread L1_misses: $MT_L1MISS"
 
+# The same work split over four threads misses L1 about as often in total;
+# counting only one thread would report about a quarter.
 py_check "
 st, mt = int('$ST_L1MISS'), int('$MT_L1MISS')
-if mt > st * 0.5:
-    print(f'  ✓ PASS: Multi-thread counters aggregate (4T={mt} >= 0.5x 1T={st})')
+if 0.6 * st <= mt <= 1.6 * st:
+    print(f'  ✓ PASS: counts cover the team (4T={mt}, 1T={st})')
     exit(0)
 else:
-    print(f'  ✗ FAIL: Multi-thread counters too low (4T={mt} < 0.5x 1T={st})')
+    print(f'  ✗ FAIL: 4-thread total {mt} is not close to the 1-thread total {st}')
     exit(1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 
@@ -517,11 +522,13 @@ import re
 data = open('$TMPDIR/a_cache.txt').read()
 lines = data.split('\n')
 
-# Find 512x512 shape block
+# Find 512x512 shape block (it ends where the next shape's row starts)
 for i, line in enumerate(lines):
     if line.startswith('1, 512, 512,'):
         counters = {}
         for j in range(i+1, min(i+20, len(lines))):
+            if re.match(r'\d+, ', lines[j]):
+                break
             m = re.match(r'\s+(\d+)\s+(\S+)', lines[j])
             if m:
                 counters[m.group(2)] = int(m.group(1))
@@ -568,7 +575,7 @@ if expected_bytes > 0:
     if 0.3 < ratio < 4.0:
         print(f'  ✓ Invariant 3: L1miss*64={actual_bytes/1e6:.1f}MB vs WS*iters={expected_bytes/1e6:.1f}MB (ratio={ratio:.2f})')
     else:
-        print(f'  ✗ Invariant 3: ratio={ratio:.2f} out of [0.3, 3.0]')
+        print(f'  ✗ Invariant 3: ratio={ratio:.2f} out of [0.3, 4.0]')
         ok = False
 
 exit(0 if ok else 1)
@@ -789,6 +796,33 @@ else:
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 
 
+
+echo ""
+echo "══════════ T10: mem Profile and Cache Modes ══════════"
+
+# A 16 MiB weight fits one CCD's L3: hot reads it from the L3, warm (every
+# call starts with nothing cached) reads about its bytes from DRAM per call.
+cat > "$TMPDIR/t10_shape.txt" <<'EOF'
+1, 2048, 4096, 200, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 50
+EOF
+for mode in hot warm; do
+    ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores \
+        numactl --physcpubind=0-7 "$BENCHDNN" --op=matmul --lowoha=true \
+        --perf-counters=mem --cache_mode=$mode --input_file="$TMPDIR/t10_shape.txt" \
+        > "$TMPDIR/t10_$mode.txt" 2>&1 || true
+done
+HOT_DRAM=$(get_derived "$TMPDIR/t10_hot.txt" 6)
+WARM_DRAM=$(get_derived "$TMPDIR/t10_warm.txt" 6)
+echo "  L2<-DRAM GB over 200 calls: hot ${HOT_DRAM:-?}, warm ${WARM_DRAM:-?}"
+py_check "
+wb = 2048 * 4096 * 2 * 200 / 1e9
+hot, warm = float('${HOT_DRAM:-0}' or 0), float('${WARM_DRAM:-0}' or 0)
+ok = 0.7 * wb <= warm <= 1.6 * wb and hot < 0.2 * wb
+print(('  ✓ PASS' if ok else '  ✗ FAIL') + f': warm {warm:.2f} GB, hot {hot:.2f} GB, weights {wb:.2f} GB')
+exit(0 if ok else 1)
+" && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # SUMMARY
 # ═══════════════════════════════════════════════════════════════════════════
@@ -798,7 +832,7 @@ echo "════════════════════════�
 echo "  RESULTS: $PASS passed, $FAIL failed, $WARN warnings"
 echo ""
 echo "  Test Categories:"
-echo "    T1-T9:  Core validation (arch, profiles, bounds, formulas)"
+echo "    T1-T10: Core validation (arch, profiles, bounds, formulas, mem)"
 echo "    A:      Cache-deterministic shapes (L1/L2/L3/DRAM + INT8/FP32)"
 echo "    B:      Ratio invariants (PF conservation, L2 request balance)"
 echo "    C:      Scaling laws (counter linearity with iterations)"

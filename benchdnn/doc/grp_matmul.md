@@ -184,21 +184,19 @@ Per-shape AMD Zen 4 / Zen 5 PMU counter collection is supported via the top-leve
 `--perf-counters[=<profile>]` flag, sharing the same infrastructure used by the
 matmul driver (`benchdnn/utils/perf_counters.{hpp,cpp}`).
 
-The grp_matmul driver opens the `perf_event_open()` file descriptors **once
-per benchdnn process** at `bench()` entry — *before* any OpenMP parallel
-region — and **reuses them across all configs**.  This guarantees the OMP
-team that libgomp / libiomp5 spawns during the first config's warmup joins
-the perf-event inheritance subtree (`attr.inherit=1`) and stays in it for
-the whole sweep.  Each config then just does `reset/enable/disable/read`
-around its own timed `iters` loop, so warmup, tensor init, and process
-startup overhead are excluded from the totals.
+The grp_matmul driver opens the counters **once per benchdnn process** at
+`bench()` entry and reuses them across all configs; each config does
+`reset/enable/disable/read` around its own timed `iters` loop, so warmup,
+tensor init, and process startup are excluded from the totals. The events
+are opened on every CPU of the team (see [perf_counters](perf_counters.md)),
+so the threads the OpenMP runtime creates for narrower or nested regions
+(the multilevel algorithm's inner teams, for one) are counted too; without
+the right to count CPUs they are not, and a note says so.
 
-Note that `restore_src()` (the in-place src refill used when `use_internal_alloc=1`)
-and `flush_cache()` (used when `--cache_mode=cold`) sit **inside** the iter loop
-but **outside** the per-iter `ti0/ti1` timing bracket — so they contribute to the
-counter totals but not to `sum_iter_ms`.  When this matters (e.g. when correlating
-`L2BW%m` with `sum_iter_ms`), prefer `--cache_mode=hot` and `use_internal_alloc=0`
-so the counters and the kernel-time denominator both reflect pure GEMM work.
+`restore_src()` (the in-place src refill used when `use_internal_alloc=1`)
+and `flush_cache()` (used when `--cache_mode=cold`) sit inside the iter loop
+but outside the timing bracket, and the counters are disabled around them,
+so both the counters and `sum_iter_ms` reflect the timed calls only.
 
 ```bash
 sudo benchdnn --op=grp_matmul --input_file=<file> --perf-counters             # cache (default)

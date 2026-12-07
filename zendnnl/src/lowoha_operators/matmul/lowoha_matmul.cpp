@@ -1346,6 +1346,16 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                                     : grp_matmul_gated_act_t::none),
                     "), M=", M, ", K=", K, ", N=", N,
                     ", source=", (aocl_prepacked ? "aocl_prepacked" : "raw"));
+            if (is_profile) {
+                profilelog_verbose(
+                        direct_call_text(M, N, K, alpha, beta, lda, ldb, ldc,
+                                transA, transB, bias, is_weights_const,
+                                batch_params, params),
+                        ", kernel=group_matmul, weight_address=",
+                        static_cast<const void *>(weight),
+                        ", time=", profiler.tbp_elapsedtime(),
+                        profiler.get_res_str());
+            }
             return status_t::success;
         }
         if (scalar_mutation_conflict()) {

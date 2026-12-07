@@ -21,11 +21,8 @@
 // Number of extra fields in each matmul input line (beyond ndims)
 #define MATMUL_EXTRA_INPUT_FIELD_COUNT 15
 
-// Minimum number of weight buffers to use
-#define MIN_NUM_WEIGHT_BUFFERS 3
-
-// Multiplier for cache size
-#define CACHE_SIZE_MULTIPLIER 2 // 2x cache size
+// Weight sets warm mode rotates through
+#define WARM_WEIGHT_SETS 3
 
 namespace zendnnl {
 namespace benchdnn {
@@ -221,7 +218,8 @@ void normalize_w4a8_quant_config(MatmulConfig &cfg);
 /**
  * @brief Expand model-file configs across M sweep and sweep dtypes.
  *
- * Reads `options.m_sweep_str` (default M list when empty) and
+ * Reads `options.m_sweep_str` (default M list when empty, each row's own M
+ * for `keep`) and
  * `options.dtype_sweep_str` (empty = preserve file dtype; `all` or
  * comma-separated dtype names when --dtype_sweep is set).
  * Identical expanded configs are collapsed unless `options.sweep_dedup`
@@ -240,6 +238,25 @@ std::vector<MatmulConfig> expand_matmul_sweep(
 * @param cfg MatmulConfig structure for which the benchmark failed.
 */
 void log_benchmark_failure(const MatmulConfig &cfg);
+
+/** @brief "cold", "warm" or "hot". */
+const char *cache_mode_to_str(CacheMode mode);
+
+/**
+ * @brief The number of weight sets warm mode rotates through.
+ *
+ * Every warm call starts with the caches holding other data, so its weights
+ * come from memory whatever their size; the rotation keeps a call from
+ * reading the set the previous calls read, whose lines a cache can keep for
+ * being read again and again. WARM_WEIGHT_SETS sets do that for any size,
+ * and more would only add the library's lookups of more cached weights. At
+ * most the sets that fit in a quarter of the available memory (the library
+ * keeps a packed copy of each); --num_weight_buffers overrides the count.
+ *
+ * @param set_bytes Bytes of one weight set (all layers, with scales).
+ * @param options Global options (--num_weight_buffers).
+ */
+int warm_weight_sets(size_t set_bytes, const global_options &options);
 
 /**
  * @brief Prints a summary of matmul execution results immediately after each run.

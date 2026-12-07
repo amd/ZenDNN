@@ -16,7 +16,13 @@
 
 #include "benchdnn_utils.hpp"
 
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 #include <system_error>
@@ -25,6 +31,16 @@
 #endif
 #if defined(_WIN32)
 #include <windows.h> // GetLogicalProcessorInformation
+#else
+#include <dlfcn.h> // dlsym
+#include <sched.h> // sched_getaffinity, sched_getcpu
+#include <unistd.h> // sysconf
+#if defined(__GLIBC__)
+#include <malloc.h> // mallopt
+#endif
+#endif
+#ifdef _OPENMP
+#include <omp.h>
 #endif
 
 namespace zendnnl {
@@ -270,7 +286,161 @@ bool validateMatmulKernelName(const std::string &kernel_name) {
             != VALID_KERNEL_NAMES.end();
 }
 
+#if !defined(_WIN32)
+// The CPUs the OpenMP team may run on: the union of its threads' affinity
+// masks. The calling thread's own mask is not enough, because with
+// OMP_PROC_BIND the runtime narrows it to that thread's place.
+static std::vector<int> team_cpus() {
+    const long configured = sysconf(_SC_NPROCESSORS_CONF);
+    int max_cpus = configured > 0 ? static_cast<int>(configured) : CPU_SETSIZE;
+    // The kernel rejects a set smaller than the CPUs it can address, which
+    // can exceed the configured ones (spare hotplug slots).
+    for (;;) {
+        cpu_set_t *probe = CPU_ALLOC(max_cpus);
+        if (probe == nullptr) { return {}; }
+        const int rc = sched_getaffinity(0, CPU_ALLOC_SIZE(max_cpus), probe);
+        CPU_FREE(probe);
+        if (rc == 0 || errno != EINVAL || max_cpus >= (1 << 16)) { break; }
+        max_cpus *= 2;
+    }
+    const size_t set_bytes = CPU_ALLOC_SIZE(max_cpus);
+    std::vector<char> usable(max_cpus, 0);
+#pragma omp parallel
+    {
+        cpu_set_t *set = CPU_ALLOC(max_cpus);
+        if (set != nullptr) {
+            CPU_ZERO_S(set_bytes, set);
+            if (sched_getaffinity(0, set_bytes, set) == 0) {
+#pragma omp critical(benchdnn_team_cpus)
+                for (int cpu = 0; cpu < max_cpus; ++cpu) {
+                    if (CPU_ISSET_S(cpu, set_bytes, set)) { usable[cpu] = 1; }
+                }
+            }
+            CPU_FREE(set);
+        }
+    }
+    std::vector<int> cpus;
+    for (int cpu = 0; cpu < max_cpus; ++cpu) {
+        if (usable[cpu]) { cpus.push_back(cpu); }
+    }
+    return cpus;
+}
+
+// The first line of a sysfs attribute of one cache of a CPU, or "".
+static std::string cache_attribute(int cpu, int index, const char *name) {
+    std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(cpu)
+            + "/cache/index" + std::to_string(index) + "/" + name);
+    std::string value;
+    if (file.is_open()) { std::getline(file, value); }
+    return value;
+}
+
+// Reads one byte of every line of a per-thread buffer of at least `bytes`.
+// The buffer is written when it grows so that its pages are real: reading
+// untouched memory maps the shared zero page and fills no cache. Its lines are
+// then written back, so every sweep, the first included, only reads and
+// leaves no dirty lines for a timed call to write back.
+static void sweep_lines(size_t bytes) {
+    static thread_local std::vector<unsigned char> buffer;
+    static thread_local volatile unsigned sink = 0;
+    if (buffer.size() < bytes) {
+        buffer.assign(bytes, 1);
+        for (size_t i = 0; i < bytes; i += CACHE_LINE_SIZE) {
+            _mm_clflush(&buffer[i]);
+        }
+        _mm_mfence();
+    }
+    const unsigned char *data = buffer.data();
+    unsigned sum = 0;
+    for (size_t i = 0; i < bytes; i += CACHE_LINE_SIZE) {
+        sum += data[i];
+    }
+    sink = sum;
+}
+#endif
+
+std::vector<int> team_cpu_list() {
+#if defined(_WIN32)
+    return {};
+#else
+    return team_cpus();
+#endif
+}
+
+const CacheTopology &get_cache_topology() {
+    static const CacheTopology topology = [] {
+        CacheTopology t;
+#if defined(_WIN32)
+        DWORD length = 0;
+        GetLogicalProcessorInformation(nullptr, &length);
+        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && length > 0) {
+            std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(
+                    length / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+            if (GetLogicalProcessorInformation(info.data(), &length)) {
+                for (const auto &entry : info) {
+                    if (entry.Relationship != RelationCache
+                            || !(entry.ProcessorMask & 0x1)) {
+                        continue;
+                    }
+                    if (entry.Cache.Level == 1
+                            && entry.Cache.Type == CacheData) {
+                        t.l1d_bytes = entry.Cache.Size;
+                    } else if (entry.Cache.Level == 2) {
+                        t.l2_bytes = entry.Cache.Size;
+                    } else if (entry.Cache.Level == 3) {
+                        t.l3_bytes = entry.Cache.Size;
+                    }
+                }
+            }
+        }
+        t.cpus = 1;
+        t.l2_instances = t.l2_bytes > 0 ? 1 : 0;
+        t.l3_instances = t.l3_bytes > 0 ? 1 : 0;
+#else
+        const std::vector<int> cpus = team_cpus();
+        if (cpus.empty()) { return t; }
+        // A cache instance is named by the CPUs that share it.
+        std::map<std::string, int> l2_ids, l3_ids;
+        t.l2_of_cpu.assign(cpus.back() + 1, -1);
+        t.l3_of_cpu.assign(cpus.back() + 1, -1);
+        for (int cpu : cpus) {
+            for (int index = 0;; ++index) {
+                const std::string level = cache_attribute(cpu, index, "level");
+                if (level.empty()) { break; }
+                const std::string type = cache_attribute(cpu, index, "type");
+                const std::string shared
+                        = cache_attribute(cpu, index, "shared_cpu_list");
+                const size_t size = read_cache_size(
+                        "/sys/devices/system/cpu/cpu" + std::to_string(cpu)
+                        + "/cache/index" + std::to_string(index) + "/size");
+                if (level == "1" && type == "Data") {
+                    if (t.l1d_bytes == 0) { t.l1d_bytes = size; }
+                } else if (level == "2") {
+                    if (t.l2_bytes == 0) { t.l2_bytes = size; }
+                    t.l2_of_cpu[cpu]
+                            = l2_ids.emplace(shared,
+                                            static_cast<int>(l2_ids.size()))
+                                      .first->second;
+                } else if (level == "3") {
+                    if (t.l3_bytes == 0) { t.l3_bytes = size; }
+                    t.l3_of_cpu[cpu]
+                            = l3_ids.emplace(shared,
+                                            static_cast<int>(l3_ids.size()))
+                                      .first->second;
+                }
+            }
+        }
+        t.cpus = static_cast<int>(cpus.size());
+        t.l2_instances = static_cast<int>(l2_ids.size());
+        t.l3_instances = static_cast<int>(l3_ids.size());
+#endif
+        return t;
+    }();
+    return topology;
+}
+
 void flush_cache(size_t cache_size) {
+#if defined(_WIN32)
     // Pre-calculate to avoid runtime variability
     size_t buffer_size = cache_size * 2;
 
@@ -299,6 +469,113 @@ void flush_cache(size_t cache_size) {
         }
         _mm_mfence();
     }
+#else
+    const CacheTopology &topo = get_cache_topology();
+    const bool known = topo.l2_instances > 0 && topo.l3_instances > 0
+            && topo.l2_bytes > 0 && topo.l3_bytes > 0;
+    // Team threads behind each L2 and L3, counted as the team runs so that a
+    // CCD only partly in the team still gets its whole L3 swept.
+    std::vector<int> l2_team(known ? topo.l2_instances : 0, 0);
+    std::vector<int> l3_team(known ? topo.l3_instances : 0, 0);
+#pragma omp parallel
+    {
+        const int cpu = sched_getcpu();
+        const bool placed = known && cpu >= 0
+                && cpu < static_cast<int>(topo.l2_of_cpu.size())
+                && topo.l2_of_cpu[cpu] >= 0 && topo.l3_of_cpu[cpu] >= 0;
+        const int l2 = placed ? topo.l2_of_cpu[cpu] : -1;
+        const int l3 = placed ? topo.l3_of_cpu[cpu] : -1;
+        if (placed) {
+#pragma omp atomic
+            ++l2_team[l2];
+#pragma omp atomic
+            ++l3_team[l3];
+        }
+#pragma omp barrier
+        const size_t share = placed
+                ? topo.l1d_bytes + topo.l2_bytes / l2_team[l2]
+                        + topo.l3_bytes / l3_team[l3]
+                : cache_size;
+        sweep_lines(2 * share);
+    }
+#endif
+}
+
+void keep_freed_memory_mapped() {
+#if !defined(_WIN32)
+#if defined(__GLIBC__)
+    mallopt(M_TRIM_THRESHOLD, -1);
+    mallopt(M_MMAP_MAX, 0);
+#endif
+    // jemalloc, when preloaded: never purge, in the default of new arenas
+    // and in every arena made so far.
+    using mallctl_t = int (*)(const char *, void *, size_t *, void *, size_t);
+    const auto mallctl
+            = reinterpret_cast<mallctl_t>(dlsym(RTLD_DEFAULT, "mallctl"));
+    if (mallctl == nullptr) { return; }
+    ssize_t never = -1;
+    for (const char *key : {"arenas.dirty_decay_ms", "arenas.muzzy_decay_ms"}) {
+        mallctl(key, nullptr, nullptr, &never, sizeof(never));
+    }
+    unsigned arenas = 0;
+    size_t size = sizeof(arenas);
+    if (mallctl("arenas.narenas", &arenas, &size, nullptr, 0) != 0) { return; }
+    for (unsigned a = 0; a < arenas; ++a) {
+        for (const char *decay : {"dirty_decay_ms", "muzzy_decay_ms"}) {
+            const std::string key = "arena." + std::to_string(a) + "." + decay;
+            mallctl(key.c_str(), nullptr, nullptr, &never, sizeof(never));
+        }
+    }
+#endif
+}
+
+void flush_ranges(const std::vector<std::pair<const void *, size_t>> &ranges) {
+    for (const auto &range : ranges) {
+        if (range.first == nullptr || range.second == 0) { continue; }
+        const uintptr_t start = reinterpret_cast<uintptr_t>(range.first);
+        const uintptr_t first
+                = start & ~static_cast<uintptr_t>(CACHE_LINE_SIZE - 1);
+        const size_t lines
+                = (start + range.second - first + CACHE_LINE_SIZE - 1)
+                / CACHE_LINE_SIZE;
+#pragma omp parallel
+        {
+            size_t begin = 0, end = lines;
+#ifdef _OPENMP
+            const size_t threads = static_cast<size_t>(omp_get_num_threads());
+            const size_t me = static_cast<size_t>(omp_get_thread_num());
+            begin = lines * me / threads;
+            end = lines * (me + 1) / threads;
+#endif
+            for (size_t i = begin; i < end; ++i) {
+                _mm_clflush(reinterpret_cast<const void *>(
+                        first + i * CACHE_LINE_SIZE));
+            }
+            _mm_mfence();
+        }
+    }
+}
+
+SampleStats summarize_samples(std::vector<double> samples) {
+    SampleStats stats;
+    const size_t n = samples.size();
+    if (n == 0) { return stats; }
+    std::sort(samples.begin(), samples.end());
+    stats.min = samples.front();
+    stats.median = (n % 2) ? samples[n / 2]
+                           : 0.5 * (samples[n / 2 - 1] + samples[n / 2]);
+    const size_t rank = static_cast<size_t>(std::ceil(0.9 * n));
+    stats.p90 = samples[std::max<size_t>(rank, 1) - 1];
+    if (n > 1) {
+        const double mean
+                = std::accumulate(samples.begin(), samples.end(), 0.0) / n;
+        double squares = 0.0;
+        for (double x : samples) {
+            squares += (x - mean) * (x - mean);
+        }
+        stats.stddev = std::sqrt(squares / (n - 1));
+    }
+    return stats;
 }
 
 size_t read_cache_size(const std::string &path) {

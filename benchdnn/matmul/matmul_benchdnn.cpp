@@ -218,55 +218,18 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
             }
 
             if (cfg.cache_mode == CacheMode::WARM) {
-                // Warm cache: rotate several weight buffers across iterations so one resident
-                // copy does not dominate timings. Auto (-1): size the pool from weight bytes vs
-                // CACHE_SIZE_MULTIPLIER * cache_size, then clamp with MIN_NUM_WEIGHT_BUFFERS and
-                // the iteration budget (cfg.iters when set, else MIN_NUM_WEIGHT_BUFFERS).
-                if (options.num_weight_buffers == -1) {
-                    int num_weight_buffers_ = (cfg.iters > 0)
-                            ? cfg.iters
-                            : MIN_NUM_WEIGHT_BUFFERS;
-                    size_t weight_bytes = 0;
-                    for (const auto &w : weights_buffer_pool[0]) {
-                        weight_bytes += w.get_buffer_sz_bytes();
-                    }
-                    auto cache_size_ = cache_size * CACHE_SIZE_MULTIPLIER;
-                    if (weight_bytes > 0 && cache_size_ > 0) {
-                        // ceil(cache_size_ / weight_bytes) + 1 so total weight bytes exceed scaled cache.
-                        num_weight_buffers = (cache_size_ + weight_bytes - 1)
-                                        / weight_bytes
-                                + 1;
-                        num_weight_buffers = std::max(
-                                num_weight_buffers, MIN_NUM_WEIGHT_BUFFERS);
-                    } else {
-                        num_weight_buffers = num_weight_buffers_;
-                    }
-                    num_weight_buffers
-                            = std::min(num_weight_buffers, num_weight_buffers_);
-                } else {
-                    // User-specified count; cannot use more buffers than benchmark iterations.
-                    if (cfg.iters > 0
-                            && options.num_weight_buffers > cfg.iters) {
-                        num_weight_buffers = cfg.iters;
-                        commonlog_warning("num_weight_buffers (",
-                                options.num_weight_buffers, ") exceeds iters (",
-                                cfg.iters, "); using ", num_weight_buffers);
-                    } else {
-                        num_weight_buffers = options.num_weight_buffers;
-                    }
+                // Warm: each call reads a different weight set from the
+                // calls just before it, as a model's layer reads weights no
+                // other layer read.
+                num_weight_buffers = warm_weight_sets(
+                        weight_set_bytes(weights_buffer_pool[0]), options);
+                if (fill_weight_pool(tensor_factory, cfg, weights_buffer_pool,
+                            num_weight_buffers, options, false)
+                        != OK) {
+                    testlog_error("create_weights_tensor failed");
+                    log_benchmark_failure(cfg);
+                    continue;
                 }
-                weights_buffer_pool.resize(num_weight_buffers);
-                for (size_t j = 1; j < weights_buffer_pool.size(); ++j) {
-                    ret = create_weights_tensor(tensor_factory, cfg,
-                            weights_buffer_pool[j], options);
-                    if (ret != OK) {
-                        testlog_error("create_weights_tensor failed");
-                        log_benchmark_failure(cfg);
-                        skip = true;
-                        break;
-                    }
-                }
-                if (skip) { continue; }
             }
 
             ret = create_bias_tensor(tensor_factory, cfg, bias, options);
@@ -301,7 +264,37 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
                 continue;
             }
 
-            if (cfg.cache_mode == CacheMode::WARM) { flush_cache(cache_size); }
+            // Cold: every byte a timed call touches comes from memory. The
+            // operands are flushed by address, which holds however the
+            // allocator placed them; the sweep then evicts the library's own
+            // packed copies of the weights, which BenchDNN cannot address.
+            std::vector<std::pair<const void *, size_t>> cold_ranges;
+            if (cfg.cache_mode == CacheMode::COLD) {
+                add_tensor_ranges(cold_ranges, input_tensor);
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    add_tensor_ranges(cold_ranges, weights_buffer_pool[0][i]);
+                    add_tensor_ranges(cold_ranges, output_tensor[i]);
+                    if (cfg.isBiasEnabled && !bias.empty()) {
+                        add_tensor_ranges(cold_ranges, bias[i]);
+                    }
+                    for (const auto &t : binary_post_ops_tensors[i]) {
+                        add_tensor_ranges(cold_ranges, t);
+                    }
+                }
+            }
+            // Warm: see matmul_lowoha_benchdnn; each timed call starts with
+            // its operands other than the weights flushed and every cache
+            // full of other data.
+            std::vector<std::vector<std::pair<const void *, size_t>>>
+                    warm_ranges;
+            if (cfg.cache_mode == CacheMode::WARM) {
+                const std::vector<tensor_t> no_biases;
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    warm_ranges.push_back(layer_operand_ranges(input_tensor,
+                            output_tensor, cfg.isBiasEnabled ? bias : no_biases,
+                            binary_post_ops_tensors, i));
+                }
+            }
             TimingStats time_stats;
             // warm-up iterations
             for (auto j = 0; j < cfg.warmup_iters && !skip; j++) {
@@ -325,14 +318,13 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
             }
 
             // Warm mode rotates distinct weight pointers during measurement.
-            // Run once with every weight buffer outside the timed loop so the
-            // timings measure steady-state reuse rather than first-use
-            // operator or packed-weight cache misses. Follow the measured
+            // Run every weight buffer twice outside the timed loop: a
+            // weight's first two calls still pay for setting up its cached
+            // form, which a model's later calls never do. Follow the measured
             // rotation order; buffer 0 is last so buffer 1 (the first measured
-            // buffer) is the least recently touched when the pool exceeds the
-            // CPU cache.
+            // buffer) is the least recently touched.
             if (cfg.cache_mode == CacheMode::WARM) {
-                for (int p = 0; p < num_weight_buffers && !skip; ++p) {
+                for (int p = 0; p < 2 * num_weight_buffers && !skip; ++p) {
                     const int weight_idx = (1 + p) % num_weight_buffers;
                     for (size_t i = 0; i < cfg.n_values.size(); ++i) {
                         TimingStats prewarm_stats;
@@ -357,12 +349,20 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
 
             std::vector<TimingStats> time_stats_layer(cfg.n_values.size());
             std::vector<double> elapsed_ms_layer(cfg.n_values.size(), 0.0);
+            std::vector<std::vector<double>> layer_samples(cfg.n_values.size());
+            std::vector<double> iteration_samples;
 
             for (auto j = 0; j < cfg.iters && !skip; j++) {
                 if (cfg.cache_mode == CacheMode::COLD) {
+                    flush_ranges(cold_ranges);
                     flush_cache(cache_size);
                 }
+                double iteration_ms = 0.0;
                 for (auto i = 0; i < cfg.n_values.size(); i++) {
+                    if (cfg.cache_mode == CacheMode::WARM) {
+                        flush_ranges(warm_ranges[i]);
+                        flush_cache(cache_size);
+                    }
 #if !MEASURE_INDIVIDUAL_TIMINGS
                     auto start_layer
                             = std::chrono::high_resolution_clock::now();
@@ -389,10 +389,12 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
                             += time_stats.operator_creation_ms;
                     time_stats_layer[i].operator_execution_ms
                             += time_stats.operator_execution_ms;
-                    time_stats_layer[i].total_time_ms
-                            += time_stats.context_creation_ms
+                    const double time_taken = time_stats.context_creation_ms
                             + time_stats.operator_creation_ms
                             + time_stats.operator_execution_ms;
+                    time_stats_layer[i].total_time_ms += time_taken;
+                    layer_samples[i].push_back(time_taken);
+                    iteration_ms += time_taken;
 #else
                     auto end_layer = std::chrono::high_resolution_clock::now();
                     double time_taken
@@ -400,21 +402,28 @@ int matmul_benchdnn(std::vector<MatmulConfig> configs,
                                     end_layer - start_layer)
                                             .count());
                     elapsed_ms_layer[i] += time_taken;
+                    layer_samples[i].push_back(time_taken);
+                    iteration_ms += time_taken;
 #endif
                 }
                 if (skip) {
                     log_benchmark_failure(cfg);
                     break;
                 }
+                iteration_samples.push_back(iteration_ms);
             }
             if (skip) { continue; }
 
-#if !MEASURE_INDIVIDUAL_TIMINGS
-            // Store total time for each layer
+            const SampleStats pipeline_samples
+                    = summarize_samples(iteration_samples);
             for (size_t i = 0; i < cfg.n_values.size(); i++) {
+#if !MEASURE_INDIVIDUAL_TIMINGS
                 time_stats_layer[i].total_time_ms = elapsed_ms_layer[i];
-            }
 #endif
+                time_stats_layer[i].samples
+                        = summarize_samples(layer_samples[i]);
+                time_stats_layer[i].pipeline_samples = pipeline_samples;
+            }
             print_matmul_execution_summary(cfg, time_stats_layer, options);
             matmul_results.emplace_back(cfg, time_stats_layer);
         } catch (const exception_t &ex) {
@@ -487,6 +496,19 @@ int bench(const std::string &in_filename, const std::string &out_filename,
                 return NOT_OK;
             }
         }
+    }
+
+    if (std::any_of(matmulConfig.begin(), matmulConfig.end(),
+                [](const MatmulConfig &c) {
+        return c.cache_mode != CacheMode::HOT;
+    })) {
+        const CacheTopology &topo = get_cache_topology();
+        std::cout << "[CACHE] " << topo.cpus << " CPUs: " << topo.l3_instances
+                  << " L3 x " << (topo.l3_bytes >> 10) << " KiB + "
+                  << topo.l2_instances << " cores x (" << (topo.l2_bytes >> 10)
+                  << " KiB L2 + " << (topo.l1d_bytes >> 10)
+                  << " KiB L1d) = " << (topo.aggregate_bytes() >> 20) << " MiB"
+                  << std::endl;
     }
 
     std::vector<std::pair<MatmulConfig, std::vector<TimingStats>>>

@@ -58,6 +58,10 @@ struct TimingStats {
                           (e.g., buffer allocation, tensor setup) */
 #endif
     double total_time_ms = 0.0; /**< Total time taken for the operation */
+    SampleStats samples; /**< Per-iteration times of this layer. */
+    SampleStats pipeline_samples; /**< Per-iteration times summed over every
+                                   layer of the config; equal to samples for
+                                   a single layer. */
 };
 
 } // namespace benchdnn

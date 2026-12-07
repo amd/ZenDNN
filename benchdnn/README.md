@@ -47,11 +47,14 @@ Below is a high-level flow diagram illustrating the benchmarking process:
 #### Cache mode (runtime)
 Cache behavior is selected at run time with `--cache_mode=<value>`. Values are case-insensitive; default is `hot`.
 
-- **`hot`**: No extra cache flushing between timed iterations (fastest, warm-cache style measurements).
-- **`cold`**: Flush caches before each timed iteration where the operator path supports it (cold-cache style).
-- **`warm`** (matmul only): Intermediate behavior; see [matmul](doc/matmul.md) for details.
+- **`hot`**: No flush between timed iterations: operands stay cached, as far as they fit (the compute-bound ceiling).
+- **`cold`**: Before each timed iteration, empty the caches of every core in the OpenMP team (each thread reads twice its share of the L2 and L3 it sits behind), outside the timer and the perf counters. Matmul also evicts its operands by address first, so nothing the call touches is cached (the memory-bound floor).
+- **`warm`** (matmul only): Each call finds the state a model's matmul finds: before each call, outside the timer and the perf counters, its operands other than the weights are evicted by address and every team thread sweeps its share of the caches, as the other ops a model runs between two matmuls do, and the call reads its weights from one of three weight sets used in turn, so they come from memory too. Every compulsory byte then comes from DRAM, for any problem size. See [matmul](doc/matmul.md#5-cache-mode) for which mode to use and for checking a mode against a real model.
 
 Matmul supports `cold`, `warm`, and `hot`. All other operators (reorder, embag, normalization, grp_matmul, sdpa, gdn, conv) support `cold` and `hot`; passing `--cache_mode=warm` with any non-matmul `--op` is rejected by `main()`. GDN defaults to `cold` when `--cache_mode` is not given, because back-to-back calls would keep its state pools in cache (see [gdn](doc/gdn.md)). Operator-specific examples are in the linked operator documentation.
+
+#### Allocator
+The library allocates some buffers inside a call (a dynamically quantized matmul source, for one) and frees them before it returns. In a model the other live allocations keep such a block in use, so the next call gets it back already mapped; in a loop of identical calls, an allocator that hands freed memory back to the system would make every call fault the block in again. BenchDNN therefore keeps freed memory mapped for the life of the process: at start-up it tells glibc never to trim its heap or map a block on its own (a block a worker thread asks for beyond its arena's heap limit is still mapped), and a preloaded jemalloc never to purge. Other allocators keep their own settings (for gperftools tcmalloc, set `TCMALLOC_RELEASE_RATE=0` to match).
 
 #### Timing Mode Selection
 The timing mode is controlled by the macro `MEASURE_INDIVIDUAL_TIMINGS` defined in `benchdnn.hpp`:

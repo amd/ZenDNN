@@ -88,7 +88,11 @@ From `tools/`:
   `python3 -m op_perf_utility report --ceilings C --op matmul --benchdnn <csv or printed output> [--cold] [--instances N] [--format table|csv|json]`.
 - Pass `--cold` when the weights are cold, as in the tuner's replay runs with
   `--cold-mb`: the weights come from DRAM, the source and the output from the
-  level their own buffers fit. BenchDNN's are warm.
+  level their own buffers fit. A BenchDNN row carries its cache mode, and
+  `report` prices every compulsory byte of a `warm` or `cold` row at DRAM by
+  itself (those calls start with nothing cached); `hot` rows keep their working
+  set at the level it fits. See the [benchmark](../benchmark/SUBSKILL.md)
+  sub-skill for which mode a measurement should use.
 - Pass `--instances N` when N copies of the work run at once over the same
   memory, such as several serving processes on one socket. For a measured
   share rather than an assumed one, probe their CPUs together.

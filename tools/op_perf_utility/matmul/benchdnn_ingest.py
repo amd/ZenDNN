@@ -37,12 +37,18 @@ from op_perf_utility.matmul.work import INT_WEIGHTS, TYPE_BYTES, MatmulShape
 SCALE_BYTES = {"f32": 4, "bf16": 2, "f16": 2}
 
 
+CACHE_MODES = ("hot", "warm", "cold")
+
+
 @dataclass(frozen=True)
 class Measured:
     shape: MatmulShape
     time_ms: float
     iters: int
     source: str
+    # benchdnn's cache mode ("" for output that predates the column): warm and cold runs read
+    # their weights from memory.
+    cache_mode: str = ""
 
 
 def _truthy(v: Optional[str]) -> bool:
@@ -124,9 +130,13 @@ def _from_csv(text: str, threads: int, source: str) -> List[Measured]:
         avg, total, iters = _num(get(r, "Avg time (ms)")), _num(get(r, "Total time (ms) (all iters)")), _int(
             get(r, "Iterations"))
         # Both times have two decimals: a call under 5 us averages 0.00, its total over the
-        # iterations does not.
+        # iterations does not. The median, where benchdnn prints it, has six and is what a
+        # preempted iteration does not move.
         if total > 0 and iters > 0:
             avg = total / iters
+        median = _num(get(r, "Median time (ms)"))
+        if median > 0:
+            avg = median
         if types is None or not avg > 0:
             continue
         bias = get(r, "Bias Data type") if _truthy(get(r, "Bias Enabled")) else ""
@@ -138,7 +148,8 @@ def _from_csv(text: str, threads: int, source: str) -> List[Measured]:
                                    _truthy(get(r, "Src Dynamic Quant")),
                                    (get(r, "Src Scale Granularity"), _int(get(r, "Src Group Size")),
                                     get(r, "Src Scale Data type"))),
-                            avg, _int(get(r, "Iterations")) or 1, "%s:%d" % (source, n_row)))
+                            avg, _int(get(r, "Iterations")) or 1, "%s:%d" % (source, n_row),
+                            get(r, "Cache mode")))
     return out
 
 
@@ -166,6 +177,13 @@ def _from_lines(text: str, threads: int, source: str) -> List[Measured]:
         m, k, n, iters = (int(x) for x in f[:4])
         if types is None or iters < 1 or not total > 0:
             continue
+        time_ms, cache_mode = total / iters, ""
+        # A line that prints the cache mode follows it with the median and the total.
+        if len(f) > len(LINE_FIELDS) + 2 and f[-3] in CACHE_MODES:
+            cache_mode = f[-3]
+            median = _num(f[-2])
+            if median > 0:
+                time_ms = median
         # The input fields before the total; a short line leaves the later ones unset.
         g = dict(zip(LINE_FIELDS, f[:-1]))
         bias_dt = g.get("bias_dt", "")
@@ -179,7 +197,7 @@ def _from_lines(text: str, threads: int, source: str) -> List[Measured]:
                                    quant,
                                    (g.get("src_scale_granularity", ""), _int(g.get("src_group")),
                                     g.get("src_scale_dt", ""))),
-                            total / iters, iters, "%s:%d" % (source, n_line)))
+                            time_ms, iters, "%s:%d" % (source, n_line), cache_mode))
     return out
 
 

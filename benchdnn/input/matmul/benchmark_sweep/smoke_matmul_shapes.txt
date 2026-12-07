@@ -1,0 +1,117 @@
+# Smoke subset of the matmul performance check (scripts/benchdnn_ab_compare.py).
+# Written by scripts/benchdnn_smoke_shapes.py from the six input files of the
+# full check: distinct shapes evenly spaced by size from each file; the template
+# files' (K, N) at M = 1, 32, 512, the model files' own (M, K, N); at most 256 MiB of
+# bf16 weights and 100 GFLOP per call (the full tier covers larger shapes).
+# Run with --dtype_sweep (and no --m_sweep); the kernel is set by
+# ZENDNNL_MATMUL_ALGO.
+#
+# Format: M, K, N, iters, src:wei:dst, bias, bias_dt, postOp, postOp_dt, kernel, weights_const, transA, transB, alpha, beta, wei_scale_gran, wei_group_size, wei_scale_dt, warmup_iters
+
+# benchmark_sweep/llm_matmul_shapes.txt
+1, 2048, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 2048, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 2048, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 256, 2560, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 256, 2560, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 256, 2560, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 1536, 1536, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1536, 1536, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1536, 1536, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 1280, 3840, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1280, 3840, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1280, 3840, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 2048, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 2048, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 2048, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 6144, 2048, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 6144, 2048, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 6144, 2048, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 4096, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 4096, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 4096, 4096, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 8192, 2816, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 8192, 2816, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 8192, 2816, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 2816, 10240, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 2816, 10240, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 2816, 10240, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 4096, 12288, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 4096, 12288, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 4096, 12288, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 8192, 8192, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 8192, 8192, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 8192, 8192, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 17920, 5120, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 17920, 5120, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 17920, 5120, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+
+# benchmark_sweep/non_llm_matmul_shapes.txt
+1, 256, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 256, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 256, 1, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 512, 256, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 512, 256, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 512, 256, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 512, 3456, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 512, 3456, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 512, 3456, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 4096, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 4096, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 4096, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+
+# benchmark_sweep/prefill_vision_kn_shapes.txt
+1, 256, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 256, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 256, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 384, 32, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 384, 32, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 384, 32, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 256, 160, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 256, 160, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 256, 160, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 1280, 320, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1280, 320, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1280, 320, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 128, 30522, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 128, 30522, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 128, 30522, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1, 1024, 50265, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1024, 50265, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1024, 50265, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+
+# pytorch_hugging_face_matmul.txt
+8, 768, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+8192, 768, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1024, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+16384, 128, 256, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+8192, 384, 512, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+4096, 768, 768, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+4096, 512, 2048, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+8192, 768, 768, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 1024, 29056, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+16384, 3072, 768, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+
+# pytorch_timm_matmul.txt
+4, 768, 768, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1024, 1000, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+128, 1408, 1000, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+256, 2048, 1000, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+6272, 256, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+25088, 192, 576, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+100480, 128, 384, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+25088, 256, 1536, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+401408, 64, 512, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+12544, 3072, 768, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+
+# pytorch_torchbench_matmul.txt
+1, 256, 2, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+256, 3, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+32, 1280, 1000, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+256, 512, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+128, 3072, 1000, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+2048, 512, 512, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+1500, 1024, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+2048, 1024, 1024, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+512, 512, 32128, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10
+8224, 1408, 4224, 50, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, none, 0, f32, 10

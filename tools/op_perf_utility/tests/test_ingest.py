@@ -126,6 +126,56 @@ class IngestTest(unittest.TestCase):
             self.assertEqual(rows[0]["bound"], "l3")
             self.assertGreater(float(rows[0]["efficiency_pct"]), 0)
 
+    def test_cache_mode_and_median(self):
+        # The columns benchdnn prints before the total: the cache mode and the per-iteration median,
+        # minimum, 90th percentile and standard deviation.
+        head = ("M, K, N, Iterations, Data type, Bias Enabled, Bias Data type, Post Operation, PostOp Data type, "
+                "Kernel name, isWeightsConst, isTransA, isTransB, Alpha, Beta, Weight Scale Granularity, "
+                "Weight Group Size, Weight Scale Data type, Warmup iterations, Src Dynamic Quant, "
+                "Src Scale Granularity, Src Group Size, Src Scale Data type, Cache mode, Median time (ms), "
+                "Min time (ms), P90 time (ms), Stddev time (ms), Total time (ms) (all iters),  Avg time (ms), "
+                "GFLOPS\n")
+        rows = ("4, 4096, 4096, 100, bf16:bf16:bf16, 0, , , , native, 1, 0, 0, 1.00, 0.00, , , , 20, 0, , , , "
+                "hot, 0.081234, 0.080000, 0.090000, 0.002000, 9.00, 0.09, 1491.31\n"
+                "4, 4096, 4096, 100, bf16:bf16:bf16, 0, , , , native, 1, 0, 0, 1.00, 0.00, , , , 20, 0, , , , "
+                "warm, 0.412345, 0.400000, 0.430000, 0.010000, 42.00, 0.42, 319.58\n")
+        hot, warm = read_benchdnn(head + rows, threads=16)
+        self.assertEqual((hot.cache_mode, warm.cache_mode), ("hot", "warm"))
+        self.assertAlmostEqual(hot.time_ms, 0.081234)
+        self.assertAlmostEqual(warm.time_ms, 0.412345)
+        # The printed line: the input fields, then the cache mode, the median and the total.
+        line = ("4, 4096, 4096, 100, bf16:bf16:bf16, false, , , , native, true, false, false, 1.0, 0.0, none, , "
+                "f32, 20, false, , 0, , cold, 0.5, 52.0\n")
+        (m,) = read_benchdnn(line, threads=16)
+        self.assertEqual((m.cache_mode, m.shape.k, m.shape.n), ("cold", 4096, 4096))
+        self.assertAlmostEqual(m.time_ms, 0.5)
+        # Output from before the column reads as before.
+        self.assertEqual({x.cache_mode for x in read_benchdnn(CSV_TEXT, threads=16)}, {""})
+
+    def test_report_reads_warm_rows_from_memory(self):
+        # Hot rates a call at the level of its working set; warm, every compulsory byte from DRAM.
+        head = ("M, K, N, Iterations, Data type, Bias Enabled, Bias Data type, Post Operation, PostOp Data type, "
+                "Kernel name, isWeightsConst, isTransA, isTransB, Alpha, Beta, Weight Scale Granularity, "
+                "Weight Group Size, Weight Scale Data type, Warmup iterations, Src Dynamic Quant, "
+                "Src Scale Granularity, Src Group Size, Src Scale Data type, Cache mode, Median time (ms), "
+                "Min time (ms), P90 time (ms), Stddev time (ms), Total time (ms) (all iters),  Avg time (ms), "
+                "GFLOPS\n")
+        row = ("1, 4096, 4096, 100, bf16:bf16:bf16, 0, , , , native, 1, 0, 0, 1.00, 0.00, , , , 20, 0, , , , "
+               "%s, 0.100000, 0.100000, 0.100000, 0.000000, 10.00, 0.10, 335.54\n")
+        with tempfile.TemporaryDirectory() as d:
+            out = {}
+            for mode in ("hot", "warm"):
+                path = os.path.join(d, mode + ".csv")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(head + row % mode)
+                rep = os.path.join(d, mode + "_report.csv")
+                self.assertEqual(cli.main(["report", "--ceilings", EXAMPLE, "--benchdnn", path, "--format", "csv",
+                                           "-o", rep]), 0)
+                with open(rep, encoding="utf-8") as f:
+                    (out[mode],) = list(csv.DictReader(f))
+            self.assertEqual(out["warm"]["bound"], "dram")
+            self.assertNotEqual(out["hot"]["bound"], "dram")
+
 
 if __name__ == "__main__":
     unittest.main()

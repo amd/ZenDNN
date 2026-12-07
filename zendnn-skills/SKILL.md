@@ -98,11 +98,17 @@ sub-skill is only ever opened through this file.
 - **Produces:** the gtest result.
 
 ### [benchmark](benchmark/SUBSKILL.md)
-- **For:** measuring an operator with BenchDNN.
-- **Inputs:** the shared inputs, the operator, and the shape or input file.
+- **For:** measuring an operator with BenchDNN, choosing the cache mode
+  (hot, warm or cold) that matches the question, hardware counters, and
+  checking a cache mode against a real model with the model replay.
+- **Inputs:** the shared inputs, the operator, the shape or input file, the
+  cache mode, and the threads and CPUs. For the model replay, a model run's
+  profiler log.
 - **Side effects:** may configure a BenchDNN build. Confirm before replacing
-  an existing build directory.
-- **Produces:** the BenchDNN result.
+  an existing build directory. Loads the CPUs it runs on.
+- **Produces:** the BenchDNN result with each row's cache mode and median,
+  the run's environment record from the sweep script, and for the model
+  replay each mode's error against the model.
 
 ### [op-perf-utility](op-perf-utility/SUBSKILL.md)
 - **For:** measuring a machine's compute and memory ceilings, bounding matmul
@@ -143,6 +149,8 @@ Collect these once per conversation and reuse them until the user changes them:
   such as the install tree from build-zendnn.
 - build-vllm-onednn-zendnn runs build-zendnn as its first stage, so don't run
   build-zendnn separately before it.
+- To rate BenchDNN results, run benchmark first and hand its output to
+  op-perf-utility's `report`, which reads each row's cache mode.
 - If a step fails, stop the chain and don't start the next step.
 
 ## Gaps

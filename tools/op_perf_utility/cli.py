@@ -112,7 +112,10 @@ def cmd_report(a: argparse.Namespace) -> int:
     bounds, rows = [], []
     for path in a.benchdnn:
         for meas in read_benchdnn(path, threads=a.threads or c.threads):
-            bounds.append(matmul_bound(meas.shape, c, cold=a.cold, instances=a.instances))
+            # benchdnn's warm and cold runs start each call with nothing of it cached.
+            from_memory = meas.cache_mode in ("warm", "cold")
+            bounds.append(matmul_bound(meas.shape, c, cold=a.cold, instances=a.instances,
+                                       from_memory=from_memory))
             rows.append(bounds[-1].row(meas.time_ms))
     if not rows:
         sys.exit("no matmul result in %s" % ", ".join(a.benchdnn))
@@ -164,7 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--benchdnn", action="append", required=True,
                     help="benchdnn output: its CSV file or its printed lines (repeatable)")
     sp.add_argument("--threads", type=int, help="threads of the runs (default: the probe's team)")
-    sp.add_argument("--cold", action="store_true", help="the runs read cold weights")
+    sp.add_argument("--cold", action="store_true",
+                    help="the runs read cold weights (rows benchdnn ran warm or cold read every operand from memory)")
     sp.add_argument("--instances", type=int, default=1,
                     help="copies of each run going at once over the same memory, sharing its DRAM bandwidth")
     sp.add_argument("--format", choices=report.FORMATS, default="table")

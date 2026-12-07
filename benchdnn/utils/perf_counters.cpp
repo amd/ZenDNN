@@ -15,6 +15,7 @@
  ******************************************************************************/
 
 #include "perf_counters.hpp"
+#include "benchdnn_utils.hpp"
 
 #ifdef __linux__
 #include <cerrno>
@@ -22,11 +23,16 @@
 #include <unistd.h>
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 
 #ifdef __x86_64__
 #include <cpuid.h>
+#endif
+
+#ifdef _OPENMP
+#include <omp.h>
 #endif
 
 #include <algorithm>
@@ -110,6 +116,7 @@ PerfProfile parse_perf_profile(const char *str) {
         return PerfProfile::CACHE;
     if (std::strcmp(str, "tlb") == 0) return PerfProfile::TLB;
     if (std::strcmp(str, "stalls") == 0) return PerfProfile::STALLS;
+    if (std::strcmp(str, "mem") == 0) return PerfProfile::MEM;
     static bool warned = false;
     if (!warned) {
         fprintf(stderr, "[PERF] Unknown profile '%s', using 'cache'\n", str);
@@ -123,6 +130,7 @@ const char *perf_profile_name(PerfProfile p) {
         case PerfProfile::CACHE: return "cache";
         case PerfProfile::TLB: return "tlb";
         case PerfProfile::STALLS: return "stalls";
+        case PerfProfile::MEM: return "mem";
     }
     return "cache";
 }
@@ -202,6 +210,31 @@ static const EventDef EVENTS_STALLS[] = {
 static constexpr int NUM_EVENTS_STALLS
         = sizeof(EVENTS_STALLS) / sizeof(EVENTS_STALLS[0]);
 
+// ── MEM profile (6 events) ─────────────────────────────────────────────────
+// PMCx165 L2FillRspSrc — lines filled into L2 (demand and prefetch) by the
+// source that supplied them: the core's own L3 (local CCX), another CCD's
+// cache on this socket (near cache), a cache on the other socket (far
+// cache), or DRAM. The event number is above 0xFF, so its high nibble goes
+// in config bits 35:32. PMCx044 LsAnyFillsFromSys umask 0x01 counts L1 fills
+// the core's L2 served.
+static constexpr uint64_t L2_FILL_RSP_SRC(uint64_t umask) {
+    return 0x65 | (umask << 8) | (uint64_t(0x1) << 32);
+}
+static const EventDef EVENTS_MEM[] = {
+        {"L1_fill_L2", "r0144", PERF_TYPE_RAW, 0x0144},
+        {"L2_fill_L3", "r100000265", PERF_TYPE_RAW, L2_FILL_RSP_SRC(0x02)},
+        {"L2_fill_near_cache", "r100000465", PERF_TYPE_RAW,
+                L2_FILL_RSP_SRC(0x04)},
+        {"L2_fill_far_cache", "r100001065", PERF_TYPE_RAW,
+                L2_FILL_RSP_SRC(0x10)},
+        {"L2_fill_dram_near", "r100000865", PERF_TYPE_RAW,
+                L2_FILL_RSP_SRC(0x08)},
+        {"L2_fill_dram_far", "r100004065", PERF_TYPE_RAW,
+                L2_FILL_RSP_SRC(0x40)},
+};
+static constexpr int NUM_EVENTS_MEM
+        = sizeof(EVENTS_MEM) / sizeof(EVENTS_MEM[0]);
+
 static const EventDef *get_events(PerfProfile p, int &count) {
     switch (p) {
         case PerfProfile::CACHE: count = NUM_EVENTS_CACHE; return EVENTS_CACHE;
@@ -209,6 +242,7 @@ static const EventDef *get_events(PerfProfile p, int &count) {
         case PerfProfile::STALLS:
             count = NUM_EVENTS_STALLS;
             return EVENTS_STALLS;
+        case PerfProfile::MEM: count = NUM_EVENTS_MEM; return EVENTS_MEM;
     }
     count = NUM_EVENTS_CACHE;
     return EVENTS_CACHE;
@@ -259,8 +293,11 @@ bool PerfCounterGroup::open() {
 
     counters_.clear();
     counters_.reserve(num_events);
-
     for (int i = 0; i < num_events; ++i) {
+        counters_.push_back({events[i].name, events[i].type, events[i].config});
+    }
+
+    const auto attr_of = [&](int i) {
         struct perf_event_attr attr;
         std::memset(&attr, 0, sizeof(attr));
         attr.size = sizeof(attr);
@@ -269,25 +306,122 @@ bool PerfCounterGroup::open() {
         attr.disabled = 1;
         attr.exclude_kernel = 1;
         attr.exclude_hv = 1;
-        attr.inherit = 1;
+        // More events than counters are time-shared; the enabled and
+        // running times let read() scale each count to the full window.
+        attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED
+                | PERF_FORMAT_TOTAL_TIME_RUNNING;
+        return attr;
+    };
+    const auto raise_fd_limit = [](size_t fds) {
+        // A large team needs more fds than the usual soft limit of 1024.
+        struct rlimit files;
+        const rlim_t needed = static_cast<rlim_t>(fds) + 256;
+        if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < needed) {
+            files.rlim_cur = std::min(needed, files.rlim_max);
+            setrlimit(RLIMIT_NOFILE, &files);
+        }
+    };
+    int failed_event = -1, failed_errno = 0;
 
-        int fd = static_cast<int>(
-                perf_event_open_syscall(&attr, getpid(), -1, -1, 0));
-        if (fd < 0) {
+    // Count on every CPU the team may run on: the counts cover whatever
+    // thread runs there, including threads the OpenMP runtime creates after
+    // this (it replaces workers after a narrower or nested region), as long
+    // as nothing else runs on those CPUs.
+    const std::vector<int> cpus = team_cpu_list();
+    if (!cpus.empty()) {
+        raise_fd_limit(cpus.size() * num_events);
+        fds_.assign(cpus.size(), std::vector<int>(num_events, -1));
+        for (size_t c = 0; c < cpus.size() && failed_event < 0; ++c) {
+            for (int i = 0; i < num_events; ++i) {
+                struct perf_event_attr attr = attr_of(i);
+                const int fd = static_cast<int>(
+                        perf_event_open_syscall(&attr, -1, cpus[c], -1, 0));
+                if (fd < 0) {
+                    failed_event = i;
+                    failed_errno = errno;
+                    break;
+                }
+                fds_[c][i] = fd;
+            }
+        }
+        if (failed_event < 0) {
+            results_.resize(num_events);
+            opened_ = true;
+            return true;
+        }
+        close_fds();
+        failed_event = -1;
+    }
+
+    // Without the right to count CPUs (perf_event_paranoid > 0 and no
+    // CAP_PERFMON), each team thread opens its own events (pid 0 is the
+    // calling thread). Threads the runtime creates later are not counted.
+    int team = 1;
+#ifdef _OPENMP
+    team = omp_get_max_threads();
+#endif
+    raise_fd_limit(static_cast<size_t>(team) * num_events);
+    fds_.assign(team, std::vector<int>(num_events, -1));
+#pragma omp parallel num_threads(team)
+    {
+        int thread = 0;
+#ifdef _OPENMP
+        thread = omp_get_thread_num();
+#endif
+        for (int i = 0; i < num_events; ++i) {
+            struct perf_event_attr attr = attr_of(i);
+            const int fd = static_cast<int>(
+                    perf_event_open_syscall(&attr, 0, -1, -1, 0));
+            if (fd < 0) {
+#pragma omp critical(perf_open_failure)
+                {
+                    if (failed_event < 0) {
+                        failed_event = i;
+                        failed_errno = errno;
+                    }
+                }
+                break;
+            }
+            fds_[thread][i] = fd;
+        }
+    }
+    // A team smaller than asked for leaves rows unopened.
+    bool short_team = false;
+    for (const auto &row : fds_)
+        if (row[0] < 0) short_team = true;
+    if (failed_event >= 0 || short_team) {
+        if (failed_event < 0) {
+            fprintf(stderr,
+                    "[PERF] Warning: the OpenMP team ran fewer threads than "
+                    "%d; counters disabled.\n",
+                    team);
+        } else if (failed_errno == EMFILE || failed_errno == ENFILE) {
+            fprintf(stderr,
+                    "[PERF] Warning: failed to open counter '%s': too many "
+                    "open files (raise ulimit -n).\n",
+                    events[failed_event].name);
+        } else {
             fprintf(stderr,
                     "[PERF] Warning: failed to open counter '%s' "
                     "(errno=%d: %s). Run with sudo or set "
                     "perf_event_paranoid<=1.\n",
-                    events[i].name, errno, strerror(errno));
-            for (auto &c : counters_)
-                ::close(c.fd);
-            counters_.clear();
-            available_ = false;
-            return false;
+                    events[failed_event].name, failed_errno,
+                    strerror(failed_errno));
         }
-
-        counters_.push_back(
-                {events[i].name, events[i].type, events[i].config, fd});
+        close();
+        available_ = false;
+        return false;
+    }
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        fprintf(stderr,
+                "[PERF] Note: counting per thread (no right to count per CPU: "
+                "run with sudo or perf_event_paranoid<=0 for that); threads "
+                "the "
+                "OpenMP runtime creates after a narrower or nested region are "
+                "not "
+                "counted.\n");
     }
 
     results_.resize(num_events);
@@ -298,10 +432,19 @@ bool PerfCounterGroup::open() {
 #endif
 }
 
+void PerfCounterGroup::close_fds() {
+#ifdef __linux__
+    for (auto &row : fds_)
+        for (int fd : row)
+            if (fd >= 0) ::close(fd);
+    fds_.clear();
+    time_base_.clear();
+#endif
+}
+
 void PerfCounterGroup::close() {
 #ifdef __linux__
-    for (auto &c : counters_)
-        if (c.fd >= 0) ::close(c.fd);
+    close_fds();
     counters_.clear();
     opened_ = false;
 #endif
@@ -309,22 +452,36 @@ void PerfCounterGroup::close() {
 
 void PerfCounterGroup::reset() {
 #ifdef __linux__
-    for (auto &c : counters_)
-        ioctl(c.fd, PERF_EVENT_IOC_RESET, 0);
+    time_base_.assign(fds_.size(), {});
+    for (size_t t = 0; t < fds_.size(); ++t) {
+        time_base_[t].assign(fds_[t].size(), {0, 0});
+        for (size_t i = 0; i < fds_[t].size(); ++i) {
+            const int fd = fds_[t][i];
+            if (fd < 0) continue;
+            ioctl(fd, PERF_EVENT_IOC_RESET, 0);
+            uint64_t value[3] = {0, 0, 0}; // count, time enabled, running
+            if (::read(fd, value, sizeof(value))
+                    == static_cast<ssize_t>(sizeof(value))) {
+                time_base_[t][i] = {value[1], value[2]};
+            }
+        }
+    }
 #endif
 }
 
 void PerfCounterGroup::enable() {
 #ifdef __linux__
-    for (auto &c : counters_)
-        ioctl(c.fd, PERF_EVENT_IOC_ENABLE, 0);
+    for (auto &row : fds_)
+        for (int fd : row)
+            ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
 #endif
 }
 
 void PerfCounterGroup::disable() {
 #ifdef __linux__
-    for (auto &c : counters_)
-        ioctl(c.fd, PERF_EVENT_IOC_DISABLE, 0);
+    for (auto &row : fds_)
+        for (int fd : row)
+            ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
 #endif
 }
 
@@ -332,10 +489,33 @@ bool PerfCounterGroup::read() {
 #ifdef __linux__
     if (!opened_) return false;
     for (size_t i = 0; i < counters_.size(); ++i) {
-        int64_t val = 0;
-        ssize_t n = ::read(counters_[i].fd, &val, sizeof(val));
-        if (n != sizeof(val)) val = -1;
-        results_[i] = {counters_[i].name, counters_[i].config, val};
+        // Sum over the CPUs (or threads), each count scaled up for the share
+        // of the window its event was not on a counter. An event enabled but
+        // never on a counter has no count at all.
+        double total = 0.0;
+        bool valid = true;
+        for (size_t t = 0; t < fds_.size(); ++t) {
+            uint64_t value[3] = {0, 0, 0}; // count, time enabled, running
+            if (::read(fds_[t][i], value, sizeof(value))
+                    != static_cast<ssize_t>(sizeof(value))) {
+                valid = false;
+                break;
+            }
+            // Times since the last reset(), as the count is.
+            if (t < time_base_.size() && i < time_base_[t].size()) {
+                value[1] -= std::min(value[1], time_base_[t][i][0]);
+                value[2] -= std::min(value[2], time_base_[t][i][1]);
+            }
+            if (value[2] > 0) {
+                total += static_cast<double>(value[0])
+                        * (static_cast<double>(value[1]) / value[2]);
+            } else if (value[1] > 0) {
+                valid = false;
+                break;
+            }
+        }
+        results_[i] = {counters_[i].name, counters_[i].config,
+                valid ? static_cast<int64_t>(total + 0.5) : -1};
     }
     return true;
 #else
@@ -445,6 +625,23 @@ PerfCounterDerived PerfCounterGroup::derive(
             }
             break;
         }
+        case PerfProfile::MEM: {
+            const double line_gb = 64.0 / 1e9;
+            d.l1_from_l2_gb = find_val(results_, "L1_fill_L2") * line_gb;
+            d.l2_from_l3_gb = find_val(results_, "L2_fill_L3") * line_gb;
+            d.l2_from_ccd_gb
+                    = find_val(results_, "L2_fill_near_cache") * line_gb;
+            d.l2_from_socket_gb
+                    = find_val(results_, "L2_fill_far_cache") * line_gb;
+            d.l2_from_dram_gb
+                    = (find_val(results_, "L2_fill_dram_near")
+                              + find_val(results_, "L2_fill_dram_far"))
+                    * line_gb;
+            if (elapsed_sec > 0) {
+                d.dram_gbs = d.l2_from_dram_gb / elapsed_sec;
+            }
+            break;
+        }
     }
     return d;
 }
@@ -469,6 +666,11 @@ void PerfCounterGroup::print_header(bool tab) const {
             printf("%sIPC%sFP_reg%%%sFP_sch%%%sLQ%%%sRetire%%", sep, sep, sep,
                     sep, sep);
             break;
+        case PerfProfile::MEM:
+            printf("%sL1<-L2_GB%sL2<-L3_GB%sL2<-CCD_GB%sL2<-socket_GB%sL2<-"
+                   "DRAM_GB%sDRAM_GB/s",
+                    sep, sep, sep, sep, sep, sep);
+            break;
     }
 }
 
@@ -492,6 +694,12 @@ void PerfCounterGroup::print_values(
             printf("%s%5.2f%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5.1f%%", sep, d.ipc,
                     sep, d.fp_reg_stall_pct, sep, d.fp_sched_stall_pct, sep,
                     d.lq_stall_pct, sep, d.retire_stall_pct);
+            break;
+        case PerfProfile::MEM:
+            printf("%s%.4f%s%.4f%s%.4f%s%.4f%s%.4f%s%.1f", sep, d.l1_from_l2_gb,
+                    sep, d.l2_from_l3_gb, sep, d.l2_from_ccd_gb, sep,
+                    d.l2_from_socket_gb, sep, d.l2_from_dram_gb, sep,
+                    d.dram_gbs);
             break;
     }
 }

@@ -171,22 +171,85 @@ export ZENDNNL_BMM_ALGO=auto
 
 Use `--cache_mode=<value>` on the command line. The value is case-insensitive and must be one of `cold`, `warm`, or `hot`. If omitted, the default is `hot`.
 
-- **`hot`** (default): Single weight buffer; no extra cache flush between measured iterations. Typical “steady state” timing.
-- **`cold`**: Flushes the CPU cache before each measured iteration so each timed run starts from a cold-cache state.
-- **`warm`**: Allocates a pool of weight tensors sized from the detected cache and rotates which buffer is used across iterations (so the same weight bytes are not reused every iteration). The cache is flushed once before the warmup loop, and the matmul is then run once on every weight buffer, outside the timed region, to populate pointer-keyed packed-weight/operator caches. Measured iterations then use the rotating, prewarmed buffers without a per-iteration flush. Warm-mode timings therefore no longer include first-use weight packing, so they are not comparable with warm results from earlier builds.
+The three modes differ in where a timed call finds its operands. In a model, a matmul's weights were last read a whole forward pass ago and have been pushed out of every cache by the other layers' weights (once the model's weights exceed the caches). Its source was written by the previous op, and the ops that ran since the previous matmul (attention, norms, activations, the framework) filled the caches with their own data, so the call finds neither its source and output nor the library's own buffers cached. Every mode keeps the operands' pages mapped and the library's packed weights prepared, as a model that has already run once does, so no page faults and no packing are timed.
+
+| Mode | Source and output | Weights (and their scales) | Before each timed call | Stands for |
+|------|-------------------|----------------------------|------------------------|------------|
+| `hot` (default) | cached | cached: one weight set | nothing | the compute ceiling of a kernel; a layer whose weights stay cached between uses |
+| `warm` | from memory | from memory: three weight sets in rotation | operands other than the weights flushed by address, every cache swept | a model's layer |
+| `cold` | from memory (in a pipeline, the first layer's source; later layers read the previous layer's output from cache) | from memory, one weight set | every operand flushed by address, every cache swept (once per iteration) | a flushed call that re-reads the same weights |
+
+- **`hot`**: one weight set, no flush. For shapes whose weights fit in cache this is faster than any model will be, and for memory-bound shapes (decode) it is far from a model, which never finds its weights cached.
+- **`warm`**: before each timed call, outside the timer and outside the `--perf-counters` window:
+  1. the call's operands other than its weights (source, output, bias, scales, zero points, binary post-op tensors) are evicted by address with `clflush`;
+  2. every team thread reads twice its share of the caches it sits behind: its core's L1d, its share of the L2, and its share of the L3 among the team threads on that L3.
+
+  The call then reads its weights from a pool of three weight sets used in turn. The sets are copies of the first set (the factory fills every tensor from the same seed, so a copy is identical), and each runs once outside the timed region, so first-use packing is not timed. In a multi-layer pipeline the flush and the reads come before every layer's call. The process prints the topology the reads use in a `[CACHE]` line.
+- **`cold`**: before each timed iteration every operand BenchDNN owns (source, weights, output, bias, scales, zero points, binary post-op tensors) is evicted by address with `clflush`, which holds whatever the allocator did, and then every team thread reads twice its share of the caches, which pushes out the library's own copies (packed weights) that BenchDNN cannot address. The reads leave clean lines, so the timed call does not pay for write-backs of the flush. The flush is outside the timer and outside the `--perf-counters` window. Cold re-reads one weight set every iteration, and an L3 whose replacement policy keeps lines that are read again and again keeps part of that set (in particular the library's packed copy) through the reads, so `cold` is faster than `warm`, and than a model, on memory-bound shapes.
+
+Each CSV and console result row carries its cache mode, and the median, fastest, 90th-percentile and standard deviation of one iteration, before the total and average times; the printed summary line carries the cache mode and the median before the total. Prefer the median: an iteration preempted by other work moves the average, not the median.
+
+#### Why warm is built this way
+
+- **Flush the operands, then sweep the caches.** Between two of a model's matmuls the other ops run; their data replaces what the previous call left, including the library's per-call buffers (a dynamically quantized source, packing buffers). Back-to-back calls with nothing in between would find all of that cached and run faster than in a model. The flush covers what BenchDNN can address; the sweep covers the rest. Sweeping only the cores' private caches is not enough: the library's buffers then stay in the L3.
+- **Rotate the weights even though the caches are swept.** An L3 that keeps lines read again and again keeps part of a weight set that every call re-reads, sweep or not (this is why `cold` is fast). With the sets in turn, no set is read by consecutive calls, and the sweeps in between evict it.
+- **Three sets, whatever the size.** Once every call starts from swept caches, the pool size does not change what the call finds cached, so the pool does not grow with the caches or shrink with the weights. A larger pool only costs memory and adds weights for the library to look up: the native weight cache memoizes a bounded number of layouts per thread, and a pool of small weights past that takes a slower lookup on every call. `--num_weight_buffers` overrides the count.
+- **Outside the timer and the counters, before every call.** The flush and the reads stand for other ops' work, not the call's, so they are neither timed nor counted.
+- **Freed memory stays mapped** (all modes; see the [README](../README.md#allocator)). A loop of identical calls would otherwise fault the library's per-call buffers in on every call, which a model does not.
+
+#### Warm and the roofline
+
+A warm call starts with nothing of its working set cached, so each of its compulsory bytes (source, weights, output, once each) comes from DRAM, and whatever the kernel reuses within the call then comes from its caches. Its bound is therefore the larger of its FLOPs over the compute ceiling and its compulsory bytes over the DRAM bandwidth, for any size:
+
+- memory-bound shapes (small M: decode) approach the DRAM roofline;
+- compute-bound shapes (large M: prefill) approach the compute roofline;
+- shapes between the two take whichever of the two is larger.
+
+A kernel that falls short of that bound loses time inside the call: re-reading more than its caches serve (an L2 or L3 bandwidth limit, which `--perf-counters=mem` shows as fills from the L3 or DRAM beyond the compulsory bytes), or computing below the ceiling. `scripts/analyze_benchmark.py` and the op perf utility's `report` price warm and cold rows this way. A cold row can read above that bound on memory-bound shapes: the L3 keeps part of the weight set cold re-reads.
 
 #### `--num_weight_buffers` (warm mode only)
 
-Use `--num_weight_buffers=<n>` with `--cache_mode=warm` to control how many distinct weight tensor copies are allocated and rotated. In `cold` and `hot` modes this option has no effect. For LOWOHA constant-weight runs, persistent weight caching must be enabled and `ZENDNNL_LRU_CACHE_CAPACITY` must hold at least `num_weight_buffers * number_of_layers` entries; incompatible settings are rejected before warmup so timed iterations cannot repack or consume an evicted in-place weight.
-
-Automatic pool sizing uses the cache hierarchy reported for CPU 0, not the aggregate LLC capacity across every CCD used by the OpenMP team. On multi-CCD runs, use `--num_weight_buffers` when the intended experiment requires the rotating pool's total weight bytes to exceed aggregate LLC; otherwise warm results describe the residency produced by the automatically sized pool and may remain close to hot latency.
+Use `--num_weight_buffers=<n>` with `--cache_mode=warm` to set the number of weight sets (default three). In `cold` and `hot` modes this option has no effect. For LOWOHA constant-weight runs, persistent weight caching must be enabled and `ZENDNNL_LRU_CACHE_CAPACITY` must hold at least `num_weight_buffers * number_of_layers` entries; incompatible settings are rejected before warmup so timed iterations cannot repack or consume an evicted in-place weight. The pool is capped at what fits in a quarter of the available memory (`MemAvailable`, bounded by what the process's cgroup still allows; the library keeps a packed copy of each set), with a warning when that leaves fewer sets.
 
 **Example usage:**
 ```sh
 ./install/benchdnn/bin/benchdnn --op=matmul --m=9216 --k=4096 --n=512 --iters=100 --cache_mode=cold --sdt=f32 --ddt=f32 --wdt=f32
 ./install/benchdnn/bin/benchdnn --op=matmul --ndims=3 --input_file=bmm_inputs.txt --cache_mode=warm
-./install/benchdnn/bin/benchdnn --op=matmul --m=9216 --k=4096 --n=512 --iters=100 --cache_mode=warm --num_weight_buffers=8 --sdt=f32 --ddt=f32 --wdt=f32
+./install/benchdnn/bin/benchdnn --op=matmul --m=1 --k=4096 --n=14336 --iters=200 --cache_mode=warm --sdt=bf16 --ddt=bf16 --wdt=bf16
 ```
+
+#### Which mode to use
+
+- Optimizing for a model, or predicting its matmul time: use `warm`, and check it against the model with the replay below. Warm assumes the model's weights exceed the caches; for a model whose weights fit in them, `hot` is the closer bound.
+- Comparing kernels' compute: `hot` on compute-bound shapes (large M). On such shapes all three modes are close.
+- Memory-bound shapes (decode, M up to 32): `hot` is far from a model; use `warm`.
+
+#### Model replay: checking a mode against a real model
+
+`scripts/benchdnn_model_replay.py` turns a model run into a BenchDNN workload and measures how well each mode predicts it:
+
+```sh
+# 1. Run the model with the per-call profiler (one "LOWOHA matmul_direct:" line per call)
+ZENDNNL_ENABLE_PROFILER=1 ZENDNNL_PROFILE_LOG_LEVEL=4 <model command> > model.log 2>&1
+# 2. Call classes and a replay input file (the model's weight footprint is printed)
+python3 scripts/benchdnn_model_replay.py extract model.log -o replay/
+# 3. Replay hot, warm and cold with the model's thread count, CPU binding and allocator
+BENCHDNN_BIN=./build/benchdnn/benchdnn replay/replay.sh
+# 4. The error of each mode, per call class and by phase (decode, mid, prefill)
+python3 scripts/benchdnn_model_replay.py compare replay/model_calls.csv replay/bench_*.txt
+```
+
+The comparison only means something if the model and the replay run under the same conditions:
+
+- The matmul threads run alone on their cores. A serving framework's other threads (the engine loop, the frontend, tokenization) must not share those cores: one preempted thread stalls every parallel region at its barrier, which slows the model's matmuls in every phase and has nothing to do with caches. With vLLM, set `VLLM_CPU_OMP_THREADS_BIND` to the matmul cores and start the process on those cores plus spare ones, the matmul cores first (vLLM binds memory to the NUMA node of the first CPU it may run on), for example `numactl --physcpubind=<node cores>,<spare cores> --membind=<node>`.
+- Memory is local to the matmul cores, in the model and in the replay.
+- Nothing else heavy runs on the same socket while either is measured. Cores of one socket share a power budget, so a busy neighbour lowers the clock and slows compute-bound calls.
+
+A call that `matmul_direct` hands to the grouped path logs `kernel=group_matmul`. BenchDNN cannot name that kernel, so the replay row names the kernel `none`, which lets the library route it the same way.
+
+Classes a BenchDNN row cannot express are listed in `model_calls.csv` but not replayed: batched calls, gated activations, strided operands (leading dimensions other than dense ones), and clip or binary post-ops (the profile line logs neither clip's bounds nor a binary operand's shape). `compare` lists every class it could not compare, with the reason and its share of the model's matmul time.
+
+`model_calls.csv` also reports each class's median reuse distance: the bytes of other weights read between two uses of one weight. Compared with the `[CACHE]` total it says whether that layer's weights could still be cached when it runs again.
 
 ---
 

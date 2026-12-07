@@ -16,6 +16,9 @@
 
 #include "matmul_tensor_factory.hpp"
 
+#include <algorithm>
+#include <cstring>
+
 namespace zendnnl {
 namespace benchdnn {
 namespace matmul {
@@ -386,6 +389,143 @@ int create_binary_post_ops_tensors(tensor_factory_t &tensor_factory,
         binary_post_ops_tensors.push_back(binary_tensors);
     }
     return OK;
+}
+
+namespace {
+
+// Bytes of a quantization scale or zero point of the given dims and type.
+size_t quant_bytes(const std::vector<uint64_t> &dims, data_type_t dt) {
+    if (dims.empty()) { return 0; }
+    size_t elements = 1;
+    for (const auto d : dims) {
+        elements *= d;
+    }
+    return elements * size_of(dt);
+}
+
+// Layouts a copy reproduces: anything else (blocked, broadcast, oblique)
+// carries state the copy would lose.
+bool is_plain(const tensor_t &tensor) {
+    const uint16_t plain = static_cast<uint16_t>(tensor_layout_t::aligned)
+            | static_cast<uint16_t>(tensor_layout_t::transpose)
+            | static_cast<uint16_t>(tensor_layout_t::quantized);
+    return (tensor.get_layout() & ~plain) == 0;
+}
+
+tensor_t copy_buffer(const std::vector<uint64_t> &dims, data_type_t dt,
+        const void *data, size_t bytes, const std::string &name) {
+    auto copy = tensor_t()
+                        .set_name(name)
+                        .set_size(dims)
+                        .set_data_type(dt)
+                        .set_storage();
+    copy.create();
+    std::memcpy(copy.get_raw_handle_unsafe(), data, bytes);
+    return copy;
+}
+
+// A tensor of the size, type, order and quantization of `src`, holding its
+// bytes.
+tensor_t copy_plain(const tensor_t &src) {
+    // The order carries a transposed weight's strides: the factory transposes
+    // with set_order alone, without the transpose layout bit.
+    auto copy = tensor_t()
+                        .set_name(src.get_name())
+                        .set_size(src.get_size())
+                        .set_aligned_size(src.get_aligned_size())
+                        .set_order(src.get_order())
+                        .set_data_type(src.get_data_type())
+                        .set_storage();
+    if (src.is_quantized()) {
+        if (src.get_quant_scale_raw_handle_const() != nullptr) {
+            const auto dims = src.get_quant_scale_size();
+            copy.set_quant_scale(
+                    copy_buffer(dims, src.get_quant_scale_data_type(),
+                            src.get_quant_scale_raw_handle_const(),
+                            quant_bytes(dims, src.get_quant_scale_data_type()),
+                            src.get_name() + "_scale"));
+        }
+        if (src.get_quant_subtype() == quant_subtype_t::asymmetric
+                && src.get_quant_zero_raw_handle_const() != nullptr) {
+            const auto dims = src.get_quant_zero_size();
+            copy.set_quant_zero_point(
+                    copy_buffer(dims, src.get_quant_zero_data_type(),
+                            src.get_quant_zero_raw_handle_const(),
+                            quant_bytes(dims, src.get_quant_zero_data_type()),
+                            src.get_name() + "_zp"));
+        }
+    }
+    copy.create();
+    std::memcpy(copy.get_raw_handle_unsafe(), src.get_raw_handle_unsafe(),
+            src.get_buffer_sz_bytes());
+    return copy;
+}
+
+} // namespace
+
+size_t weight_set_bytes(const std::vector<tensor_t> &weights) {
+    std::vector<std::pair<const void *, size_t>> ranges;
+    for (const auto &w : weights) {
+        add_tensor_ranges(ranges, w);
+    }
+    size_t bytes = 0;
+    for (const auto &r : ranges) {
+        bytes += r.second;
+    }
+    return bytes;
+}
+
+int fill_weight_pool(tensor_factory_t &tensor_factory, const MatmulConfig &cfg,
+        std::vector<std::vector<tensor_t>> &pool, int sets,
+        const global_options &options, bool isLOWOHA) {
+    if (pool.empty() || sets < 1) { return NOT_OK; }
+    const bool copyable = std::all_of(pool[0].begin(), pool[0].end(), is_plain);
+    pool.resize(sets);
+    for (int s = 1; s < sets; ++s) {
+        pool[s].clear();
+        if (copyable) {
+            for (const auto &w : pool[0]) {
+                pool[s].push_back(copy_plain(w));
+            }
+        } else if (create_weights_tensor(
+                           tensor_factory, cfg, pool[s], options, isLOWOHA)
+                != OK) {
+            return NOT_OK;
+        }
+    }
+    return OK;
+}
+
+void add_tensor_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
+        const tensor_t &tensor) {
+    ranges.emplace_back(
+            tensor.get_raw_handle_unsafe(), tensor.get_buffer_sz_bytes());
+    if (!tensor.is_quantized()) { return; }
+    ranges.emplace_back(tensor.get_quant_scale_raw_handle_const(),
+            quant_bytes(tensor.get_quant_scale_size(),
+                    tensor.get_quant_scale_data_type()));
+    if (tensor.get_quant_subtype() == quant_subtype_t::asymmetric) {
+        ranges.emplace_back(tensor.get_quant_zero_raw_handle_const(),
+                quant_bytes(tensor.get_quant_zero_size(),
+                        tensor.get_quant_zero_data_type()));
+    }
+}
+
+std::vector<std::pair<const void *, size_t>> layer_operand_ranges(
+        const tensor_t &input, const std::vector<tensor_t> &output,
+        const std::vector<tensor_t> &bias,
+        const std::vector<std::vector<tensor_t>> &binary_post_ops,
+        size_t layer) {
+    std::vector<std::pair<const void *, size_t>> ranges;
+    add_tensor_ranges(ranges, layer == 0 ? input : output[layer - 1]);
+    add_tensor_ranges(ranges, output[layer]);
+    if (layer < bias.size()) { add_tensor_ranges(ranges, bias[layer]); }
+    if (layer < binary_post_ops.size()) {
+        for (const auto &t : binary_post_ops[layer]) {
+            add_tensor_ranges(ranges, t);
+        }
+    }
+    return ranges;
 }
 
 } // namespace matmul

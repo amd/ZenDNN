@@ -113,6 +113,17 @@ def zone_label(ws_kb):
     elif ws_kb <= L3_KB  * 1.20: return "DRAM^"
     else:                        return "DRAM"
 
+CACHE_MODES = ("hot", "warm", "cold")
+
+def cache_roof_bw(r):
+    """Roofline BW ceiling (GB/s) for the row's benchdnn cache mode: hot keeps
+    the working set at the level it fits; warm and cold start every call with
+    nothing of it cached, so its bytes come from DRAM once (what the call
+    reuses then comes from its caches)."""
+    if r.get("cache") in ("warm", "cold"):
+        return DRAM_BW_GBS
+    return roof_bw(r["ws_kb"])
+
 def roof_bw(ws_kb):
     """Blended roofline BW ceiling (GB/s) based on working set size.
 
@@ -165,8 +176,11 @@ def enrich(rows):
         r["kn_ratio"]      = f"{r['k']//g}:{r['n']//g}"
         r.setdefault("b_kb", r["k"] * r["n"] * esz(wt_dt) / 1024)
         r["ws_kb"]         = r["ws"] / 1024
-        r["zone"]          = zone_label(r["ws_kb"])
-        r["roof_bw_val"]   = roof_bw(r["ws_kb"])
+        r.setdefault("cache", "hot")
+        # Warm and cold runs read the working set from DRAM whatever its size.
+        r["zone"]          = (zone_label(r["ws_kb"]) if r["cache"] == "hot"
+                              else "DRAM")
+        r["roof_bw_val"]   = cache_roof_bw(r)
 
         is_ovhd = r["zone"] in ("L1", "L1end")
         r["is_overhead"]   = is_ovhd
@@ -206,10 +220,25 @@ def parse(path):
         ai  = flp / ws if ws else 0
         bw  = (ws * iters / (tot_ms / 1000)) / 1e9 if tot_ms else 0
 
+        # Newer benchdnn prints the cache mode and the per-iteration median,
+        # minimum, p90 and stddev before the timing triple; the median is the
+        # time an iteration preempted by other work does not move.
+        cache = "hot"
+        if len(c) >= 23 and c[-8] in CACHE_MODES:
+            cache = c[-8]
+            try:
+                median = float(c[-7])
+            except ValueError:
+                median = 0.0
+            if median > 0:
+                avg_ms = median
+                gflops = flp / (median / 1000) / 1e9
+                bw = ws / (median / 1000) / 1e9
+
         rows.append(dict(
             m=m, k=k, n=n, iters=iters, dt=dt, cls=classify(dt),
             tot_ms=tot_ms, avg_ms=avg_ms, gflops=gflops,
-            ws=ws, ai=ai, bw=bw))
+            ws=ws, ai=ai, bw=bw, cache=cache))
     return rows
 
 def extract_algo(filename):
@@ -245,7 +274,8 @@ def parse_perf_raw(path):
 
         m = k = n = iters = 0
         dt = ""
-        gflops = tot_ms = 0.0
+        gflops = tot_ms = median = 0.0
+        cache = "hot"
         counters = {}
 
         for line in block.split('\n'):
@@ -282,6 +312,13 @@ def parse_perf_raw(path):
                         tot_ms = tm
                         flops = 2.0 * m * k * n * iters
                         gflops = flops / (tot_ms * 1e6)
+                        # Newer benchdnn prints the cache mode and the median
+                        # iteration before the total.
+                        if csv_fields[-3] in CACHE_MODES:
+                            cache = csv_fields[-3]
+                            median = float(csv_fields[-2])
+                            if median > 0:
+                                gflops = 2.0 * m * k * n / (median * 1e6)
                 except (ValueError, IndexError):
                     pass
                 continue
@@ -325,8 +362,8 @@ def parse_perf_raw(path):
             continue
 
         ws = ws_bytes(m, k, n, dt)
-        avg_ms = tot_ms / iters if iters > 0 else 0
-        bw = (ws * iters / (tot_ms / 1000)) / 1e9 if tot_ms > 0 else 0
+        avg_ms = median if median > 0 else (tot_ms / iters if iters > 0 else 0)
+        bw = ws / (avg_ms / 1000) / 1e9 if avg_ms > 0 else 0
         ai = (2.0 * m * k * n) / ws if ws > 0 else 0
         cls = classify(dt)
         wt_dt = dt.split(":")[1] if ":" in dt else dt
@@ -359,7 +396,7 @@ def parse_perf_raw(path):
 
         rows.append(dict(
             m=m, k=k, n=n, iters=iters, dt=dt, cls=cls,
-            tot_ms=tot_ms, avg_ms=avg_ms, gflops=gflops,
+            tot_ms=tot_ms, avg_ms=avg_ms, gflops=gflops, cache=cache,
             ws=ws, ai=ai, bw=bw, b_kb=b_kb,
             l2_bw_meas=l2_bw_measured, l3_bw_meas=l3_bw_measured,
             l1m_pct=l1m_pct, l2m_pct=l2m_pct, l3m_pct=l3m_pct,
@@ -447,7 +484,8 @@ def print_column_guide(show_perf=False):
   B(KB)    = B-matrix (weights) size in KB  (K x N x elem_size)
   WS(KB)   = Full working set in KB  (A + B + C = M*K*src + K*N*wt + M*N*dst)
              (For GEMV M=1, WS ≈ B. For GEMM M>1, WS includes all matrices.)
-  Zone     = Cache residency based on full working set WS = A+B+C.
+  Zone     = Cache residency based on full working set WS = A+B+C (hot rows);
+             warm and cold rows are DRAM: each call starts with nothing cached.
         L1      = WS fits in L1d (≤{L1D_KB}KB). Overhead-dominated.
         L1end   = WS 80-100% of L1d. Approaching L1 capacity wall.
         L2^     = WS 100-120% of L1d. Just spilled from L1 — L1 cliff.
@@ -460,15 +498,17 @@ def print_column_guide(show_perf=False):
         L3end   = WS 80-100% of L3/CCD ({L3_KB//1024}MB). Approaching L3 capacity wall.
         DRAM^   = WS 100-120% of L3. Just spilled from L3 — DRAM cliff.
         DRAM    = WS well beyond L3. Blended L3+DRAM bandwidth.
-  GOPS     = Measured throughput = 2*M*K*N x iters / time / 1e9
+  GOPS     = Measured throughput = 2*M*K*N / median iteration time / 1e9
+             (total time / iters when the output has no median)
   Comp%    = Compute Efficiency = GOPS / Peak_GOPS x 100
-  BW GB/s  = Operational bandwidth = WorkSet x iters / time / 1e9
+  BW GB/s  = Operational bandwidth = WorkSet / median iteration time / 1e9
              Timing-derived: assumes every byte of WS is transferred each iteration.
              Available in all modes (no perf counters needed).
   L2 BW%   = BW GB/s / L2_peak x 100 — timing-based L2 utilization estimate.
              Compare with L2BW%m (--perf) to validate: for L2-resident shapes they
              should be close; divergence means cache reuse or WS model mismatch.
-  RoofBW   = Roofline bandwidth ceiling (GB/s) — the bandwidth ceiling for this shape.
+  RoofBW   = Roofline bandwidth ceiling (GB/s) — the bandwidth ceiling for this shape
+             (DRAM for warm and cold rows; for hot rows as follows).
              Uses a blended model: the fraction of WS that fits in the faster
              cache is served at that speed; the rest from the next level.
                L1, L1end  : ovhd (overhead-dominated, not BW-limited)
@@ -590,7 +630,7 @@ def print_section(title, rows):
     print(f"{'='*155}")
 
     h = (f"{'M':>5} {'K':>6} {'N':>6} {'K:N':>6}  {'DType':>16}"
-         f"  {'WS(KB)':>8} {'Zone':>5}  {'Tot(ms)':>10}"
+         f"  {'WS(KB)':>8} {'Zone':>5} {'Cache':>5}  {'Tot(ms)':>10}"
          f"  {'GOPS':>10}  {'Comp%':>7}"
          f"  {'BW GB/s':>9}  {'L2 BW%':>7}  {'RoofBW':>7}  {'BWEff%':>7}"
          f"  {'AI(F/B)':>8}  {'B(KB)':>8}")
@@ -610,7 +650,7 @@ def print_section(title, rows):
 
         print(f"{r['m']:>5} {r['k']:>6} {r['n']:>6} {r['kn_ratio']:>6}"
               f"  {r['dt']:>16}"
-              f"  {r['ws_kb']:>8.1f} {r['zone']:>5}  {r['tot_ms']:>10.2f}"
+              f"  {r['ws_kb']:>8.1f} {r['zone']:>5} {r['cache']:>5}  {r['tot_ms']:>10.2f}"
               f"  {r['gflops']:>10.2f}  {r['comp_pct']:>6.2f}%"
               f"  {r['bw']:>9.2f}  {l2_bw_pct:>6.1f}%  {roof_str}  {eff_str}"
               f"  {r['ai']:>8.1f}  {r['b_kb']:>8.1f}")
@@ -649,7 +689,9 @@ def compare_algos(files):
             continue
         algo_data[algo_id] = {}
         for r in rows:
-            key = (r["m"], r["k"], r["n"], r["dt"])
+            # A cache sweep's rows of one shape differ only by mode.
+            dt = r["dt"] if r.get("cache", "hot") == "hot" else f"{r['dt']}@{r['cache']}"
+            key = (r["m"], r["k"], r["n"], dt)
             algo_data[algo_id][key] = r
 
     algo_ids = sorted(algo_data.keys(), key=lambda x: int(x) if x.isdigit() else 999)

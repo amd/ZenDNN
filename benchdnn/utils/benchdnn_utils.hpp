@@ -86,7 +86,8 @@ struct global_options {
     // Sweep-specific options (used by --sweep).
     bool sweep_enabled; /**< Expand model-file shapes across M and sweep dtypes. */
     std::string
-            m_sweep_str; /**< Colon-separated M values for --sweep (empty = default). */
+            m_sweep_str; /**< Colon-separated M values for --sweep (empty = default,
+                      "keep" = each row's own M). */
     std::string
             dtype_sweep_str; /**< Comma-separated sweep dtypes or "all" for --dtype_sweep. */
     std::string
@@ -320,17 +321,97 @@ inline const std::vector<std::string> VALID_KERNEL_NAMES
 bool validateMatmulKernelName(const std::string &kernel_name);
 
 /**
-* @brief Simulates cold cache conditions by flushing the entire cache.
+ * @brief The caches this process can use.
+ *
+ * Read from sysfs for every CPU the OpenMP team may run on (the union of its
+ * threads' affinity masks): the L1d and L2 of one core, one L3 instance, and
+ * how many distinct L2 and L3 instances those CPUs span. On AMD EPYC each L3 instance is one CCD, so a run over
+ * eight CCDs holds eight L3s' worth of data. Where the topology cannot be
+ * read (no sysfs, Windows), the counts and sizes are 0 and the cache flush
+ * falls back to CPU 0's cache size.
+ */
+struct CacheTopology {
+    size_t l1d_bytes = 0; /**< L1 data cache of one core. */
+    size_t l2_bytes = 0; /**< L2 of one core. */
+    size_t l3_bytes = 0; /**< One L3 instance. */
+    int cpus = 0; /**< CPUs in the affinity mask. */
+    int l2_instances = 0; /**< Distinct L2 caches those CPUs use. */
+    int l3_instances = 0; /**< Distinct L3 caches those CPUs use. */
+    std::vector<int> l2_of_cpu; /**< CPU number -> L2 instance, -1 if unused. */
+    std::vector<int> l3_of_cpu; /**< CPU number -> L3 instance, -1 if unused. */
+
+    /** @brief Every L1d, L2 and L3 byte the process's CPUs hold at once. */
+    size_t aggregate_bytes() const {
+        return static_cast<size_t>(l2_instances) * (l1d_bytes + l2_bytes)
+                + static_cast<size_t>(l3_instances) * l3_bytes;
+    }
+};
+
+/** @brief The cache topology of this process, read on first use. */
+const CacheTopology &get_cache_topology();
+
+/**
+ * @brief The CPUs the OpenMP team may run on: the union of its threads'
+ *        affinity masks (empty on Windows or when it cannot be read).
+ */
+std::vector<int> team_cpu_list();
+
+/**
+* @brief Empties the caches of every core in the OpenMP team.
 *
-* This function allocates a buffer of the specified size and iterates over it,
-* accessing each cache line and using _mm_clflush to evict it from all cache levels
-* (L1, L2, and LLC). This ensures a cold cache state before benchmarking operations,
-* providing more accurate performance measurements under realistic conditions.
+* Each team thread reads a buffer of twice its share of the caches it sits
+* behind: its core's L1d and L2, and the L3 divided among the team threads on
+* that L3. The reads leave the caches full of clean lines, which the timed
+* call evicts at no cost, and push out whatever an earlier call left there,
+* including copies the library made (packed weights) that BenchDNN cannot
+* address. A thread whose CPU is unknown, and Windows, use twice
+* @p cache_size.
 *
-* @param cache_size The total size (in bytes) of the cache to flush, typically covering
-*                   the sum of all cache levels (L1d + L1i + L2 + LLC).
+* @param cache_size The cache of CPU 0 (L1d + L1i + L2 + its L3), the amount
+*                   used where the topology is unknown.
 */
 void flush_cache(size_t cache_size);
+
+/**
+ * @brief Evicts every cache line of the given ranges from all caches.
+ *
+ * clflush invalidates a line in every cache of the coherence domain and
+ * writes it back if dirty, so the next access reads memory, wherever the
+ * line was cached and however the allocator placed the buffer. The OpenMP
+ * team splits each range.
+ *
+ * @param ranges Start address and size in bytes of each range; empty ones
+ *               are skipped.
+ */
+void flush_ranges(const std::vector<std::pair<const void *, size_t>> &ranges);
+
+/**
+ * @brief Makes the allocator keep freed memory mapped for the process's life.
+ *
+ * The library allocates some buffers inside a call (a dynamically quantized
+ * source, for one) and frees them before it returns. In a model, the other
+ * live allocations keep such a block in use, so the next call gets it back
+ * already mapped. In a loop of identical calls an allocator that hands freed
+ * memory back to the system (glibc trimming its heap or unmapping a large
+ * block; jemalloc purging after its decay time) makes every call fault the
+ * block in again, which a model does not pay. glibc is told never to trim
+ * and never to map a block on its own (a block a worker thread asks for
+ * beyond its arena's heap limit is still mapped); a preloaded jemalloc is
+ * told never to purge. Other allocators are left as they are.
+ */
+void keep_freed_memory_mapped();
+
+/** @brief Statistics of per-iteration times, in milliseconds. */
+struct SampleStats {
+    double median = 0.0; /**< Middle iteration; the mean of the two middle
+                          ones for an even count. */
+    double min = 0.0; /**< Fastest iteration. */
+    double p90 = 0.0; /**< 90th percentile (nearest rank). */
+    double stddev = 0.0; /**< Sample standard deviation. */
+};
+
+/** @brief Statistics of @p samples; all zero when it is empty. */
+SampleStats summarize_samples(std::vector<double> samples);
 
 /**
 * @brief Reads and returns the cache size from a specified sysfs path.

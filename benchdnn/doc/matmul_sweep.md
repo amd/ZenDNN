@@ -31,7 +31,7 @@ quantization metadata.
 | Flag | Values | Default | Behavior |
 |------|--------|---------|----------|
 | `--sweep` | `true\|false\|1\|0` | `false` | Master switch. When off, input rows run as-is. |
-| `--m_sweep` | `M[:M:...]` | *(omitted)* | Colon-separated M list. When `--sweep=true` and `--m_sweep` is **omitted**, uses built-in default M list. When `--m_sweep=` is explicitly passed empty, that is an error. |
+| `--m_sweep` | `M[:M:...]` or `keep` | *(omitted)* | Colon-separated M list. `keep` keeps each row's own M (so `--dtype_sweep` or `--cache_sweep` runs at the file's M; a model-file row without M keeps M = 1). When `--sweep=true` and `--m_sweep` is **omitted**, uses built-in default M list. When `--m_sweep=` is explicitly passed empty, that is an error. |
 | `--dtype_sweep` | `all` or comma-separated names | *(omitted)* | When **omitted**, each row keeps its file dtype (**M-only sweep**). When set, catalog profiles are applied (see [Dtype sweep catalog](#dtype-sweep-catalog)). |
 | `--cache_sweep` | `hot,cold,warm` (comma subset) | *(omitted)* | When omitted, each config inherits global `--cache_mode` (default `hot`). |
 | `--sweep_dedup` | `true\|false\|1\|0` | `true` | When `true`, collapse identical expanded configs. When `false`, keep every expanded row (including DistilBERT/BERT repeats and catalog dtypes that reduce to the same config). |
@@ -199,11 +199,20 @@ The runner adds process-level sweeps and forwards in-binary sweep flags:
 | `-d, --dtype-sweep list\|all` | Forwarded as `--sweep=true --dtype_sweep=...` |
 | `--keep-duplicates` | Forwarded as `--sweep_dedup=false` (keep every expanded row) |
 | `-a, --algo N[,N,...]` | `ZENDNNL_MATMUL_ALGO` / `ZENDNNL_BMM_ALGO` |
-| `-i, --input shortcut\|path` | Input file (shortcuts in script header) |
+| `-i, --input shortcut\|path` | Input file: `llm`, `non_llm`, `vision` (the shape files above), `hf`, `timm`, `torchbench` (PyTorch model files), and the legacy eval shortcuts in the script header |
+| `-P, --perf-internal [profile]` | `--perf-counters=<profile>`: `cache`, `tlb`, `stalls` or `mem` |
+
+**How it runs:**
+
+- **CPUs:** the first `N` CPUs of the process's affinity mask, so a container's or pod's cpuset is honored. They're bound with `numactl` or, without it, `taskset`. libgomp threads are pinned with `OMP_PROC_BIND=close OMP_PLACES=cores` unless libiomp5 is preloaded (`KMP_AFFINITY`). A warning names any bound CPU more than 20% busy with other work.
+- **Model files:** files whose rows start with a model name (`Model,M,K,N`) run with `--input_model_file`.
+- **Binary and allocator:** `BENCHDNN_BIN` selects the binary. `JEMALLOC_LIB` and `IOMP_LIB` are preloaded when present, and set empty to skip; the run prints what was preloaded.
+- **Run record:** each core count writes `<outdir>/run_env_<time>_<N>c.txt`, recording the current HEAD of the source tree the binary was built from (found through its build directory's CMake cache; the binary carries no commit, so the record says when HEAD moved after the build or the tree has uncommitted changes), the binary checksum, CPUs, OpenMP and allocator settings, THP and `ZENDNNL_*` variables.
+- **Output location:** the script runs from `<outdir>`, so BenchDNN's timings CSV lands there beside the console output.
 
 **Constraints:**
 
-- `-d` without `-m` still uses the default M list → result is **M × dtype**
+- `-d` without `-m` still uses the default M list → result is **M × dtype**; pass `-m keep` to run each row at its own M
 - Combining `-m`/`-d` with `-p/--perf` warns that external `perf stat` aggregates across all expanded configs. Internal counters (`-P`) are measured per expanded config.
 
 ---
@@ -277,6 +286,57 @@ done
   -m 1:10:64:100:384:1000:1100:10000:10100 \
   -d all --keep-duplicates -t 128
 ```
+
+## A/B check of a change (`scripts/benchdnn_ab_compare.py`)
+
+A matmul pull request shows its effect with this check: the BenchDNN binary of
+the merge base and of the PR head, built alike, run on the same CPUs in turn
+(base, PR, then PR, base, ...) for several rounds, through the runner script.
+
+| Tier | Inputs | Use |
+|------|--------|-----|
+| `smoke` (default) | `benchmark_sweep/smoke_matmul_shapes.txt`: distinct shapes evenly spaced by size from the six files below, written by `scripts/benchdnn_smoke_shapes.py` | every matmul PR |
+| `full` | `llm_matmul_shapes.txt`, `non_llm_matmul_shapes.txt`, `prefill_vision_kn_shapes.txt` (M sweep, default `1:32:512:2048`) and `pytorch_hugging_face_matmul.txt`, `pytorch_timm_matmul.txt`, `pytorch_torchbench_matmul.txt` (their own M) | PRs that change a kernel, a default, routing or packing |
+
+Both tiers run every dtype of `--dtypes` (default `bf16,int8_per_token,int4_dyn_per_group`)
+in every cache mode of `--modes` (default `warm,hot`): warm for what a model sees, hot
+for the compute ceiling. Non-template inputs run with `--m_sweep=keep`.
+
+```sh
+numactl --cpunodebind=<node> --membind=<node> python3 scripts/benchdnn_ab_compare.py run \
+    --base-bin <merge-base build>/benchdnn --pr-bin <PR build>/benchdnn \
+    --tier smoke --repeats 3 -o ab_out
+# The same comparison for a setting instead of a binary:
+python3 scripts/benchdnn_ab_compare.py run --base-bin B --pr-bin B \
+    --base-env ZENDNNL_MATMUL_ALGO=1 --pr-env ZENDNNL_MATMUL_ALGO=3 -o ab_algo
+# Re-report a run directory (another threshold, more rows listed):
+python3 scripts/benchdnn_ab_compare.py report ab_out --threshold 5 --top 20
+```
+
+- **Change** of a configuration: the PR median over the base median, each the median of
+  its per-round medians; negative is faster. **Noise**: the larger spread (max / min - 1)
+  of the two sides over the rounds.
+- A configuration counts as a regression or an improvement only when its change exceeds
+  `--threshold` (default 3%) and `--noise-factor` times its noise (default 3: three rounds
+  understate the spread). An A/A run, the same binary on both sides, flags nothing at the
+  defaults; run one to check a machine. `--fail-on-regression` makes the run exit 1 when any
+  configuration regressed, and 2 when none did but the comparison is incomplete.
+- A configuration is compared only with a result in every round on both sides; the report
+  counts the others as incomplete. `run` needs at least two rounds and an empty output
+  directory, and first checks that both binaries have this check's BenchDNN options and
+  result columns (`--m_sweep=keep`, cache mode, median): a base older than them cannot be
+  compared this way.
+- `ab_report.md` gives the setup (both commits and binary checksums, tier, rounds, threads,
+  algorithm, allocator, THP, governor), the totals, the geomean change by input, mode and
+  dtype and by phase, and the worst regressions and best improvements, as percentages only:
+  paste it into the PR. `ab_rows.csv` holds every configuration.
+- Run on dedicated CPUs of one NUMA node with local memory, nothing heavy on the same
+  socket (cores of a socket share a power budget), the deployment's allocator, and the
+  same `ZENDNNL_*` settings for both sides. The check warns, and the report records, when
+  CPUs of the socket outside the run are busy.
+- The two binaries are compared as built: a PR that also changes BenchDNN itself measures
+  both changes.
+- `scripts/run_mini_benchdnn.sh` runs one binary in one mode; this check compares two.
 
 ## Limitations
 

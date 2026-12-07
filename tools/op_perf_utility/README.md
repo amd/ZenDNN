@@ -114,10 +114,15 @@ A shape is `m=..,n=..,k=..` with optional `batch`, `src`, `wei`, `dst` (`f32`, `
 `wei_scale_tensor`, `src_group`, `src_scale_bytes`, `src_scale_tensor`, `gated`,
 `binary` (binary post-ops), `binary_dt`, `per_batch_operands` and `threads`.
 `report` reads benchdnn's matmul CSV (its `Summary` rows skipped) or its printed result
-lines (a batched call's batch size, the fields of a matmul input line, then the total):
-types, bias, post-ops, the granularity (per tensor, channel or group) and types of the
-weight and source scales, and source quantization. A call's time is its total over the
-iterations, since both printed times have two decimals.
+lines (a batched call's batch size, the fields of a matmul input line, then the cache
+mode and median where benchdnn prints them, then the total): types, bias, post-ops, the
+granularity (per tensor, channel or group) and types of the weight and source scales,
+and source quantization. A call's time is its median iteration where benchdnn prints
+one, else its total over the iterations, since the average has two decimals. A row
+benchdnn ran in `warm` or `cold` cache mode starts each call with nothing of it cached,
+so `report` prices every compulsory byte at DRAM bandwidth (what the call reuses then
+comes from its caches); a cold row of a memory-bound shape can exceed 100 %, since the L3
+keeps part of the weight set cold re-reads. `--cold` rates the other rows with cold weights.
 
 - **Work:** FLOPs = 2 M N K x batch. The compulsory bytes move each operand once: the
   weights and their scales (an s8 weight one scale per column, per group of K rows or

@@ -41,11 +41,31 @@ set -euo pipefail
 #   --keep-duplicates             Forwarded as --sweep_dedup=false. Keep every expanded
 #                                 row (do not collapse identical DistilBERT/BERT shapes,
 #                                 or catalog dtypes that reduce to the same config).
-#   -p, --perf [profile]          External perf stat (matmul/bmm only)
-#   -P, --perf-internal [profile] Internal perf counters (matmul/bmm only)
+#   -p, --perf [profile]          External perf stat (matmul/bmm only);
+#                                 profile: cache (default), tlb, stalls
+#   -P, --perf-internal [profile] Internal perf counters (matmul/bmm only);
+#                                 profile: cache (default), tlb, stalls, mem
 #   -h, --help                    Show this help
 #
+# CPUs: the first N CPUs this process may run on (its affinity mask, so a
+# container's or pod's cpuset is honored), bound with numactl or taskset.
+# libgomp threads are pinned with OMP_PROC_BIND=close OMP_PLACES=cores unless
+# libiomp5 is preloaded (KMP_AFFINITY) or the caller set them. The run
+# environment is written to <outdir>/run_env_<time>_<N>c.txt per core count.
+#
+# Environment: BENCHDNN_BIN (binary, default build/benchdnn/benchdnn),
+# JEMALLOC_LIB / IOMP_LIB (preloaded when present; set empty to skip).
+#
+# Input files whose rows start with a model name (Model,M,K,N) run with
+# --input_model_file; other files with --input_file.
+#
 # Input shortcuts (matmul):
+#   llm              -> benchmark_sweep/llm_matmul_shapes.txt (with -m / -d)
+#   non_llm          -> benchmark_sweep/non_llm_matmul_shapes.txt
+#   vision           -> benchmark_sweep/prefill_vision_kn_shapes.txt
+#   hf               -> pytorch_hugging_face_matmul.txt (model file)
+#   timm             -> pytorch_timm_matmul.txt (model file)
+#   torchbench       -> pytorch_torchbench_matmul.txt (model file)
 #   bf16             -> benchmark_sweep/bf16_generative_models_eval.txt
 #   fp32             -> benchmark_sweep/fp32_generative_models_eval.txt
 #   bf16_pytorch     -> benchmark_sweep/bf16_pytorch_models_eval.txt
@@ -100,7 +120,7 @@ ALGOS=()
 VERS=()
 
 show_help() {
-    sed -n '3,/^# ====/p' "$0" | sed 's/^# //' | sed 's/^#//'
+    awk 'NR > 1 && /^#/ { p = 1 } p && !/^#/ { exit } p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -125,14 +145,16 @@ while [[ $# -gt 0 ]]; do
         -o|--outdir)  OUTDIR="$2"; shift 2 ;;
         -p|--perf)
             PERF_MODE=1
-            if [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls)$ ]]; then
+            if [[ "${2:-}" == "mem" ]]; then
+                echo "ERROR: the mem profile is counted in process only: use -P mem" >&2; exit 1
+            elif [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls)$ ]]; then
                 PERF_PROFILE="$2"; shift 2
             else
                 PERF_PROFILE="cache"; shift
             fi ;;
         -P|--perf-internal)
             PERF_MODE=2
-            if [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls)$ ]]; then
+            if [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls|mem)$ ]]; then
                 PERF_PROFILE="$2"; shift 2
             else
                 PERF_PROFILE="cache"; shift
@@ -166,6 +188,12 @@ elif [[ "$OP" == "bmm" ]]; then
     esac
 else
     case "$INPUT_ARG" in
+        llm|LLM)                       INPUT_FILE="$SWEEP_DIR/llm_matmul_shapes.txt"; TAG="llm" ;;
+        non_llm|NON_LLM)               INPUT_FILE="$SWEEP_DIR/non_llm_matmul_shapes.txt"; TAG="non_llm" ;;
+        vision|VISION)                 INPUT_FILE="$SWEEP_DIR/prefill_vision_kn_shapes.txt"; TAG="vision" ;;
+        hf|HF)                         INPUT_FILE="$REPO_ROOT/benchdnn/input/matmul/pytorch_hugging_face_matmul.txt"; TAG="hf" ;;
+        timm|TIMM)                     INPUT_FILE="$REPO_ROOT/benchdnn/input/matmul/pytorch_timm_matmul.txt"; TAG="timm" ;;
+        torchbench|TORCHBENCH)         INPUT_FILE="$REPO_ROOT/benchdnn/input/matmul/pytorch_torchbench_matmul.txt"; TAG="torchbench" ;;
         bf16|BF16)                     INPUT_FILE="$SWEEP_DIR/bf16_generative_models_eval.txt"; TAG="bf16" ;;
         fp32|FP32)                     INPUT_FILE="$SWEEP_DIR/fp32_generative_models_eval.txt"; TAG="fp32" ;;
         bf16_pytorch|BF16_PYTORCH)     INPUT_FILE="$SWEEP_DIR/bf16_pytorch_models_eval.txt";    TAG="bf16_pytorch" ;;
@@ -180,6 +208,17 @@ fi
 
 if [ ! -f "$INPUT_FILE" ]; then
     echo "ERROR: input file not found: $INPUT_FILE"; exit 1
+fi
+INPUT_FILE="$(cd "$(dirname "$INPUT_FILE")" && pwd)/$(basename "$INPUT_FILE")"
+
+# A model file's rows start with the model name; an input file's with M.
+# grep stops at the first row itself: a head closing the pipe early would kill
+# it with SIGPIPE, which pipefail turns into a failed run.
+FIRST_FIELD="$({ grep -m1 -v -E '^[[:space:]]*(#|$)' "$INPUT_FILE" || true; } | cut -d, -f1 | tr -d '[:space:]')"
+if [[ "$OP" != "grp_matmul" && -n "$FIRST_FIELD" && ! "$FIRST_FIELD" =~ ^[0-9]+$ ]]; then
+    INPUT_FLAG="--input_model_file=$INPUT_FILE"
+else
+    INPUT_FLAG="--input_file=$INPUT_FILE"
 fi
 
 # --- Resolve core-count sweep (comma-separated -t sweeps cores) ---
@@ -251,25 +290,104 @@ else
 fi
 
 # --- Locate benchdnn ---
-BENCHDNN_BIN="$REPO_ROOT/build/benchdnn/benchdnn"
-if [ ! -f "$BENCHDNN_BIN" ]; then
-    BENCHDNN_BIN="$REPO_ROOT/build/install/benchdnn/bin/benchdnn"
+if [[ -z "${BENCHDNN_BIN:-}" ]]; then
+    BENCHDNN_BIN="$REPO_ROOT/build/benchdnn/benchdnn"
+    if [ ! -f "$BENCHDNN_BIN" ]; then
+        BENCHDNN_BIN="$REPO_ROOT/build/install/benchdnn/bin/benchdnn"
+    fi
 fi
 if [ ! -f "$BENCHDNN_BIN" ]; then
-    echo "ERROR: benchdnn not found in build/ or build/install/"; exit 1
+    echo "ERROR: benchdnn not found (BENCHDNN_BIN, build/ or build/install/)"; exit 1
 fi
+BENCHDNN_BIN="$(cd "$(dirname "$BENCHDNN_BIN")" && pwd)/$(basename "$BENCHDNN_BIN")"
+
+# The current HEAD of the source tree BENCHDNN_BIN was built from (found
+# through the CMake cache of the build directory it sits in; not this script's
+# checkout, which differs when comparing binaries). The binary carries no
+# commit of its own, so this is the commit it was built from only if the tree
+# has not moved since: say when HEAD moved after the binary was written, or
+# the tree has uncommitted changes.
+benchdnn_source_head() {
+    local dir src=""
+    dir="$(dirname "$BENCHDNN_BIN")"
+    while [[ "$dir" != "/" && -z "$src" ]]; do
+        if [[ -f "$dir/CMakeCache.txt" ]]; then
+            src="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$dir/CMakeCache.txt")"
+        fi
+        dir="$(dirname "$dir")"
+    done
+    local head moved built
+    if [[ -n "$src" ]] && head="$(git -C "$src" rev-parse --short HEAD 2>/dev/null)"; then
+        # The reflog entry's time (HEAD@{<unix time>}), not the commit's.
+        moved="$(git -C "$src" log -g -1 --date=unix --format=%gd HEAD 2>/dev/null || true)"
+        moved="${moved//[^0-9]/}"
+        built="$(stat -c %Y "$BENCHDNN_BIN" 2>/dev/null || echo 0)"
+        if [[ -n "$moved" ]] && (( moved > built )); then
+            head+=" (HEAD moved after the binary was built: binary commit unknown)"
+        fi
+        git -C "$src" diff --quiet HEAD 2>/dev/null || head+=" (source tree has uncommitted changes)"
+        echo "$head"; return
+    fi
+    echo unknown
+}
 
 # --- Standard env ---
-: "${JEMALLOC_LIB:=/usr/local/lib/libjemalloc.so}"
-: "${IOMP_LIB:=/opt/intel/oneapi/compiler/2025.0/lib/libiomp5.so}"
+# An explicitly empty JEMALLOC_LIB / IOMP_LIB skips that preload.
+JEMALLOC_LIB="${JEMALLOC_LIB-/usr/local/lib/libjemalloc.so}"
+IOMP_LIB="${IOMP_LIB-/opt/intel/oneapi/compiler/2025.0/lib/libiomp5.so}"
+# The runs start in the output directory: make found preload paths absolute.
+[[ -f "$JEMALLOC_LIB" ]] && JEMALLOC_LIB="$(cd "$(dirname "$JEMALLOC_LIB")" && pwd)/$(basename "$JEMALLOC_LIB")"
+[[ -f "$IOMP_LIB" ]] && IOMP_LIB="$(cd "$(dirname "$IOMP_LIB")" && pwd)/$(basename "$IOMP_LIB")"
 PRELOAD_VALUE="${LD_PRELOAD-}"
-[ -f "$IOMP_LIB" ]    && PRELOAD_VALUE="${IOMP_LIB}${PRELOAD_VALUE:+:${PRELOAD_VALUE}}"
-[ -f "$JEMALLOC_LIB" ] && PRELOAD_VALUE="${JEMALLOC_LIB}${PRELOAD_VALUE:+:${PRELOAD_VALUE}}"
+USING_IOMP=0
+if [[ -n "$IOMP_LIB" && -f "$IOMP_LIB" ]]; then
+    PRELOAD_VALUE="${IOMP_LIB}${PRELOAD_VALUE:+:${PRELOAD_VALUE}}"; USING_IOMP=1
+elif [[ -n "$IOMP_LIB" ]]; then
+    echo "NOTE: $IOMP_LIB not found; using the binary's own OpenMP runtime."
+fi
+if [[ -n "$JEMALLOC_LIB" && -f "$JEMALLOC_LIB" ]]; then
+    PRELOAD_VALUE="${JEMALLOC_LIB}${PRELOAD_VALUE:+:${PRELOAD_VALUE}}"
+elif [[ -n "$JEMALLOC_LIB" ]]; then
+    echo "NOTE: $JEMALLOC_LIB not found; the library's allocations use glibc malloc."
+fi
 [ -n "$PRELOAD_VALUE" ] && export LD_PRELOAD="$PRELOAD_VALUE"
 
 export MALLOC_CONF="oversize_threshold:1,background_thread:true,metadata_thp:auto,dirty_decay_ms:-1,muzzy_decay_ms:-1"
 export KMP_AFFINITY=granularity=fine,compact,1,0
 export KMP_BLOCKTIME=1
+# Unpinned libgomp threads migrate across the cpuset and can run thousands
+# of times slower; KMP_AFFINITY only pins libiomp5.
+if [[ $USING_IOMP -eq 0 ]]; then
+    export OMP_PROC_BIND="${OMP_PROC_BIND:-close}"
+    export OMP_PLACES="${OMP_PLACES:-cores}"
+fi
+
+# --- CPUs: the first N of the process's affinity mask ---
+expand_cpu_list() {  # "0-3,8,10-11" -> one CPU per line
+    local part
+    IFS=',' read -ra _parts <<< "$1"
+    for part in "${_parts[@]}"; do
+        if [[ "$part" == *-* ]]; then seq "${part%-*}" "${part#*-}"; else echo "$part"; fi
+    done
+}
+ALLOWED_CPUS_LIST="$(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)"
+mapfile -t ALLOWED_CPUS < <(expand_cpu_list "$ALLOWED_CPUS_LIST")
+if command -v numactl >/dev/null 2>&1; then BIND_TOOL=numactl; else BIND_TOOL=taskset; fi
+bind_cmd() {  # bind_cmd <cpu list> -> the binding command prefix
+    if [[ "$BIND_TOOL" == numactl ]]; then echo "numactl --physcpubind=$1"; else echo "taskset -c $1"; fi
+}
+busy_cpus() {  # CPUs of the list busier than 20% over one second
+    local list=",$1,"
+    local a b
+    a="$(awk '/^cpu[0-9]+ /' /proc/stat)"; sleep 1; b="$(awk '/^cpu[0-9]+ /' /proc/stat)"
+    paste <(echo "$a") <(echo "$b") | awk -v list="$list" '{
+        n = NF / 2; cpu = substr($1, 4)
+        if (index(list, "," cpu ",") == 0) next
+        busy = ($(n+2)+$(n+3)+$(n+4)+$(n+7)+$(n+8)) - ($2+$3+$4+$7+$8)
+        idle = ($(n+5)+$(n+6)) - ($5+$6)
+        if (busy + idle > 0 && busy / (busy + idle) > 0.2) printf "%s ", cpu }'
+}
+RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 
 # --- Perf events ---
 case "$PERF_PROFILE" in
@@ -279,6 +397,9 @@ case "$PERF_PROFILE" in
 esac
 
 mkdir -p "$OUTDIR"
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+# BenchDNN writes its timings CSV to the working directory.
+cd "$OUTDIR"
 
 echo "================================================================"
 echo "  Benchmark: $OP"
@@ -292,12 +413,13 @@ fi
 if [[ "$OP" == "bmm" ]]; then
 echo "  ndims   : 3 (batched)"
 fi
-echo "  Cores   : ${CORE_COUNTS[*]}"
+echo "  Cores   : ${CORE_COUNTS[*]}  (of CPUs $ALLOWED_CPUS_LIST, bound with $BIND_TOOL)"
 if [[ -n "$CACHE_MODES_ARG" ]]; then
 echo "  Cache   : ${CACHE_MODES[*]}"
 else
 echo "  Cache   : hot (default)"
 fi
+echo "  Preload : ${LD_PRELOAD:-none}"
 if [[ -n "$SWEEP_ARGS" ]]; then
 echo "  M sweep : ${M_SWEEP_ARG:-(binary default)}"
 echo "  Dtype   : ${DTYPE_SWEEP_ARG:-(file dtype)}"
@@ -313,13 +435,33 @@ echo ""
 # ── Core-count sweep: run the full operator dispatch once per core count ─
 for NUM_THREADS in "${CORE_COUNTS[@]}"; do
 export OMP_NUM_THREADS="$NUM_THREADS"
-CPU_BIND="0-$((OMP_NUM_THREADS - 1))"
-if (( OMP_NUM_THREADS > $(nproc) )); then
-    echo "WARNING: requested $OMP_NUM_THREADS cores > $(nproc) available; numactl bind may fail."
+if (( OMP_NUM_THREADS > ${#ALLOWED_CPUS[@]} )); then
+    echo "ERROR: requested $OMP_NUM_THREADS cores but this process may use only ${#ALLOWED_CPUS[@]} ($ALLOWED_CPUS_LIST)"; exit 1
 fi
+CPU_BIND="$(printf '%s\n' "${ALLOWED_CPUS[@]:0:$OMP_NUM_THREADS}" | paste -sd, -)"
+BIND="$(bind_cmd "$CPU_BIND")"
 echo "################################################################"
 echo "  CORES = $OMP_NUM_THREADS   (CPU bind $CPU_BIND)"
 echo "################################################################"
+BUSY="$(busy_cpus "$CPU_BIND")"
+if [[ -n "$BUSY" ]]; then
+    echo "WARNING: CPUs $BUSY are more than 20% busy with other work; timings on them"
+    echo "         will be noisy (an OpenMP team waits for its slowest thread)."
+fi
+{
+    echo "date: $(date -Is)"; echo "host: $(hostname)"
+    echo "zendnn_source_head: $(benchdnn_source_head)"
+    echo "benchdnn: $BENCHDNN_BIN ($(md5sum "$BENCHDNN_BIN" | cut -c1-12))"
+    echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
+    echo "allowed_cpus: $ALLOWED_CPUS_LIST"; echo "bound_cpus: $CPU_BIND ($BIND_TOOL)"
+    echo "busy_cpus: ${BUSY:-none}"
+    echo "OMP_NUM_THREADS=$OMP_NUM_THREADS OMP_PROC_BIND=${OMP_PROC_BIND:-} OMP_PLACES=${OMP_PLACES:-}"
+    echo "LD_PRELOAD=${LD_PRELOAD:-}"; echo "MALLOC_CONF=$MALLOC_CONF"
+    echo "thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
+    echo "governor: $(cat /sys/devices/system/cpu/cpu${ALLOWED_CPUS[0]}/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+    env | grep -E '^ZENDNNL_' | sort || true
+    echo "input: $INPUT_FILE"; echo "cache_modes: ${CACHE_MODES[*]:-hot}"; echo "sweep: $SWEEP_ARGS"
+} > "$OUTDIR/run_env_${RUN_STAMP}_${OMP_NUM_THREADS}c.txt"
 
 # ── Cache-mode sweep: run the operator dispatch once per cache mode ──────
 for CACHE_MODE in "${CACHE_MODES[@]}"; do
@@ -341,7 +483,7 @@ if [[ "$OP" == "grp_matmul" ]]; then
 
             ZENDNNL_GRP_MATMUL_ALGO=$ver \
             ZENDNNL_MATMUL_ALGO=$algo \
-            numactl --physcpubind="$CPU_BIND" \
+            $BIND \
                 "$BENCHDNN_BIN" --op=grp_matmul --input_file="$INPUT_FILE" \
                 $CACHE_ARG \
                 2>&1 | tee "$OUTFILE"
@@ -370,10 +512,10 @@ elif [[ "$OP" == "bmm" ]]; then
                 echo "INPUT: $line" >> "$PERF_RAW"
                 perf stat -e "$PERF_EVENTS" -- \
                     env OMP_NUM_THREADS="$OMP_NUM_THREADS" ZENDNNL_BMM_ALGO="$algo" \
-                    numactl --physcpubind="$CPU_BIND" \
+                    $BIND \
                     "$BENCHDNN_BIN" --op=matmul --ndims=3 \
                     $CACHE_ARG $SWEEP_ARGS \
-                    --input_file=/tmp/_benchdnn_single.txt \
+                    "${INPUT_FLAG%%=*}=/tmp/_benchdnn_single.txt" \
                     >> "$PERF_RAW" 2>&1
                 echo "" >> "$PERF_RAW"
                 if (( idx % 10 == 0 )) || (( idx == 1 )); then
@@ -384,18 +526,18 @@ elif [[ "$OP" == "bmm" ]]; then
         elif [[ $PERF_MODE -eq 2 ]]; then
             echo "--- BMM ALGO=$algo (internal perf) ---"
             ZENDNNL_BMM_ALGO=$algo \
-            numactl --physcpubind="$CPU_BIND" \
+            $BIND \
                 "$BENCHDNN_BIN" --op=matmul --ndims=3 \
                 "--perf-counters=$PERF_PROFILE" \
                 $CACHE_ARG $SWEEP_ARGS \
-                --input_file="$INPUT_FILE" \
+                "$INPUT_FLAG" \
                 2>&1 | tee "$OUTFILE"
             echo "--- BMM ALGO=$algo done → $OUTFILE ---"
         else
             echo "--- BMM ALGO=$algo ---"
             ZENDNNL_BMM_ALGO=$algo \
-            numactl --physcpubind="$CPU_BIND" \
-                "$BENCHDNN_BIN" --op=matmul --ndims=3 $CACHE_ARG $SWEEP_ARGS --input_file="$INPUT_FILE" \
+            $BIND \
+                "$BENCHDNN_BIN" --op=matmul --ndims=3 $CACHE_ARG $SWEEP_ARGS "$INPUT_FLAG" \
                 2>&1 | tee "$OUTFILE"
             echo "--- BMM ALGO=$algo done → $OUTFILE ---"
         fi
@@ -421,10 +563,10 @@ else
                 echo "INPUT: $line" >> "$PERF_RAW"
                 perf stat -e "$PERF_EVENTS" -- \
                     env OMP_NUM_THREADS="$OMP_NUM_THREADS" ZENDNNL_MATMUL_ALGO="$algo" \
-                    numactl --physcpubind="$CPU_BIND" \
+                    $BIND \
                     "$BENCHDNN_BIN" --op=matmul --lowoha=true \
                     $CACHE_ARG $SWEEP_ARGS \
-                    --input_file=/tmp/_benchdnn_single.txt \
+                    "${INPUT_FLAG%%=*}=/tmp/_benchdnn_single.txt" \
                     >> "$PERF_RAW" 2>&1
                 echo "" >> "$PERF_RAW"
                 if (( idx % 10 == 0 )) || (( idx == 1 )); then
@@ -435,18 +577,18 @@ else
         elif [[ $PERF_MODE -eq 2 ]]; then
             echo "--- ALGO=$algo (internal perf) ---"
             ZENDNNL_MATMUL_ALGO=$algo \
-            numactl --physcpubind="$CPU_BIND" \
+            $BIND \
                 "$BENCHDNN_BIN" --op=matmul --lowoha=true \
                 "--perf-counters=$PERF_PROFILE" \
                 $CACHE_ARG $SWEEP_ARGS \
-                --input_file="$INPUT_FILE" \
+                "$INPUT_FLAG" \
                 2>&1 | tee "$OUTFILE"
             echo "--- ALGO=$algo done → $OUTFILE ---"
         else
             echo "--- ALGO=$algo ---"
             ZENDNNL_MATMUL_ALGO=$algo \
-            numactl --physcpubind="$CPU_BIND" \
-                "$BENCHDNN_BIN" --op=matmul --lowoha=true $CACHE_ARG $SWEEP_ARGS --input_file="$INPUT_FILE" \
+            $BIND \
+                "$BENCHDNN_BIN" --op=matmul --lowoha=true $CACHE_ARG $SWEEP_ARGS "$INPUT_FLAG" \
                 2>&1 | tee "$OUTFILE"
             echo "--- ALGO=$algo done → $OUTFILE ---"
         fi

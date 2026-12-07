@@ -143,14 +143,9 @@ using zendnnl::common::size_of;
 
 // ── Run one config ──────────────────────────────────────────────────────
 //
-// `perf_ctrs` (nullable) is owned by the caller (`bench()`) so that the
-// underlying `perf_event_open()` fds are created once per process,
-// *before* any OpenMP parallel region in benchdnn.  The OMP team
-// spawned during the first config's warmup then joins the inheritance
-// subtree, and every subsequent config can do `reset/enable/disable/
-// read` without needing to re-open (which would otherwise leave the
-// already-spawned OMP pool outside the inheritance tree — see
-// `doc/perf_counters.md`).  Passing `nullptr` disables perf counter
+// `perf_ctrs` (nullable) is owned by the caller (`bench()`), which opens
+// it once per process; every config only does `reset/enable/disable/read`
+// around its timed loop.  Passing `nullptr` disables perf counter
 // collection for this config.
 
 static bool run_config(const GrpMatmulConfig &cfg, std::ostream &csv,
@@ -691,8 +686,7 @@ static bool run_config(const GrpMatmulConfig &cfg, std::ostream &csv,
 
     // ── HW perf counters ──────────────────────────────────────────────
     // The PerfCounterGroup is owned by bench() and was opened once for
-    // the whole process, before any OpenMP parallel region in benchdnn.
-    // Here we only `reset/enable` immediately before the timed loop and
+    // the whole process.  Here we only `reset/enable` immediately before the timed loop and
     // `disable/read` immediately after — warmup costs (thread spawn,
     // JIT, ITLB warmup, code-cache fills) are therefore not folded into
     // the counter totals.  `use_perf` short-circuits both branches when
@@ -760,8 +754,14 @@ static bool run_config(const GrpMatmulConfig &cfg, std::ostream &csv,
         // timing so sum_iter_ms reflects pure kernel time.
         // restore_src() is also excluded so the memcpy cost of the
         // internal-alloc warmup/restore path doesn't inflate timing.
+        // Counters pause only around work outside the call.
+        const bool cold = options.cache_mode == CacheMode::COLD;
+        const bool pause = use_perf && perf_ctrs->is_available()
+                && (internal_alloc || cold);
+        if (pause) { perf_ctrs->disable(); }
         restore_src();
-        if (options.cache_mode == CacheMode::COLD) { flush_cache(cache_size); }
+        if (cold) { flush_cache(cache_size); }
+        if (pause) { perf_ctrs->enable(); }
         auto ti0 = std::chrono::high_resolution_clock::now();
         auto st = group_matmul_direct(layout, transA, transB, Mv, Nv, Kv, alpha,
                 src_ptrs, lda, wei_ptrs, ldb, bias_ptrs, beta, dst_ptrs, ldc,
@@ -871,6 +871,8 @@ static bool run_config(const GrpMatmulConfig &cfg, std::ostream &csv,
         if (nt < 1) { nt = 1; }
         auto derived = perf_ctrs->derive(elapsed_sec, nt);
         printf("  [PERF]");
+        perf_ctrs->print_header(false);
+        printf("\n  [PERF]");
         perf_ctrs->print_values(derived, false);
         printf("\n");
         perf_ctrs->print_raw_counters();
@@ -950,28 +952,11 @@ int bench(const std::string &in_filename, const std::string &out_filename,
               << std::endl;
 
     // ── HW perf counters: open once per process ─────────────────────
-    // Lifecycle is owned here, not in run_config().  Opening before
-    // the first call to run_config() guarantees the perf_event_open()
-    // fds exist *before* any OpenMP parallel region in benchdnn — so
-    // the OMP team that libgomp / libiomp5 spawns during the first
-    // config's warmup joins the inheritance subtree of these counters
-    // (`attr.inherit=1`, `pid=getpid()` in perf_counters.cpp).
-    //
-    // For all subsequent configs we just reset/enable/disable/read
-    // around the timed loop; the same set of OMP workers stays in the
-    // inheritance subtree across the whole sweep.  Without this lift,
-    // each config opened fresh fds after the OMP pool already existed,
-    // leaving every config after the first with no descendants in its
-    // perf-event subtree.
-    //
-    // Residual limitation: Linux returns
-    //   master_task_count + sum(counts of EXITED descendants)
-    // on `read()`, i.e. *live* descendants are not walked at read
-    // time.  Persistent OMP pools never exit, so even with the lift
-    // the `[PERF]` line still reflects predominantly master-thread
-    // events.  For true process-wide aggregation use external
-    // `perf stat ./benchdnn ...` or run with `OMP_NUM_THREADS=1`.
-    // See doc/perf_counters.md for the full discussion.
+    // Lifecycle is owned here, not in run_config(): every config just
+    // does reset/enable/disable/read around its timed loop. The events
+    // are counted per CPU of the team (see perf_counters.cpp), so the
+    // threads that run the calls are counted whichever threads the
+    // OpenMP runtime uses for them.
     PerfProfile perf_profile
             = parse_perf_profile(options.perf_profile_str.c_str());
     PerfCounterGroup perf_ctrs(perf_profile);
@@ -986,6 +971,10 @@ int bench(const std::string &in_filename, const std::string &out_filename,
     }
 
     for (const auto &cfg : configs) {
+        // The previous config's weights are freed and a new weight may get
+        // their address: what the library keeps about them (packed copies,
+        // in-place images) must go first.
+        zendnnl::lowoha::matmul::clear_matmul_weight_caches();
         if (!run_config(cfg, csv, options, cache_size, perf_ctrs_ptr)) {
             std::cerr << "  ^ Failed, skipping." << std::endl;
         }

@@ -327,6 +327,12 @@ builds, dependencies, affinity, environment, warmups, iterations, and cache
 mode. Use interleaved repeated pairs, establish the noise floor, and report
 medians, aggregate impact, and worst supported-case regression. Do not hide
 regressions behind geomeans or accept a benchmark that misses the changed path.
+Measure memory-bound calls (small M) in BenchDNN's `warm` mode, which reads the
+weights from memory as a model does, not in `hot` alone; the
+[benchmark](../../benchmark/SUBSKILL.md) sub-skill says which mode answers
+which question. For a matmul PR, `scripts/benchdnn_ab_compare.py run` does this
+comparison (interleaved rounds, per-configuration noise, warm and hot); check
+the PR's report against the tier the change needs, or run it.
 
 Large/high-risk PRs may require substantially more time. Minor fixes should
 finish after proportionate evidence. Never trade required, non-excluded

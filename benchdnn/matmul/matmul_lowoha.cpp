@@ -319,11 +319,14 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
     for (auto &cfg : configs) {
         try {
             skip = false;
-            // The weights of the previous line are freed: what the native
-            // BRGEMM keeps about them goes too (an in-place image whose ends
+            // The weights of the previous line are freed: what the library
+            // keeps about them goes too. A native in-place image whose ends
             // lie outside a new weight at its address cannot be told from
-            // the image and fails that weight's calls).
-            zendnnl::lowoha::matmul::clear_matmul_native_weight_caches();
+            // the image and fails that weight's calls; an AOCL in-place
+            // record would describe a new weight at its address; and the
+            // packed copies of a warm pool would otherwise pile up over a
+            // sweep.
+            zendnnl::lowoha::matmul::clear_matmul_weight_caches();
 
             tensor_factory_t tensor_factory;
             tensor_t input_tensor;
@@ -343,56 +346,18 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
             }
 
             if (cfg.cache_mode == CacheMode::WARM) {
-                // Warm cache: rotate several weight buffers across iterations so one resident
-                // copy does not dominate timings. Auto (-1): size the pool from weight bytes vs
-                // CACHE_SIZE_MULTIPLIER * cache_size, then clamp with MIN_NUM_WEIGHT_BUFFERS and
-                // the iteration budget (cfg.iters when set, else MIN_NUM_WEIGHT_BUFFERS).
-                if (options.num_weight_buffers == -1) {
-                    int num_weight_buffers_ = (cfg.iters > 0)
-                            ? cfg.iters
-                            : MIN_NUM_WEIGHT_BUFFERS;
-                    size_t weight_bytes = 0;
-                    for (const auto &w : weights_buffer_pool[0]) {
-                        weight_bytes += w.get_buffer_sz_bytes();
-                    }
-                    auto cache_size_ = cache_size * CACHE_SIZE_MULTIPLIER;
-                    if (weight_bytes > 0 && cache_size_ > 0) {
-                        // ceil(cache_size_ / weight_bytes) + 1 so total weight bytes exceed scaled cache.
-                        num_weight_buffers = (cache_size_ + weight_bytes - 1)
-                                        / weight_bytes
-                                + 1;
-                        num_weight_buffers = std::max(
-                                num_weight_buffers, MIN_NUM_WEIGHT_BUFFERS);
-                    } else {
-                        num_weight_buffers = num_weight_buffers_;
-                    }
-                    num_weight_buffers
-                            = std::min(num_weight_buffers, num_weight_buffers_);
-                } else {
-                    // User-specified count; cannot use more buffers than benchmark iterations.
-                    if (cfg.iters > 0
-                            && options.num_weight_buffers > cfg.iters) {
-                        num_weight_buffers = cfg.iters;
-                        commonlog_warning("num_weight_buffers (",
-                                options.num_weight_buffers, ") exceeds iters (",
-                                cfg.iters, "); using ", num_weight_buffers);
-                    } else {
-                        num_weight_buffers = options.num_weight_buffers;
-                    }
+                // Warm: each call reads a different weight set from the
+                // calls just before it, as a model's layer reads weights no
+                // other layer read.
+                num_weight_buffers = warm_weight_sets(
+                        weight_set_bytes(weights_buffer_pool[0]), options);
+                if (fill_weight_pool(tensor_factory, cfg, weights_buffer_pool,
+                            num_weight_buffers, options, true)
+                        != OK) {
+                    testlog_error("create_weights_tensor failed");
+                    log_benchmark_failure(cfg);
+                    continue;
                 }
-
-                weights_buffer_pool.resize(num_weight_buffers);
-                for (size_t j = 1; j < weights_buffer_pool.size(); j++) {
-                    ret = create_weights_tensor(tensor_factory, cfg,
-                            weights_buffer_pool[j], options, true);
-                    if (ret != OK) {
-                        testlog_error("create_weights_tensor failed");
-                        log_benchmark_failure(cfg);
-                        skip = true;
-                        break;
-                    }
-                }
-                if (skip) { continue; }
             }
 
             ret = create_bias_tensor(tensor_factory, cfg, bias, options);
@@ -513,7 +478,44 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                         is_weights_const, batch_params, params);
             };
 
-            if (cfg.cache_mode == CacheMode::WARM) { flush_cache(cache_size); }
+            // Cold: every byte a timed call touches comes from memory. The
+            // operands are flushed by address, which holds however the
+            // allocator placed them; the sweep then evicts the library's own
+            // packed copies of the weights, which BenchDNN cannot address.
+            std::vector<std::pair<const void *, size_t>> cold_ranges;
+            if (cfg.cache_mode == CacheMode::COLD) {
+                add_tensor_ranges(cold_ranges, input_tensor);
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    add_tensor_ranges(cold_ranges, weights_buffer_pool[0][i]);
+                    add_tensor_ranges(cold_ranges, output_tensor[i]);
+                    if (cfg.isBiasEnabled) {
+                        add_tensor_ranges(cold_ranges, bias[i]);
+                    }
+                    for (const auto &t : binary_post_ops_tensors[i]) {
+                        add_tensor_ranges(cold_ranges, t);
+                    }
+                }
+            }
+
+            // Warm: a model runs other ops between two of its matmuls, so a
+            // call finds its source and output out of cache and every cache
+            // holding other data. Before each timed call, its operands other
+            // than the weights are flushed by address and every team thread
+            // reads its share of the caches. The weights are not flushed: no
+            // two consecutive calls read the same set, so the reads in between
+            // evict it even from a cache that keeps lines read again and
+            // again.
+            std::vector<std::vector<std::pair<const void *, size_t>>>
+                    warm_ranges;
+            if (cfg.cache_mode == CacheMode::WARM) {
+                const std::vector<tensor_t> no_biases;
+                for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                    warm_ranges.push_back(layer_operand_ranges(input_tensor,
+                            output_tensor, cfg.isBiasEnabled ? bias : no_biases,
+                            binary_post_ops_tensors, i));
+                }
+            }
+
             // warm-up iterations
             for (auto j = 0; j < cfg.warmup_iters && !skip; j++) {
                 for (size_t i = 0; i < cfg.n_values.size(); ++i) {
@@ -531,14 +533,14 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
             if (skip) { continue; }
 
             // Warm mode rotates distinct weight pointers during measurement.
-            // Run once with every weight buffer outside the
-            // timed/perf-counter region so first-use weight packing is not
-            // charged to warm-cache latency. Follow the measured rotation
-            // order and finish on buffer 0; buffer 1 is then the least
-            // recently touched entry and remains the first buffer used by the
-            // timed loop.
+            // Run every weight buffer twice outside the timed/perf-counter
+            // region: a weight's first two calls still pay for setting up
+            // its cached form, which a model's later calls never do. Follow
+            // the measured rotation order and finish on buffer 0; buffer 1 is
+            // then the least recently touched entry and remains the first
+            // buffer used by the timed loop.
             if (cfg.cache_mode == CacheMode::WARM) {
-                for (int p = 0; p < num_weight_buffers && !skip; ++p) {
+                for (int p = 0; p < 2 * num_weight_buffers && !skip; ++p) {
                     const int weight_idx = (1 + p) % num_weight_buffers;
                     for (size_t i = 0; i < cfg.n_values.size(); ++i) {
                         if (run_layer(weight_idx, i) != status_t::success) {
@@ -557,20 +559,36 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
 
             std::vector<TimingStats> time_stats_layer(cfg.n_values.size());
             std::vector<double> elapsed_ms_layer(cfg.n_values.size(), 0.0);
+            std::vector<std::vector<double>> layer_samples(cfg.n_values.size());
+            std::vector<double> iteration_samples;
+            iteration_samples.reserve(cfg.iters > 0 ? cfg.iters : 0);
 
-            if (use_perf && perf_ctrs.is_available()) {
+            const bool counting = use_perf && perf_ctrs.is_available();
+            if (counting) {
                 perf_ctrs.reset();
                 perf_ctrs.enable();
             }
 
             for (auto j = 0; j < cfg.iters && !skip; j++) {
                 if (cfg.cache_mode == CacheMode::COLD) {
+                    // The flush is not the call's traffic: keep it out of
+                    // the counters as well as the timer.
+                    if (counting) { perf_ctrs.disable(); }
+                    flush_ranges(cold_ranges);
                     flush_cache(cache_size);
+                    if (counting) { perf_ctrs.enable(); }
                 }
+                double iteration_ms = 0.0;
                 for (size_t i = 0; i < cfg.n_values.size(); ++i) {
                     const int weight_idx = (cfg.cache_mode == CacheMode::WARM)
                             ? (1 + j) % num_weight_buffers
                             : 0;
+                    if (cfg.cache_mode == CacheMode::WARM) {
+                        if (counting) { perf_ctrs.disable(); }
+                        flush_ranges(warm_ranges[i]);
+                        flush_cache(cache_size);
+                        if (counting) { perf_ctrs.enable(); }
+                    }
                     auto start_layer
                             = std::chrono::high_resolution_clock::now();
                     if (run_layer(weight_idx, i) != status_t::success) {
@@ -585,22 +603,30 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                                     end_layer - start_layer)
                                             .count());
                     elapsed_ms_layer[i] += time_taken;
+                    layer_samples[i].push_back(time_taken);
+                    iteration_ms += time_taken;
                 }
                 if (skip) {
                     log_benchmark_failure(cfg);
                     break;
                 }
+                iteration_samples.push_back(iteration_ms);
             }
 
-            if (use_perf && perf_ctrs.is_available()) {
+            if (counting) {
                 perf_ctrs.disable();
                 perf_ctrs.read();
             }
 
             if (skip) { continue; }
 
+            const SampleStats pipeline_samples
+                    = summarize_samples(iteration_samples);
             for (size_t i = 0; i < cfg.n_values.size(); i++) {
                 time_stats_layer[i].total_time_ms = elapsed_ms_layer[i];
+                time_stats_layer[i].samples
+                        = summarize_samples(layer_samples[i]);
+                time_stats_layer[i].pipeline_samples = pipeline_samples;
             }
             print_matmul_execution_summary(cfg, time_stats_layer, options);
 
@@ -616,6 +642,8 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 if (nt < 1) { nt = 1; }
                 auto derived = perf_ctrs.derive(elapsed_sec, nt);
                 printf("  [PERF]");
+                perf_ctrs.print_header(false);
+                printf("\n  [PERF]");
                 perf_ctrs.print_values(derived, false);
                 printf("\n");
                 perf_ctrs.print_raw_counters();

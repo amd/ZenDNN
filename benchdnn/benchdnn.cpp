@@ -42,6 +42,7 @@
  * @return int Status code (0 for success, non-zero for error).
  */
 int main(int argc, char **argv) {
+    benchdnn::keep_freed_memory_mapped();
     // Parse command-line arguments for operator type and input file
     std::string op, input_file;
     benchdnn::global_options options;
