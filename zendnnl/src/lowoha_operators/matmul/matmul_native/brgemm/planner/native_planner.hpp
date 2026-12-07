@@ -216,8 +216,11 @@ static_assert(offsetof(native_plan_t, rules_entry)
 /// cost_model, the cost model's choice among the rules' variants of a BF16
 /// or per-channel INT8 plan (native_cost_model.hpp); then an M = 1 call's
 /// GEMV fields.  A set pin replaces its decision, and later rules read the
-/// pinned value.  Pure: no allocation, no global state other than the kernel
-/// bounds.
+/// pinned value; a team of more threads than the physical cores of uarch
+/// plans as a domain_threads pin of native_team_domain_threads where none is
+/// set, and with or without one prices the memory terms of the cost model
+/// on the cores of a domain (shared_cores).  Pure: no allocation, no global
+/// state other than the kernel bounds.
 native_plan_t heuristic_plan(const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &params);
 
@@ -322,19 +325,23 @@ public:
             = 0;
 };
 
+struct native_hw_t;
+
 inline constexpr size_t kNativePlanCacheSlots = 8192;
 inline constexpr int kNativePlanCacheMaxM = 1024;
 
 /// Plans calls from the built-in heuristic and up to three sources.
 class native_planner_t {
 public:
-    /// Any source may be null.  uarch is what heuristic_plan reads; accel
-    /// the accel terms of the same model.
+    /// Any source may be null.  uarch is what heuristic_plan reads, with
+    /// team_hw the topology of each call's team on it (native_team_uarch of
+    /// the call's threads); accel the accel terms of the same model.
     native_planner_t(const UarchParams &uarch,
             std::unique_ptr<const native_config_source_t> override_source,
             std::unique_ptr<const native_config_source_t> table_source,
             std::unique_ptr<const native_config_source_t> rules_source,
-            const native_accel_terms_t &accel = native_accel_terms_t {});
+            const native_accel_terms_t &accel = native_accel_terms_t {},
+            const native_hw_t *team_hw = nullptr);
     ~native_planner_t();
     native_planner_t(const native_planner_t &) = delete;
     native_planner_t &operator=(const native_planner_t &) = delete;
@@ -358,9 +365,12 @@ private:
 
     /// heuristic_plan without sources; else merges the entries of the
     /// sources for p, and a layer that makes the plan illegal is dropped
-    /// with one warning.
+    /// with one warning.  With the process's topology, the plans of p take
+    /// the team's topology (native_team_uarch) and the cores of its places
+    /// (heuristic_params_t::place_cores).
     native_plan_t resolve(const native_problem_t &p) const noexcept;
-    native_plan_t resolve_layers(const native_problem_t &p) const;
+    native_plan_t resolve_layers(const native_problem_t &p,
+            const UarchParams &uarch, const heuristic_params_t &base) const;
     /// Caches plan for p unless the probe window of p is full.
     void remember(const native_problem_t &p,
             const native_plan_t &plan) const noexcept;
@@ -375,6 +385,7 @@ private:
     mutable std::atomic<uint32_t> drop_warnings_ {0};
     // Last: the members above keep their offsets.
     native_accel_terms_t accel_;
+    const native_hw_t *team_hw_ = nullptr;
 };
 
 /// The planner native_brgemm_execute uses.  Built on the first call from
@@ -387,7 +398,8 @@ const native_planner_t &native_planner();
 /// native_plan_uarch() and native_plan_accel(), or over a tuning file's
 /// machine model native_model_uarch(native_plan_uarch(native_hw()), the
 /// file's items, native_uarch_text()) and native_model_accel(the file's
-/// items, native_uarch_text()).
+/// items, native_uarch_text()), each call on the topology of its team on
+/// native_hw().
 std::unique_ptr<native_planner_t> make_native_planner(
         const char *config, const char *tuning_file);
 

@@ -105,7 +105,11 @@ The checks that hold the families apart:
 
 1. **Schema.** Run the `SchemaDump` gtest (`NativeConfigSchema.SchemaDump`) of
    the build being tuned and extract its output: `tune.py schema --extract
-   gtest.log -o schema.json`. Without `--schema`, the fixture is used, which
+   gtest.log -o schema.json`. Run it under the campaign's CPU set and OpenMP
+   binding (its `taskset`, `OMP_PLACES`, `OMP_PROC_BIND` and
+   `OMP_NUM_THREADS`): `uarch.physical_cores` and, where nothing describes
+   the L3, `uarch.l3_domain_cores` are those of the CPUs the dumping
+   process's team runs on. Without `--schema`, the fixture is used, which
    describes an example machine: only a synthetic campaign may do that. `init`
    refuses a replay or benchdnn campaign without it, and `export` refuses such a
    campaign made before unless `--hw-match none`.
@@ -326,14 +330,26 @@ The checks that hold the families apart:
    and `cores` at least the physical cores the campaign's team ran on (the
    placement its sessions recorded: the team at one thread a core, half of it
    at two; a synthetic campaign's team), but not the machine's own core count
-   or SMT setting: the entries apply only where their team has at least the
-   cores it was measured on, and every other setup takes the library's
-   built-in plan, which adapts to its team and machine. A minimum does not say
-   how the team shares its cores: the entries of a campaign at two threads a
-   core apply as well where the team has a core a thread (the export says
-   so), and `--hw-set cores=<n>`, one value, limits them to n cores. The
-   loader reads `cores` as the machine's physical cores (as the cores of the
-   process's CPU set once #997 is in). `--no-cores` leaves
+   or SMT setting: the entries apply only where the process's CPU set has at
+   least the cores their team was measured on, and every other setup takes
+   the library's built-in plan, which adapts to its team and machine. A
+   minimum does not say how the team shares its cores: the entries of a
+   campaign at two threads a core apply as well where the team has a core a
+   thread (the export says so), and `--hw-set cores=<n>`, one value, limits
+   them to n cores. The loader reads `cores` as the physical cores of the
+   CPU set of the process that loads the file, where that set holds at
+   least the process's default team (`omp_get_max_threads()` at its first
+   call into the library, whatever team a call then runs), else the
+   machine's; the other counts describe the machine. The set is read once,
+   by the thread of the process's first native call (its OpenMP places,
+   else that thread's affinity): a later change of the affinity is not
+   seen. A binding that puts the team on fewer cores of the set (close to
+   its first places, or every thread on the place of the thread that starts
+   the team) does not lower `cores`: the plans take the cores of the team's
+   places where the places are regular (no two share a CPU or a physical
+   core and each holds the same number of cores; places of one CPU each, the
+   two CPUs of a core in two places, are not), the key the set's.
+   `--no-cores` leaves
    the key out and `--hw-set cores=...` writes another value; sessions whose
    teams ran on different counts give no one requirement, and the export
    stops until one of those says it. `merge` takes the files of one block,
@@ -930,12 +946,15 @@ schema --extract`, and prints `heuristic_plan` of every line of
 `plan_cases.py cases` (the problem through `make_native_problem`, the
 machine, and the config through `parse_native_config` and
 `apply_native_config`) with the verdict of `validate_native_plan`, as
-`plan_line()` writes them. The plan fixtures are rewritten only when
-`plan_cases.py compare` finds the plan mirror giving the library's plan in
-every case; otherwise the differences are listed, field by field, and the
-mirror has to follow the library first. It prints which family fixtures it
-rewrote. Run on the build the fixtures came from, it reproduces every
-fixture byte for byte. A larger check, on one machine description
+`plan_line()` writes them. The cases of the main draw end with the cores
+draw, cases of their own draw that set the cores the process runs on:
+`compare` checks them and `fixture` leaves them out of the fixtures. The
+plan fixtures are rewritten only when `plan_cases.py compare` finds the
+plan mirror giving the library's plan in every case; otherwise the
+differences are listed, field by field, and the mirror has to follow the
+library first. It prints which family fixtures it rewrote. Run on the
+build the fixtures came from, it reproduces every fixture byte for byte.
+A larger check, on one machine description
 (`--machine l1d,l2,l3,family_l3,dom`):
 
     tools/native_brgemm_tuning/plan_dump/build.sh <worktree> /tmp/plan_dump [build dir]

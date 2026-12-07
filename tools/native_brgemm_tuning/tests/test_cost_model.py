@@ -46,6 +46,152 @@ class TestPrices(unittest.TestCase):
         self.assertEqual([CM.core_streams(u, hp) for u in (DOMAINS8, DOMAINS32)], [False, True])
         self.assertFalse(CM.core_streams(DOMAINS8, params("domain_threads=16")))
 
+    def test_teams_of_whole_domains_and_one_more_thread(self):
+        # As NativeCostModel.TeamsOfWholeDomainsAndOneMoreThread states it.
+        hp = params()
+
+        def cycles(t):
+            p = bf16(8, 4096, 4096, threads=t)
+            q = plan(DOMAINS8, p)
+            self.assertEqual((q.threads, q.col_groups), (t, 0))
+            return CM.plan_cost(q, p, DOMAINS8, hp, SCHEMA).cycles
+
+        self.assertLessEqual(cycles(33), cycles(32))
+        self.assertLessEqual(cycles(65), cycles(64))
+        self.assertLessEqual(cycles(97), cycles(96) * (100 + hp["cm_gain_pct"]) / 100.0)
+
+    def test_domains_stream_at_the_price_of_their_threads(self):
+        """The threads of an L3 domain stream at the link's time per KiB for them, at least the one-core rate, a
+        full domain at cm_mem_cycles, and every domain at cm_mem_cycles priced as full domains
+        (NativeCostModel.DomainsStreamAtThePriceOfTheirThreads)."""
+        hp = params()
+        for u, dt in ((DOMAINS8, 8), (DOMAINS32, 32)):
+            mem = CM.mem_cycles(u, hp)
+            one_core = min(float(CM.stream_cycles(u, hp)), mem)
+            for t in range(1, dt + 1):
+                p = bf16(8, 4096, 4096, t)
+                q = plan(u, p)
+                self.assertEqual(q.col_groups, 0, t)
+                c = CM.plan_cost(q, p, u, hp, SCHEMA)
+                want = mem if t >= dt else max(one_core, mem * t / dt)
+                self.assertAlmostEqual(c.stream / c.stream_kib, want, delta=1e-9 * want, msg=(dt, t))
+                f = CM.plan_cost(q, p, u, hp, SCHEMA, True)
+                self.assertAlmostEqual(f.stream / f.stream_kib, mem, delta=1e-9 * mem, msg=(dt, t))
+        slow_core = params("cm_stream_cycles=1")
+        for t in (8, 16, 24, 32, 64):
+            for m in (8, 64, 1024):
+                p = bf16(m, 4096, 4096, t)
+                q = plan(DOMAINS8, p)
+                self.assertEqual(CM.plan_cost(q, p, DOMAINS8, hp, SCHEMA).cycles,
+                                 CM.plan_cost(q, p, DOMAINS8, slow_core, SCHEMA).cycles, (t, m))
+
+    def test_shared_cores_keep_the_domains_link(self):
+        # As NativeCostModel.SharedCoresKeepTheDomainsLink states it.
+        u = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=24 << 20, family_l3_cores=1, l3_domain_cores=6,
+                  physical_cores=24)
+        hp = params()
+        shared = dict(params("domain_threads=12"), shared_cores=True)
+        self.assertEqual((CM.link_threads(u, shared), CM.link_threads(u, params("domain_threads=12"))), (6, 12))
+        self.assertEqual(CM.mem_cycles(u, shared), CM.mem_cycles(u, hp))
+        self.assertEqual(CM.tall_pct(u, shared), CM.tall_pct(u, hp))
+        self.assertEqual(CM.core_streams(u, shared), CM.core_streams(u, hp))
+        self.assertLess(CM.mem_cycles(u, params("domain_threads=12")), CM.mem_cycles(u, hp))
+        mem = CM.mem_cycles(u, hp)
+        p = bf16(16, 4608, 4096, 48)
+        q = plan(u, p)
+        self.assertEqual(q.col_groups, 0)
+        a = CM.plan_cost(q, p, u, shared, SCHEMA)
+        b = CM.plan_cost(q, p, u, params("domain_threads=6"), SCHEMA)
+        self.assertAlmostEqual(a.stream / a.stream_kib, 2 * mem, delta=1e-9 * mem)
+        self.assertAlmostEqual(b.stream / b.stream_kib, mem, delta=1e-9 * mem)
+
+    def test_one_core_rate_bounds_the_cores_of_a_domain(self):
+        # As NativeCostModel.OneCoreRateBoundsTheCoresOfADomain states it.
+        def machine(cores):
+            return Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                         l3_domain_cores=8, physical_cores=cores)
+
+        u = machine(1)
+        p = bf16(16, 4096, 4096, 8)
+        q = plan(u, p)
+        self.assertEqual((q.threads, q.col_groups), (8, 0))
+        one_core = dict(params("domain_threads=64"), shared_cores=True)
+        rate = min(float(CM.stream_cycles(u, one_core)), CM.mem_cycles(u, one_core))
+        c = CM.plan_cost(q, p, u, one_core, SCHEMA)
+        self.assertAlmostEqual(c.stream / c.stream_kib / 8, rate, delta=1e-9 * rate)
+        self.assertGreater(c.memory, c.stream)
+        self.assertEqual(c.memory, CM.plan_cost(q, p, u, dict(one_core, cm_sync_tiles=1 << 20), SCHEMA).memory)
+        v = machine(32)
+        p64 = bf16(16, 4096, 4096, 64)
+        pin4 = dict(params("domain_threads=4"), shared_cores=True)
+        q64 = plan(v, p64, "domain_threads=4")
+        self.assertEqual((q64.threads, q64.col_groups), (64, 0))
+        c64 = CM.plan_cost(q64, p64, v, pin4, SCHEMA)
+        self.assertAlmostEqual(c64.stream / c64.stream_kib, 2 * rate, delta=1e-9 * rate)
+
+    def test_one_core_floor_reads_the_cores_of_the_workers_places(self):
+        # As NativeCostModel.OneCoreFloorReadsTheCoresOfTheWorkersPlaces and the place counts of
+        # NativeTuningPlanDomain.WorkersUseTheL2CachesOfTheirCores state them.
+        table = tuple(range(1, 13))
+        self.assertEqual([CM.places_threads_cores(w, t, c) for w, t, c in
+                          ((32, 48, (16, 32)), (48, 48, (16, 32)), (8, 8, (1,)), (8, 16, table))], [24, 32, 1, 4])
+
+        def machine(domain, cores, mem=0):
+            return Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                         l3_domain_cores=domain, physical_cores=cores, mem_cycles=mem)
+
+        w = machine(6, 12, 1200)
+        p = bf16(16, 4096, 4096, 16)
+        q = plan(w, p, "threads_cap=8")
+        self.assertEqual((q.threads, q.col_groups), (8, 0))
+        shared = dict(params(), domain_threads=8, shared_cores=True)
+        one = min(float(CM.stream_cycles(w, shared)), CM.mem_cycles(w, shared))
+        a = CM.plan_cost(q, p, w, dict(shared, place_cores=table), SCHEMA)
+        b = CM.plan_cost(q, p, w, shared, SCHEMA)
+        self.assertAlmostEqual(a.stream / a.stream_kib, 2 * one, delta=1e-9 * one)
+        self.assertLess(b.stream / b.stream_kib, a.stream / a.stream_kib)
+        v = machine(8, 16)
+        p32 = bf16(16, 4096, 4096, 32)
+        q32 = plan(v, p32)
+        self.assertEqual((q32.threads, q32.col_groups), (32, 0))
+        by_core = tuple(range(1, 17))
+        halves = dict(params(), domain_threads=16, shared_cores=True, place_cores=by_core)
+        link = CM.mem_cycles(v, halves) * (16.0 / 8)
+        c = CM.plan_cost(q32, p32, v, halves, SCHEMA)
+        self.assertAlmostEqual(c.stream / c.stream_kib, link, delta=1e-9 * link)
+
+    def test_the_calibrated_memory_term_on_shared_cores(self):
+        # The probe's DRAM point of a domain's cores, 8 threads on the siblings of 4 cores of an 8-core domain at
+        # 3.00 B/cycle a thread, gives cm_mem_cycles 341 and the model's mem_cycles 964, 341 times the square root
+        # of the domain's 8 cores: the memory term reads 341 back over those cores (both rounded to whole cycles),
+        # and a full domain's link takes a KiB in 341 / 8 cycles, as the point measured it, whether its 8 threads
+        # take a core each or its 16 threads share them, each streaming its half share at twice the price.
+        import copy
+
+        from op_perf_utility.common.ceilings import Ceilings
+        from op_perf_utility.matmul.calibrate import calibrate
+        from op_perf_utility.tests.helpers import example_doc
+
+        doc = copy.deepcopy(example_doc())
+        doc["run"] = dict(doc["run"], threads=16, team_cores=8, domain_threads=8)
+        doc["bandwidth"] = [b for b in doc["bandwidth"] if b["level"] != "dram"] + [
+            {"level": "dram", "threads": n, "bytes_per_thread": 1 << 26, "gbps": g, "domains": 1, "cores": k}
+            for n, g, k in ((1, 24.0, 1), (8, 60.0, 4), (16, 100.0, 8))]
+        cal = calibrate(Ceilings(doc, "shared"), threads=16, domain_threads=8)
+        self.assertEqual(cal.common["cm_mem_cycles"], 341)
+        model = cal.uarch_override()
+        self.assertIn("mem_cycles=964,", model)
+        u = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1, l3_domain_cores=8,
+                  physical_cores=8).with_overrides(model)
+        measured = 1024.0 / (60.0 / 8 / 2.5) / 8
+        for threads, hp in ((8, params()), (16, dict(params("domain_threads=16"), shared_cores=True))):
+            self.assertAlmostEqual(CM.mem_cycles(u, hp), 964 / math.sqrt(8.0))
+            p = bf16(16, 4096, 4096, threads)
+            q = plan(u, p)
+            self.assertEqual((q.threads, q.col_groups), (threads, 0))
+            c = CM.plan_cost(q, p, u, hp, SCHEMA)
+            self.assertAlmostEqual(c.stream / c.stream_kib / threads, measured, delta=5e-3 * measured)
+
     def test_second_reads_only_where_a_domain_rereads(self):
         hp = params()
 
@@ -252,6 +398,100 @@ class TestGatedLines(unittest.TestCase):
             self.assertNotEqual(sig(p, nr=16), sig(p), p.key())
         sp = C.Space(gated, SCHEMA, DOMAINS8)
         self.assertEqual([c.text for c in C.unique([sp.make({"nr": 16}), sp.make({"mb": 4})], sp)], ["mb=4"])
+
+
+class TestLongStreams(unittest.TestCase):
+    def test_long_streams_weigh_full_domains_for_a_shorter_pass(self):
+        # As NativeCostModel.LongStreamsWeighFullDomainsForAShorterPass states it.
+        hp = params()
+        for t in (1, 2, 3, 5, 9, 13, 17, 25):
+            b = plan(DOMAINS8, bf16(64, 151936, 2048, t))
+            self.assertEqual((b.mb, b.kc), (hp["tile_rows"], 2048), t)
+            self.assertLess(plan(DOMAINS8, bf16(64, 151936, 2048, t), "cost_model=0").kc, 2048, t)
+            one = plan(DOMAINS8, bf16(96, 151936, 2048, t))
+            self.assertEqual((one.mb, one.kc), (96, 2048), t)
+        for t in (31, 32, 33, 35, 37):
+            q = plan(DOMAINS32, bf16(33, 151936, 2048, t))
+            if t == 32:
+                self.assertEqual(q.mb, 33)
+                self.assertLess(q.kc, 2048)
+            else:
+                self.assertEqual((q.mb, q.kc), (hp["tile_rows"], 2048), t)
+
+
+class TestRulesGroups(unittest.TestCase):
+    def test_even_teams_weigh_halves_that_divide_the_column_tiles(self):
+        # As NativeCostModel.EvenTeamsWeighHalvesThatDivideTheColumnTiles states it.
+        for m in (96, 128):
+            p = Problem("f16", m, 4100, 4096, threads=32)
+            q, r = plan(DOMAINS8, p), plan(DOMAINS8, p, "cost_model=0")
+            self.assertNotEqual(q.col_groups, 16, m)
+            self.assertEqual(q.col_groups, r.col_groups, m)
+
+    def test_unpriced_routes_keep_groups_where_the_busiest_worker_holds(self):
+        # As NativeCostModel.UnpricedRoutesKeepGroupsWhereTheBusiestWorkerHolds states it.
+        def f32(m, n, k, t):
+            return plan(DOMAINS8, Problem("f32", m, n, k, threads=t))
+
+        s = f32(333, 4096, 14336, 25)
+        self.assertEqual((s.col_groups, s.unit_tiles), (0, 0))
+        g = f32(2047, 128256, 4096, 31)
+        self.assertEqual(g.col_groups, 8)
+        one = dataclasses.replace(g, col_groups=1)
+        (aw, ar), (bw, br) = PL.partition_load(g, 2047, True, 4, 4), PL.partition_load(one, 2047, True, 4, 4)
+        self.assertLess(aw, bw)
+        self.assertLess(ar, br)
+        self.assertEqual(f32(8192, 4096, 4096, 31).col_groups, 8)
+        wide = plan(DOMAINS32, Problem("f32", 333, 8192, 28672, threads=33))
+        self.assertEqual(wide.col_groups, 0)
+        b = plan(DOMAINS8, Problem("s8", 2048, 8192, 28672, threads=17, int8_scheme="per_group"))
+        self.assertGreater(b.unit_tiles, 0)
+        self.assertEqual(b.domain_threads, 8)
+
+    def test_groups_of_any_team_read_no_more_bytes_in_any_domain(self):
+        # As NativeCostModel.GroupsOfAnyTeamReadNoMoreBytesInAnyDomain states it.
+        for p in (bf16(64, 2048, 2048, 63), Problem("f16", 64, 6144, 4096, threads=63),
+                  Problem("s8", 64, 4096, 4096, threads=63)):
+            self.assertEqual(plan(DOMAINS32, p).col_groups, 0, p)
+        self.assertEqual(plan(DOMAINS32, bf16(48, 1024, 1024, 31)).col_groups, 16)
+        self.assertEqual(plan(DOMAINS8, Problem("f16", 100, 256, 4096, threads=7)).col_groups, 4)
+        self.assertEqual(plan(DOMAINS8, Problem("s8", 192, 4128, 4096, threads=128)).col_groups, 0)
+        # The bytes of each domain: the groups of 32 of the 63-thread BF16 call read the whole weight in both
+        # domains for half the rows; the halves of 7 threads read what the slice reads.
+        q = PL.rules_plan(bf16(64, 2048, 2048, 63), DOMAINS32, params(), SCHEMA)
+        self.assertFalse(PL.groups_traffic_holds(q, 32, 0, 64, 2048, 2, 2.0, 32, DOMAINS32.l3_bytes))
+        q = PL.rules_plan(Problem("f16", 100, 256, 4096, threads=7), DOMAINS8, params(), SCHEMA)
+        self.assertTrue(PL.groups_traffic_holds(q, 4, 0, 100, 4096, 2, 2.0, 8, DOMAINS8.l3_bytes))
+
+    def test_the_last_row_group_sweeps_its_rows_at_its_own_tiles(self):
+        # As NativeCostModel.TheLastRowGroupSweepsItsRowsAtItsOwnTiles states it.
+        for threads in (9, 17, 25):
+            q = PL.Plan(nr=32, n_tiles=128, mb=192, m_blocks=104, row_unit=12, threads=threads)
+            self.assertEqual(PL.groups_traffic_holds(q, 8, 0, 19968, 28672, 1, 1.0, 8, 32 << 20), threads == 25,
+                             threads)
+            self.assertEqual(plan(DOMAINS8, Problem("s8", 19968, 4096, 28672, threads=threads)).col_groups,
+                             8 if threads == 25 else 0, threads)
+
+    def test_uneven_row_groups_idle_behind_their_own_tiles(self):
+        # As NativeCostModel.UnevenRowGroupsIdleBehindTheirOwnTiles states it.
+        hp = params()
+        p = bf16(180, 288, 4096, 15)
+        q = plan(DOMAINS32, p, "cost_model=0,nr=32,mr=4,mb=12,kc=4096,row_unit=12,col_groups=8")
+        self.assertEqual((q.col_groups, q.n_tiles, q.m_blocks), (8, 9, 15))
+        one = bf16(12, 32, 4096, 1)
+        r = plan(DOMAINS32, one, "cost_model=0,nr=32,mr=4,mb=12,kc=4096")
+        c, c1 = CM.plan_cost(q, p, DOMAINS32, hp, SCHEMA), CM.plan_cost(r, one, DOMAINS32, hp, SCHEMA)
+        tile_idle = c1.memory - c1.stream
+        self.assertGreater(tile_idle, 0.0)
+        self.assertAlmostEqual(c.memory - c.stream, 9 * tile_idle, delta=1e-9 * tile_idle)
+
+    def test_partition_load_of_the_busiest_workers(self):
+        # As NativeCostModel.PartitionLoadOfTheBusiestWorkers states it.
+        q = PL.Plan(kind="f32", nr=32, mr=8, mb=48, m_blocks=7, n_tiles=1, threads=3, row_unit=12)
+        self.assertEqual(PL.partition_load(q, 300, True, 4, 4), ((2 * 48 + 12) * 32, (2 * 48 + 12) * 4 + 32 * 4))
+        q = dataclasses.replace(q, m_blocks=1, mb=96, n_tiles=4, col_groups=2)
+        self.assertEqual(PL.partition_load(q, 96, True, 4, 4), (4 * 36 * 32, 36 * 4 + 4 * 32 * 4))
+        self.assertEqual(PL.partition_load(dataclasses.replace(q, unit_tiles=1), 96, True, 4, 4), (-1, -1))
 
 
 if __name__ == "__main__":

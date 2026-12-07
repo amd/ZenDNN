@@ -48,9 +48,10 @@ void native_int8_fields(const native_plan_ctx_t &c, native_plan_t &q);
 /// The cost model's plan for the rules' INT8 plan q that the model prices
 /// (native_plan_cost_int8), of a single row block of tiles of 32 columns or
 /// more and at least as many column tiles as threads: q, unless two row
-/// groups of half the team, under the core's bounds on the split, the slice's
-/// balance, the slab and the weights, are modeled more than cm_gain_pct
-/// percent faster.  Where one core streams slower than its share of the
+/// groups of half an even team that divide the column tiles, or of the
+/// larger and the smaller half of an odd team, under the core's bounds on
+/// the split, the slice's balance, the slab and the weights, are modeled
+/// more than cm_gain_pct percent faster.  Where one core streams slower than its share of the
 /// domain's link and cm_int8_l1_pct is set, the slice of a block of three
 /// calls then takes tile_rows rows per call and the INT8 L1 pass at
 /// cm_int8_l1_pct percent of L1 while the slab and those rows over all of K

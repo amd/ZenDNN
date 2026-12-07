@@ -106,7 +106,7 @@ def schedule(c: PlanCtx, q: Plan, s: AutoSchedule) -> bool:
             and 3.0 * weight > float(s.l3_share)
             and weight <= float(uarch.l3_bytes)
             and 2 * m * dt >= 5 * (hp["mb"] if hp["mb"] > 0 else hp["block_rows"]) * q.threads):
-        q.col_groups = domain_col_groups(q, dt, True)
+        q.col_groups = domain_col_groups(q, dt, True, True)
     # A BF16 call of many rows whose output rows are not whole cache lines apart (a padded N)
     # takes the blocks schedule from VOCAB_MIN_M rows for an output above twice the L3 share, over
     # at least two column tiles; a small weight keeps the slice.
@@ -205,7 +205,8 @@ CASE_KEYS = {"rule": ((10, "bf16_narrow_n", ["0", "1"]), (11, "bf16_narrow_n_min
 # The plan-line fields its hooks write besides the core's (LOG_PLAN_FIELDS).
 LOG_FIELDS = ()
 
-PLANS = {"bf16": FamilyPlan(tall_cols=32, row_groups_any_team=True, alias_rows=True, k_passes=k_passes,
+PLANS = {"bf16": FamilyPlan(tall_cols=32, row_groups_any_team=True, alias_rows=True, domain_groups_by_rules=True,
+                            k_passes=k_passes,
                             schedule_terms=schedule_terms, schedule=schedule, shape=shape, refine=refine,
                             model_plan=model_plan, plan_line_pass=rows_plan_line_pass,
                             rows_reasons=RowsReasons("no BF16 kernel for every row count 1 .. {mr} at nr {nr}",

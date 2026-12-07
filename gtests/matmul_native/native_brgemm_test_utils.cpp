@@ -29,6 +29,8 @@
 #include <set>
 #include <sstream>
 
+#include <omp.h>
+
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/mman.h>
@@ -695,9 +697,7 @@ std::vector<std::string> native_enum_values(nat::native_key_type_t type) {
 }
 
 std::string hw_match_text(const nat::native_hw_t &hw) {
-    const nat::UarchParams plan = nat::native_plan_uarch(hw);
-    const int domain = plan.l3_domain_cores > 0 ? plan.l3_domain_cores
-                                                : plan.family_l3_cores;
+    const int domain = nat::native_hw_domain_cores(hw);
     nlohmann::ordered_json m = nlohmann::ordered_json::object();
     const auto count = [&m](const char *key, int64_t v) {
         if (v > 0) m[key] = v;
@@ -718,7 +718,9 @@ std::string hw_match_text(const nat::native_hw_t &hw) {
     count("l3_cores", domain);
     count("smt", hw.smt);
     count("l3_threads", hw.l3_domain_threads);
-    count("cores", hw.physical_cores);
+    count("cores",
+            nat::native_hw_process_cores(
+                    hw, zendnnl::lowoha::thread_guard::max_threads()));
     count("logical_cpus", hw.logical_cpus);
     return m.dump();
 }

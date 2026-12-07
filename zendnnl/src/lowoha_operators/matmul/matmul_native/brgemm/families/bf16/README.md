@@ -54,8 +54,9 @@ compile time; the direct and masked store calls stay in `route_block`, on
 the BF16 operands and kernel signature); `native_bf16_gemv_kernel` (the
 M = 1 kernel of the call's blocks, which the core's GEMV driver runs).
 `bf16_traits.hpp`:
-`native_family_exec_traits` (row groups of any team and column count, read
-by the partition and by the planner through `native_row_groups_any_shape`).
+`native_family_exec_traits` (the defaults, `native_family_exec_defaults`:
+row groups of any team and column count, read by the partition and by the
+planner through `native_row_groups_any_shape`).
 
 ## Machine conditions
 

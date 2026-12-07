@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,6 +53,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_grid.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_passes.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
@@ -599,18 +601,272 @@ TEST(NativeCostModel, LongStreamRulesKeepTheBlocksSchedule) {
     EXPECT_GT(q.unit_tiles, 0);
 }
 
-// Outside BF16 the traffic rule keeps the column groups that divide the
-// team, the column tiles and the domain: the INT8 plan of M 8192 takes row
-// groups of the domain's 8 threads at 32 threads, and at 31 one group per
-// thread.
-TEST(NativeCostModel, TrafficRuleKeepsTheDividingGridOutsideBf16) {
+// The traffic rule gives every family row groups of the domain's threads
+// for any team, the last group the threads left: the INT8 plan of M 8192
+// takes row groups of the domain's 8 threads at 32 threads, and at 31 (the
+// last group of 7).
+TEST(NativeCostModel, TrafficRuleTakesTheDomainGroupsOfAnyTeam) {
     if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
     const auto at = [](int threads) {
         return nat::heuristic_plan(problem(8192, 4096, 4096, threads, false),
                 domains8(), nat::heuristic_params_t {});
     };
     EXPECT_EQ(at(32).col_groups, 8) << text(at(32));
-    EXPECT_EQ(at(31).col_groups, 1) << text(at(31));
+    EXPECT_EQ(at(31).col_groups, 8) << text(at(31));
+    EXPECT_EQ(nat::validate_native_plan(
+                      at(31), problem(8192, 4096, 4096, 31, false)),
+            nullptr);
+}
+
+// The cost model keeps the rules' row groups of any team: the s4 weight of
+// one group of N 8192, K 28672 at M 1536 on the 8-core domains, one thread
+// a core, takes the domain's groups of 8 threads at 120 and at 122 to 124
+// threads, as the rules give them; at 121 the last group's one thread would
+// read the whole weight, more bytes than its domain reads of the source in
+// the slice, so the plan keeps the slice.
+TEST(NativeCostModel, RulesKeepTheirGroupsOfAnyTeam) {
+    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
+    nat::UarchParams u = domains8();
+    u.physical_cores = 256;
+    const auto at = [&u](int threads, const nat::heuristic_params_t &hp) {
+        return nat::heuristic_plan(
+                int4_problem(1536, 8192, 28672, threads, 28672), u, hp);
+    };
+    for (int threads = 120; threads <= 124; ++threads) {
+        const nat::native_plan_t q = at(threads, nat::heuristic_params_t {});
+        EXPECT_EQ(q.col_groups, threads == 121 ? 0 : 8)
+                << threads << " " << text(q);
+        EXPECT_EQ(q.col_groups, at(threads, params("cost_model=0")).col_groups)
+                << threads;
+    }
+}
+
+// Row groups of any team, of the rules or of the cost model's halves of an
+// odd team, stand only where they read in every L3 domain at most the bytes
+// of the plan of the groups that divide the team
+// (native_groups_traffic_holds), one thread a core.  At 63 threads on the
+// 32-core domains two groups of 32 and 31 threads would have each domain
+// read the whole weight where the slice reads about half of it, for half
+// the source rows: BF16 N 2048, K 2048, M 64, f16 N 6144, K 4096, M 64 and
+// s8 N 4096, K 4096, M 64 keep the slice.  Halves in one domain read the
+// weight and the source once either way: BF16 N 1024, K 1024, M 48 at 31
+// threads takes groups of 16 and 15, f16 N 256, K 4096, M 100 at 7 threads
+// on the 8-core domains groups of 4 and 3.  The idle rule's groups of an s8
+// call of N 4128, K 4096, M 192 at 128 threads on the 8-core domains would
+// have each of the 16 domains read the whole weight: it keeps the slice.
+TEST(NativeCostModel, GroupsOfAnyTeamReadNoMoreBytesInAnyDomain) {
+    nat::UarchParams u8 = domains8(), u32 = domains32();
+    u8.physical_cores = u32.physical_cores = 256;
+    const auto f16 = [](int M, int N, int K, int threads) {
+        nat::native_problem_t p = problem(M, N, K, threads, true);
+        p.src_dt = p.wei_dt = p.dst_dt = data_type_t::f16;
+        return p;
+    };
+    const nat::heuristic_params_t hp {};
+    const auto groups
+            = [&hp](const nat::native_problem_t &p, const nat::UarchParams &u) {
+        const nat::native_plan_t q = nat::heuristic_plan(p, u, hp);
+        return std::make_pair(q.col_groups, text(q));
+    };
+    const nat::native_problem_t two_domains[]
+            = {problem(64, 2048, 2048, 63, true), f16(64, 6144, 4096, 63)};
+    for (const nat::native_problem_t &p : two_domains) {
+        const auto g = groups(p, u32);
+        EXPECT_EQ(g.first, 0) << g.second;
+    }
+    const auto halves = groups(problem(48, 1024, 1024, 31, true), u32);
+    EXPECT_EQ(halves.first, 16) << halves.second;
+    const auto seven = groups(f16(100, 256, 4096, 7), u8);
+    EXPECT_EQ(seven.first, 4) << seven.second;
+    if (int8_kernels()) {
+        const auto s8 = groups(problem(64, 4096, 4096, 63, false), u32);
+        EXPECT_EQ(s8.first, 0) << s8.second;
+        const auto idle = groups(problem(192, 4128, 4096, 128, false), u8);
+        EXPECT_EQ(idle.first, 0) << idle.second;
+    }
+}
+
+// Where a domain's row groups and slabs exceed its L3 share, each column
+// tile of a thread sweeps its group's rows, the last group's, of the threads
+// left, at that group's own tiles a thread: an s8 call of N 4096, K 28672,
+// M 19968 at 9 and 17 threads of the 8-core domains leaves one thread in the
+// last group, which takes all 128 column tiles and sweeps its rows 128
+// times, more than the slice reads in that domain, and keeps the slice; at
+// 25 threads the last thread's rows fit the share, and groups of 8 stand.
+TEST(NativeCostModel, TheLastRowGroupSweepsItsRowsAtItsOwnTiles) {
+    nat::native_plan_t q;
+    q.nr = 32;
+    q.n_tiles = 128;
+    q.mb = 192;
+    q.m_blocks = 104;
+    q.row_unit = 12;
+    const int64_t share = int64_t {32} << 20;
+    for (const int threads : {9, 17, 25}) {
+        q.threads = threads;
+        EXPECT_EQ(nat::native_groups_traffic_holds(
+                          q, 8, 0, 19968, 28672, 1, 1.0, 8, share),
+                threads == 25)
+                << threads;
+    }
+    if (!int8_kernels()) return;
+    for (const int threads : {9, 17, 25}) {
+        const nat::native_plan_t p = nat::heuristic_plan(
+                problem(19968, 4096, 28672, threads, false), domains8(),
+                nat::heuristic_params_t {});
+        EXPECT_EQ(p.col_groups, threads == 25 ? 8 : 0)
+                << threads << " " << text(p);
+    }
+}
+
+// An even team weighs two row groups of half the team only where they
+// divide the column tiles: an f16 call of N 4100 (129 column tiles of 32)
+// at M 96 and 128 on 32 threads of the 8-core domains keeps the rules'
+// column groups, not halves of 16 threads.
+TEST(NativeCostModel, EvenTeamsWeighHalvesThatDivideTheColumnTiles) {
+    for (const int M : {96, 128}) {
+        nat::native_problem_t p = problem(M, 4100, 4096, 32, true);
+        p.src_dt = p.wei_dt = p.dst_dt = data_type_t::f16;
+        const nat::native_plan_t q = nat::heuristic_plan(
+                p, domains8(), nat::heuristic_params_t {});
+        const nat::native_plan_t r
+                = nat::heuristic_plan(p, domains8(), params("cost_model=0"));
+        EXPECT_NE(q.col_groups, 16) << M << " " << text(q);
+        EXPECT_EQ(q.col_groups, r.col_groups) << M << " " << text(q);
+    }
+}
+
+// On the routes the cost model does not price (FP32, per-group s8) the
+// rules' row groups of any team stand only where the busiest workers of
+// the partition do and read at most kNativeUnpricedGroupsPct percent more
+// than under the groups that divide the team, and a plan of those groups
+// that is of the blocks schedule keeps it.  On the 8-core domains: FP32
+// N 4096, K 14336, M 333 at 25 threads keeps the slice, whose busiest
+// worker groups of 8 would make half again as busy; FP32 N 128256, K 4096,
+// M 2047 at 31 threads takes groups of 8, whose workers do and read less
+// than in the one group, and FP32 N 4096, K 4096, M 8192 at 31 threads the
+// traffic rule's groups of 8, whose workers read a quarter of the source
+// rows; per-group s8 N 8192, K 28672, M 2048 at 17 threads keeps the blocks
+// schedule.  On the 32-core domains FP32 N 8192, K 28672, M 333 at 33
+// threads keeps the slice: the last of groups of 32 threads, one thread,
+// would read every weight column.
+TEST(NativeCostModel, UnpricedRoutesKeepGroupsWhereTheBusiestWorkerHolds) {
+    const auto f32
+            = [](const nat::UarchParams &u, int M, int N, int K, int threads) {
+        nat::native_problem_t p = problem(M, N, K, threads, true);
+        p.src_dt = p.wei_dt = p.dst_dt = data_type_t::f32;
+        return nat::heuristic_plan(p, u, nat::heuristic_params_t {});
+    };
+    const nat::native_plan_t slice = f32(domains8(), 333, 4096, 14336, 25);
+    EXPECT_EQ(slice.col_groups, 0) << text(slice);
+    EXPECT_EQ(slice.unit_tiles, 0) << text(slice);
+    const nat::native_plan_t groups = f32(domains8(), 2047, 128256, 4096, 31);
+    EXPECT_EQ(groups.col_groups, 8) << text(groups);
+    nat::native_plan_t one = groups;
+    one.col_groups = 1;
+    const nat::native_partition_load_t a
+            = nat::native_partition_load(groups, 2047, 4, 4);
+    const nat::native_partition_load_t b
+            = nat::native_partition_load(one, 2047, 4, 4);
+    EXPECT_LT(a.work, b.work);
+    EXPECT_LT(a.reads, b.reads);
+    EXPECT_EQ(f32(domains8(), 8192, 4096, 4096, 31).col_groups, 8);
+    const nat::native_plan_t wide = f32(domains32(), 333, 8192, 28672, 33);
+    EXPECT_EQ(wide.col_groups, 0) << text(wide);
+    nat::native_problem_t s8 = problem(2048, 8192, 28672, 17, false);
+    s8.int8_scheme = nat::native_int8_scheme_t::per_group;
+    const nat::native_plan_t blocks
+            = nat::heuristic_plan(s8, domains8(), nat::heuristic_params_t {});
+    EXPECT_GT(blocks.unit_tiles, 0) << text(blocks);
+    EXPECT_EQ(blocks.domain_threads, 8) << text(blocks);
+}
+
+// The split of two row groups weighs its rows in 64 bits: 20000004 rows in
+// units of 12 over groups of 128 and 128 threads.
+TEST(NativeCostModel, RowGroupsSplitOfManyRows) {
+    const nat::heuristic_params_t hp {};
+    EXPECT_TRUE(nat::native_row_groups_split(20000004, 12, 128, 256, hp));
+    EXPECT_FALSE(nat::native_row_groups_split(20000004, 12, 0, 256, hp));
+}
+
+// The stream of a worker of uneven row groups idles behind each of its own
+// tiles: BF16 M 180 in blocks and units of 12 rows over 15 threads in
+// groups of 8 (the last of 7) and nine column tiles gives every worker nine
+// tiles of 12 rows, parts of two columns, and on the 32-core domains, whose
+// link does not limit 15 streams, the busiest worker idles as nine such
+// tiles, not as the whole columns it touches.
+TEST(NativeCostModel, UnevenRowGroupsIdleBehindTheirOwnTiles) {
+    const nat::heuristic_params_t hp {};
+    const nat::native_problem_t p = problem(180, 288, 4096, 15, true);
+    const nat::native_plan_t q = nat::heuristic_plan(p, domains32(),
+            params("cost_model=0,nr=32,mr=4,mb=12,kc=4096,row_unit=12,"
+                   "col_groups=8"));
+    ASSERT_EQ(q.col_groups, 8) << text(q);
+    ASSERT_EQ(q.n_tiles, 9) << text(q);
+    ASSERT_EQ(q.m_blocks, 15) << text(q);
+    const nat::native_problem_t one_tile = problem(12, 32, 4096, 1, true);
+    const nat::native_plan_t r = nat::heuristic_plan(one_tile, domains32(),
+            params("cost_model=0,nr=32,mr=4,mb=12,kc=4096"));
+    const nat::native_plan_cost_t c
+            = nat::native_plan_cost(q, p, domains32(), hp);
+    const nat::native_plan_cost_t c1
+            = nat::native_plan_cost(r, one_tile, domains32(), hp);
+    const double tile_idle = c1.memory - c1.stream;
+    ASSERT_GT(tile_idle, 0.0);
+    EXPECT_NEAR(c.memory - c.stream, 9 * tile_idle, 1e-9 * tile_idle);
+}
+
+// The busiest workers of the partition, of 4-byte elements: of a slice of
+// the 7 row blocks of M 300 over 3 workers, the last worker's two full
+// blocks and the last block of 12 rows of the one column; of row groups of
+// 2 workers and of the last worker over 4 column tiles of M 96, the group
+// of 2 takes 5 of the 8 row units of 12 (2 tiles of 60 rows a worker) and
+// the last worker the other 36 rows of all 4 column tiles.
+TEST(NativeCostModel, PartitionLoadOfTheBusiestWorkers) {
+    nat::native_plan_t q;
+    q.kind = nat::native_kernel_kind_t::f32;
+    q.nr = 32;
+    q.mr = 8;
+    q.mb = 48;
+    q.m_blocks = 7;
+    q.n_tiles = 1;
+    q.threads = 3;
+    q.row_unit = 12;
+    nat::native_partition_load_t l = nat::native_partition_load(q, 300, 4, 4);
+    EXPECT_EQ(l.work, (2 * 48 + 12) * 32);
+    EXPECT_EQ(l.reads, (2 * 48 + 12) * 4 + 32 * 4);
+    q.m_blocks = 1;
+    q.mb = 96;
+    q.n_tiles = 4;
+    q.col_groups = 2;
+    l = nat::native_partition_load(q, 96, 4, 4);
+    EXPECT_EQ(l.work, 4 * 36 * 32);
+    EXPECT_EQ(l.reads, 36 * 4 + 4 * 32 * 4);
+    q.unit_tiles = 1;
+    l = nat::native_partition_load(q, 96, 4, 4);
+    EXPECT_EQ(l.work, -1);
+    EXPECT_EQ(l.reads, -1);
+}
+
+// The idle rule's row groups of a family of row groups of any team take any
+// count up to the column tiles, the team and the domain: at 5 threads over
+// 6 column tiles of 4 row blocks of 48 rows, groups of 3 threads (the last
+// of 2), whose busiest worker takes less than with groups of one thread,
+// the only count that divides the team, the column tiles and the 8-thread
+// domain.
+TEST(NativeCostModel, IdleRowGroupsOfAnyTeam) {
+    nat::native_plan_t q;
+    q.nr = 32;
+    q.mr = 12;
+    q.mb = 48;
+    q.m_blocks = 4;
+    q.n_tiles = 6;
+    q.threads = 5;
+    q.row_unit = 12;
+    constexpr int64_t kAny = std::numeric_limits<int64_t>::max();
+    EXPECT_EQ(nat::native_idle_col_groups(q, 192, 8, 0, kAny, true), 3);
+    EXPECT_EQ(nat::native_idle_col_groups(q, 192, 8, 0, kAny, false), 1);
+    EXPECT_LT(nat::native_row_group_work(q, 3, 16, 192, 0),
+            nat::native_row_group_work(q, 1, 16, 192, 0));
 }
 
 // The long K pass needs one core to stream slower than its share of the
@@ -1003,10 +1259,12 @@ TEST(NativeCostModel, MemoryTermsAreTheMachines) {
 // Two near ties of the cost model among the tuner's plan cases (cases 12,621
 // and 35,375 of plan_cases.py: their problems, configs and machines, with the
 // class default's model, as plan_dump plans them): the tuner's mirror, which
-// rounds every product, plans the FP32 call with 16 column groups and the
-// BF16 call with a row group per 32-thread domain (32 column groups, the
-// second group the 16 threads left), and so does a build whose planner
-// arithmetic is not contracted into fused multiply-adds.
+// rounds every product, plans the BF16 call with a row group per 32-thread
+// domain (32 column groups, the second group the 16 threads left), and so
+// does a build whose planner arithmetic is not contracted into fused
+// multiply-adds.  The FP32 call, which the model does not price, takes the
+// groups of 16 threads that divide the team: the first of row groups of a
+// domain's threads would read twice the source rows a worker.
 TEST(NativeCostModel, NearTiesOfThePlanCasesPlanAsTheMirror) {
     struct near_tie_t {
         const char *cfg;
@@ -1046,6 +1304,249 @@ TEST(NativeCostModel, NearTiesOfThePlanCasesPlanAsTheMirror) {
                 << "M=" << t.M << " N=" << t.N << " K=" << t.K << " "
                 << (t.dt == data_type_t::f32 ? "f32" : "bf16");
     }
+}
+
+// The threads of an L3 domain stream at the price of their count: the
+// link's time per KiB for them (cm_mem_cycles times their count over the
+// threads of a full domain), at least the one-core rate (cm_stream_cycles,
+// at most cm_mem_cycles), cm_mem_cycles for a full domain.  On the 8-core
+// domains, whose link binds a full domain, 1 to 5 threads stream at the
+// one-core rate and 6 and 7 at their share of the link; on the 32-core
+// domains, where one core streams slower than its share, every team streams
+// at cm_mem_cycles.  Priced as full domains, every team streams at
+// cm_mem_cycles.  Teams of whole domains keep their plans' prices whatever
+// the one-core rate.
+TEST(NativeCostModel, DomainsStreamAtThePriceOfTheirThreads) {
+    const nat::heuristic_params_t hp {};
+    const std::pair<const nat::UarchParams *, int> machines[]
+            = {{&domains8(), 8}, {&domains32(), 32}};
+    for (const auto &[u, dt] : machines) {
+        const double mem = nat::native_plan_mem_cycles(*u, hp);
+        const double one_core
+                = std::min<double>(nat::native_plan_stream_cycles(*u, hp), mem);
+        for (int t = 1; t <= dt; ++t) {
+            SCOPED_TRACE(std::to_string(t) + " of " + std::to_string(dt));
+            const nat::native_problem_t p = problem(8, 4096, 4096, t, true);
+            const nat::native_plan_t q = nat::heuristic_plan(p, *u, hp);
+            ASSERT_EQ(q.col_groups, 0);
+            const nat::native_plan_cost_t c
+                    = nat::native_plan_cost(q, p, *u, hp);
+            ASSERT_GT(c.stream_kib, 0.0);
+            const double want
+                    = t >= dt ? mem : std::max(one_core, mem * t / dt);
+            EXPECT_NEAR(c.stream / c.stream_kib, want, 1e-9 * want);
+            const nat::native_plan_cost_t f
+                    = nat::native_plan_cost(q, p, *u, hp, true);
+            EXPECT_NEAR(f.stream / f.stream_kib, mem, 1e-9 * mem);
+        }
+    }
+    const nat::heuristic_params_t slow_core = params("cm_stream_cycles=1");
+    for (const int t : {8, 16, 24, 32, 64})
+        for (const int M : {8, 64, 1024}) {
+            SCOPED_TRACE(std::to_string(t) + " threads M " + std::to_string(M));
+            const nat::native_problem_t p = problem(M, 4096, 4096, t, true);
+            const nat::native_plan_t q = nat::heuristic_plan(p, domains8(), hp);
+            EXPECT_EQ(nat::native_plan_cost(q, p, domains8(), hp).cycles,
+                    nat::native_plan_cost(q, p, domains8(), slow_core).cycles);
+        }
+}
+
+// A team of whole domains and one more thread prices that thread's domain at
+// the one-core rate, not as a full domain: the BF16 slice of M 8, N 4096,
+// K 4096 on the 8-core domains is modeled no slower at 33 and 65 threads
+// than at 32 and 64, and at 97 within cm_gain_pct of 96.
+TEST(NativeCostModel, TeamsOfWholeDomainsAndOneMoreThread) {
+    const nat::heuristic_params_t hp {};
+    const auto cycles = [&hp](int threads) {
+        const nat::native_problem_t p = problem(8, 4096, 4096, threads, true);
+        const nat::native_plan_t q = nat::heuristic_plan(p, domains8(), hp);
+        EXPECT_EQ(q.threads, threads);
+        EXPECT_EQ(q.col_groups, 0);
+        return nat::native_plan_cost(q, p, domains8(), hp).cycles;
+    };
+    EXPECT_LE(cycles(33), cycles(32));
+    EXPECT_LE(cycles(65), cycles(64));
+    EXPECT_LE(cycles(97), cycles(96) * (100 + hp.cm_gain_pct) / 100.0);
+}
+
+// The long-stream rules weigh full L3 domains where the block would keep a
+// K pass shorter than K: the BF16 head of N 151936, K 2048 at M 64, whose
+// rules' block takes K passes, takes M blocks of tile_rows rows over all of
+// K at 1 to 25 threads of the 8-core domains, while at M 96, one pass over
+// all of K, the same teams keep the one row block the threads of their
+// domains price.  The M blocks of the head at M 33 on the 32-core domains
+// need a K above cm_block_k only where the team fills its domains: at 32
+// threads it keeps its K passes, at 31 and at 33 to 37 it takes the blocks.
+TEST(NativeCostModel, LongStreamsWeighFullDomainsForAShorterPass) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs the BF16 kernels";
+    const nat::heuristic_params_t hp {};
+    for (const int threads : {1, 2, 3, 5, 9, 13, 17, 25}) {
+        const nat::native_plan_t blocks
+                = plan(domains8(), 64, 151936, 2048, threads);
+        EXPECT_EQ(blocks.mb, hp.tile_rows) << threads << " " << text(blocks);
+        EXPECT_EQ(blocks.kc, 2048) << threads << " " << text(blocks);
+        EXPECT_LT(rules(domains8(), 64, 151936, 2048, threads).kc, 2048);
+        const nat::native_plan_t one
+                = plan(domains8(), 96, 151936, 2048, threads);
+        EXPECT_EQ(one.mb, 96) << threads << " " << text(one);
+        EXPECT_EQ(one.kc, 2048) << threads << " " << text(one);
+    }
+    for (const int threads : {31, 32, 33, 35, 37}) {
+        const nat::native_plan_t q
+                = plan(domains32(), 33, 151936, 2048, threads);
+        if (threads == 32) {
+            EXPECT_EQ(q.mb, 33) << text(q);
+            EXPECT_LT(q.kc, 2048) << text(q);
+        } else {
+            EXPECT_EQ(q.mb, hp.tile_rows) << threads << " " << text(q);
+            EXPECT_EQ(q.kc, 2048) << threads << " " << text(q);
+        }
+    }
+}
+
+// A team on shared cores maps its threads to domains of the domain's cores
+// times its threads a core, and its memory terms keep the domain's cores:
+// 48 threads on 24 cores of 6-core domains take domains of 12 threads,
+// whose link streams a KiB for each of them at twice the price of a thread
+// of a domain of 6 threads, one a core; the price a KiB, the tall price and
+// whether one core streams slower are those of the 6 cores.
+TEST(NativeCostModel, SharedCoresKeepTheDomainsLink) {
+    nat::UarchParams u = caches(24, 6);
+    u.physical_cores = 24;
+    const nat::heuristic_params_t hp {};
+    nat::heuristic_params_t shared;
+    shared.domain_threads = 12;
+    shared.shared_cores = true;
+    nat::heuristic_params_t pin6, pin12;
+    pin6.domain_threads = 6;
+    pin12.domain_threads = 12;
+    EXPECT_EQ(nat::native_plan_link_threads(u, shared), 6);
+    EXPECT_EQ(nat::native_plan_link_threads(u, pin12), 12);
+    EXPECT_EQ(nat::native_plan_mem_cycles(u, shared),
+            nat::native_plan_mem_cycles(u, hp));
+    EXPECT_EQ(nat::native_plan_tall_pct(u, shared),
+            nat::native_plan_tall_pct(u, hp));
+    EXPECT_EQ(nat::native_plan_core_streams(u, shared),
+            nat::native_plan_core_streams(u, hp));
+    EXPECT_LT(nat::native_plan_mem_cycles(u, pin12),
+            nat::native_plan_mem_cycles(u, hp));
+    const double mem = nat::native_plan_mem_cycles(u, hp);
+    const nat::native_problem_t p = problem(16, 4608, 4096, 48, true);
+    const nat::native_plan_t q = nat::heuristic_plan(p, u, hp);
+    ASSERT_EQ(q.col_groups, 0) << text(q);
+    const nat::native_plan_cost_t a = nat::native_plan_cost(q, p, u, shared);
+    const nat::native_plan_cost_t b = nat::native_plan_cost(q, p, u, pin6);
+    ASSERT_GT(a.stream_kib, 0.0);
+    ASSERT_GT(b.stream_kib, 0.0);
+    EXPECT_NEAR(a.stream / a.stream_kib, 2 * mem, 1e-9 * mem);
+    EXPECT_NEAR(b.stream / b.stream_kib, mem, 1e-9 * mem);
+}
+
+// The one-core rate bounds the streams of the cores a domain's threads run
+// on, which threads on shared cores share: eight threads bound to one core
+// of an 8-core domain (a domain of 64 threads at the team's 8 a core) stream
+// a KiB of the domain at the one-core rate, not at an eighth of it; a full
+// domain of domain_threads 4 on shared cores, 64 threads on 32 cores, runs
+// on 2 cores and prices a KiB a thread at twice the one-core rate, not at
+// the price of its link below it.
+TEST(NativeCostModel, OneCoreRateBoundsTheCoresOfADomain) {
+    nat::UarchParams u = domains8();
+    u.physical_cores = 1;
+    const nat::native_problem_t p = problem(16, 4096, 4096, 8, true);
+    const nat::native_plan_t q
+            = nat::heuristic_plan(p, u, nat::heuristic_params_t {});
+    ASSERT_EQ(q.threads, 8) << text(q);
+    ASSERT_EQ(q.col_groups, 0) << text(q);
+    nat::heuristic_params_t one_core;
+    one_core.domain_threads = nat::native_team_domain_threads(8, u);
+    one_core.shared_cores = true;
+    ASSERT_EQ(one_core.domain_threads, 64);
+    const double rate
+            = std::min<double>(nat::native_plan_stream_cycles(u, one_core),
+                    nat::native_plan_mem_cycles(u, one_core));
+    const nat::native_plan_cost_t c = nat::native_plan_cost(q, p, u, one_core);
+    ASSERT_GT(c.stream_kib, 0.0);
+    EXPECT_NEAR(c.stream / c.stream_kib / q.threads, rate, 1e-9 * rate);
+    // The core, not the link, limits those streams: the idle of every column
+    // tile of a worker counts, as with no limit on the tiles that idle.
+    nat::heuristic_params_t every_tile = one_core;
+    every_tile.cm_sync_tiles = static_cast<int>(nat::kNativeKeyBig20);
+    ASSERT_GT(c.memory, c.stream);
+    EXPECT_EQ(c.memory, nat::native_plan_cost(q, p, u, every_tile).memory);
+
+    nat::UarchParams v = domains8();
+    v.physical_cores = 32;
+    nat::heuristic_params_t pin4;
+    pin4.domain_threads = 4;
+    pin4.shared_cores = true;
+    const nat::native_problem_t p64 = problem(16, 4096, 4096, 64, true);
+    const nat::native_plan_t q64 = nat::heuristic_plan(p64, v, pin4);
+    ASSERT_EQ(q64.threads, 64) << text(q64);
+    ASSERT_EQ(q64.col_groups, 0) << text(q64);
+    const nat::native_plan_cost_t c64
+            = nat::native_plan_cost(q64, p64, v, pin4);
+    ASSERT_GT(c64.stream_kib, 0.0);
+    EXPECT_NEAR(c64.stream / c64.stream_kib, 2 * rate, 1e-9 * rate);
+}
+
+// Where the plan has the cores of the team's places, the one-core floor of a
+// domain reads its share of the cores of its workers' places: a team of 16
+// on 12 places of one core of 6-core domains, the first 4 of both its
+// CPUs, binds two threads to each of those 4, so 8 workers under
+// threads_cap 8 stream on 4 cores, twice the one-core rate a KiB a thread,
+// where the team's proportion would give them 6.  16 places of one core,
+// of both its CPUs, give a team of 32 threads in two domains of 16 the
+// cores of both halves: each domain streams at its link's price, not at the
+// floor of one core.
+TEST(NativeCostModel, OneCoreFloorReadsTheCoresOfTheWorkersPlaces) {
+    static const int table[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    nat::UarchParams w = caches(32, 6);
+    w.physical_cores = 12;
+    w.mem_cycles = 1200;
+    nat::heuristic_params_t cap8;
+    cap8.threads_cap = 8;
+    const nat::native_problem_t p = problem(16, 4096, 4096, 16, true);
+    const nat::native_plan_t q = nat::heuristic_plan(p, w, cap8);
+    ASSERT_EQ(q.threads, 8) << text(q);
+    ASSERT_EQ(q.col_groups, 0) << text(q);
+    nat::heuristic_params_t shared;
+    shared.domain_threads = nat::native_team_domain_threads(16, w);
+    shared.shared_cores = true;
+    ASSERT_EQ(shared.domain_threads, 8);
+    nat::heuristic_params_t placed = shared;
+    placed.place_cores = table;
+    placed.places = static_cast<int>(std::size(table));
+    const double one
+            = std::min<double>(nat::native_plan_stream_cycles(w, shared),
+                    nat::native_plan_mem_cycles(w, shared));
+    const nat::native_plan_cost_t a = nat::native_plan_cost(q, p, w, placed);
+    const nat::native_plan_cost_t b = nat::native_plan_cost(q, p, w, shared);
+    ASSERT_GT(a.stream_kib, 0.0);
+    ASSERT_GT(b.stream_kib, 0.0);
+    EXPECT_NEAR(a.stream / a.stream_kib, 2 * one, 1e-9 * one);
+    EXPECT_LT(b.stream / b.stream_kib, a.stream / a.stream_kib);
+
+    std::vector<int> by_core;
+    for (int n = 1; n <= 16; ++n)
+        by_core.push_back(n);
+    nat::UarchParams v = domains8();
+    v.physical_cores = 16;
+    const nat::native_problem_t p32 = problem(16, 4096, 4096, 32, true);
+    const nat::native_plan_t q32
+            = nat::heuristic_plan(p32, v, nat::heuristic_params_t {});
+    ASSERT_EQ(q32.threads, 32) << text(q32);
+    ASSERT_EQ(q32.col_groups, 0) << text(q32);
+    nat::heuristic_params_t halves;
+    halves.domain_threads = nat::native_team_domain_threads(32, v);
+    halves.shared_cores = true;
+    halves.place_cores = by_core.data();
+    halves.places = static_cast<int>(by_core.size());
+    ASSERT_EQ(halves.domain_threads, 16);
+    const double link = nat::native_plan_mem_cycles(v, halves) * (16.0 / 8);
+    const nat::native_plan_cost_t c
+            = nat::native_plan_cost(q32, p32, v, halves);
+    ASSERT_GT(c.stream_kib, 0.0);
+    EXPECT_NEAR(c.stream / c.stream_kib, link, 1e-9 * link);
 }
 
 } // namespace

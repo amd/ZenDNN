@@ -29,8 +29,8 @@ from ...cost import SLAB_COLS, TileInputs, TileTerms, ceil_div
 from ...problems import Problem
 from ...schema import route_scheme
 from ..core import (MAX_CALL_ROWS, MAX_TILE_COLS, FamilyPlan, Plan, PlanCtx, ScheduleTerms, fit_pass_k,
-                    gain_bound_cycles, l1_pass_pct, l1_pass_rows, row_groups_split, rules_plan, short_tall_pass,
-                    validate_plan)
+                    gain_bound_cycles, groups_traffic_holds, l1_pass_pct, l1_pass_rows, row_groups_split,
+                    rules_plan, short_tall_pass, validate_plan)
 
 KEYS = ("int8_mr", "int8_cw", "int8_l2_pct", "int8_kc", "direct_store", "bias_in_dequant", "int8_copy_par_min",
         "int8_blocks_min_m", "cm_int8_l1_pct")
@@ -160,10 +160,16 @@ def model_plan(c: PlanCtx, q: Plan) -> Plan:
     if rows < 1 or hp["int8_mr"] < MAX_CALL_ROWS or q.m_blocks != 1:
         return q
     k = p.k
-    g = q.threads // 2
+    # Two row groups of half an even team each where they divide the column tiles; of a family of row groups of
+    # any team, of the larger and the smaller half of an odd team, where they read no more bytes in any L3 domain
+    # than the slice.
+    g = ceil_div(q.threads, 2)
+    halves = (q.n_tiles % g == 0 if q.threads % 2 == 0
+              else c.any_team and groups_traffic_holds(q, g, 0, p.m, k, c.esz, c.wei_esz, c.dt,
+                                                       uarch.l3_bytes * hp["l3_pct"] // 100))
     row_groups = (hp["col_groups"] < 0 and hp["schedule"] == "auto" and q.col_groups == 0
-                  and q.unit_tiles == 0 and g >= 1 and q.threads % 2 == 0 and q.n_tiles % g == 0
-                  and row_groups_split(p.m, q.row_unit, hp) and cm.slice_skewed(q, hp)
+                  and q.unit_tiles == 0 and q.threads >= 2 and halves
+                  and row_groups_split(p.m, q.row_unit, g, q.threads, hp) and cm.slice_skewed(q, hp)
                   and q.nr * k * 100 <= uarch.l2_bytes * hp["cm_group_slab_pct"]
                   and cm.groups_fit_l3(p, q, uarch, hp, schema))
     if row_groups:

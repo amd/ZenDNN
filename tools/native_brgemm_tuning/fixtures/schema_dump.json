@@ -14,6 +14,11 @@
     "smt": 1,
     "physical_cores": 64,
     "l3_domain_threads": 8,
+    "cpuset_cpus": 0,
+    "cpuset_cores": 0,
+    "cpuset_l3_cores": 8,
+    "domain_assumed": false,
+    "place_cores": [],
     "accel": {"version": 0, "ops": [], "tiles": 0, "tile_rows": 0, "row_bytes": 0, "scale_groups": 0, "os_ready": false, "op_k": {"int8": 0, "bf16": 0, "f16": 0, "f32": 0, "int4": 0, "fp8": 0, "fp4": 0, "scaled": 0}}
   },
   "uarch": {
@@ -165,12 +170,12 @@
     {"name": "f16", "elem_bits": 16, "k_per_word": 1, "planes": 1, "src_bits": 16, "quantized": false, "grouped": false, "scale_bytes": [], "routes": [{"family": "f16", "int8_schemes": [], "class": "rows", "priced": true, "gemv": "f16", "rows": "f32", "base": 0}, {"family": "f16_ph", "int8_schemes": [], "class": "rows", "priced": true, "gemv": "f16_ph", "rows": "f32", "base": 1}]}
   ],
   "families": [
-    {"name": "bf16", "isa": "avx512bf16", "k_step": 2, "k_block": 0, "slab_cols": 32, "operand_bits": 16, "vector_cols": 16, "path": "bf16", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []},
-    {"name": "int8", "isa": "avx512vnni", "k_step": 4, "k_block": 0, "slab_cols": 32, "operand_bits": 8, "vector_cols": 16, "path": "int8", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []},
-    {"name": "f32", "isa": "avx512f", "k_step": 1, "k_block": 0, "slab_cols": 32, "operand_bits": 32, "vector_cols": 16, "path": "fp32", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []},
-    {"name": "int4", "isa": "avx512vnni", "k_step": 8, "k_block": 0, "slab_cols": 32, "operand_bits": 8, "vector_cols": 16, "path": "int4", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []},
-    {"name": "f16", "isa": "avx512f", "k_step": 1, "k_block": 0, "slab_cols": 32, "operand_bits": 32, "vector_cols": 16, "path": "f16_widen", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []},
-    {"name": "f16_ph", "isa": "avx512fp16", "k_step": 1, "k_block": 256, "slab_cols": 64, "operand_bits": 16, "vector_cols": 32, "path": "fp16", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": []}
+    {"name": "bf16", "isa": "avx512bf16", "k_step": 2, "k_block": 0, "slab_cols": 32, "operand_bits": 16, "vector_cols": 16, "path": "bf16", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},
+    {"name": "int8", "isa": "avx512vnni", "k_step": 4, "k_block": 0, "slab_cols": 32, "operand_bits": 8, "vector_cols": 16, "path": "int8", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},
+    {"name": "f32", "isa": "avx512f", "k_step": 1, "k_block": 0, "slab_cols": 32, "operand_bits": 32, "vector_cols": 16, "path": "fp32", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},
+    {"name": "int4", "isa": "avx512vnni", "k_step": 8, "k_block": 0, "slab_cols": 32, "operand_bits": 8, "vector_cols": 16, "path": "int4", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},
+    {"name": "f16", "isa": "avx512f", "k_step": 1, "k_block": 0, "slab_cols": 32, "operand_bits": 32, "vector_cols": 16, "path": "f16_widen", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},
+    {"name": "f16_ph", "isa": "avx512fp16", "k_step": 1, "k_block": 256, "slab_cols": 64, "operand_bits": 16, "vector_cols": 32, "path": "fp16", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true}
   ],
   "kernels": [
     {"kind": "bf16", "nr": 16, "mr_mask": 63, "max_mr": 6, "k_unit": 2, "int8_schemes": [], "engine": "vec", "tile_mt": 0, "tile_nt": 0},

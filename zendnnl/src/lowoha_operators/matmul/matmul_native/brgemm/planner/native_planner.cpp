@@ -21,9 +21,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <numeric>
 #include <utility>
+#include <vector>
 
 #include <omp.h>
 
@@ -314,7 +316,8 @@ native_plan_ctx_t native_plan_ctx(const native_problem_t &p,
             hp.threads_cap > 0 ? std::min(p.threads, hp.threads_cap)
                                : p.threads,
             rule_switches(hp), p.M <= hp.decode_m ? row_byte_units(p) : 0,
-            native_plan_domain_threads(uarch, hp)};
+            native_plan_domain_threads(uarch, hp),
+            native_row_groups_any_shape(rd.family)};
 }
 
 void native_take_blocks(const native_plan_ctx_t &c, native_plan_t &q) {
@@ -368,9 +371,35 @@ bool native_narrow_blocks(const native_plan_ctx_t &c, const native_plan_t &q,
             && s.share_bytes <= s.l3_share;
 }
 
-native_plan_t native_rules_plan(const native_problem_t &p,
-        const UarchParams &uarch, const heuristic_params_t &hp) {
-    const native_plan_ctx_t c = native_plan_ctx(p, uarch, hp);
+namespace {
+
+/// A plan of the rules up to the family's shape, and whether the narrowing
+/// gives it the blocks schedule after the family's refine.
+struct shaped_plan_t {
+    native_plan_t q;
+    bool narrow_blocks = false;
+};
+
+/// any, the row groups a rule gives of any team, where they read in every
+/// L3 domain at most the bytes of divides, the groups the same rule gives
+/// that divide the team, the column tiles and the domain
+/// (native_groups_traffic_holds); else divides.
+int traffic_bounded_groups(const native_plan_ctx_t &c, const native_plan_t &q,
+        int any, int divides, int64_t l3_share) {
+    return native_groups_traffic_holds(q, any, divides, c.p.M, c.p.K, c.esz,
+                   c.wei_esz, c.dt, l3_share)
+            ? any
+            : divides;
+}
+
+/// The plan of the rules for the problem of c up to the family's shape,
+/// whose makespan rule weighs the slices of its grids, and the idle of the
+/// slice, in the traversal order.
+shaped_plan_t shaped_plan(
+        const native_plan_ctx_t &c, native_traversal_t order) {
+    const native_problem_t &p = c.p;
+    const UarchParams &uarch = c.uarch;
+    const heuristic_params_t &hp = c.hp;
     const int M = p.M, N = p.N, K = p.K;
     // Every family of rows calls takes these rules with its own element
     // size; tiles of several slabs come only from a family's refine.
@@ -415,7 +444,8 @@ native_plan_t native_rules_plan(const native_problem_t &p,
         count();
     }
     if (on.makespan) {
-        const native_grid_t g = native_makespan_grid(c, native_grid_of(q));
+        const native_grid_t g
+                = native_makespan_grid(c, native_grid_of(q), order);
         q.nr = g.nr;
         q.mr = g.mr;
         q.mb = g.mb;
@@ -467,7 +497,7 @@ native_plan_t native_rules_plan(const native_problem_t &p,
         q.col_groups = hp.col_groups;
     } else if (hp.schedule == native_schedule_t::row_groups) {
         q.col_groups = native_domain_col_groups(
-                q, dt, native_row_groups_any_shape(c.rd.family));
+                q, dt, c.any_team, c.fam.domain_groups_by_rules);
     } else if (hp.schedule == native_schedule_t::blocks) {
         native_take_blocks(c, q);
     } else if (hp.schedule == native_schedule_t::automatic) {
@@ -475,15 +505,24 @@ native_plan_t native_rules_plan(const native_problem_t &p,
         s.l3_share
                 = static_cast<int64_t>(uarch.l3_domain_bytes) * hp.l3_pct / 100;
         if (on.makespan && q.n_tiles > 0) {
-            const int64_t slice = native_slice_makespan(
-                    native_grid_of(q), M, q.threads, bytes);
+            const int64_t slice
+                    = native_slice_makespan(native_grid_of(q), M, q.threads,
+                            bytes, std::numeric_limits<int64_t>::max(), order);
             const double team
                     = static_cast<double>(threads) * static_cast<double>(slice);
             const double used
                     = static_cast<double>(native_grid_work(q, M, bytes));
-            if (slice > 0 && 100.0 * (team - used) > hp.idle_pct * team)
-                q.col_groups = native_idle_col_groups(q, M, std::max(1, dt),
-                        bytes, native_gain_bound(slice, hp.min_gain_pct));
+            if (slice > 0 && 100.0 * (team - used) > hp.idle_pct * team) {
+                const int64_t bound = native_gain_bound(slice, hp.min_gain_pct);
+                const int divides = native_idle_col_groups(
+                        q, M, std::max(1, dt), bytes, bound, false);
+                q.col_groups = c.any_team && !c.fam.domain_groups_by_rules
+                        ? traffic_bounded_groups(c, q,
+                                  native_idle_col_groups(q, M, std::max(1, dt),
+                                          bytes, bound, true),
+                                  divides, s.l3_share)
+                        : divides;
+            }
         }
         // The L3 rules below need an L3 (l3_share above 0); a weight of the
         // family's terms keeps the slice under them.
@@ -491,17 +530,31 @@ native_plan_t native_rules_plan(const native_problem_t &p,
                 ? c.fam.schedule_terms(c, q)
                 : native_rows_schedule_terms(c, q);
         if (q.col_groups == 0 && on.traffic) {
-            if (dt > 1 && s.l3_share > 0 && !s.terms.small_weight)
+            if (dt > 1 && s.l3_share > 0 && !s.terms.small_weight) {
                 q.col_groups = native_traffic_col_groups(q, M, N, K, esz,
-                        wei_esz, dt, s.l3_share,
-                        native_row_groups_any_shape(c.rd.family));
+                        wei_esz, dt, s.l3_share, c.any_team,
+                        c.fam.domain_groups_by_rules);
+                if (c.any_team && !c.fam.domain_groups_by_rules)
+                    q.col_groups = traffic_bounded_groups(c, q, q.col_groups,
+                            native_traffic_col_groups(q, M, N, K, esz, wei_esz,
+                                    dt, s.l3_share, false, false),
+                            s.l3_share);
+            }
         } else if (q.col_groups == 0) {
             const int64_t domain_bytes = static_cast<int64_t>(M) * K * esz
                     + static_cast<int64_t>(
                             static_cast<double>(dt) * q.nr * K * wei_esz);
             if (q.m_blocks > 1 && q.n_tiles % q.threads != 0 && dt > 1
-                    && s.l3_share > 0 && domain_bytes > s.l3_share)
-                q.col_groups = std::gcd(std::gcd(q.n_tiles, q.threads), dt);
+                    && s.l3_share > 0 && domain_bytes > s.l3_share) {
+                const int divides
+                        = native_domain_col_groups(q, dt, false, false);
+                q.col_groups = c.any_team
+                        ? traffic_bounded_groups(c, q,
+                                  native_domain_col_groups(q, dt, true,
+                                          c.fam.domain_groups_by_rules),
+                                  divides, s.l3_share)
+                        : divides;
+            }
         }
         // Under the blocks schedule the workers of each L3 domain take the
         // units of the domain's share of the row blocks from one counter, so
@@ -532,47 +585,122 @@ native_plan_t native_rules_plan(const native_problem_t &p,
     }
     q.traversal = hp.traversal;
     if (c.fam.shape != nullptr) c.fam.shape(c, q, narrow_blocks);
+    return {q, narrow_blocks};
+}
+
+bool walks_slice_in(const native_plan_t &q, native_traversal_t order) {
+    return q.traversal == order && q.col_groups == 0 && q.unit_tiles == 0;
+}
+
+/// The busiest worker's work in the makespan rule's units when the team of
+/// c takes the tiles of q's grid in slices of the order.
+int64_t slice_work(const native_plan_ctx_t &c, const native_plan_t &q,
+        native_traversal_t order) {
+    return native_slice_makespan(native_grid_of(q), c.p.M,
+            std::max(1, c.threads), c.bytes,
+            std::numeric_limits<int64_t>::max(), order);
+}
+
+/// The plan of the rules for the problem of c.
+native_plan_t rules_plan(const native_plan_ctx_t &c) {
+    const native_problem_t &p = c.p;
+    const heuristic_params_t &hp = c.hp;
+    shaped_plan_t s = shaped_plan(c, hp.traversal);
+    // A slice the family's shape walks in another order than the traversal
+    // key takes the grid weighed in that order where that grid keeps it such
+    // a slice and gives its busiest worker, in that order, min_gain_pct
+    // percent less work.
+    const native_traversal_t walk = s.q.traversal;
+    if (c.on.makespan && walk != hp.traversal && walks_slice_in(s.q, walk)) {
+        shaped_plan_t t = shaped_plan(c, walk);
+        if (walks_slice_in(t.q, walk)
+                && slice_work(c, t.q, walk) < native_gain_bound(
+                           slice_work(c, s.q, walk), hp.min_gain_pct))
+            s = t;
+    }
+    native_plan_t &q = s.q;
     q.scratch_floats = native_plan_scratch_floats(q, p);
     native_int8_plan_defaults(c, q);
     q.copy_block = hp.copy_block;
     q.copy_par_min = hp.bf16_copy_par_min;
     if (c.fam.fields != nullptr) c.fam.fields(c, q);
     if (c.fam.refine != nullptr && c.fam.refine(c, q)) return q;
-    if (narrow_blocks) {
+    if (s.narrow_blocks) {
         native_take_blocks(c, q);
         q.scratch_floats = native_plan_scratch_floats(q, p);
     }
     return q;
 }
 
-bool native_row_groups_split(int M, int unit, const heuristic_params_t &hp) {
+/// Whether q, of the rules' row groups of any team, stands against r, of the
+/// groups that divide the team, the column tiles and the domain, for the
+/// problem of c: the same schedule, or, neither of the blocks schedule,
+/// busiest workers of at most kNativeUnpricedGroupsPct percent more output
+/// elements and bytes read.
+bool any_team_groups_hold(const native_plan_ctx_t &c, const native_plan_t &q,
+        const native_plan_t &r) {
+    if (q.col_groups == r.col_groups && q.unit_tiles == r.unit_tiles)
+        return true;
+    const native_partition_load_t a
+            = native_partition_load(q, c.p.M, c.esz, c.wei_esz);
+    const native_partition_load_t b
+            = native_partition_load(r, c.p.M, c.esz, c.wei_esz);
+    return a.work >= 0 && b.work >= 0
+            && a.work * 100 <= b.work * (100 + kNativeUnpricedGroupsPct)
+            && a.reads * 100 <= b.reads * (100 + kNativeUnpricedGroupsPct);
+}
+
+} // namespace
+
+native_plan_t native_rules_plan(const native_problem_t &p,
+        const UarchParams &uarch, const heuristic_params_t &hp) {
+    const native_plan_ctx_t c = native_plan_ctx(p, uarch, hp);
+    const native_plan_t q = rules_plan(c);
+    if (c.rd.priced || !c.any_team || hp.col_groups >= 0
+            || hp.schedule != native_schedule_t::automatic)
+        return q;
+    native_plan_ctx_t d = c;
+    d.any_team = false;
+    const native_plan_t r = rules_plan(d);
+    return any_team_groups_hold(c, q, r) ? q : r;
+}
+
+bool native_row_groups_split(
+        int M, int unit, int first, int threads, const heuristic_params_t &hp) {
     unit = std::max(1, unit);
-    const int first = std::min(M, ceil_div(M, unit) / 2 * unit);
-    return std::min(first, M - first) > hp.cm_short_rows
-            && static_cast<int64_t>(std::max(first, M - first)) * 200
-            <= static_cast<int64_t>(M) * hp.cm_group_rows_pct;
+    const int64_t a = first, b = threads - first;
+    if (a < 1 || b < 1) return false;
+    const int64_t rows
+            = std::min<int64_t>(M, ceil_div(M, unit) * a / threads * unit);
+    const int64_t rest = M - rows;
+    return std::min(rows, rest) > hp.cm_short_rows
+            && std::max(rows * threads * b, rest * threads * a) * 100
+            <= static_cast<int64_t>(M) * hp.cm_group_rows_pct * a * b;
 }
 
 /// The cost model's plan for the rules' BF16 or F16 plan q of tiles of 32
 /// columns or more and at least as many column tiles as threads: q, unless a
-/// variant of the rules or a pair of variants is modeled more than
-/// cm_gain_pct percent faster; then the fastest, the earlier on a tie.  The
-/// variants vary only what hp leaves to the rules: cm_short_rows rows per
-/// call, and two row groups of half the team each for a single row block
-/// whose slice leaves its busiest worker cm_group_skew_pct percent of the
-/// mean column tiles or more, whose column tile's slab over all of K fits
-/// cm_group_slab_pct percent of L2 and whose weights fit cm_group_l3_pct
-/// percent of the L3 of the domains the team spans; row groups of
-/// cm_short_rows rows per call split the rows by those calls unless
-/// row_unit pins another unit.  A single row block of a long weight stream
-/// then takes M blocks of tile_rows rows, or, where one core streams
-/// slower than its share of the domain's link, the long K pass (below), at
-/// the rules' rows per call and row unit; there the M blocks of a plan whose
+/// variant of the rules or a pair of variants is modeled more than cm_gain_pct
+/// percent faster; then the fastest, the earlier on a tie.  The variants vary
+/// only what hp leaves to the rules: cm_short_rows rows per call, and two row
+/// groups of half an even team each that divide the column tiles (of the larger
+/// and the smaller half of an odd team where the family's row groups take any
+/// team and they read, in every L3 domain, at most the bytes of the slice,
+/// native_groups_traffic_holds) for a single row block whose slice leaves its
+/// busiest worker cm_group_skew_pct percent of the mean column tiles or more,
+/// whose column tile's slab over all of K fits cm_group_slab_pct percent of L2
+/// and whose weights fit cm_group_l3_pct percent of the L3 of the domains the
+/// team spans; row groups of cm_short_rows rows per call split the rows by
+/// those calls unless row_unit pins another unit.  A single row block of a long
+/// weight stream then takes M blocks of tile_rows rows, or, where one core
+/// streams slower than its share of the domain's link, the long K pass (below),
+/// at the rules' rows per call and row unit, weighing full L3 domains where the
+/// block would keep a K pass shorter than K; there the M blocks of a plan whose
 /// team fills each L3 domain it spans need a K above cm_block_k where the
 /// family sets block_k_bound (BF16).  The chosen row groups take either only
-/// where that unit splits the rows within the bounds above.  Fewer column
-/// tiles than threads are left to the narrowing, the narrow-N and the blocks
-/// rules.  A family leaves out the cm_short_rows variant (short_rows).
+/// where that unit splits the rows within the bounds above.  Fewer column tiles
+/// than threads are left to the narrowing, the narrow-N and the blocks rules.
+/// A family leaves out the cm_short_rows variant (short_rows).
 native_plan_t native_rows_model_plan(const native_plan_ctx_t &ctx,
         const native_plan_t &q, const native_rows_model_t &m) {
     const native_problem_t &p = ctx.p;
@@ -593,19 +721,30 @@ native_plan_t native_rows_model_plan(const native_plan_ctx_t &ctx,
             && hp.cm_short_rows < hp.tall_rows && q.mr > hp.cm_short_rows
             && q.mb > hp.cm_short_rows
             && (q.m_blocks == 1 || native_plan_tall_pct(uarch, hp) > 0);
-    const int g = q.threads / 2;
-    const bool split_rows = native_row_groups_split(p.M, q.row_unit, hp);
+    // Two row groups of half an even team each where they divide the column
+    // tiles; of a family of row groups of any team, of the larger and the
+    // smaller half of an odd team, where they read no more bytes in any L3
+    // domain than the slice.
+    const int g = ceil_div(q.threads, 2);
+    const int64_t l3_share
+            = static_cast<int64_t>(uarch.l3_domain_bytes) * hp.l3_pct / 100;
+    const bool halves = q.threads % 2 == 0
+            ? q.n_tiles % g == 0
+            : (native_row_groups_any_shape(q.kind)
+                      && native_groups_traffic_holds(q, g, 0, p.M, p.K, ctx.esz,
+                              ctx.wei_esz, ctx.dt, l3_share));
+    const bool split_rows
+            = native_row_groups_split(p.M, q.row_unit, g, q.threads, hp);
     // row_unit has no auto value: a unit other than the built-in one is the
     // pin.
     const int short_unit = hp.row_unit != heuristic_params_t {}.row_unit
             ? hp.row_unit
             : hp.cm_short_rows;
-    const bool split_short
-            = short_rows && native_row_groups_split(p.M, short_unit, hp);
+    const bool split_short = short_rows
+            && native_row_groups_split(p.M, short_unit, g, q.threads, hp);
     const bool row_groups = hp.col_groups < 0
             && hp.schedule == native_schedule_t::automatic && q.col_groups == 0
-            && q.unit_tiles == 0 && q.m_blocks == 1 && g >= 1
-            && q.threads % 2 == 0 && q.n_tiles % g == 0
+            && q.unit_tiles == 0 && q.m_blocks == 1 && q.threads >= 2 && halves
             && (split_rows || split_short) && native_plan_slice_skewed(q, hp)
             && static_cast<int64_t>(q.nr) * p.K * wei_esz * 100
                     <= static_cast<int64_t>(uarch.l2_bytes)
@@ -671,10 +810,16 @@ native_plan_t native_rows_model_plan(const native_plan_ctx_t &ctx,
     // re-read it from L2.  The block keeps best's schedule (its column
     // groups, or the blocks schedule and its unit tiles) at the rules' rows
     // per call and row unit; row groups whose rows that unit does not split
-    // within the bounds above keep best.
+    // within the bounds above keep best.  The busiest worker's core and
+    // stream are those of full L3 domains where the block would keep a K
+    // pass shorter than K (the long pass, or best's own passes), and those
+    // of the threads of its domain where best streams all of K in one pass.
     const bool drift = long_pass && native_plan_core_streams(uarch, hp);
     if ((drift || short_blocks) && (!took_groups || split_rows)) {
-        const native_plan_cost_t c = native_plan_cost(best, p, uarch, hp);
+        const native_plan_cost_t full
+                = native_plan_cost(best, p, uarch, hp, true);
+        const native_plan_cost_t c
+                = best.kc < p.K ? full : native_plan_cost(best, p, uarch, hp);
         heuristic_params_t r = hp;
         if (best.unit_tiles > 0) {
             r.schedule = native_schedule_t::blocks;
@@ -683,7 +828,8 @@ native_plan_t native_rows_model_plan(const native_plan_ctx_t &ctx,
         } else {
             r.col_groups = best.col_groups;
         }
-        if (drift && c.core > c.stream && c.stream_kib > hp.cm_drift_kib)
+        if (drift && full.core > full.stream
+                && full.stream_kib > hp.cm_drift_kib)
             r.kc = static_cast<int>(pass_k);
         else if (short_blocks && best.col_groups == 0 && best.unit_tiles == 0
                 && c.core <= c.stream && c.stream_kib > hp.cm_block_kib)
@@ -706,8 +852,16 @@ native_plan_t native_cost_model_plan(
 
 native_plan_t heuristic_plan(const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &hp) {
-    native_plan_t q = tile_plan(p, uarch, hp);
-    m1_fields(p, hp, q);
+    const int dt = native_team_domain_threads(p.threads, uarch);
+    heuristic_params_t shared;
+    if (dt > 0) {
+        shared = hp;
+        if (hp.domain_threads <= 0) shared.domain_threads = dt;
+        shared.shared_cores = true;
+    }
+    const heuristic_params_t &params = dt > 0 ? shared : hp;
+    native_plan_t q = tile_plan(p, uarch, params);
+    m1_fields(p, params, q);
     return q;
 }
 
@@ -815,12 +969,13 @@ native_planner_t::native_planner_t(const UarchParams &uarch,
         std::unique_ptr<const native_config_source_t> override_source,
         std::unique_ptr<const native_config_source_t> table_source,
         std::unique_ptr<const native_config_source_t> rules_source,
-        const native_accel_terms_t &accel)
+        const native_accel_terms_t &accel, const native_hw_t *team_hw)
     : uarch_(uarch)
     , override_(std::move(override_source))
     , table_(std::move(table_source))
     , rules_(std::move(rules_source))
-    , accel_(accel) {
+    , accel_(accel)
+    , team_hw_(team_hw) {
     cache_ = std::make_unique<std::atomic<const cache_entry_t *>[]>(
             kNativePlanCacheSlots);
     for (size_t i = 0; i < kNativePlanCacheSlots; ++i)
@@ -881,16 +1036,26 @@ bool native_planner_t::has_sources() const noexcept {
 
 native_plan_t native_planner_t::resolve(
         const native_problem_t &p) const noexcept {
-    if (!has_sources()) return heuristic_plan(p, uarch_, kBuiltInParams);
+    const UarchParams uarch = team_hw_ != nullptr
+            ? native_team_uarch(uarch_, *team_hw_, p.threads)
+            : uarch_;
+    heuristic_params_t base = kBuiltInParams;
+    if (team_hw_ != nullptr) {
+        const std::vector<int> &places
+                = native_hw_place_cores(*team_hw_, p.threads);
+        base.place_cores = places.empty() ? nullptr : places.data();
+        base.places = static_cast<int>(places.size());
+    }
+    if (!has_sources()) return heuristic_plan(p, uarch, base);
     // The checks and the warnings of the layers allocate; a call that finds
     // no memory for them gets the built-in plan.
     try {
-        return resolve_layers(p);
-    } catch (...) { return heuristic_plan(p, uarch_, kBuiltInParams); }
+        return resolve_layers(p, uarch, base);
+    } catch (...) { return heuristic_plan(p, uarch, base); }
 }
 
-native_plan_t native_planner_t::resolve_layers(
-        const native_problem_t &p) const {
+native_plan_t native_planner_t::resolve_layers(const native_problem_t &p,
+        const UarchParams &uarch, const heuristic_params_t &base) const {
     const native_config_entry_t *const found[kLayerCount]
             = {rules_ != nullptr ? rules_->lookup(p) : nullptr,
                     table_ != nullptr ? table_->lookup(p) : nullptr,
@@ -925,15 +1090,13 @@ native_plan_t native_planner_t::resolve_layers(
         merge_native_config(merged, configs[i]);
         keep[i] = true;
     }
-    if (!keep[0] && !keep[1] && !keep[2])
-        return heuristic_plan(p, uarch_, kBuiltInParams);
+    if (!keep[0] && !keep[1] && !keep[2]) return heuristic_plan(p, uarch, base);
 
     // The plan of a merged config, or nullptr with why set.
     std::string bad;
     const auto legal = [&](const native_config_t &cfg, native_plan_t &out) {
         if (!check_native_config(cfg, bad)) return bad.c_str();
-        out = heuristic_plan(
-                p, uarch_, apply_native_config(kBuiltInParams, cfg));
+        out = heuristic_plan(p, uarch, apply_native_config(base, cfg));
         return validate_native_plan(out, p);
     };
     native_plan_t plan;
@@ -942,7 +1105,7 @@ native_plan_t native_planner_t::resolve_layers(
         // plan with it under the layers kept above it is legal, so a lower
         // layer never removes a higher one.  No layer kept: the heuristic
         // plan, which is always legal.
-        plan = heuristic_plan(p, uarch_, kBuiltInParams);
+        plan = heuristic_plan(p, uarch, base);
         native_config_t kept;
         for (int i = kLayerCount - 1; i >= 0; --i) {
             keep[i] = false;
@@ -1000,6 +1163,19 @@ void warn_machine_model() {
     apilog_warning(text);
 }
 
+/// Warns once where nothing describes the L3: the plans take the cores the
+/// process runs on as one L3 domain.
+void warn_assumed_domain() {
+    if (!native_plan_domain_assumed(native_hw())) return;
+    char text[224];
+    std::snprintf(text, sizeof(text),
+            "native BRGEMM: no L3 domain described; the plans take the %d "
+            "cores the process runs on as one L3 domain sharing one L3 of the "
+            "size the CPU reports (domain_threads sets another)",
+            native_plan_uarch(native_hw()).l3_domain_cores);
+    apilog_warning(text);
+}
+
 } // namespace
 
 const native_planner_t &native_planner() {
@@ -1007,6 +1183,7 @@ const native_planner_t &native_planner() {
     // destroyed.
     static const native_planner_t *const planner = [] {
         warn_machine_model();
+        warn_assumed_domain();
         return make_native_planner(std::getenv("ZENDNNL_MATMUL_NATIVE_CONFIG"),
                 std::getenv("ZENDNNL_MATMUL_NATIVE_TUNING_FILE"))
                 .release();
@@ -1030,7 +1207,7 @@ std::unique_ptr<native_planner_t> make_native_planner(
             ? native_plan_accel()
             : native_model_accel(file.uarch, native_uarch_text());
     return std::make_unique<native_planner_t>(uarch, std::move(override_source),
-            std::move(file.table), std::move(file.rules), accel);
+            std::move(file.table), std::move(file.rules), accel, &native_hw());
 }
 
 UarchParams native_model_uarch(UarchParams base, std::string_view file_items,

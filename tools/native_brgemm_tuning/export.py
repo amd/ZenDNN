@@ -34,8 +34,10 @@ winner's settings; the built-in value of every other searched key that has
 one (the rule switches among them, so no lower layer turns a measured rule on
 or off); threads_cap = the problem's threads (equal to "none"); domain_threads =
 the plan's L3 domain (l3_domain_cores, else family_l3_cores; equal to auto) only
-where the hardware block's l3_cores admits that one domain, else unset, and a
-winner that sets domain_threads under such a block is refused (it was measured
+where the hardware block's l3_cores admits that one domain (never for a plan
+that took the cores of the CPU set as one domain, nothing describing the L3,
+whose domain no hardware key requires), else unset, and a winner that sets
+domain_threads under such a block is refused (it was measured
 on the campaign's domain), and the learned rules leave it out; and an
 auto pin's resolved value where it is legal for every M of the class and
 reproduces the measured plan (nr, mr, kc; the unit of a blocks plan as the key
@@ -571,8 +573,11 @@ def block_domain(hw: Dict[str, Any]) -> Optional[int]:
 
 def pins_domain(hw: Dict[str, Any], uarch: Any) -> bool:
     """Whether a file of hardware block hw may set domain_threads: the block admits the plan's L3 domain
-    alone (block_domain), on whose domains the campaign measured it."""
-    return bool(uarch.plan_domain) and block_domain(hw) == uarch.plan_domain
+    alone (block_domain), on whose domains the campaign measured it.  A plan that took the cores of the CPU set
+    as one domain, nothing describing the L3 (Uarch.domain_assumed), has a domain no hardware key requires:
+    l3_cores is then the family's, and a block of the set's cores also matches a machine of detected domains."""
+    return (bool(uarch.plan_domain) and not getattr(uarch, "domain_assumed", False)
+            and block_domain(hw) == uarch.plan_domain)
 
 
 def block_domains(hw: Dict[str, Any]) -> str:
@@ -582,7 +587,11 @@ def block_domains(hw: Dict[str, Any]) -> str:
 
 def campaign_domains(uarch: Any) -> str:
     """The L3 domains the campaign measured on (the plan's), as text; the schema may not know them."""
-    return "L3 domains of %d cores" % uarch.plan_domain if uarch.plan_domain else "an unknown L3 domain"
+    if not uarch.plan_domain:
+        return "an unknown L3 domain"
+    if getattr(uarch, "domain_assumed", False):
+        return "the %d cores of its CPU set as one L3 domain" % uarch.plan_domain
+    return "L3 domains of %d cores" % uarch.plan_domain
 
 
 def full_config(w: Winner, spaces: Dict[str, Space], schema: Schema, uarch: Any,
@@ -675,6 +684,10 @@ def build_entries(winners: List[Winner], spaces: Dict[str, Space], schema: Schem
                 continue
         skipped.append({"id": w.entry_id(), "reason": why or "no winner"})
     if pinned:
+        if getattr(uarch, "domain_assumed", False):
+            raise ValueError("the winners of %s pin domain_threads, measured on %s, which no hardware block "
+                             "requires: leave those entries out (--exclude)"
+                             % (", ".join(pinned), campaign_domains(uarch)))
         alone = "write l3_cores=%d alone (--hw-set), or " % uarch.plan_domain if uarch.plan_domain else ""
         raise ValueError("the winners of %s pin domain_threads, measured on %s, and the hardware block admits %s: "
                          "%sleave those entries out (--exclude)"

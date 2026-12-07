@@ -36,7 +36,7 @@ struct native_family_exec_traits;
 
 /// The traits of a family that sets none.
 struct native_family_exec_defaults {
-    static constexpr bool row_groups_any_shape = false;
+    static constexpr bool row_groups_any_shape = true;
 };
 
 } // namespace native

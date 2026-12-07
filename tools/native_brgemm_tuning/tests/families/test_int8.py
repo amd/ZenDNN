@@ -44,15 +44,16 @@ class TestTable(FamilyTable, unittest.TestCase):
     def test_its_rows(self):
         family = families.int8
         row = PL.FAMILY["int8"]
-        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows), (0, False, False))
-        self.assertEqual([m for m in PL.FamilyPlan._fields[3:] if getattr(row, m) is not None],
+        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
+                         (0, False, False, False))
+        self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
                          ["schedule_terms", "fields", "model_plan", "validate", "tile_terms", "plan_line_tile",
                           "signature", "features"])
         self.assertIs(family.PLANS["int8"], row)
         # The row of the INT8 tile's family (native_int8_tile_family_plan) gives the members of the tile.
         tile = families.int8.int8_tile_family_plan()
-        for m in ("tall_cols", "row_groups_any_team", "alias_rows", "schedule_terms", "tile_terms", "signature",
-                  "features"):
+        for m in ("tall_cols", "row_groups_any_team", "alias_rows", "domain_groups_by_rules", "schedule_terms",
+                  "tile_terms", "signature", "features"):
             self.assertEqual(getattr(row, m), getattr(tile, m), m)
 
 
@@ -75,11 +76,18 @@ class TestInt8Rules(unittest.TestCase):
         self.assertEqual(int8.int8_pass_quads(q, 1024, 32, 24, 12), 23)  # 4096 // (4 * 44) = 23 per pass: 45 passes
         self.assertEqual(int8.int8_pass_quads(dataclasses.replace(q, int8_pass_quads=100), 1024, 32, 24, 12), 100)
 
-    def test_traffic_rule_keeps_the_dividing_grid_outside_bf16(self):
-        # As NativeCostModel.TrafficRuleKeepsTheDividingGridOutsideBf16 states it for INT8: row groups of
-        # the domain's 8 threads at 32 threads and one per thread at 31; FP32 stays a slice at both.
-        self.assertEqual([self.plan("", 8192, 4096, 4096, "s8", threads=t).col_groups for t in (32, 31)], [8, 1])
-        self.assertEqual([self.plan("", 8192, 4096, 4096, "f32", threads=t).col_groups for t in (32, 31)], [0, 0])
+    def test_traffic_rule_takes_the_domain_groups_of_any_team(self):
+        # As NativeCostModel.TrafficRuleTakesTheDomainGroupsOfAnyTeam states it for INT8: row groups of
+        # the domain's 8 threads at 32 threads and at 31 (the last group of 7).  FP32, which the cost model
+        # does not price, stays a slice at 32 and takes the domain's groups of the traffic rule at 31.
+        self.assertEqual([self.plan("", 8192, 4096, 4096, "s8", threads=t).col_groups for t in (32, 31)], [8, 8])
+        self.assertEqual([self.plan("", 8192, 4096, 4096, "f32", threads=t).col_groups for t in (32, 31)], [0, 8])
+
+    def test_odd_teams_weigh_two_row_groups_of_their_halves(self):
+        # As NativeCostModel.Int8OddTeamsWeighTwoRowGroupsOfTheirHalves states it.
+        for t in (3, 5, 7):
+            q = self.plan("", 64, 256, 4096, "s8", threads=t)
+            self.assertEqual((q.m_blocks, q.col_groups), (1, (t + 1) // 2), t)
 
     def test_wide_int8_tiles_pass_and_pair_at_their_width(self):
         # The calls of an INT8 tile of several slabs take each row call in turn, so its L1 pass covers

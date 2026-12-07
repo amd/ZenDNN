@@ -33,6 +33,7 @@
 #include <unordered_map>
 
 #include "common/zendnnl_global.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_keys.hpp"
 #include "nlohmann/json.hpp"
 
@@ -670,12 +671,6 @@ int hw_key(const std::string &name) {
     return -1;
 }
 
-/// The physical cores of the L3 domain the plan uses on hw.
-int plan_domain_cores(const native_hw_t &hw) {
-    const UarchParams u = native_plan_uarch(hw);
-    return u.l3_domain_cores > 0 ? u.l3_domain_cores : u.family_l3_cores;
-}
-
 /// hw's value of numeric key k; -1 when hw does not report it.
 int64_t hw_field(const native_hw_t &hw, int k) {
     int64_t v = 0;
@@ -692,10 +687,12 @@ int64_t hw_field(const native_hw_t &hw, int k) {
         case hk_l3_kib:
             v = hw.uarch.l3_detected ? hw.uarch.l3_domain_bytes / 1024 : 0;
             break;
-        case hk_l3_cores: v = plan_domain_cores(hw); break;
+        case hk_l3_cores: v = native_hw_domain_cores(hw); break;
         case hk_smt: v = hw.smt; break;
         case hk_l3_threads: v = hw.l3_domain_threads; break;
-        case hk_cores: v = hw.physical_cores; break;
+        case hk_cores:
+            v = native_hw_process_cores(hw, thread_guard::max_threads());
+            break;
         case hk_logical_cpus: v = hw.logical_cpus; break;
         default: break;
     }

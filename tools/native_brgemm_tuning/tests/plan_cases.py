@@ -18,10 +18,14 @@ library's planner, and the digests of the library's plans for them.
 
 cases(seed, count) draws the same cases on every Python version.  A plan dump
 of the library reads one case per line, "cfg l1d l2 l3 family_l3 dom wei scheme
-N K M threads pack_nr group scale_bytes" (cfg: an override setting list, or -;
+N K M threads pack_nr group scale_bytes [cores]" (cfg: an override setting list, or -;
 l3 0: no L3; wei: a format's name, bf16, s8, s4, f16 or f32; scheme: the INT8
 scheme of a quantized weight of other than group scales only (s8); group and
-scale_bytes: those of a weight of group scales only (s4), 0 otherwise), builds the
+scale_bytes: those of a weight of group scales only (s4), 0 otherwise; cores: the
+physical cores the process runs on, 0 or absent where unknown, which only the cases of
+the cores draw set: CORES_COUNT cases after the main draw in the cases and compare
+commands of the main draw, which the fixtures leave out, the fixture command dropping
+them from the end of such a dump), builds the
 problem of that call with make_native_problem (N not a multiple of 32 is
 planned at its padded width) and prints, per line, the problem's N and the
 plan of heuristic_plan(p, uarch, apply_native_config({},
@@ -104,6 +108,8 @@ SEED = 20261023
 COUNT = 50000
 NB_SEED = 20261121
 NB_COUNT = 20000
+CORES_SEED = 20261204
+CORES_COUNT = 5000
 CHUNK = 1000
 MASK64 = (1 << 64) - 1
 # The cases of other L3 domains (--domains), which no fixture holds: their seed and count, the domains, and the
@@ -250,6 +256,7 @@ class Case(NamedTuple):
     pack_nr: int
     group: int
     scale_bytes: int
+    cores: int = 0
 
     def settings(self) -> Dict[str, str]:
         return dict(item.partition("=")[::2] for item in self.cfg.split(","))
@@ -264,7 +271,8 @@ class Case(NamedTuple):
         return any(k in self.settings() for k, _ in COST_KEYS)
 
     def line(self) -> str:
-        return "%s %d %d %d %d %d %s %s %d %d %d %d %d %d %d" % self
+        line = "%s %d %d %d %d %d %s %s %d %d %d %d %d %d %d" % self[:15]
+        return line + (" %d" % self.cores if self.cores > 0 else "")
 
     def problem(self) -> Problem:
         fmt = FORMATS[self.dtype]
@@ -276,7 +284,7 @@ class Case(NamedTuple):
 
     def uarch(self) -> schema_mod.Uarch:
         return schema_mod.Uarch(l1d_bytes=self.l1d, l2_bytes=self.l2, l3_bytes=self.l3,
-                                family_l3_cores=self.family_l3, l3_domain_cores=self.dom)
+                                family_l3_cores=self.family_l3, l3_domain_cores=self.dom, physical_cores=self.cores)
 
 
 def random_config(rng: Rng, m: int, nb: bool = False, family: str = "", own: Optional[Rng] = None) -> str:
@@ -395,6 +403,31 @@ def _draw(seed: int, count: int, machine: Optional[Tuple[int, int, int, int, int
     rng = Rng(seed)
     streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
     return tuple(random_case(rng, machine, nb, streams) for _ in range(count))
+
+
+@functools.lru_cache(maxsize=2)
+def cores_cases(seed: int = CORES_SEED, count: int = CORES_COUNT) -> Tuple[Case, ...]:
+    """The cores draw: cases of their own draw that each set the physical cores the process runs on, half the
+    case's team rounded up (two threads a core), the team less one, a count up to the team or one from the team
+    to twice it, so that the mirror check plans teams on shared cores and the physical cores' cap of the L2
+    caches."""
+    rng = Rng(seed)
+    streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
+    out = []
+    for _ in range(count):
+        c = random_case(rng, None, False, streams)
+        t = c.threads
+        roll = rng.below(4)
+        cores = ((t + 1) // 2 if roll == 0 else t - 1 if roll == 1
+                 else rng.randint(1, t) if roll == 2 else rng.randint(t, 2 * t))
+        out.append(c._replace(cores=max(1, cores)))
+    return tuple(out)
+
+
+def fixture_dump(dump: Sequence[str], count: int) -> Sequence[str]:
+    """The lines of the count cases of the main draw in dump: the dump without the cores draw's lines where it is
+    the dump of the cases command of the main draw, which ends with them."""
+    return dump[:count] if len(dump) == count + len(cores_cases()) else dump
 
 
 def searched_config(c: Case, rng: Rng, schema: Any) -> Case:
@@ -755,6 +788,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     count = a.count if a.count is not None else (NB_COUNT if a.nb else DOMAINS_COUNT if a.domains else COUNT)
     cs = domain_cases(seed, count) if a.domains else cases(seed, count, parse_machine(a.machine) if a.machine else None,
                                                            a.nb)
+    main_draw = not a.nb and not a.domains and a.machine is None and a.seed is None and a.count is None
+    if a.command in ("cases", "compare") and main_draw:
+        cs = cs + list(cores_cases())
     if a.command == "cases":
         sys.stdout.write("".join(c.line() + "\n" for c in cs))
         return 0
@@ -762,6 +798,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("%s needs the dump's output" % a.command)
     with open(a.dump, encoding="utf-8") as f:
         dump = [x for x in f.read().splitlines() if x.strip()]
+    if a.command == "fixture" and main_draw:
+        dump = fixture_dump(dump, len(cs))
     schema = schema_mod.load_schema(a.schema)
     counts = case_counts(cs)
     if a.command == "compare":

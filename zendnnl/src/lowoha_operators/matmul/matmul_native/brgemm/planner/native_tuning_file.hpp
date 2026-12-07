@@ -121,7 +121,11 @@ inline constexpr const char *kNativeRuleOps[]
         = {"<", "<=", ">", ">=", "==", "!="};
 
 /// Hardware keys, in the order the hardware block is checked, and the
-/// features the isa key names.
+/// features the isa key names.  cores is the physical cores of the
+/// process's CPU set where it is read and holds the CPUs of the default
+/// team (thread_guard::max_threads(), whatever team a call runs), else the
+/// machine's (native_hw_process_cores); the other counts describe the
+/// machine.
 inline constexpr const char *kNativeHardwareKeys[] = {"vendor", "family",
         "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores",
         "smt", "l3_threads", "cores", "logical_cpus"};

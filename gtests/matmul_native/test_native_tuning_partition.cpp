@@ -219,6 +219,31 @@ nat::native_problem_t bf16_problem(int M, int N, int K, int threads) {
     return p;
 }
 
+/// The problem of a weight of wei: of a BF16 source, or for an FP32 weight
+/// an FP32 one.
+nat::native_problem_t problem_of(
+        int M, int N, int K, int threads, data_type_t wei) {
+    nat::native_problem_t p = bf16_problem(M, N, K, threads);
+    p.wei_dt = wei;
+    p.dynamic_quant = wei == data_type_t::s8;
+    if (wei == data_type_t::f32) p.src_dt = p.dst_dt = data_type_t::f32;
+    return p;
+}
+
+/// A machine of L3 domains of domain cores, 4 MiB of L3 a core, and cores
+/// physical cores.
+nat::UarchParams domains_of(int domain, int cores) {
+    nat::UarchParams u = nat::detect_uarch();
+    u.l1d_bytes = 48 << 10;
+    u.l2_bytes = 1 << 20;
+    u.l3_domain_bytes = static_cast<size_t>(domain) << 22;
+    u.l3_detected = true;
+    u.family_l3_cores = 1;
+    u.l3_domain_cores = domain;
+    u.physical_cores = cores;
+    return u;
+}
+
 /// Counts checks and lists the first failures in full.
 class report_t {
 public:
@@ -392,6 +417,45 @@ TEST(NativeTuningPartition, EveryTileOnceForEveryStrategyRangeAndTeam) {
         EXPECT_EQ(exercised.count(kind), 1u) << kind << " never exercised";
 }
 
+// The plans of prime teams above 33 and of teams of 65 to 255, of BF16,
+// INT8 and FP32 weights on machines of 6-, 8- and 32-core L3 domains, one
+// thread a core and teams of more threads than the 64 cores, give every
+// tile to exactly one worker of their team, row groups of any team among
+// them.
+TEST(NativeTuningPartition, EveryTileOnceAtTeamsOfAnySize) {
+    constexpr int kK = 4096;
+    const int shapes[][2]
+            = {{300, 4096}, {1031, 2048}, {4096, 896}, {2048, 4128}};
+    const data_type_t weights[]
+            = {data_type_t::bf16, data_type_t::s8, data_type_t::f32};
+    const int teams[] = {37, 61, 127, 65, 96, 97, 130, 160, 191, 200, 255};
+    report_t report;
+    std::set<std::string> exercised;
+    for (const int domain : {6, 8, 32})
+        for (const int cores : {256, 64}) {
+            const nat::UarchParams u = domains_of(domain, cores);
+            for (const auto &s : shapes)
+                for (const data_type_t wei : weights)
+                    for (const int team : teams) {
+                        const nat::native_problem_t pr
+                                = problem_of(s[0], s[1], kK, team, wei);
+                        const nat::native_plan_t p = nat::heuristic_plan(
+                                pr, u, nat::heuristic_params_t {});
+                        if (!partition_legal(p, pr) || p.unit_tiles > 0)
+                            continue;
+                        std::ostringstream where;
+                        where << domain << "-core domains, " << cores
+                              << " cores, M " << s[0] << " N " << s[1]
+                              << " weight " << static_cast<int>(wei) << " team "
+                              << team << ", plan " << text(p);
+                        exercised.insert(check_partition(p, s[0], 0, p.n_tiles,
+                                p.threads, where.str(), report));
+                    }
+        }
+    report.finish();
+    EXPECT_EQ(exercised.count("row groups, uneven"), 1u);
+}
+
 /// The units a worker alone takes from deal: those of its domain's counter,
 /// column group by column group over the domain's row blocks, then those of
 /// the other domains' counters in turn.
@@ -535,9 +599,9 @@ TEST(NativeTuningPartition, RowGroupBandOfRowsNearIntMax) {
 }
 
 // Row groups that divide neither the team nor the column tiles run as such
-// for a BF16 plan only; a plan of another kind (a gated INT8 or FP32 plan
-// whose pairing halves its column tiles) keeps the slice, as before them.
-TEST(NativeTuningPartition, RowGroupsOutsideBf16DivideTeamAndTiles) {
+// for a plan of every kind, a gated INT8 or FP32 plan whose pairing halves
+// its column tiles too.
+TEST(NativeTuningPartition, RowGroupsOfAnyTeamInEveryFamily) {
     nat::native_plan_t p;
     p.nr = 64;
     p.mr = 6;
@@ -552,10 +616,7 @@ TEST(NativeTuningPartition, RowGroupsOutsideBf16DivideTeamAndTiles) {
                     nat::native_kernel_kind_t::int8}) {
         p.kind = kind;
         const nat::native_partition_t part(p, 192, 0, p.n_tiles);
-        EXPECT_EQ(part.kind(32),
-                kind == nat::native_kernel_kind_t::bf16
-                        ? nat::native_partition_kind_t::row_groups
-                        : nat::native_partition_kind_t::slice)
+        EXPECT_EQ(part.kind(32), nat::native_partition_kind_t::row_groups)
                 << static_cast<int>(kind);
         const nat::native_partition_t even(p, 192, 0, 168);
         EXPECT_EQ(even.kind(32), nat::native_partition_kind_t::row_groups)

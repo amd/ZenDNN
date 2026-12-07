@@ -100,6 +100,21 @@ TEST(NativeCostModel, Int8RowGroups) {
     }
 }
 
+// An odd team weighs two row groups of its larger and its smaller half: the
+// per-channel INT8 row block of M 64, N 256, K 4096 on the 8-core domains
+// takes groups of 2, 3 and 4 threads at 3, 5 and 7 threads.
+TEST(NativeCostModel, Int8OddTeamsWeighTwoRowGroupsOfTheirHalves) {
+    if (!int8_kernels()) GTEST_SKIP() << "needs AVX512-VNNI";
+    for (const int threads : {3, 5, 7}) {
+        const nat::native_plan_t q = plan8(domains8(), 64, 256, 4096, threads);
+        EXPECT_EQ(q.m_blocks, 1) << threads << " " << text(q);
+        EXPECT_EQ(q.col_groups, (threads + 1) / 2) << threads << " " << text(q);
+        EXPECT_EQ(nat::validate_native_plan(
+                          q, problem(64, 256, 4096, threads, false)),
+                nullptr);
+    }
+}
+
 // With cm_int8_l1_pct (off by default), where one core streams no faster
 // than its share of the domain's link, a single INT8 row block of three
 // calls (M 32) takes 6 rows per call and the L1 pass at that percent of L1

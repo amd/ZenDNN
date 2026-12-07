@@ -28,6 +28,12 @@ from helpers import DESIGN, NEWER, NO_BLOCKS, NO_NB, OLDER, RULES_OFF, SCHEMA, U
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import schema as schema_mod  # noqa: E402
+
+# The fixture's build as one whose dump states no family's row groups of any team: BF16's alone take them, with
+# its rules (plan.any_team_family).
+UNSTATED = schema_mod.Schema(dict(SCHEMA.doc, families=[{k: v for k, v in f.items() if k != "row_groups_any_team"}
+                                                        for f in SCHEMA.doc["families"]]),
+                             SCHEMA.source + " without the families' row groups of any team")
 from native_brgemm_tuning.plan import slab_tile_width, validate_plan  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 
@@ -370,14 +376,12 @@ class TestTeamValues(unittest.TestCase):
                 self.assertEqual(groups[0], 0, where)
                 self.assertTrue(all(1 <= g <= t for g in groups[1:]), where)
                 self.assertLessEqual({1, t} | ({dt, t // dt} if t % dt == 0 else set()), set(groups), where)
-                uneven = [g for g in groups[1:] if t % g]
-                if dtype == "s8":
-                    self.assertEqual(uneven, [], where)
-                else:
-                    # The BF16 row groups of any team: whole numbers next to the domain, the team's domains
-                    # and its half.
-                    near = {g for x in (dt, t / dt, t / 2) for g in range(1, t + 1) if abs(g - x) <= 1 and t % g}
-                    self.assertEqual(set(uneven), near, where)
+                # The row groups of any team, of every family where the schema states them: whole numbers next
+                # to the domain, the team's domains and its half; of BF16 alone where it states none.
+                near = {g for x in (dt, t / dt, t / 2) for g in range(1, t + 1) if abs(g - x) <= 1 and t % g}
+                self.assertEqual({g for g in groups[1:] if t % g}, near, where)
+                unstated = C.value_choices("col_groups", p, UNSTATED, u)
+                self.assertEqual({g for g in unstated[1:] if t % g}, near if dtype == "bf16" else set(), where)
                 self.assertTrue(all(1 <= c < t for c in v["threads_cap"]), where)
                 self.assertLessEqual({c for c in (t // 4, t // 2, 3 * t // 4, (t - 1) // dt * dt) if 1 <= c < t},
                                      set(v["threads_cap"]), where)
@@ -388,16 +392,23 @@ class TestTeamValues(unittest.TestCase):
                 self.assertTrue(all(1 <= mb <= p.m for mb in v["mb"]), where)
 
     def test_32_threads_on_8_core_domains(self):
-        # The values of a team of 32 on L3 domains of 8 cores, but the BF16 row groups next to the domain, the
-        # team's domains and its half, and the M blocks of whole rounds of column tiles not a multiple of the team.
+        # The values of a team of 32 on L3 domains of 8 cores, the row groups next to the domain, the team's
+        # domains and its half (of BF16 alone in a build that states none of the families'), and the M blocks of
+        # whole rounds of column tiles not a multiple of the team.
         u = self.machine(8)
         s8, bf16 = Problem("s8", 64, 4096, 4096), Problem("bf16", 64, 4096, 4096)
         for p in (s8, bf16):
             self.assertEqual(C.value_choices("threads_cap", p, SCHEMA, u), [8, 16, 24])
             self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, u), [4, 8, 16, 32])
             self.assertEqual(C.value_choices("mb", p, SCHEMA, u), [6, 12, 18, 24, 36, 48, 64])
-        self.assertEqual(C.value_choices("col_groups", s8, SCHEMA, u), [0, 1, 2, 4, 8, 16, 32])
-        self.assertEqual(C.value_choices("col_groups", bf16, SCHEMA, u), [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32])
+        for p in (s8, bf16):
+            self.assertEqual(C.value_choices("col_groups", p, SCHEMA, u), [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32])
+        self.assertEqual(C.value_choices("col_groups", s8, UNSTATED, u), [0, 1, 2, 4, 8, 16, 32])
+        self.assertEqual(C.value_choices("col_groups", bf16, UNSTATED, u),
+                         [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32])
+        # A dump without formats and families, of a build without row groups of any team (the design's): none.
+        for p in (s8, bf16):
+            self.assertEqual(C.value_choices("col_groups", p, DESIGN, u), [0, 1, 2, 4, 8, 16, 32])
         # 48 column tiles: 2, 4 and 8 M blocks give 32 threads 3, 6 and 12 whole rounds.
         self.assertEqual(C.value_choices("mb", Problem("s8", 64, 1536, 4096), SCHEMA, u),
                          [6, 8, 12, 16, 18, 24, 32, 36, 48, 64])
@@ -408,15 +419,38 @@ class TestTeamValues(unittest.TestCase):
         p = Problem("s8", 256, 6144, 4096, threads=24)
         self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, u), [3, 6, 12, 24])
         self.assertEqual(C.value_choices("threads_cap", p, SCHEMA, u), [6, 12, 18])
-        self.assertEqual(C.value_choices("col_groups", p, SCHEMA, u), [0, 1, 2, 3, 4, 6, 8, 12, 24])
-        # A prime team: its own divisors, and for BF16 the uneven groups next to the domain and its half.
-        prime = Problem("bf16", 256, 4096, 4096, threads=31)
-        self.assertEqual(C.value_choices("col_groups", prime, SCHEMA, self.machine(8)),
-                         [0, 1, 3, 4, 7, 8, 9, 15, 16, 31])
-        self.assertEqual(C.value_choices("col_groups", Problem("s8", 256, 4096, 4096, threads=31), SCHEMA,
+        self.assertEqual(C.value_choices("col_groups", p, SCHEMA, u), [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 24])
+        self.assertEqual(C.value_choices("col_groups", p, UNSTATED, u), [0, 1, 2, 3, 4, 6, 8, 12, 24])
+        # A prime team: its own divisors and the uneven groups next to the domain and its half (in a build that
+        # states none of the families', of BF16 alone).
+        for dtype in ("bf16", "s8"):
+            prime = Problem(dtype, 256, 4096, 4096, threads=31)
+            self.assertEqual(C.value_choices("col_groups", prime, SCHEMA, self.machine(8)),
+                             [0, 1, 3, 4, 7, 8, 9, 15, 16, 31], dtype)
+        self.assertEqual(C.value_choices("col_groups", Problem("s8", 256, 4096, 4096, threads=31), UNSTATED,
                                          self.machine(8)), [0, 1, 31])
         # Space takes the machine of its plans.
         self.assertEqual(C.Space(p, SCHEMA, u, ["domain_threads"]).choices["domain_threads"], [3, 6, 12, 24])
+
+    def test_values_on_shared_cores(self):
+        # A team of 64 on 32 cores of 8-core domains plans with 16 threads a domain (team_domain_threads): the
+        # values the search derives from the domain take those 16, the row groups next to them and to the team's 4
+        # domains, and the domain_threads of half, one and two such domains.
+        u = self.machine(8).with_overrides("physical_cores=32")
+        self.assertEqual(PL.team_domain_threads(64, u), 16)
+        p = Problem("s8", 256, 4096, 4096, threads=64)
+        groups = C.value_choices("col_groups", p, SCHEMA, u)
+        self.assertLessEqual({3, 4, 5, 15, 16, 17}, set(groups))
+        self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, u), [8, 16, 32, 64])
+        self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, self.machine(8)), [4, 8, 16, 64])
+        # A dump of a team of 16 on 32 places of one core each, its two CPUs, records 16 cores; the team of 64 takes
+        # all 32 (team_uarch) and the same values.
+        by_core = tuple(range(1, 33))
+        v = schema_mod.Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1,
+                             num_cores=256, l3_domain_cores=8, physical_cores=16, cpuset_cpus=64,
+                             place_cores=by_core, cpuset_cores=32, set_domain=8, machine_cores=128, machine_domain=8)
+        self.assertEqual(C.value_choices("domain_threads", p, SCHEMA, v), [8, 16, 32, 64])
+        self.assertEqual(C.value_choices("col_groups", p, SCHEMA, v), groups)
 
     def test_values_stay_bounded(self):
         u = self.machine(8)

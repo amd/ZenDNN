@@ -154,9 +154,34 @@ The rules read the machine through the context only: `c.uarch`, the
 machine model (`UarchParams`: caches, the L3 domain, the dot products of
 each compute path, the memory terms), and `c.machine`
 (`planner/native_machine.hpp`, `native_machine_t` from the model: a domain
-wider than `kNativeWideDomainCores` cores, the physical cores, whose L2
-caches `native_plan_l2_caches` counts), with
-`native_team_fills_domains(threads, dt)`; the core's L1 pass
+wider than `kNativeWideDomainCores` cores, the physical cores the process
+runs on, whose L2 caches `native_plan_l2_caches` counts for the plan's
+workers, the first threads of the team), with
+`native_team_fills_domains(threads, dt)`; a team of more threads than
+those cores plans as a
+`domain_threads` pin of `native_team_domain_threads`, which maps its
+threads to domains while the memory terms keep the cores of a domain
+(`shared_cores`; a `domain_threads` setting keeps its own domains, and the
+memory terms the cores of a domain). A call plans on the topology of the
+CPUs its team runs on (`native_team_uarch`): where the process's CPU set
+(the OpenMP places,
+else the affinity of the thread that detects the machine, which the
+threads it starts inherit, and the sysfs topology of those CPUs on Linux)
+holds the team, the set's cores, or those of the first places of a team
+bound to the places in order, or of the one place of a team bound to the
+place of its primary thread, where the places are regular (no two share a
+CPU or a physical core and each holds the same number of cores; other
+places, places of one CPU each with the two CPUs of a core in two places
+among them, give the set's cores), and the set's L3 domain; else the
+machine's,
+as a process that reads no set plans. The set is read once per process,
+with the rest of the machine, by the thread of the first native call: a
+later change of the affinity or the places, or a call from a thread bound
+to other CPUs, plans on the set read then (a read at every call would put
+a system call, or a key of the plan cache, on every call). The hardware
+fields a tuning file matches describe the machine, but `cores`, the cores of the
+process's CPU set where it holds the default team (`native_hw_process_cores`);
+the core's L1 pass
 (`native_l1_pass_pct`) takes the form of its rule by name
 (`native_l1_rule_t`: the rows calls' stream rule, the INT8 pass's fit).
 A further machine condition becomes a member of `native_machine_t`
@@ -289,7 +314,8 @@ indirect call per block or tile.
   the others from `native_family_exec_defaults` in
   `looper/native_family_traits.hpp`, which gathers them all, so a TU that
   misses a kind's traits fails to build): `row_groups_any_shape`, the
-  partition's row groups of any team and column count, which the planner
+  partition's row groups of any team and column count (every family's by
+  default), which the planner
   reads too (the makespan pin, the domain's groups, validation): both
   call `native_row_groups_any_shape`, which folds over the kinds into a
   compare of the kind with the families that set it.

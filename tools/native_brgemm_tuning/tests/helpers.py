@@ -65,19 +65,22 @@ BLOCKS_RULE_KEYS = ("blocks", "bf16_blocks_min_m", "int8_blocks_min_m")
 
 def without_bf16_rules(s: schema_mod.Schema) -> schema_mod.Schema:
     """s as a build without BF16 tiles of 64 and 128 columns and without the
-    rules bf16_alias and bf16_narrow_n."""
+    rules bf16_alias and bf16_narrow_n (nor families that state row groups of any team)."""
     doc = dict(s.doc)
     keys = [dict(k, values=[16, 32]) if k["name"] == "nr" else k for k in doc["keys"]
             if k["name"] not in BF16_RULE_KEYS]
     kernels = [k for k in doc["kernels"] if k["kind"] != "bf16" or k["nr"] <= 32]
-    return schema_mod.Schema(dict(doc, keys=keys, kernels=kernels), s.source + " without the BF16 rules")
+    families = [{k: v for k, v in f.items() if k != "row_groups_any_team"} for f in doc["families"]]
+    return schema_mod.Schema(dict(doc, keys=keys, kernels=kernels, families=families),
+                             s.source + " without the BF16 rules")
 
 
 def without_superblocks(s: schema_mod.Schema) -> schema_mod.Schema:
     """s as a build of the traversal rule before BF16 row groups of any team (no bf16_superblock or
-    sb_kib)."""
+    sb_kib, and families that do not state row groups of any team)."""
     keys = [k for k in s.doc["keys"] if k["name"] not in ("bf16_superblock", "sb_kib")]
-    return schema_mod.Schema(dict(s.doc, keys=keys), s.source + " without the superblocks")
+    families = [{k: v for k, v in f.items() if k != "row_groups_any_team"} for f in s.doc["families"]]
+    return schema_mod.Schema(dict(s.doc, keys=keys, families=families), s.source + " without the superblocks")
 
 
 def without_blocks(s: schema_mod.Schema) -> schema_mod.Schema:

@@ -48,14 +48,15 @@ STREAM_L1_PCT = 125
 
 def int4_batch_l1_pct(c: PlanCtx, q: Plan) -> int:
     """int4_batch_l1_pct: the share of L1 the batches of the s4 plan q's groups take in a plan of at most
-    decode_m rows: int4_l1_pct, or at -1 FIT_L1_PCT where the weight fits the L2 caches of q's threads
+    decode_m rows: int4_l1_pct, or at -1 FIT_L1_PCT where the weight fits the L2 caches of q's workers
     (plan_l2_caches) and the source rows of its row block fit one L2, else STREAM_L1_PCT."""
     hp = c.hp
     if hp["int4_l1_pct"] >= 0:
         return hp["int4_l1_pct"]
     p, uarch = c.p, c.uarch
     weight = int(float(p.plan_n) * p.k * c.wei_esz)
-    fits = weight <= uarch.l2_bytes * plan_l2_caches(q, c.machine) and q.mb * p.k * c.esz <= uarch.l2_bytes
+    fits = (weight <= uarch.l2_bytes * plan_l2_caches(q, c.machine, p.threads, hp)
+            and q.mb * p.k * c.esz <= uarch.l2_bytes)
     return FIT_L1_PCT if fits else STREAM_L1_PCT
 
 

@@ -40,7 +40,7 @@ constexpr int64_t kTallPassWords = 192;
 
 /// Percents of L1 of the L1 pass by the rule (l1_pct -1) in a decode block
 /// (native_decode_pass_block): a weight whose share of each L2 cache of the
-/// plan's threads (native_plan_l2_caches) fits that L2 (an INT8 weight) or an
+/// plan's workers (native_plan_l2_caches) fits that L2 (an INT8 weight) or an
 /// eighth of it (a BF16 one: the column tiles of the busiest L2), of a tile
 /// whose B slab over all of K exceeds L1; a BF16 weight that does not fit those
 /// L2 caches, in a block of more than kStreamPassCalls calls of the tallest
@@ -79,9 +79,12 @@ bool native_short_tall_pass(const native_problem_t &p, const native_plan_t &q,
             < kTallPassWords * native_format(p.wei_dt).geometry.k_per_word;
 }
 
-int native_plan_l2_caches(const native_plan_t &q, const native_machine_t &m) {
-    return m.physical_cores > 0 ? std::min(q.threads, m.physical_cores)
-                                : q.threads;
+int native_plan_l2_caches(const native_plan_t &q, const native_machine_t &m,
+        int team, const heuristic_params_t &hp) {
+    return hp.place_cores != nullptr && hp.places > 0
+            ? native_places_threads_cores(
+                      q.threads, team, hp.place_cores, hp.places)
+            : native_team_threads_cores(q.threads, team, m.physical_cores);
 }
 
 bool native_decode_pass_block(const native_problem_t &p, const native_plan_t &q,
@@ -100,7 +103,8 @@ int native_l1_pass_pct(const native_plan_ctx_t &c, const native_plan_t &q,
     if (!native_decode_pass_block(p, q, hp)) return kL1SharePct;
     const int bits = native_format(p.wei_dt).geometry.elem_bits;
     const int64_t weight_bits = static_cast<int64_t>(p.N) * p.K * bits;
-    const int l2_caches = std::max(1, native_plan_l2_caches(q, c.machine));
+    const int l2_caches
+            = std::max(1, native_plan_l2_caches(q, c.machine, p.threads, hp));
     const int64_t l2_bits = 8 * static_cast<int64_t>(uarch.l2_bytes);
     if (weight_bits > l2_bits * l2_caches)
         return rule == native_l1_rule_t::rows_stream

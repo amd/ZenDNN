@@ -16,15 +16,16 @@
 
 // The BF16 module's rules and its cost model's search (native_bf16_* of
 // families/bf16): the K bound of the M blocks of long streams, the blocks
-// of a mid-sized slice, the traversal and the superblocks, the row groups
-// of any team and of a team that is not a multiple of the L3 domain, the
-// blocks of a padded N and the small weight.
+// of a mid-sized slice, the traversal, the makespan of each order and the
+// superblocks, the row groups of any team and of a team that is not a
+// multiple of the L3 domain, the blocks of a padded N and the small weight.
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,8 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_grid.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
@@ -237,6 +240,59 @@ TEST(NativeCostModel, TraversalRuleCases) {
         EXPECT_EQ(got, c.schedule) << c.what << " " << text(q);
         EXPECT_EQ(q.traversal, c.want) << c.what << " " << text(q);
     }
+}
+
+// The busiest worker of a slice in each order: 32 row blocks of 132 rows
+// (the last of 4) times 4 column tiles of 32 among 126 workers.  Under
+// m_inner the two workers of two tiles each take a light last row block;
+// under n_inner the last row block's tiles are the last 4 tiles and one of
+// the two takes two full tiles.  Past a bound only whether the work stays
+// below it counts.
+TEST(NativeCostModel, SliceMakespanFollowsTheOrder) {
+    using tr = nat::native_traversal_t;
+    constexpr int64_t kAny = std::numeric_limits<int64_t>::max();
+    nat::native_grid_t g;
+    g.nr = 32;
+    g.mr = 12;
+    g.mb = 132;
+    g.m_blocks = 32;
+    g.n_tiles = 4;
+    EXPECT_EQ(nat::native_slice_makespan(g, 4096, 126, 0, kAny, tr::m_inner),
+            132 * 32 + 4 * 32);
+    EXPECT_EQ(nat::native_slice_makespan(g, 4096, 126, 0, kAny, tr::n_inner),
+            2 * 132 * 32);
+    EXPECT_EQ(nat::native_slice_makespan(g, 4096, 126, 0, 5000, tr::n_inner),
+            5000);
+    EXPECT_EQ(nat::native_slice_makespan(g, 4096, 128, 0, kAny, tr::n_inner),
+            132 * 32);
+}
+
+// The makespan rule weighs a BF16 n_inner slice in the order it runs: N=128
+// K=1024 M=4096 on the 8-core domains.  The 132-row blocks the m_inner order
+// balances at 126 threads leave a worker two full tiles under n_inner; there
+// the plan stays an n_inner slice whose busiest worker takes no more than at
+// 125 threads.  Every team of 120 to 128 threads gives the busiest worker of
+// its slice, in the order the plan runs, at most 1.05 times the mean.
+TEST(NativeCostModel, NInnerSlicesWeighTheirGridInTheirOrder) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
+    constexpr int M = 4096, N = 128, K = 1024;
+    const auto busiest = [&](const nat::native_plan_t &q) {
+        return nat::native_slice_makespan(nat::native_grid_of(q), M,
+                std::max(1, q.threads), 0, std::numeric_limits<int64_t>::max(),
+                q.traversal);
+    };
+    for (int threads = 120; threads <= 128; ++threads) {
+        const nat::native_plan_t q = plan(domains8(), M, N, K, threads);
+        ASSERT_EQ(q.col_groups, 0) << threads << " " << text(q);
+        ASSERT_EQ(q.unit_tiles, 0) << threads << " " << text(q);
+        EXPECT_LE(busiest(q) * q.threads * 100,
+                nat::native_grid_work(q, M, 0) * 105)
+                << threads << " " << text(q);
+    }
+    const nat::native_plan_t at125 = plan(domains8(), M, N, K, 125);
+    const nat::native_plan_t at126 = plan(domains8(), M, N, K, 126);
+    EXPECT_EQ(at126.traversal, nat::native_traversal_t::n_inner) << text(at126);
+    EXPECT_LE(busiest(at126), busiest(at125)) << text(at126);
 }
 
 // The superblock rule of a BF16 m_inner slice, case by case on the 8-core
@@ -451,6 +507,60 @@ TEST(NativeCostModel, PinnedRowGroupsOfAnyTeamKeepTheGrid) {
     EXPECT_TRUE(r.col_groups == q.col_groups && r.mb == q.mb && r.nr == q.nr
             && r.mr == q.mr)
             << text(q) << " / " << text(r);
+}
+
+// BF16 row groups that do not divide the team or the column tiles are
+// priced as the partition splits them: the busiest worker of groups of g
+// threads over N of 15 column tiles computes as the busiest of the slice of
+// its group's rows and threads, not as the slice of the team.
+TEST(NativeCostModel, UnevenRowGroupsArePricedAsThePartitionSplitsThem) {
+    const nat::heuristic_params_t hp {};
+    const auto pinned = [&](int M, int threads, int groups) {
+        const nat::native_problem_t p = problem(M, 480, 4096, threads, true);
+        nat::native_plan_t q = nat::heuristic_plan(p, domains8(),
+                params("cost_model=0,mb=12,col_groups="
+                        + std::to_string(groups)));
+        EXPECT_EQ(q.col_groups, groups);
+        return std::make_pair(q, nat::native_plan_cost(q, p, domains8(), hp));
+    };
+    // Groups of 4 over 8 threads take 48 of 96 rows each, 15 tiles a thread;
+    // of 5 over 8 threads, 60 and 36 rows over 5 and 3 threads, 15 tiles a
+    // thread; of 4 over 7 threads, 48 rows over 4 and over 3 threads, the
+    // latter 20 tiles a thread, the busiest.
+    const struct {
+        int M, threads, groups, rows, team;
+    } cases[] = {{96, 8, 4, 48, 4}, {96, 8, 5, 60, 5}, {96, 7, 4, 48, 3}};
+    for (const auto &c : cases) {
+        SCOPED_TRACE(std::to_string(c.threads) + " threads in groups of "
+                + std::to_string(c.groups));
+        const auto [q, cost] = pinned(c.M, c.threads, c.groups);
+        const auto [s, slice] = pinned(c.rows, c.team, 0);
+        ASSERT_EQ(s.mb, q.mb);
+        EXPECT_EQ(cost.core, slice.core) << text(q) << " / " << text(s);
+    }
+    const auto [q, cost] = pinned(96, 7, 4);
+    const auto [s, slice] = pinned(96, 7, 0);
+    EXPECT_GT(cost.core, slice.core) << text(q) << " / " << text(s);
+}
+
+// An odd BF16 team weighs two row groups of the larger and the smaller half
+// of the team for a single row block: 7 threads over N 256 and K 4096 of
+// M 100 take groups of 4 and 3 on the 8-core domains, which the rules
+// leave a slice; the rows split in proportion to the groups' threads.
+TEST(NativeCostModel, OddTeamsWeighTwoRowGroupsOfTheirHalves) {
+    if (!bf16_kernels()) GTEST_SKIP() << "needs AVX512-BF16";
+    const nat::native_plan_t q = plan(domains8(), 100, 256, 4096, 7);
+    EXPECT_EQ(q.col_groups, 4) << text(q);
+    EXPECT_EQ(nat::heuristic_plan(problem(100, 256, 4096, 7, true), domains8(),
+                      params("cost_model=0"))
+                      .col_groups,
+            0);
+    const nat::heuristic_params_t hp {};
+    EXPECT_TRUE(nat::native_row_groups_split(100, 12, 4, 7, hp));
+    EXPECT_EQ(nat::native_row_groups_split(100, 12, 2, 4, hp),
+            nat::native_row_groups_split(100, 12, 3, 6, hp));
+    EXPECT_FALSE(nat::native_row_groups_split(100, 12, 0, 7, hp));
+    EXPECT_FALSE(nat::native_row_groups_split(24, 12, 2, 3, hp));
 }
 
 } // namespace

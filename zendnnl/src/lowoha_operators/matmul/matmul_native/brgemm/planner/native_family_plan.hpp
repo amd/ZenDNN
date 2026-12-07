@@ -92,6 +92,10 @@ struct native_plan_ctx_t {
     /// decode_m rows; 0 above, where it weighs the multiply-adds.
     int bytes;
     int dt; ///< threads of one L3 domain (native_plan_domain_threads)
+    /// The rules give row groups of any team, the last group taking the
+    /// threads left (native_row_groups_any_shape of the route's family);
+    /// false: groups that divide the team, the column tiles and the domain.
+    bool any_team;
 };
 
 native_plan_ctx_t native_plan_ctx(const native_problem_t &p,
@@ -132,6 +136,13 @@ struct native_family_plan_t {
     /// Source rows K elements apart, a multiple of 4 KiB, share an L1 set
     /// in its calls (bf16_alias).
     bool alias_rows;
+    /// The family's schedule rules weigh the row groups of an L3 domain's
+    /// threads (native_domain_col_groups) they give any team, whose column
+    /// tiles a group may split unevenly, and its idle rule takes only groups
+    /// that divide the team, the column tiles and the domain; otherwise the
+    /// domain's groups divide the column tiles and the idle rule takes any
+    /// count up to those.
+    bool domain_groups_by_rules;
     /// Why validate_native_plan turns away a plan of the family's rows
     /// calls; none for a family of the INT8 tile, whose validate gives its
     /// reasons.
@@ -209,7 +220,24 @@ constexpr native_family_plan_t native_rows_family_plan(
 /// The row of the family kind.
 const native_family_plan_t &native_family_plan(native_kernel_kind_t kind);
 
-/// The plan of the rules for p with the parameters hp.
+/// Percent more output elements, and bytes read, the busiest workers of a
+/// route the cost model does not price may take under the rules' row groups
+/// of any team than under the groups that divide the team
+/// (native_rules_plan).
+inline constexpr int kNativeUnpricedGroupsPct = 2;
+
+/// The plan of the rules for p with the parameters hp, its makespan rule
+/// weighing slices in the traversal key's order; a slice the family's shape
+/// walks in the other order (BF16's n_inner) takes the grid weighed in that
+/// order where that grid keeps it such a slice and gives its busiest worker,
+/// in that order, min_gain_pct percent less work.  On a route the cost model
+/// does not price, with the column groups and the schedule automatic, the
+/// rules' row groups of any team stand only against the plan of the groups
+/// that divide the team, the column tiles and the domain of the same
+/// schedule, or, neither of the blocks schedule, of busiest workers
+/// (native_partition_load: the output elements, and the bytes of the source
+/// rows and weight columns read) at most kNativeUnpricedGroupsPct percent
+/// lighter; else the plan takes those groups.
 native_plan_t native_rules_plan(const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &hp);
 
@@ -257,10 +285,12 @@ native_plan_t native_rows_model_plan(const native_plan_ctx_t &ctx,
 native_plan_t native_cost_model_plan(
         const native_plan_ctx_t &c, const native_plan_t &q);
 
-/// Whether two row groups of whole units of unit rows, the first of
-/// ceil(M / unit) / 2 units, each take more than cm_short_rows rows and the
-/// larger at most cm_group_rows_pct percent of half of M.
-bool native_row_groups_split(int M, int unit, const heuristic_params_t &hp);
+/// Whether two row groups of first and threads - first threads, of whole
+/// units of unit rows in proportion to their threads as native_partition_t
+/// takes them, each take more than cm_short_rows rows, and the larger rows
+/// a thread at most cm_group_rows_pct percent of M / threads.
+bool native_row_groups_split(
+        int M, int unit, int first, int threads, const heuristic_params_t &hp);
 
 /// Rows per call of the INT8 kernels of route at nv vectors (1 or 2): the
 /// route table's rows of an INT8 route; a float route has no INT8 kernels,

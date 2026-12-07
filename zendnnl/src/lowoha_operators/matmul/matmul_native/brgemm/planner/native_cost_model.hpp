@@ -32,10 +32,16 @@ namespace native {
 int native_plan_domain_threads(
         const UarchParams &uarch, const heuristic_params_t &hp);
 
+/// Threads of one L3 domain whose link the memory terms divide: the cores
+/// of a domain (native_plan_domain_cores) for a team on shared cores
+/// (shared_cores), else native_plan_domain_threads.
+int native_plan_link_threads(
+        const UarchParams &uarch, const heuristic_params_t &hp);
+
 /// Cycles per KiB one thread streams from memory while its L3 domain
 /// streams: cm_mem_cycles, or, at 0, the machine's UarchParams::mem_cycles
 /// (2400 where not measured) over the square root of
-/// native_plan_domain_threads.
+/// native_plan_link_threads.
 double native_plan_mem_cycles(
         const UarchParams &uarch, const heuristic_params_t &hp);
 
@@ -46,7 +52,7 @@ int native_plan_stream_cycles(
 
 /// Percent more cycles per row a call of more than cm_short_rows rows
 /// takes: cm_tall_pct, or, at -1, 12.5 per doubling of
-/// native_plan_domain_threads past 8, at most 50.
+/// native_plan_link_threads past 8, at most 50.
 double native_plan_tall_pct(
         const UarchParams &uarch, const heuristic_params_t &hp);
 
@@ -59,8 +65,8 @@ struct native_plan_cost_t {
     /// read of a tile in one L3 domain, from L3, and the time its weight
     /// stream idles behind the calls after the first of each K pass: of
     /// every tile, or of its first cm_sync_tiles tiles where one core
-    /// streams faster than cm_mem_cycles (the domain's other streams fill
-    /// the link).
+    /// streams faster than the link's time per KiB for the threads of its
+    /// domain (the domain's other streams fill the link).
     double memory = 0;
     /// max(core, memory) plus cm_overlap_pct percent of the smaller.
     double cycles = 0;
@@ -163,11 +169,22 @@ bool native_plan_slice_skewed(
 /// domain the threads of its column group span (the threads of the team
 /// taken in order, domain_threads to a domain), and from L3 for the other
 /// reads of the domain while the domain's weight bytes times cm_reuse_pct
-/// percent fit its l3_pct share.  A plan of the blocks schedule is weighed
-/// as the slice of its grid.  No allocation.
+/// percent fit its l3_pct share.  Row groups of a family of row groups of
+/// any team that do not divide the team or the column tiles are priced as
+/// native_partition_t splits them: a group's rows in proportion to its
+/// threads, its tiles evenly over them, the tiles of a domain read once per
+/// column its workers read.  Each domain's weight KiB, shared by its
+/// threads, stream at the price of its threads: cm_mem_cycles
+/// (native_plan_mem_cycles) times its threads, at most domain_threads, over
+/// the threads of its link (native_plan_link_threads), at least the
+/// one-core rate (native_plan_stream_cycles, at most cm_mem_cycles); a full
+/// domain of one thread a core at cm_mem_cycles.  With full_domains every
+/// domain streams, and its link limits the streams, as a full one does.  A
+/// plan of the blocks schedule is weighed as the slice of its grid.  No
+/// allocation.
 native_plan_cost_t native_plan_cost(const native_plan_t &q,
         const native_problem_t &p, const UarchParams &uarch,
-        const heuristic_params_t &hp);
+        const heuristic_params_t &hp, bool full_domains = false);
 
 } // namespace native
 } // namespace matmul

@@ -49,6 +49,7 @@ every job also reads the plan the library logged and records any difference
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, replace
 from math import gcd
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -110,6 +111,10 @@ STREAM_PASS_CALLS = 4
 # INT8 single row block of more than l1_pass_max_mb rows K passes by the weight's fit, and an INT8 plan at
 # int8_blocks_min_m -1 the blocks schedule from its fewest rows, only where it is not.
 WIDE_DOMAIN_CORES = 16
+# Percent more output elements, and bytes read, the busiest workers of a route the cost model does not price may
+# take under the rules' row groups of any team than under the groups that divide the team (kNativeUnpricedGroupsPct,
+# rules_plan).
+UNPRICED_GROUPS_PCT = 2
 INT64_MAX = (1 << 63) - 1
 # The keys of an M = 1 call on the GEMV kernels, which no other call reads.
 GEMV_KEYS = ("gemv", "gemv_blocks", "gemv_one_thread_pct")
@@ -276,6 +281,16 @@ def team_fills_domains(threads: int, dt: int) -> bool:
     return threads % dt == 0
 
 
+def team_domain_threads(threads: int, uarch: Any) -> int:
+    """native_team_domain_threads: the threads of an L3 domain a team of more threads than the physical cores it
+    runs on (its threads share cores) takes, the domain's cores times its threads a core rounded up; 0 for another
+    team or unknown cores."""
+    cores = uarch.physical_cores
+    if cores <= 0 or threads <= cores:
+        return 0
+    return ceil_div(threads * cm.domain_cores(uarch), cores)
+
+
 class ScheduleTerms(NamedTuple):
     """native_schedule_terms_t: what the automatic schedule takes from a family before its L3 rules: a
     weight the slice keeps (BF16's small weight), the rows from which the blocks schedule replaces the
@@ -314,14 +329,21 @@ class RowsReasons(NamedTuple):
 class FamilyPlan(NamedTuple):
     """native_family_plan_t: what a family of kernels adds to the core's planning steps (a row of FAMILY);
     a member left None takes the core's step.  tall_cols: calls of tall_rows from this width (0: tile_rows
-    at every width); row_groups_any_team: BF16 row groups of any team (in a build with them,
-    any_team_build); alias_rows: source rows K apart alias in L1 (the bf16_alias rule).  The tuner's own
-    members signature and features give the family's part of a plan's signature (effective_signature) and of
-    its features (plan_features); rows_reasons, a family of rows calls' reasons of validate_plan."""
+    at every width); row_groups_any_team: row groups of any team in a build whose schema does not state them per
+    family (BF16's, in a build with them: any_team_build; a schema that states them rules, any_team_family);
+    alias_rows: source rows K apart alias in L1 (the
+    bf16_alias rule); domain_groups_by_rules: the family's schedule rules weigh the row groups of an L3
+    domain's threads they give any team, whose column tiles a group may split unevenly, and its idle rule
+    takes only groups that divide the team, the column tiles and the domain (else the domain's groups divide
+    the column tiles and the idle rule takes any count up to those).  The tuner's own members signature and
+    features give the family's part of a plan's
+    signature (effective_signature) and of its features (plan_features); rows_reasons, a family of rows calls'
+    reasons of validate_plan."""
 
     tall_cols: int
     row_groups_any_team: bool
     alias_rows: bool
+    domain_groups_by_rules: bool = False
     tile_cols: Optional[Callable[..., int]] = None
     k_passes: Optional[Callable[..., None]] = None
     schedule_terms: Optional[Callable[..., ScheduleTerms]] = None
@@ -382,7 +404,7 @@ def plan_ctx(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> PlanCtx
     return PlanCtx(p, uarch, hp, schema, machine(uarch), route, route.family, fam, route.cls != "rows", p.esz,
                    p.wei_esz, min(p.threads, hp["threads_cap"]) if hp["threads_cap"] > 0 else p.threads,
                    rule_switches(hp), p.row_byte_units if p.m <= hp["decode_m"] else 0,
-                   cm.domain_threads(uarch, hp), fam.row_groups_any_team and any_team_build(schema),
+                   cm.domain_threads(uarch, hp), any_team_family(route.family, schema),
                    single_block_passes(schema))
 
 
@@ -434,10 +456,12 @@ def tile_work(nr: int, rows: int, nbytes: int) -> int:
     return nr + rows * nbytes if nbytes else nr * rows
 
 
-def slice_makespan(g: Grid, m: int, workers: int, nbytes: int, bound: int = INT64_MAX) -> int:
+def slice_makespan(g: Grid, m: int, workers: int, nbytes: int, bound: int = INT64_MAX,
+                   traversal: str = "m_inner") -> int:
     """The work of the busiest worker when workers threads take the tiles of g
-    in slices of the m_inner order; past bound only whether it stays below
-    bound counts."""
+    in slices of the order of traversal (m_inner: the row blocks of each column
+    tile; n_inner: the column tiles of each row block, the last n_tiles tiles
+    the last row block's); past bound only whether it stays below bound counts."""
     tiles = g.m_blocks * g.n_tiles
     if tiles <= 0:
         return 0
@@ -449,6 +473,21 @@ def slice_makespan(g: Grid, m: int, workers: int, nbytes: int, bound: int = INT6
         return most * full
     mm = g.m_blocks
     lighter = full - tile_work(g.nr, last, nbytes)
+    if traversal == "n_inner":
+        first_last = tiles - g.n_tiles
+        busiest = err = t0 = 0
+        for _ in range(workers):
+            err += extra
+            longer = err >= workers
+            if longer:
+                err -= workers
+            t1 = t0 + per + (1 if longer else 0)
+            lasts = max(0, t1 - max(t0, first_last))
+            busiest = max(busiest, (t1 - t0) * full - lasts * lighter)
+            if busiest >= bound:
+                return bound
+            t0 = t1
+        return busiest
     if most * full - (most + mm - 1) // mm * lighter >= bound:
         return bound
     q0, r0, q1, r1 = per // mm, per % mm, (per + 1) // mm, (per + 1) % mm
@@ -467,7 +506,7 @@ def slice_makespan(g: Grid, m: int, workers: int, nbytes: int, bound: int = INT6
     return busiest
 
 
-def makespan_grid(c: PlanCtx, threads: int, base: Grid) -> Grid:
+def makespan_grid(c: PlanCtx, threads: int, base: Grid, order: str = "m_inner") -> Grid:
     """native_makespan_grid: the grid of the makespan rule, from base, the grid of the narrowing and
     the row split.  Per tile width, the pinned nr, else the widest tile down by
     halves to the width of base: the M block before the row split and, with the
@@ -481,7 +520,7 @@ def makespan_grid(c: PlanCtx, threads: int, base: Grid) -> Grid:
     if base.n_tiles <= 0 or base.m_blocks <= 0:
         return base
     best = base
-    best_work = gain_bound(slice_makespan(base, m, workers, nbytes), hp["min_gain_pct"])
+    best_work = gain_bound(slice_makespan(base, m, workers, nbytes, INT64_MAX, order), hp["min_gain_pct"])
     kind = c.kind
     widest = hp["nr"] if hp["nr"] > 0 else widest_tile(c)
     if widest <= 0:
@@ -522,7 +561,7 @@ def makespan_grid(c: PlanCtx, threads: int, base: Grid) -> Grid:
                 if (hp["col_groups"] > min(team, g.n_tiles) if c.any_team
                         else g.n_tiles % hp["col_groups"] or team % hp["col_groups"]):
                     continue
-            work = slice_makespan(g, m, workers, nbytes, best_work)
+            work = slice_makespan(g, m, workers, nbytes, best_work, order)
             if work < best_work:
                 best, best_work = g, work
         if hp["nr"] > 0 or nr <= hp["min_tile_cols"] or nr <= base.nr:
@@ -554,16 +593,18 @@ def row_group_work(q: Plan, g: int, row_units: int, m: int, nbytes: int) -> int:
     return work
 
 
-def idle_col_groups(q: Plan, m: int, dt: int, nbytes: int, bound: int) -> int:
+def idle_col_groups(q: Plan, m: int, dt: int, nbytes: int, bound: int, any_team: bool) -> int:
     """The row groups whose busiest worker has less work than bound, the most
-    column groups on a tie: col_groups, or 0 when none.  Column groups divide
-    the column tiles, the team and the L3 domain."""
-    top = gcd(gcd(q.n_tiles, q.threads), dt)
+    column groups on a tie: col_groups, or 0 when none.  Column groups of a
+    family of row groups of any team (any_team) are at most the column
+    tiles, the team and the L3 domain, the last group taking the threads
+    left; others divide all three."""
+    top = min(q.n_tiles, q.threads, dt) if any_team else gcd(gcd(q.n_tiles, q.threads), dt)
     unit = max(1, q.row_unit)
     row_units = (m + unit - 1) // unit
     best, best_work = 0, bound
     for g in range(top, 0, -1):
-        if top % g:
+        if not any_team and top % g:
             continue
         work = row_group_work(q, g, row_units, m, nbytes)
         if work < best_work:
@@ -572,37 +613,49 @@ def idle_col_groups(q: Plan, m: int, dt: int, nbytes: int, bound: int) -> int:
 
 
 def busiest_work(q: Plan, m: int, nbytes: int) -> int:
-    """The work of the plan's busiest worker, per element of K: its slice, or the
-    column tiles of its row group over the most rows a group takes."""
+    """The work of the plan's busiest worker, per element of K: its slice in the plan's
+    traversal, or the column tiles of its row group over the most rows a group takes."""
     g = q.col_groups
     if g <= 0:
-        return slice_makespan(grid_of(q), m, max(1, q.threads), nbytes)
+        return slice_makespan(grid_of(q), m, max(1, q.threads), nbytes, INT64_MAX, q.traversal)
     unit = max(1, q.row_unit)
     return row_group_work(q, g, (m + unit - 1) // unit, m, nbytes)
 
 
 def any_team_build(schema: Any) -> bool:
-    """Whether the schema's build has BF16 row groups of any team and the rules that came with them
-    (the BF16 module's ANY_TEAM_KEY)."""
+    """Whether the schema's build has BF16 row groups of any team and the rules that came with them (the BF16
+    module's ANY_TEAM_KEY)."""
     return bf16_family.ANY_TEAM_KEY in schema.key_map
 
 
-def domain_col_groups(q: Plan, dt: int, any_team: bool) -> int:
+def any_team_family(kind: str, schema: Any) -> bool:
+    """native_row_groups_any_shape: whether the row groups of kind's kernels take any team and column count in
+    the schema's build: as its family states it (schema Family.row_groups_any_team); a dump without that field
+    is of a build where only the families of FamilyPlan.row_groups_any_team (BF16's) do, with its rules
+    (any_team_build)."""
+    family = schema.families.get(kind)
+    stated = family.row_groups_any_team if family is not None else None
+    if stated is not None:
+        return stated
+    return FAMILY.get(kind, NO_FAMILY).row_groups_any_team and any_team_build(schema)
+
+
+def domain_col_groups(q: Plan, dt: int, any_team: bool, uneven_cols: bool) -> int:
     """native_domain_col_groups: for a family of row groups of any team (PlanCtx.any_team), row groups of an L3
-    domain's threads of the team, or the largest divisor of them within the column tiles, so that no group
-    spans two domains; the last group takes the threads left.  Other plans take the groups that divide the
-    team, the column tiles and the domain."""
+    domain's threads of the team, or the largest divisor of them within the column tiles (with uneven_cols) or
+    dividing the column tiles, so that no group spans two domains; the last group takes the threads left.  Other
+    plans take the groups that divide the team, the column tiles and the domain."""
     if not any_team:
         return gcd(gcd(q.n_tiles, q.threads), dt)
     de = min(max(1, dt), max(1, q.threads))
     g = max(1, min(de, q.n_tiles))
-    while de % g:
+    while de % g or (not uneven_cols and q.n_tiles % g):
         g -= 1
     return g
 
 
 def traffic_col_groups(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: float, dt: int,
-                       l3_share: int, any_team: bool) -> int:
+                       l3_share: int, any_team: bool, uneven_cols: bool) -> int:
     """col_groups of the traffic rule, or 0 for the slice: when the source and
     the B slabs of a domain's threads exceed the domain's share of L3, the
     schedule whose L3 domains read fewer source and weight bytes from memory.
@@ -610,7 +663,7 @@ def traffic_col_groups(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: flo
     operations."""
     workers = q.threads
     de = min(dt, workers)
-    g = domain_col_groups(q, dt, any_team)
+    g = domain_col_groups(q, dt, any_team, uneven_cols)
     if q.m_blocks <= 1 or workers <= 1 or g < 1:
         return 0
     esz = float(elem)
@@ -633,10 +686,138 @@ def traffic_col_groups(q: Plan, m: int, n: int, k: int, elem: int, wei_elem: flo
     return g if rg_a + b * de / g < slice_bytes else 0
 
 
-def plan_l2_caches(q: Plan, mach: Machine) -> int:
-    """plan_l2_caches: the L2 caches the threads of the plan q use, one a thread, at most one a physical core."""
-    cores = mach.physical_cores
-    return min(q.threads, cores) if cores > 0 else q.threads
+def _domain_traffic(q: Plan, g: int, w0: int, w1: int, m: int, k: int, elem: int, wei_elem: float,
+                    l3_share: int) -> float:
+    """The bytes L3 domain threads w0 .. w1 read under the plan's grid in row groups of g threads (0: the slice),
+    as groups_traffic_holds weighs them.  Floating point in the library's order of operations."""
+    workers = q.threads
+    share = float(l3_share)
+    slab = float(q.nr) * k * wei_elem
+    slabs = float(w1 - w0) * slab
+    n = q.n_tiles
+    if g <= 0:
+        mbs = q.m_blocks
+        tiles = mbs * n
+        t0, t1 = tiles * w0 // workers, tiles * w1 // workers
+        cols = (t1 - 1) // mbs - t0 // mbs + 1 if t1 > t0 else 0
+        a = float(m) * k * elem
+        if a + slabs <= share:
+            return a + float(cols) * slab
+        sweeps = float(tiles) / workers / mbs
+        starts = min(w1 - w0, mbs)
+        if w1 - w0 <= 64:
+            starts = len({tiles * w // workers % mbs for w in range(w0, w1)})
+        return a * sweeps * float(starts) + float(cols) * slab
+    unit = max(1, q.row_unit)
+    row_units = (m + unit - 1) // unit
+
+    def row_at(w: int) -> int:
+        return min(m, row_units * w // workers * unit)
+
+    def part_cols(g0: int, size: int, i0: int, i1: int) -> Tuple[int, int]:
+        # The columns of threads i0 .. i1 of the group of g0 .. g0 + size, as the partition splits the group's
+        # tiles (its row blocks of each column tile, column by column).
+        blocks = (row_at(g0 + size) - row_at(g0) + q.mb - 1) // q.mb
+        units = blocks * n
+        u0, u1 = units * i0 // size, units * i1 // size
+        return (u0 // blocks, (u1 - 1) // blocks + 1) if u1 > u0 else (0, 0)
+
+    j0, j1 = w0 // g, (w1 - 1) // g
+    rows = swept = 0
+    for j in range(j0, j1 + 1):
+        r = row_at(min(workers, (j + 1) * g)) - row_at(j * g)
+        rows += r
+        swept += r * ceil_div(q.n_tiles, min(g, workers - j * g))
+    s0, s1 = min(g, workers - j0 * g), min(g, workers - j1 * g)
+    if (j1 - j0 >= 2 or (w0 == j0 * g and (j1 > j0 or w1 == j0 * g + s0))
+            or (j1 > j0 and w1 == j1 * g + s1)):
+        cols = n
+    elif j0 == j1:
+        c0, c1 = part_cols(j0 * g, s0, w0 - j0 * g, w1 - j0 * g)
+        cols = c1 - c0
+    else:
+        a0, a1 = part_cols(j0 * g, s0, w0 - j0 * g, s0)
+        b0, b1 = part_cols(j1 * g, s1, 0, w1 - j1 * g)
+        cols = min(n, (a1 - a0) + (b1 - b0))
+    src = float(rows) * k * elem
+    return (src if src + slabs <= share else float(swept) * k * elem) + float(cols) * slab
+
+
+def groups_traffic_holds(q: Plan, g: int, ref: int, m: int, k: int, elem: int, wei_elem: float, dt: int,
+                         l3_share: int) -> bool:
+    """native_groups_traffic_holds: whether row groups of g threads of the plan's team (the last taking the
+    threads left) read, in every L3 domain of dt threads, at most the bytes the plan's grid reads there in row
+    groups of ref threads (0: in slices of the m_inner order).  A domain reads the weight columns its threads
+    take once, and the source: in row groups, its groups' rows, once where they and its threads' B slabs fit
+    l3_share, else each group's once per column tile of one of its threads (of the last group, of fewer threads,
+    more); in the slice, all rows, once where they and the slabs fit, else once per sweep and per distinct row
+    block the slices of its threads start at."""
+    workers = q.threads
+    if g == ref or workers <= 1 or q.n_tiles < 1 or q.m_blocks < 1:
+        return True
+    de = max(1, dt)
+    for w0 in range(0, workers, de):
+        w1 = min(workers, w0 + de)
+        if (_domain_traffic(q, g, w0, w1, m, k, elem, wei_elem, l3_share)
+                > _domain_traffic(q, ref, w0, w1, m, k, elem, wei_elem, l3_share)):
+            return False
+    return True
+
+
+def _traffic_bounded_groups(c: PlanCtx, q: Plan, any_groups: int, divides: int, l3_share: int) -> int:
+    """traffic_bounded_groups: the row groups any_groups of a rule of row groups of any team where they read, in
+    every L3 domain, at most the bytes of the groups divides the rule gives of groups that divide the team, the
+    column tiles and the domain (groups_traffic_holds); else divides."""
+    return (any_groups if groups_traffic_holds(q, any_groups, divides, c.p.m, c.p.k, c.esz, c.wei_esz, c.dt,
+                                               l3_share)
+            else divides)
+
+
+def plan_l2_caches(q: Plan, mach: Machine, team: int, hp: Dict[str, Any]) -> int:
+    """plan_l2_caches: the L2 caches the workers of the plan q use, one a physical core they run on: the first
+    q.threads threads of a team of team threads, on the cores of the team's places where hp has them
+    (cm.places_threads_cores), else on the cores the team runs on as cm.team_threads_cores gives them."""
+    places = hp.get("place_cores") or ()
+    if places:
+        return cm.places_threads_cores(q.threads, team, places)
+    return cm.team_threads_cores(q.threads, team, mach.physical_cores)
+
+
+def _place_table(uarch: Any) -> Tuple[int, ...]:
+    """Uarch.place_cores where it is the table of regular places (native_place_cores: no two share a CPU or a
+    physical core and each holds the same number of cores, so the first n hold n times the cores of one), the only
+    table the library gives; else none."""
+    places = tuple(getattr(uarch, "place_cores", ()) or ())
+    return places if places and places[0] > 0 and all(c == (i + 1) * places[0] for i, c in enumerate(places)) else ()
+
+
+def team_uarch(uarch: Any, threads: int) -> Any:
+    """native_team_uarch: uarch with the topology a team of threads threads runs on, where uarch is a campaign's
+    machine whose schema dump read its CPU set (Uarch.cpuset_cpus): where the set holds the team, the cores of
+    the first places of the team (the table of regular places of Uarch.place_cores, _place_table; all of them on
+    more threads than places), else the set's, and the set's L3 domain; else the machine's cores and domain.  A
+    machine of no set read (the cases of the plan check, a dump without one) as it is."""
+    cpus = getattr(uarch, "cpuset_cpus", 0) or 0
+    if cpus <= 0:
+        return uarch
+    u = copy.copy(uarch)
+    if threads <= cpus:
+        places = _place_table(uarch)
+        u.physical_cores = (places[min(max(1, threads), len(places)) - 1] if places
+                            else uarch.cpuset_cores or uarch.machine_cores)
+        u.l3_domain_cores = uarch.set_domain
+    else:
+        u.physical_cores, u.l3_domain_cores = uarch.machine_cores, uarch.machine_domain
+    return u
+
+
+def team_place_cores(uarch: Any, threads: int) -> Tuple[int, ...]:
+    """native_hw_place_cores: the cores of the places of the team (Uarch.place_cores, from the schema dump, where it
+    is the table of regular places: _place_table) where the CPU set of the dumping process holds threads threads
+    (Uarch.cpuset_cpus), else none.  The library's process planner gives a plan them
+    (heuristic_params_t::place_cores); plan_dump gives none, nor does any case of the plan check."""
+    places = _place_table(uarch)
+    return places if places and 0 < threads <= (getattr(uarch, "cpuset_cpus", 0) or 0) else ()
 
 
 def l1_pass_rows(q: Plan, hp: Dict[str, Any], rows: int, mb: int, single_block: bool = True) -> bool:
@@ -694,7 +875,7 @@ def l1_pass_pct(c: PlanCtx, q: Plan, slab_cols: int, rule: str) -> int:
         return L1_SHARE_PCT
     bits = FORMATS[p.dtype]["elem_bits"]
     weight_bits = p.plan_n * p.k * bits
-    l2_caches = max(1, plan_l2_caches(q, c.machine))
+    l2_caches = max(1, plan_l2_caches(q, c.machine, p.threads, hp))
     if weight_bits > 8 * uarch.l2_bytes * l2_caches:
         streams = stream and q.mb > STREAM_PASS_CALLS * MAX_CALL_ROWS and not c.machine.wide_domain
         return L1_STREAM_PCT if streams else L1_SHARE_PCT
@@ -776,10 +957,133 @@ def narrow_blocks(c: PlanCtx, q: Plan, s: AutoSchedule) -> bool:
 
 
 def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
-    """native_rules_plan(p, uarch, params): the plan of the rules."""
+    """native_rules_plan(p, uarch, params): the plan of the rules, its makespan rule weighing slices in the
+    traversal key's order; a slice the family's shape walks in the other order (BF16's n_inner) takes the grid
+    weighed in that order where that grid keeps it such a slice and gives its busiest worker, in that order,
+    min_gain_pct percent less work.  On a route the cost model does not price, with the column groups and the
+    schedule automatic, the rules' row groups of any team stand only against the plan of the groups that divide
+    the team, the column tiles and the domain of the same schedule, or, neither of the blocks schedule, of a
+    busiest workers (partition_load: the output elements, and the bytes of the source rows and weight columns
+    read) at most UNPRICED_GROUPS_PCT percent lighter; else the plan takes those groups."""
     if uarch.plan_domain is None:
         raise ValueError("the L3 domain is unknown: pass it (e.g. --uarch family_l3_cores=8)")
     c = plan_ctx(p, uarch, hp, schema)
+    q = _rules_plan_of(c)
+    if c.route.priced or not c.any_team or hp["col_groups"] >= 0 or hp["schedule"] != "auto":
+        return q
+    r = _rules_plan_of(c._replace(any_team=False))
+    return q if _any_team_groups_hold(c, q, r) else r
+
+
+def partition_load(q: Plan, m: int, any_shape: bool, src_bytes: float, wei_bytes: float) -> Tuple[int, float]:
+    """native_partition_load: (the most output elements of a worker, the most bytes a worker reads per element of
+    K: src_bytes a source row of its tiles and wei_bytes a weight column of its column tiles) of q as the partition
+    deals its tiles to min(threads, tiles) workers, their slices in the plan's traversal or its row groups (of any
+    team with any_shape, the partition's row groups of q's kernels); (-1, -1) for the blocks schedule or
+    superblocks."""
+    tiles = q.m_blocks * q.n_tiles
+    if (q.unit_tiles > 0 or tiles <= 0 or q.mb < 1
+            or (q.traversal == "m_inner" and 0 < q.sb_blocks < q.m_blocks)):
+        return -1, -1.0
+    workers = max(1, min(q.threads, tiles))
+    g = q.col_groups
+    groups = (0 < g <= workers and workers == q.threads and q.n_tiles >= g
+              and (any_shape or (workers % g == 0 and q.n_tiles % g == 0)))
+    load = [0, 0.0]
+
+    def take(count: int, lasts: int, last: int, blocks: int, cols: int) -> None:
+        load[0] = max(load[0], (count - lasts) * q.mb + lasts * last)
+        rows = (blocks - 1) * q.mb + last if lasts > 0 else blocks * q.mb
+        load[1] = max(load[1], float(rows) * src_bytes + float(cols) * q.nr * wei_bytes)
+
+    if not groups:
+        mbs, n = q.m_blocks, q.n_tiles
+        last = m - (q.m_blocks - 1) * q.mb
+        for w in range(workers):
+            t0, t1 = tiles * w // workers, tiles * (w + 1) // workers
+            if t1 <= t0:
+                continue
+            if q.traversal == "n_inner":
+                take(t1 - t0, max(0, t1 - max(t0, tiles - n)), last, (t1 - 1) // n - t0 // n + 1, min(n, t1 - t0))
+            else:
+                take(t1 - t0, t1 // mbs - t0 // mbs, last, min(mbs, t1 - t0), (t1 - 1) // mbs - t0 // mbs + 1)
+        return load[0] * q.nr, load[1]
+    unit = max(1, q.row_unit)
+    row_units = (m + unit - 1) // unit
+
+    def row_at(w: int) -> int:
+        return min(m, row_units * w // workers * unit)
+
+    for g0 in range(0, workers, g):
+        size = min(g, workers - g0)
+        rows = row_at(g0 + size) - row_at(g0)
+        if rows <= 0:
+            continue
+        blocks = (rows + q.mb - 1) // q.mb
+        last = rows - (blocks - 1) * q.mb
+        n = blocks * q.n_tiles
+        for w in range(g0, g0 + size):
+            u0, u1 = n * (w - g0) // size, n * (w - g0 + 1) // size
+            if u1 <= u0:
+                continue
+            take(u1 - u0, u1 // blocks - u0 // blocks, last, min(blocks, u1 - u0),
+                 (u1 - 1) // blocks - u0 // blocks + 1)
+    return load[0] * q.nr, load[1]
+
+
+def _any_team_groups_hold(c: PlanCtx, q: Plan, r: Plan) -> bool:
+    """any_team_groups_hold: q, of the rules' row groups of any team, stands against r, of the dividing groups:
+    the same schedule, or, neither of the blocks schedule, busiest workers of at most UNPRICED_GROUPS_PCT percent
+    more output elements and bytes read."""
+    if q.col_groups == r.col_groups and q.unit_tiles == r.unit_tiles:
+        return True
+    (aw, ar), (bw, br) = (partition_load(x, c.p.m, True, c.esz, c.wei_esz) for x in (q, r))
+    return (aw >= 0 and bw >= 0 and aw * 100 <= bw * (100 + UNPRICED_GROUPS_PCT)
+            and ar * 100 <= br * (100 + UNPRICED_GROUPS_PCT))
+
+
+def _rules_plan_of(c: PlanCtx) -> Plan:
+    """rules_plan (native_planner.cpp): the plan of the rules for the problem of c."""
+    p, hp = c.p, c.hp
+    fam = c.fam
+    q, narrow = _shaped_plan(c, hp["traversal"])
+    walk = q.traversal
+    if c.on.makespan and walk != hp["traversal"] and _walks_slice_in(q, walk):
+        t, t_narrow = _shaped_plan(c, walk)
+        if (_walks_slice_in(t, walk)
+                and _slice_work(c, t, walk) < gain_bound(_slice_work(c, q, walk), hp["min_gain_pct"])):
+            q, narrow = t, t_narrow
+    q.scratch_floats = scratch_floats(q, p)
+    int8_plan_defaults(c, q)
+    q.copy_block = hp["copy_block"]
+    q.copy_par_min = hp["bf16_copy_par_min"]
+    if fam.fields is not None:
+        fam.fields(c, q)
+    if fam.refine is not None:
+        w = fam.refine(c, q)
+        if w is not None:
+            return w
+    if narrow:
+        take_blocks(c, q)
+        q.scratch_floats = scratch_floats(q, p)
+    return q
+
+
+def _walks_slice_in(q: Plan, order: str) -> bool:
+    return q.traversal == order and q.col_groups == 0 and q.unit_tiles == 0
+
+
+def _slice_work(c: PlanCtx, q: Plan, order: str) -> int:
+    """slice_work: the busiest worker's work in the makespan rule's units when the team takes the tiles of q's
+    grid in slices of the order."""
+    return slice_makespan(grid_of(q), c.p.m, max(1, c.threads), c.bytes, INT64_MAX, order)
+
+
+def _shaped_plan(c: PlanCtx, order: str) -> Tuple[Plan, bool]:
+    """shaped_plan(c, order): the plan of the rules up to the family's shape, whose makespan rule weighs the
+    slices of its grids, and the idle of the slice, in the traversal order, and whether the narrowing gives
+    it the blocks schedule after the family's refine."""
+    p, uarch, hp, schema = c.p, c.uarch, c.hp, c.schema
     fam = c.fam
     # The tiles of a weight of N not a multiple of its blocks run on its padded width.
     m, n, k = p.m, p.plan_n, p.k
@@ -811,7 +1115,7 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
         q.mb = max(q.mr, ceil_div(ceil_div(m, blocks), q.mr) * q.mr)
         count()
     if on.makespan:
-        g = makespan_grid(c, threads, grid_of(q))
+        g = makespan_grid(c, threads, grid_of(q), order)
         q.nr, q.mr, q.mb = g.nr, g.mr, g.mb
         count()
     # Source rows a multiple of 4 KiB apart map the rows of one call to one L1
@@ -844,27 +1148,39 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     if hp["col_groups"] >= 0:
         q.col_groups = hp["col_groups"]
     elif hp["schedule"] == "row_groups":
-        q.col_groups = domain_col_groups(q, dt, c.any_team)
+        q.col_groups = domain_col_groups(q, dt, c.any_team, fam.domain_groups_by_rules)
     elif hp["schedule"] == "blocks":
         take_blocks(c, q)
     elif hp["schedule"] == "auto":
         l3_share = uarch.l3_bytes * hp["l3_pct"] // 100
         if on.makespan and q.n_tiles > 0:
-            work = slice_makespan(grid_of(q), m, q.threads, nbytes)
+            work = slice_makespan(grid_of(q), m, q.threads, nbytes, INT64_MAX, order)
             team = float(threads) * float(work)
             used = float(grid_work(q, m, nbytes))
             if work > 0 and 100.0 * (team - used) > hp["idle_pct"] * team:
-                q.col_groups = idle_col_groups(q, m, max(1, dt), nbytes, gain_bound(work, hp["min_gain_pct"]))
+                bound = gain_bound(work, hp["min_gain_pct"])
+                divides = idle_col_groups(q, m, max(1, dt), nbytes, bound, False)
+                q.col_groups = (_traffic_bounded_groups(
+                    c, q, idle_col_groups(q, m, max(1, dt), nbytes, bound, True), divides, l3_share)
+                    if c.any_team and not fam.domain_groups_by_rules else divides)
         # The L3 rules below need an L3 (l3_share above 0); a family's small weight keeps the slice.
         terms = (fam.schedule_terms or schedule_terms)(c, q)
         if q.col_groups == 0 and on.traffic:
             if dt > 1 and l3_share > 0 and not terms.small_weight:
-                q.col_groups = traffic_col_groups(q, m, n, k, esz, wei_esz, dt, l3_share, c.any_team)
+                q.col_groups = traffic_col_groups(q, m, n, k, esz, wei_esz, dt, l3_share, c.any_team,
+                                                  fam.domain_groups_by_rules)
+                if c.any_team and not fam.domain_groups_by_rules:
+                    q.col_groups = _traffic_bounded_groups(
+                        c, q, q.col_groups,
+                        traffic_col_groups(q, m, n, k, esz, wei_esz, dt, l3_share, False, False), l3_share)
         elif q.col_groups == 0:
             domain_bytes = m * k * esz + int(float(dt) * q.nr * k * wei_esz)
             if (q.m_blocks > 1 and q.n_tiles % q.threads != 0 and dt > 1 and l3_share > 0
                     and domain_bytes > l3_share):
-                q.col_groups = gcd(gcd(q.n_tiles, q.threads), dt)
+                divides = domain_col_groups(q, dt, False, False)
+                q.col_groups = (_traffic_bounded_groups(
+                    c, q, domain_col_groups(q, dt, True, fam.domain_groups_by_rules), divides, l3_share)
+                    if c.any_team else divides)
         # Each L3 domain's workers take the units of the domain's share of the row
         # blocks: where that share of the source fits the domain's L3 share, the
         # blocks schedule replaces, from the family's rows (terms.blocks_min_m), the
@@ -884,30 +1200,21 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     q.traversal = hp["traversal"]
     if fam.shape is not None:
         fam.shape(c, q, narrow)
-    q.scratch_floats = scratch_floats(q, p)
-    int8_plan_defaults(c, q)
-    q.copy_block = hp["copy_block"]
-    q.copy_par_min = hp["bf16_copy_par_min"]
-    if fam.fields is not None:
-        fam.fields(c, q)
-    if fam.refine is not None:
-        w = fam.refine(c, q)
-        if w is not None:
-            return w
-    if narrow:
-        take_blocks(c, q)
-        q.scratch_floats = scratch_floats(q, p)
-    return q
+    return q, narrow
 
 
-def row_groups_split(m: int, unit: int, hp: Dict[str, Any]) -> bool:
-    """Whether two row groups of whole units of unit rows, the first of ceil(M / unit) / 2
-    units, each take more than cm_short_rows rows and the larger at most cm_group_rows_pct
-    percent of half of M."""
+def row_groups_split(m: int, unit: int, first: int, threads: int, hp: Dict[str, Any]) -> bool:
+    """native_row_groups_split: whether two row groups of first and threads - first threads, of whole units of
+    unit rows in proportion to their threads as the partition takes them, each take more than cm_short_rows
+    rows, and the larger rows a thread at most cm_group_rows_pct percent of M / threads."""
     unit = max(1, unit)
-    first = min(m, ceil_div(m, unit) // 2 * unit)
-    return (min(first, m - first) > hp["cm_short_rows"]
-            and max(first, m - first) * 200 <= m * hp["cm_group_rows_pct"])
+    a, b = first, threads - first
+    if a < 1 or b < 1:
+        return False
+    rows = min(m, ceil_div(m, unit) * a // threads * unit)
+    rest = m - rows
+    return (min(rows, rest) > hp["cm_short_rows"]
+            and max(rows * threads * b, rest * threads * a) * 100 <= m * hp["cm_group_rows_pct"] * a * b)
 
 
 def gain_bound_cycles(base: float, hp: Dict[str, Any]) -> float:
@@ -937,13 +1244,19 @@ def rows_model_plan(c: PlanCtx, q: Plan, o: RowsModel) -> Plan:
     short_rows = (o.short_rows and hp["mr"] == 0 and hp["cm_short_rows"] < hp["tall_rows"]
                   and q.mr > hp["cm_short_rows"] and q.mb > hp["cm_short_rows"]
                   and (q.m_blocks == 1 or cm.tall_pct(uarch, hp) > 0))
-    g = q.threads // 2
-    split_rows = row_groups_split(m, q.row_unit, hp)
+    # Two row groups of half an even team each where they divide the column tiles; of a family of row groups of
+    # any team, of the larger and the smaller half of an odd team, where they read no more bytes in any L3 domain
+    # than the slice.
+    g = ceil_div(q.threads, 2)
+    halves = (q.n_tiles % g == 0 if q.threads % 2 == 0
+              else c.any_team and groups_traffic_holds(q, g, 0, m, k, c.esz, c.wei_esz, c.dt,
+                                                       uarch.l3_bytes * hp["l3_pct"] // 100))
+    split_rows = row_groups_split(m, q.row_unit, g, q.threads, hp)
     short_unit = hp["row_unit"] if hp["row_unit"] != BUILTIN_ROW_UNIT else hp["cm_short_rows"]
-    split_short = short_rows and row_groups_split(m, short_unit, hp)
+    split_short = short_rows and row_groups_split(m, short_unit, g, q.threads, hp)
     row_groups = (hp["col_groups"] < 0 and hp["schedule"] == "auto" and q.col_groups == 0
-                  and q.unit_tiles == 0 and q.m_blocks == 1 and g >= 1 and q.threads % 2 == 0
-                  and q.n_tiles % g == 0 and (split_rows or split_short) and cm.slice_skewed(q, hp)
+                  and q.unit_tiles == 0 and q.m_blocks == 1 and q.threads >= 2 and halves
+                  and (split_rows or split_short) and cm.slice_skewed(q, hp)
                   and q.nr * k * wei_esz * 100 <= uarch.l2_bytes * hp["cm_group_slab_pct"]
                   and cm.groups_fit_l3(p, q, uarch, hp, schema))
     pass_k = (hp["cm_pass_kib"] * 1024 // (q.nr * wei_esz)) & ~1
@@ -984,9 +1297,13 @@ def rows_model_plan(c: PlanCtx, q: Plan, o: RowsModel) -> Plan:
             if consider(rules_plan(p, uarch, groups, schema)):
                 took_groups = True
     best = state["best"]
+    # The busiest worker's core and stream are those of full L3 domains where the block would keep a K pass
+    # shorter than K (the long pass, or best's own passes), and those of the threads of its domain where best
+    # streams all of K in one pass.
     drift = long_pass and cm.core_streams(uarch, hp)
     if (drift or short_blocks) and (not took_groups or split_rows):
-        cost = cm.plan_cost(best, p, uarch, hp, schema)
+        full = cm.plan_cost(best, p, uarch, hp, schema, True)
+        cost = full if best.kc < k else cm.plan_cost(best, p, uarch, hp, schema)
         r = dict(hp)
         if best.unit_tiles > 0:
             r["schedule"] = "blocks"
@@ -994,7 +1311,7 @@ def rows_model_plan(c: PlanCtx, q: Plan, o: RowsModel) -> Plan:
             r["nb"] = 0
         else:
             r["col_groups"] = best.col_groups
-        if drift and cost.core > cost.stream and cost.stream_kib > hp["cm_drift_kib"]:
+        if drift and full.core > full.stream and full.stream_kib > hp["cm_drift_kib"]:
             r["kc"] = pass_k
         elif (short_blocks and best.col_groups == 0 and best.unit_tiles == 0 and cost.core <= cost.stream
               and cost.stream_kib > hp["cm_block_kib"]):
@@ -1009,7 +1326,19 @@ def rows_model_plan(c: PlanCtx, q: Plan, o: RowsModel) -> Plan:
 
 def heuristic_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     """heuristic_plan(p, uarch, params): the rules' plan and, with cost_model, the model's choice,
-    then the fields of an M = 1 call (gemv_plan)."""
+    then the fields of an M = 1 call (gemv_plan); a team of more threads than the physical cores
+    plans as a domain_threads pin of team_domain_threads where none is set, and with or without one
+    prices the memory terms of the cost model on the cores of a domain (shared_cores); a team bound to places
+    of a machine whose CPU set holds it takes their cores (team_place_cores), as the library's process planner
+    gives them; a campaign's machine whose dump read its CPU set takes the topology of the team first
+    (team_uarch)."""
+    uarch = team_uarch(uarch, p.threads)
+    dt = team_domain_threads(p.threads, uarch)
+    if dt > 0:
+        hp = dict(hp, domain_threads=hp["domain_threads"] if hp["domain_threads"] > 0 else dt, shared_cores=True)
+    places = team_place_cores(uarch, p.threads)
+    if places:
+        hp = dict(hp, place_cores=places)
     return gemv_plan(p, uarch, hp, schema, tile_plan(p, uarch, hp, schema))
 
 
@@ -1213,7 +1542,7 @@ def validate_plan(q: Plan, p: Problem, schema: Any) -> Optional[str]:
             return why.k_block.format(kc=q.kc)
     if not 1 <= q.threads <= p.threads:
         return "threads=%d is outside 1 .. %d" % (q.threads, p.threads)
-    any_team = FAMILY.get(q.kind, NO_FAMILY).row_groups_any_team and any_team_build(schema)
+    any_team = any_team_family(q.kind, schema)
     if (q.col_groups < 0 or q.col_groups > min(q.threads, q.n_tiles)
             or (not any_team and q.col_groups > 0 and (q.threads % q.col_groups or q.n_tiles % q.col_groups))):
         return ("col_groups is outside 0 .. min(threads, n_tiles), or does not divide threads and n_tiles in a "

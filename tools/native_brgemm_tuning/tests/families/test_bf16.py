@@ -30,6 +30,7 @@ from helpers import (FamilyTable, BEFORE_ANY_TEAM, BF16_SLABS, BOTH, DOMAINS16, 
                      params, plan, plan_of, with_kernels)
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
+from native_brgemm_tuning import cost as CM  # noqa: E402
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning.plan import families  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
@@ -48,8 +49,9 @@ class TestTable(FamilyTable, unittest.TestCase):
     def test_its_rows(self):
         family = families.bf16
         row = PL.FAMILY["bf16"]
-        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows), (32, True, True))
-        self.assertEqual([m for m in PL.FamilyPlan._fields[3:] if getattr(row, m) is not None],
+        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
+                         (32, True, True, True))
+        self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
                          ["k_passes", "schedule_terms", "schedule", "shape", "refine", "model_plan", "plan_line_pass",
                           "rows_reasons"])
         self.assertIs(family.PLANS["bf16"], row)
@@ -100,6 +102,21 @@ class TestBf16Rules(unittest.TestCase):
             q = self.plan(pin, m, n, k, uarch=uarch, threads=threads)
             got = "blocks" if q.unit_tiles > 0 else "row_groups" if q.col_groups > 0 else "slice"
             self.assertEqual((got, q.traversal), (schedule, want), what)
+
+    def test_n_inner_slices_weigh_their_grid_in_their_order(self):
+        # As NativeCostModel.NInnerSlicesWeighTheirGridInTheirOrder states it.
+        m, n, k = 4096, 128, 1024
+
+        def busiest(q):
+            return PL.slice_makespan(PL.grid_of(q), m, max(1, q.threads), 0, PL.INT64_MAX, q.traversal)
+
+        for threads in range(120, 129):
+            q = self.plan("", m, n, k, threads=threads)
+            self.assertEqual((q.col_groups, q.unit_tiles), (0, 0), threads)
+            self.assertLessEqual(busiest(q) * q.threads * 100, PL.grid_work(q, m, 0) * 105, threads)
+        at125, at126 = (self.plan("", m, n, k, threads=t) for t in (125, 126))
+        self.assertEqual(at126.traversal, "n_inner")
+        self.assertLessEqual(busiest(at126), busiest(at125))
 
     def test_superblock_rule(self):
         # As NativeCostModel.SuperblockRuleCases states them: a superblock of sb_kib KiB of source rows,
@@ -365,6 +382,37 @@ class TestBf16Choices(unittest.TestCase):
         self.assertEqual(plan(DOMAINS32, p, "row_unit=12"), q)
         self.assertEqual(C.canonical({"row_unit": 12, "nr": 16}, SCHEMA, "bf16"), {"nr": 16})
         self.assertEqual(C.builtin_value(SCHEMA.key("row_unit")), 12)
+
+    def test_uneven_row_groups_are_priced_as_the_partition_splits_them(self):
+        """(NativeCostModel.UnevenRowGroupsArePricedAsThePartitionSplitsThem) The busiest worker of row groups that
+        do not divide the team or the column tiles computes as the busiest of the slice of its group's rows and
+        threads, not as the slice of the team."""
+        hp = params()
+
+        def pinned(m, threads, groups):
+            p = bf16(m, 480, 4096, threads)
+            q = plan(DOMAINS8, p, "cost_model=0,mb=12,col_groups=%d" % groups)
+            self.assertEqual(q.col_groups, groups)
+            return q, CM.plan_cost(q, p, DOMAINS8, hp, SCHEMA)
+
+        for m, threads, groups, rows, team in ((96, 8, 4, 48, 4), (96, 8, 5, 60, 5), (96, 7, 4, 48, 3)):
+            q, cost = pinned(m, threads, groups)
+            s, slice_cost = pinned(rows, team, 0)
+            self.assertEqual(s.mb, q.mb)
+            self.assertEqual(cost.core, slice_cost.core, (threads, groups))
+        self.assertGreater(pinned(96, 7, 4)[1].core, pinned(96, 7, 0)[1].core)
+
+    def test_odd_teams_weigh_two_row_groups_of_their_halves(self):
+        """(NativeCostModel.OddTeamsWeighTwoRowGroupsOfTheirHalves) 7 threads over N 256, K 4096, M 100 take row
+        groups of 4 and 3 on the 8-core domains, which the rules leave a slice."""
+        p = bf16(100, 256, 4096, 7)
+        self.assertEqual(plan(DOMAINS8, p).col_groups, 4)
+        self.assertEqual(plan(DOMAINS8, p, "cost_model=0").col_groups, 0)
+        hp = params()
+        self.assertTrue(PL.row_groups_split(100, 12, 4, 7, hp))
+        self.assertEqual(PL.row_groups_split(100, 12, 2, 4, hp), PL.row_groups_split(100, 12, 3, 6, hp))
+        self.assertFalse(PL.row_groups_split(100, 12, 0, 7, hp))
+        self.assertFalse(PL.row_groups_split(24, 12, 2, 3, hp))
 
     def test_the_model_needs_its_switch(self):
         for u in BOTH:

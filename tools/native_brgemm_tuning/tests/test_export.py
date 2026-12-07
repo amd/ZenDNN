@@ -139,6 +139,15 @@ class TestEntries(unittest.TestCase):
         entries, _ = E.build_entries(dw, dfx.spaces, SCHEMA, UARCH, hardware={},
                                      exclude=["bf16-n4096-k14336-m1025-4096-t32"])
         self.assertEqual(len(entries), 1)
+        # A plan of the CPU set's cores as one domain: no block pins it, and the refusal names no key to write.
+        assumed = UARCH.with_overrides("l3_domain_cores=24")
+        assumed.domain_assumed = True
+        for hw in ({"l3_cores": 8}, {"l3_cores": 8, "cores": 24}):
+            with self.assertRaises(ValueError) as cm:
+                E.build_entries(dw, dfx.spaces, SCHEMA, assumed, hardware=hw)
+            self.assertIn("measured on the 24 cores of its CPU set as one L3 domain, which no hardware block requires",
+                          str(cm.exception))
+            self.assertNotIn("--hw-set", str(cm.exception))
         # A machine whose schema knows no L3 domain: the refusal names none to write.
         unknown = copy.copy(UARCH)
         unknown.l3_domain_cores, unknown.family_l3_cores = 0, None
@@ -1087,6 +1096,13 @@ class TestRules(unittest.TestCase):
 
         self.assertFalse(E.pins_domain({"l3_cores": [8, 16]}, UARCH))
         self.assertTrue(E.pins_domain({"l3_cores": UARCH.plan_domain}, UARCH))
+        # Where the plan took the 24 cores of its CPU set as one domain, nothing describing the L3, no block pins
+        # that domain: l3_cores is the family's, and a block of 24 cores also matches detected domains of 8.
+        assumed = UARCH.with_overrides("l3_domain_cores=24")
+        assumed.domain_assumed = True
+        for hw in ({"l3_cores": 24}, {"l3_cores": 8, "cores": 24}, {"l3_cores": 8}):
+            self.assertFalse(E.pins_domain(hw, assumed), hw)
+        self.assertEqual(E.campaign_domains(assumed), "the 24 cores of its CPU set as one L3 domain")
         for kind in ("tree", "ordered"):
             for allowed, want in ((None, {"domain_threads": 4}), (keep, {"nr": 16})):
                 rules, rep = train_rules(probs, R.summarize(fx.records), SCHEMA.features, fn,

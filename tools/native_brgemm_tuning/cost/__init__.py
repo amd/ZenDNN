@@ -20,11 +20,12 @@ family (plan/families/int8.py), the INT4 tile's pass quads in the int4 family.""
 from .core import (
     DEFAULT_MEM_CYCLES, DEFAULT_STREAM_CYCLES, MAX_DOMAINS, MAX_SLAB_TILE_COLS, MIN_IPC, SLAB_COLS, UNPRICED_IPC,
     PlanCost, TileInputs, TileModel, TileTerms, ceil_div, core_streams, cost_int8, domain_cores, domain_threads,
-    groups_fit_l3, mem_cycles, model_l1_pct, plan_cost, rows_tile_terms, slice_skewed, stream_cycles, tall_pct,
-    tile_inputs, tile_slab_cols, tile_terms, weight_bytes)
+    groups_fit_l3, link_threads, mem_cycles, model_l1_pct, places_threads_cores, plan_cost, rows_tile_terms,
+    slice_skewed, stream_cycles, tall_pct, team_threads_cores, tile_inputs, tile_slab_cols, tile_terms, weight_bytes)
 
 __all__ = [
     "DEFAULT_MEM_CYCLES", "DEFAULT_STREAM_CYCLES", "MAX_DOMAINS", "MAX_SLAB_TILE_COLS", "MIN_IPC", "SLAB_COLS",
     "UNPRICED_IPC", "PlanCost", "TileInputs", "TileModel", "TileTerms", "ceil_div", "core_streams", "cost_int8",
-    "domain_cores", "domain_threads", "groups_fit_l3", "mem_cycles", "model_l1_pct", "plan_cost", "rows_tile_terms",
-    "slice_skewed", "stream_cycles", "tall_pct", "tile_inputs", "tile_slab_cols", "tile_terms", "weight_bytes"]
+    "domain_cores", "domain_threads", "groups_fit_l3", "link_threads", "mem_cycles", "model_l1_pct",
+    "places_threads_cores", "plan_cost", "rows_tile_terms", "slice_skewed", "stream_cycles", "tall_pct",
+    "team_threads_cores", "tile_inputs", "tile_slab_cols", "tile_terms", "weight_bytes"]

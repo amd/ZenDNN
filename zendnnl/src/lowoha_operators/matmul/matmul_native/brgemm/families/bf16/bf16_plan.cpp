@@ -127,7 +127,7 @@ bool native_bf16_schedule(const native_plan_ctx_t &c, native_plan_t &q,
             && int64_t {2} * M * dt >= int64_t {5}
                             * (hp.mb > 0 ? hp.mb : hp.block_rows) * q.threads)
         q.col_groups = native_domain_col_groups(
-                q, dt, native_row_groups_any_shape(c.rd.family));
+                q, dt, c.any_team, c.fam.domain_groups_by_rules);
     // A BF16 call of many rows whose output rows are not whole cache lines
     // apart (an N not a multiple of the blocks, valid_n) writes, in the
     // slice, the line two column tiles share once from each, long apart:

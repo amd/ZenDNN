@@ -65,6 +65,7 @@ constexpr native_family_plan_t native_bf16_family_plan() {
     f.k_passes = &native_bf16_k_passes;
     f.schedule_terms = &native_bf16_schedule_terms;
     f.schedule = &native_bf16_schedule;
+    f.domain_groups_by_rules = true;
     f.shape = &native_bf16_shape;
     f.refine = &native_bf16_refine;
     f.model_plan = &native_bf16_model_plan;

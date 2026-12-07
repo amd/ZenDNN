@@ -31,7 +31,7 @@ out the same here.
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Tuple
 
 from ..schema import fixture_tables
 
@@ -72,13 +72,50 @@ def domain_threads(uarch: Any, hp: Dict[str, Any]) -> int:
     return hp["domain_threads"] if hp["domain_threads"] > 0 else domain_cores(uarch)
 
 
+def team_threads_cores(threads: int, team: int, cores: int) -> int:
+    """native_team_threads_cores: the physical cores threads threads of a team of team threads run on, of the cores
+    the team runs on: on more threads than those cores the team takes them in order, as its domains do, threads
+    times cores over team, rounded up; else one a thread, at most the cores; threads where the cores are unknown."""
+    if cores <= 0:
+        return threads
+    if team <= cores:
+        return min(threads, cores)
+    return ceil_div(threads * cores, team)
+
+
+def places_threads_cores(threads: int, team: int, place_cores: Sequence[int]) -> int:
+    """native_places_threads_cores: the physical cores the first threads threads of a team of team threads run on,
+    of place_cores, the physical cores of the first n of its places at n - 1 of regular places (native_place_cores:
+    no two share a core, each holds the same number of cores; the plan's team_place_cores gives no other): of each
+    place, the cores it adds to those before it, at most the threads the team binds there (one a place; on more
+    threads than places, team / places each, one more on the first team % places)."""
+    places = len(place_cores)
+    share = team // places if team > places else 1
+    rest = team % places if team > places else 0
+    left, cores, before = threads, 0, 0
+    for i in range(places):
+        if left <= 0:
+            break
+        held = min(left, share + (1 if i < rest else 0))
+        cores += min(held, place_cores[i] - before)
+        before = place_cores[i]
+        left -= held
+    return cores
+
+
+def link_threads(uarch: Any, hp: Dict[str, Any]) -> int:
+    """native_plan_link_threads: the threads of a domain whose link the memory terms divide, the domain's cores
+    for a team on shared cores (heuristic_plan's shared_cores, not a key), else domain_threads."""
+    return domain_cores(uarch) if hp.get("shared_cores", False) else domain_threads(uarch, hp)
+
+
 def mem_cycles(uarch: Any, hp: Dict[str, Any]) -> float:
     """native_plan_mem_cycles: cm_mem_cycles, else the machine's (2400 where not measured) over
-    the square root of the domain's threads."""
+    the square root of the threads of the domain's link."""
     if hp["cm_mem_cycles"] > 0:
         return float(hp["cm_mem_cycles"])
     cycles = getattr(uarch, "mem_cycles", 0) or DEFAULT_MEM_CYCLES
-    return float(cycles) / math.sqrt(domain_threads(uarch, hp))
+    return float(cycles) / math.sqrt(link_threads(uarch, hp))
 
 
 def stream_cycles(uarch: Any, hp: Dict[str, Any]) -> int:
@@ -93,7 +130,7 @@ def tall_pct(uarch: Any, hp: Dict[str, Any]) -> float:
     """native_plan_tall_pct."""
     if hp["cm_tall_pct"] >= 0:
         return float(hp["cm_tall_pct"])
-    doublings = math.log2(domain_threads(uarch, hp) / 8.0)
+    doublings = math.log2(link_threads(uarch, hp) / 8.0)
     return min(max(12.5 * doublings, 0.0), 50.0)
 
 
@@ -216,8 +253,9 @@ class TileModel:
     vector columns, and on the family's terms of the tile."""
 
     def __init__(self, q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any, inputs: TileInputs,
-                 terms: TileTerms):
+                 terms: TileTerms, full_domains: bool = False):
         self.q, self.p, self.hp = q, p, hp
+        self.full = full_domains
         fmt = schema.formats[p.dtype]
         family = schema.families[q.kind]
         self.step_k = family.k_step // fmt.planes
@@ -246,10 +284,60 @@ class TileModel:
         self.nv = max(1, self.slab_cols // family.vector_cols)
         self.mem_cycles = mem_cycles(uarch, hp)
         self.tall = 1.0 + tall_pct(uarch, hp) / 100.0
-        self.link_bound = self.mem_cycles > stream_cycles(uarch, hp)
+        self.stream = stream_cycles(uarch, hp)
+        self.dt = domain_threads(uarch, hp)
+        self.lt = link_threads(uarch, hp)
+        self.team, self.cores = p.threads, uarch.physical_cores
+        self.shared = bool(hp.get("shared_cores", False))
+        self.places = tuple(hp.get("place_cores") or ())
 
-    def idle_tiles(self, tiles: int) -> float:
-        return float(min(tiles, self.hp["cm_sync_tiles"])) if self.link_bound else float(tiles)
+    def link_price(self, threads: int) -> float:
+        """The link's time per KiB for each thread of an L3 domain of threads threads: mem_cycles times threads, at
+        most the domain's, over the threads of its link."""
+        if self.full or threads >= self.dt:
+            return self.mem_cycles * (float(self.dt) / self.lt)
+        return self.mem_cycles * threads / self.lt
+
+    def domain_threads(self, w0: int, w1: int) -> int:
+        """The threads of an L3 domain of the workers w0 .. w1 - 1 its prices take: all of a full domain's, priced
+        as full domains."""
+        return self.dt if self.full or w1 - w0 >= self.dt else max(1, w1 - w0)
+
+    def core_floor(self, w0: int, w1: int) -> float:
+        """The least time per KiB for each of the workers w0 .. w1 - 1 of an L3 domain: the one-core rate (the
+        stream cycles, at most mem_cycles) of each core they stream on, which on shared cores their threads share
+        (domain_cores)."""
+        one = min(float(self.stream), self.mem_cycles)
+        if not self.shared:
+            return one
+        threads, cores = self.domain_threads(w0, w1), self.domain_cores(w0, w1)
+        return one if cores >= threads else one * threads / cores
+
+    def domain_cores(self, w0: int, w1: int) -> int:
+        """The physical cores the workers w0 .. w1 - 1 of an L3 domain on shared cores stream on: where the plan has
+        the cores of the team's places (hp place_cores), their share of the cores of the places of all the plan's
+        workers (places_threads_cores), the workers sharing those cores evenly; else, and priced as full domains,
+        the team's proportion of the domain's threads (team_threads_cores); at least 1."""
+        threads = self.domain_threads(w0, w1)
+        if self.full or not self.places:
+            return max(1, team_threads_cores(threads, self.team, self.cores))
+        workers = max(1, self.q.threads)
+        cores = places_threads_cores(self.q.threads, self.team, self.places)
+        return min(max((threads * cores + workers - 1) // workers, 1), threads)
+
+    def domain_price(self, w0: int, w1: int) -> float:
+        """Cycles per KiB each of the workers w0 .. w1 - 1 of an L3 domain streams weights in: its link's time per
+        KiB for them (link_price), at least the one-core rate of the cores they stream on (core_floor); mem_cycles
+        for a full domain of one thread a core.  Priced as full domains, every domain at the price of a full one."""
+        return max(self.core_floor(w0, w1), self.link_price(max(1, w1 - w0)))
+
+    def link_bound(self, w0: int, w1: int) -> bool:
+        """The link of an L3 domain of the workers w0 .. w1 - 1 limits their streams: its time per KiB for them is
+        above the least the cores they stream on take (core_floor)."""
+        return self.link_price(max(1, w1 - w0)) > self.core_floor(w0, w1)
+
+    def idle_tiles(self, tiles: int, link_bound: bool) -> float:
+        return float(min(tiles, self.hp["cm_sync_tiles"])) if link_bound else float(tiles)
 
     def call(self, rows: int, from_l2: bool) -> float:
         hp = self.hp
@@ -295,6 +383,13 @@ class TileModel:
         return max(core, memory) + self.hp["cm_overlap_pct"] / 100.0 * min(core, memory)
 
 
+def _any_team(q: Any, schema: Any) -> bool:
+    """native_row_groups_any_shape: the partition's row groups of q's kernels take any team and column count (in a
+    build with them)."""
+    from ..plan.core import any_team_family  # plan.core imports this module
+    return any_team_family(q.kind, schema)
+
+
 def _row_group_rows(m: int, unit: int, rg: int, row_groups: int) -> int:
     units = (m + unit - 1) // unit
     r0 = min(m, units * rg // row_groups * unit)
@@ -302,9 +397,10 @@ def _row_group_rows(m: int, unit: int, rg: int, row_groups: int) -> int:
     return r1 - r0
 
 
-def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any) -> PlanCost:
+def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any, full_domains: bool = False) -> PlanCost:
     """native_plan_cost: the modeled time of plan q of p; zero for a plan of a route the model
-    does not price."""
+    does not price.  With full_domains every domain streams, and its link limits the streams, as a full one
+    does."""
     route = schema.route(p)
     if (not route.priced or q.nr < 1 or q.mr < 1 or q.mb < 1 or q.threads < 1 or q.n_tiles < 1
             or q.m_blocks < 1):
@@ -313,7 +409,7 @@ def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any) -> Pl
     terms = tile_terms(q, p, uarch, hp, schema, inputs)
     if terms is None:
         return PlanCost()
-    model = TileModel(q, p, uarch, hp, schema, inputs, terms)
+    model = TileModel(q, p, uarch, hp, schema, inputs, terms, full_domains)
     m = p.m
     tile_kib = float(q.nr) * p.k * model.wei_bytes / 1024.0
     workers = q.threads
@@ -329,8 +425,11 @@ def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any) -> Pl
 
     domain_kib = [0.0] * MAX_DOMAINS
 
+    def occupancy(d: int) -> int:
+        return max(1, end_of(d) - first_of(d))
+
     def domain_cycles(d: int) -> float:
-        return domain_kib[d] * model.mem_cycles / max(1, end_of(d) - first_of(d))
+        return domain_kib[d] * model.domain_price(first_of(d), end_of(d)) / occupancy(d)
 
     def share_kib(d: int) -> float:
         return domain_kib[d] / max(1, end_of(d) - first_of(d))
@@ -375,8 +474,85 @@ def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any) -> Pl
             last_domain = min(domains - 1, ((rg + 1) * g - 1) // dt)
             for d in range(min(domains - 1, rg * g // dt), last_domain + 1):
                 reread = l3 if rereads[d] else 0.0
-                keep(cols * core, domain_cycles(d) + model.idle_tiles(cols) * idle + reread,
+                link = model.link_bound(first_of(d), end_of(d))
+                keep(cols * core, domain_cycles(d) + model.idle_tiles(cols, link) * idle + reread,
                      domain_cycles(d) + reread, d)
+        return PlanCost(*out)
+    if q.unit_tiles == 0 and 0 < g <= workers and g <= q.n_tiles and _any_team(q, schema):
+        # Row groups of g adjacent workers, the last of the workers left, as the partition takes them: a group's
+        # rows in proportion to its workers, its tiles (its row blocks of each column, column by column) split
+        # evenly over its workers.
+        unit = max(1, q.row_unit)
+        row_units = (m + unit - 1) // unit
+
+        def row_at(w: int) -> int:
+            return min(m, row_units * w // workers * unit)
+
+        def share_of(w: int) -> "tuple[int, int, int, int, int, int]":
+            """(tiles, of them the last row block of a column, first column, one past the last, first tile of its
+            group's order, row blocks of a column of its group) of worker w."""
+            g0 = w // g * g
+            size = min(g, workers - g0)
+            blocks = (row_at(g0 + size) - row_at(g0) + q.mb - 1) // q.mb
+            n = blocks * q.n_tiles
+            u0, u1 = n * (w - g0) // size, n * (w - g0 + 1) // size
+            if u1 <= u0:
+                return 0, 0, 0, 0, 0, 1
+            return u1 - u0, u1 // blocks - u0 // blocks, u0 // blocks, (u1 - 1) // blocks + 1, u0, blocks
+
+        weight_kib = float(q.n_tiles) * tile_kib
+        l3_share_kib = float(uarch.l3_bytes) * hp["l3_pct"] / 100.0 / 1024.0
+        reuse = weight_kib / ceil_div(workers, dt) * hp["cm_reuse_pct"] / 100.0 <= l3_share_kib
+        rereads = [False] * MAX_DOMAINS
+        for d in range(domains):
+            a, b = first_of(d), end_of(d)
+            reads, spans, whole = 0, [], False
+            g0 = a // g * g
+            while g0 < b:
+                g1 = min(workers, g0 + g)
+                w0, w1 = max(a, g0), min(b, g1)
+                first, end = q.n_tiles, 0
+                for w in range(w0, w1):
+                    count, _, c0, c1, _, _ = share_of(w)
+                    if count:
+                        reads += c1 - c0
+                        first, end = min(first, c0), max(end, c1)
+                if end > first:
+                    if w0 == g0 and w1 == g1:
+                        whole = True
+                    elif len(spans) < 2:
+                        spans.append((first, end))
+                g0 += g
+            if whole:
+                distinct = q.n_tiles
+            else:
+                distinct = sum(e - f for f, e in spans)
+                if len(spans) == 2:
+                    distinct -= max(0, min(spans[0][1], spans[1][1]) - max(spans[0][0], spans[1][0]))
+            domain_kib[d] = (distinct if reuse else reads) * tile_kib
+            rereads[d] = reuse and reads > distinct
+        full_core, full_idle = model.tile(q.mb)
+        for g0 in range(0, workers, g):
+            size = min(g, workers - g0)
+            rows = row_at(g0 + size) - row_at(g0)
+            if rows <= 0:
+                continue
+            blocks = ceil_div(rows, q.mb)
+            last_core, last_idle = model.tile(rows - (blocks - 1) * q.mb)
+            for w in range(g0, g0 + size):
+                count, lasts, c0, c1, u0, wb = share_of(w)
+                if count == 0:
+                    continue
+                d = min(domains - 1, w // dt)
+                cols = c1 - c0
+                reread = cols * tile_kib * hp["cm_l3_cycles"] if rereads[d] else 0.0
+                stream = domain_cycles(d) + reread
+                # The stream idles behind each of the worker's tiles, of its first idle_tiles columns.
+                end = min(u0 + count, (c0 + int(model.idle_tiles(cols, model.link_bound(first_of(d), end_of(d))))) * wb)
+                idled = max(0, end - u0)
+                idled_lasts = end // wb - u0 // wb if idled > 0 else 0
+                keep((count - lasts) * full_core + lasts * last_core,
+                     stream + (idled - idled_lasts) * full_idle + idled_lasts * last_idle, stream, d)
         return PlanCost(*out)
     last = m - (q.m_blocks - 1) * q.mb
     full_core, full_idle = model.tile(q.mb)
@@ -428,12 +604,13 @@ def plan_cost(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any) -> Pl
     c = Walk()
     for d in range(domains):
         memory = domain_cycles(d)
+        link = model.link_bound(first_of(d), end_of(d))
         for _ in range(first_of(d), end_of(d)):
             count, lasts, cols = step(c)
             if count == 0:
                 continue
             fulls = count - lasts
             core = fulls * full_core + lasts * last_core
-            idle = model.idle_tiles(cols) * (full_idle if mbs > 1 or lasts == 0 else last_idle)
+            idle = model.idle_tiles(cols, link) * (full_idle if mbs > 1 or lasts == 0 else last_idle)
             keep(core, memory + idle, memory, d)
     return PlanCost(*out)

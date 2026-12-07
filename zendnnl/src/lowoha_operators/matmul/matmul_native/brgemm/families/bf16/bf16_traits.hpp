@@ -24,12 +24,9 @@ namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// BF16 row groups of any team and column count, in the partition and in
-/// the planner.
 template <>
-struct native_family_exec_traits<native_kernel_kind_t::bf16> {
-    static constexpr bool row_groups_any_shape = true;
-};
+struct native_family_exec_traits<native_kernel_kind_t::bf16>
+    : native_family_exec_defaults {};
 
 } // namespace native
 } // namespace matmul

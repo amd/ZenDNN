@@ -38,7 +38,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 BEGIN_MARK = "BEGIN NATIVE TUNING SCHEMA"
 END_MARK = "END NATIVE TUNING SCHEMA"
@@ -378,6 +378,10 @@ class Family:
         self.acc = str(d.get("acc") or "regs")
         self.a_layout = str(d.get("a_layout") or "rows")
         self.accel_ops = tuple(str(o) for o in d.get("accel_ops") or ())
+        # Whether its row groups take any team and column count (native_row_groups_any_shape); None in a dump
+        # that predates the field.
+        flag = d.get("row_groups_any_team")
+        self.row_groups_any_team: Optional[bool] = bool(flag) if flag is not None else None
 
 
 class Route:
@@ -432,8 +436,13 @@ def route_scheme(route: Route) -> str:
 
 def _descriptions(doc: Dict[str, Any]) -> Dict[str, Any]:
     """The formats and families of doc; of fixtures/schema_dump.json for a dump of a build
-    that gave none, whose tables were the same."""
-    return doc if doc.get("formats") and doc.get("families") else fixture_tables()
+    that gave none, whose tables were the same but for the families' row_groups_any_team,
+    which such a build predates: its families state none (plan.any_team_family)."""
+    if doc.get("formats") and doc.get("families"):
+        return doc
+    tables = fixture_tables()
+    return dict(tables, families=[{k: v for k, v in f.items() if k != "row_groups_any_team"}
+                                  for f in tables["families"]])
 
 
 def _identity(v: Any) -> Optional[int]:
@@ -489,6 +498,17 @@ class Hardware:
         self.smt = _count(d.get("smt"))
         self.physical_cores = _count(d.get("physical_cores"))
         self.l3_domain_threads = _count(d.get("l3_domain_threads"))
+        # The CPUs of the dumping process's CPU set (0: not read) and the physical cores of the first n places its
+        # team is bound to at n - 1 (native_hw_t::place_cores; empty where it is bound to none in order or its
+        # places are not regular).
+        self.cpuset_cpus = _count(d.get("cpuset_cpus"))
+        # The physical cores of that set and of one L3 domain of it as the plan takes them (native_plan_uarch of
+        # the set), and whether the plan took the set's cores as one domain, nothing describing the L3
+        # (native_plan_domain_assumed).
+        self.cpuset_cores = _count(d.get("cpuset_cores"))
+        self.cpuset_l3_cores = _count(d.get("cpuset_l3_cores"))
+        self.domain_assumed = bool(d.get("domain_assumed"))
+        self.place_cores: Tuple[int, ...] = tuple(int(c) for c in d.get("place_cores") or ())
         self.accel = AccelCaps.from_dict(d.get("accel") or {})
 
     @property
@@ -560,7 +580,9 @@ class Uarch:
                  l3_bytes: int = 33554432, family_l3_cores: Optional[int] = 1,
                  num_cores: int = 1, l3_domain_cores: int = 0, physical_cores: int = 0, fma_ports: int = 2,
                  dot: Optional[Dict[str, Dot]] = None, dot_source: str = "default",
-                 mem_cycles: int = 0, stream_cycles: int = 0, accel: Optional[Dict[str, float]] = None):
+                 mem_cycles: int = 0, stream_cycles: int = 0, accel: Optional[Dict[str, float]] = None,
+                 cpuset_cpus: int = 0, place_cores: Sequence[int] = (), domain_assumed: bool = False,
+                 cpuset_cores: int = 0, set_domain: int = 0, machine_cores: int = 0, machine_domain: int = 0):
         self.l1d_bytes = l1d_bytes
         self.l2_bytes = l2_bytes
         self.l3_bytes = l3_bytes
@@ -586,6 +608,20 @@ class Uarch:
         self.stream_cycles = stream_cycles
         # The accel engine's terms the items set (MODEL_ACCEL_KEYS), by key; no plan of today reads them.
         self.accel: Dict[str, float] = dict(accel or {})
+        # The machine's CPU set and the cores of its team's places (Hardware.cpuset_cpus, place_cores) where the
+        # schema dump gives them: the library's process planner gives the plans of a team the set holds those
+        # cores (heuristic_params_t::place_cores), which no case of the plan check has.
+        self.cpuset_cpus = cpuset_cpus
+        self.place_cores: Tuple[int, ...] = tuple(place_cores)
+        # native_plan_domain_assumed: the plan took the cores of the CPU set as one L3 domain, nothing describing
+        # the L3; l3_domain_cores is then those cores.
+        self.domain_assumed = domain_assumed
+        # The rest of the topology a team takes (team_uarch, native_team_uarch): the cores of the set and of one
+        # L3 domain of it, and the machine's cores and domain (0: not described), for a team the set does not hold.
+        self.cpuset_cores = cpuset_cores
+        self.set_domain = set_domain
+        self.machine_cores = machine_cores
+        self.machine_domain = machine_domain
 
     @property
     def priced(self) -> bool:
@@ -653,7 +689,10 @@ class Uarch:
         the library, it refuses an empty item, a space inside an item and a number that is not
         finite or out of its range."""
         u = Uarch(**{k: getattr(self, k) for k in self.FIELDS}, dot=self.dot, dot_source=self.dot_source,
-                  mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles, accel=self.accel)
+                  mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles, accel=self.accel,
+                  cpuset_cpus=self.cpuset_cpus, place_cores=self.place_cores, domain_assumed=self.domain_assumed,
+                  cpuset_cores=self.cpuset_cores, set_domain=self.set_domain, machine_cores=self.machine_cores,
+                  machine_domain=self.machine_domain)
         dot_set = False
         for item in [t.strip(" \t") for t in text.split(",")] if text.strip() else []:
             k, eq, v = item.partition("=")
@@ -694,6 +733,13 @@ class Uarch:
                 if not eq or k not in self.FIELDS:
                     raise ValueError(item)
                 setattr(u, k, int(v))
+                # A pinned topology holds for every team (team_uarch): the cores replace those of the set, of its
+                # places and of the machine; the L3 domain those of the set and of the machine.
+                if k == "physical_cores":
+                    u.cpuset_cores = u.machine_cores = int(v)
+                    u.place_cores = ()
+                elif k == "l3_domain_cores":
+                    u.set_domain = u.machine_domain = int(v)
                 if k == "fma_ports":
                     u.dot = {p: d._replace(ipc=float(u.fma_ports)) for p, d in u.dot.items()}
                     u.dot_source = "fma_ports"
@@ -758,6 +804,12 @@ class Schema:
             self.uarch = Uarch.from_hw(self.hw)
         else:
             self.uarch = None
+        if self.uarch is not None and self.hw is not None:
+            u, hw = self.uarch, self.hw
+            u.cpuset_cpus, u.cpuset_cores, u.set_domain = hw.cpuset_cpus, hw.cpuset_cores, hw.cpuset_l3_cores
+            u.place_cores, u.domain_assumed = hw.place_cores, hw.domain_assumed
+            u.machine_cores = hw.physical_cores
+            u.machine_domain = max(1, hw.l3_domain_threads // max(1, hw.smt)) if hw.l3_domain_threads else 0
         # The machine's value of every version 2 hardware key the dump gives.
         match = doc.get("hw_match")
         if isinstance(match, dict):

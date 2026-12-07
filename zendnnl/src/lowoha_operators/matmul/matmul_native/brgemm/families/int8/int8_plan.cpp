@@ -23,7 +23,9 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_grid.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_passes.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
@@ -135,12 +137,22 @@ native_plan_t native_int8_model_plan(
     const int rows = native_int8_call_rows(q, cw / 16);
     if (rows < 1 || hp.int8.mr < kNativeMaxCallRows || q.m_blocks != 1)
         return q;
-    const int g = q.threads / 2;
+    // Two row groups of half an even team each where they divide the column
+    // tiles; of a family of row groups of any team, of the larger and the
+    // smaller half of an odd team, where they read no more bytes in any L3
+    // domain than the slice.
+    const int g = ceil_div(q.threads, 2);
+    const int64_t l3_share
+            = static_cast<int64_t>(uarch.l3_domain_bytes) * hp.l3_pct / 100;
+    const bool halves = q.threads % 2 == 0
+            ? q.n_tiles % g == 0
+            : (native_row_groups_any_shape(q.kind)
+                      && native_groups_traffic_holds(q, g, 0, p.M, p.K, ctx.esz,
+                              ctx.wei_esz, ctx.dt, l3_share));
     const bool row_groups = hp.col_groups < 0
             && hp.schedule == native_schedule_t::automatic && q.col_groups == 0
-            && q.unit_tiles == 0 && g >= 1 && q.threads % 2 == 0
-            && q.n_tiles % g == 0
-            && native_row_groups_split(p.M, q.row_unit, hp)
+            && q.unit_tiles == 0 && q.threads >= 2 && halves
+            && native_row_groups_split(p.M, q.row_unit, g, q.threads, hp)
             && native_plan_slice_skewed(q, hp)
             && static_cast<int64_t>(q.nr) * p.K * 100
                     <= static_cast<int64_t>(uarch.l2_bytes)

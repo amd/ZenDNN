@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 
@@ -94,8 +95,9 @@ class tile_model_t {
 public:
     tile_model_t(const native_plan_t &q, const native_problem_t &p,
             const UarchParams &uarch, const heuristic_params_t &hp,
-            const native_tile_inputs_t &in, const native_tile_terms_t &t)
-        : q_(q), p_(p), hp_(hp), terms_(t) {
+            const native_tile_inputs_t &in, const native_tile_terms_t &t,
+            bool full_domains)
+        : q_(q), p_(p), hp_(hp), terms_(t), full_(full_domains) {
         const native_format_desc_t &format = native_format(p.wei_dt);
         const native_family_desc_t &family = native_family(q.kind);
         step_k_ = family.k_step / format.geometry.planes;
@@ -126,22 +128,42 @@ public:
         nv_ = std::max(1, slab_cols_ / family.vector_cols);
         mem_cycles_ = native_plan_mem_cycles(uarch, hp);
         tall_ = 1.0 + native_plan_tall_pct(uarch, hp) / 100.0;
-        link_bound_ = mem_cycles_ > native_plan_stream_cycles(uarch, hp);
+        stream_ = native_plan_stream_cycles(uarch, hp);
+        dt_ = native_plan_domain_threads(uarch, hp);
+        lt_ = native_plan_link_threads(uarch, hp);
+        team_ = p.threads;
+        cores_ = uarch.physical_cores;
+        shared_ = hp.shared_cores;
     }
 
-    double mem_cycles() const { return mem_cycles_; }
+    /// Cycles per KiB each of the workers w0 .. w1 - 1 of an L3 domain
+    /// streams weights in: its link's time per KiB for them (link_price), at
+    /// least the one-core rate of the cores they stream on (core_floor);
+    /// mem_cycles for a full domain of one thread a core.  Priced as full
+    /// domains, every domain at the price of a full one.
+    double domain_price(int w0, int w1) const {
+        return std::max(core_floor(w0, w1), link_price(std::max(1, w1 - w0)));
+    }
+
+    /// Whether the link of an L3 domain of the workers w0 .. w1 - 1 limits
+    /// their streams: its time per KiB for them is above the least the cores
+    /// they stream on take (core_floor).
+    bool link_bound(int w0, int w1) const {
+        return link_price(std::max(1, w1 - w0)) > core_floor(w0, w1);
+    }
 
     /// Bytes the tile streams per weight element.
     double weight_bytes() const { return wei_bytes_; }
 
     /// Tiles of a worker's tiles whose stream idle counts: all of them while
     /// a core streams no faster than its share of the domain's link, else
-    /// the first cm_sync_tiles (the workers start in step; later, the other
-    /// streams of the domain fill the link while one idles).
-    double idle_tiles(int64_t tiles) const {
-        return link_bound_ ? static_cast<double>(std::min<int64_t>(
-                                     tiles, hp_.cm_sync_tiles))
-                           : static_cast<double>(tiles);
+    /// (link_bound) the first cm_sync_tiles (the workers start in step;
+    /// later, the other streams of the domain fill the link while one
+    /// idles).
+    double idle_tiles(int64_t tiles, bool link_bound) const {
+        return link_bound ? static_cast<double>(
+                                    std::min<int64_t>(tiles, hp_.cm_sync_tiles))
+                          : static_cast<double>(tiles);
     }
 
     /// Cycles of one call of rows rows over all of K, per slab; from_l2:
@@ -211,6 +233,52 @@ public:
     }
 
 private:
+    /// The link's time per KiB for each thread of an L3 domain of threads
+    /// threads: mem_cycles times threads, at most the domain's, over the
+    /// threads of its link.
+    double link_price(int threads) const {
+        return full_ || threads >= dt_
+                ? mem_cycles_ * (static_cast<double>(dt_) / lt_)
+                : mem_cycles_ * threads / lt_;
+    }
+
+    /// The threads of an L3 domain of the workers w0 .. w1 - 1 its prices
+    /// take: all of a full domain's, priced as full domains.
+    int domain_threads(int w0, int w1) const {
+        return full_ || w1 - w0 >= dt_ ? dt_ : std::max(1, w1 - w0);
+    }
+
+    /// The least time per KiB for each of the workers w0 .. w1 - 1 of an L3
+    /// domain: the one-core rate (the stream cycles, at most mem_cycles) of
+    /// each core they stream on, which on shared cores (shared_cores) their
+    /// threads share (domain_cores).
+    ZENDNNL_NOINLINE double core_floor(int w0, int w1) const {
+        const double one = std::min<double>(stream_, mem_cycles_);
+        if (!shared_) return one;
+        const int threads = domain_threads(w0, w1);
+        const int cores = domain_cores(w0, w1);
+        return cores >= threads ? one : one * threads / cores;
+    }
+
+    /// The physical cores the workers w0 .. w1 - 1 of an L3 domain on shared
+    /// cores stream on: where the plan has the cores of the team's places
+    /// (heuristic_params_t::place_cores), their share of the cores of the
+    /// places of all the plan's workers (native_places_threads_cores), the
+    /// workers sharing those cores evenly; else, and priced as full domains,
+    /// the team's proportion of the domain's threads
+    /// (native_team_threads_cores); at least 1.
+    int domain_cores(int w0, int w1) const {
+        const int threads = domain_threads(w0, w1);
+        if (full_ || hp_.place_cores == nullptr || hp_.places <= 0)
+            return std::max(
+                    1, native_team_threads_cores(threads, team_, cores_));
+        const int64_t workers = std::max(1, q_.threads);
+        const int64_t cores = native_places_threads_cores(
+                q_.threads, team_, hp_.place_cores, hp_.places);
+        return static_cast<int>(std::clamp<int64_t>(
+                (threads * cores + workers - 1) / workers, 1, threads));
+    }
+
     const native_plan_t &q_;
     const native_problem_t &p_;
     const heuristic_params_t &hp_;
@@ -235,7 +303,13 @@ private:
     double l2_share_ = 0;
     double mem_cycles_ = 1;
     double tall_ = 1;
-    bool link_bound_ = false;
+    int stream_ = 1;
+    int dt_ = 1;
+    int lt_ = 1;
+    int team_ = 1;
+    int cores_ = 0;
+    bool shared_ = false;
+    bool full_ = false;
 };
 
 } // namespace
@@ -267,10 +341,24 @@ int native_plan_domain_cores(const UarchParams &uarch) {
                                       : uarch.family_l3_cores);
 }
 
+int native_team_domain_threads(int threads, const UarchParams &uarch) {
+    const int cores = uarch.physical_cores;
+    if (cores <= 0 || threads <= cores) return 0;
+    const int64_t shared
+            = static_cast<int64_t>(threads) * native_plan_domain_cores(uarch);
+    return static_cast<int>((shared + cores - 1) / cores);
+}
+
 int native_plan_domain_threads(
         const UarchParams &uarch, const heuristic_params_t &hp) {
     return hp.domain_threads > 0 ? hp.domain_threads
                                  : native_plan_domain_cores(uarch);
+}
+
+int native_plan_link_threads(
+        const UarchParams &uarch, const heuristic_params_t &hp) {
+    return hp.shared_cores ? native_plan_domain_cores(uarch)
+                           : native_plan_domain_threads(uarch, hp);
 }
 
 double native_plan_mem_cycles(
@@ -278,7 +366,7 @@ double native_plan_mem_cycles(
     if (hp.cm_mem_cycles > 0) return hp.cm_mem_cycles;
     const double cycles
             = uarch.mem_cycles > 0 ? uarch.mem_cycles : kDefaultMemCycles;
-    return cycles / std::sqrt(native_plan_domain_threads(uarch, hp));
+    return cycles / std::sqrt(native_plan_link_threads(uarch, hp));
 }
 
 int native_plan_stream_cycles(
@@ -291,7 +379,7 @@ double native_plan_tall_pct(
         const UarchParams &uarch, const heuristic_params_t &hp) {
     if (hp.cm_tall_pct >= 0) return hp.cm_tall_pct;
     const double doublings
-            = std::log2(native_plan_domain_threads(uarch, hp) / 8.0);
+            = std::log2(native_plan_link_threads(uarch, hp) / 8.0);
     return std::clamp(12.5 * doublings, 0.0, 50.0);
 }
 
@@ -326,7 +414,7 @@ bool native_plan_slice_skewed(
 
 native_plan_cost_t native_plan_cost(const native_plan_t &q,
         const native_problem_t &p, const UarchParams &uarch,
-        const heuristic_params_t &hp) {
+        const heuristic_params_t &hp, bool full_domains) {
     native_plan_cost_t out;
     const native_route_desc_t &route = native_route(p.route());
     if (!route.priced || q.nr < 1 || q.mr < 1 || q.mb < 1 || q.threads < 1
@@ -339,7 +427,7 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
                         ? fam.tile_terms(q, p, uarch, hp, in, terms)
                         : native_rows_tile_terms(q, p, uarch, hp, in, terms)))
         return out;
-    const tile_model_t model(q, p, uarch, hp, in, terms);
+    const tile_model_t model(q, p, uarch, hp, in, terms, full_domains);
     const int M = p.M;
     const double tile_kib
             = static_cast<double>(q.nr) * p.K * model.weight_bytes() / 1024.0;
@@ -354,11 +442,13 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
         return d == domains - 1 ? workers : std::min(workers, (d + 1) * dt);
     };
     // The memory time of each domain: the weight KiB it streams, shared by
-    // its workers.
+    // its workers, at the price of its workers.
     double domain_kib[kMaxDomains] = {};
+    const auto occupancy
+            = [&](int d) { return std::max(1, end_of(d) - first_of(d)); };
     const auto domain_cycles = [&](int d) {
-        return domain_kib[d] * model.mem_cycles()
-                / std::max(1, end_of(d) - first_of(d));
+        return domain_kib[d] * model.domain_price(first_of(d), end_of(d))
+                / occupancy(d);
     };
     const auto share_kib = [&](int d) {
         return domain_kib[d] / std::max(1, end_of(d) - first_of(d));
@@ -421,10 +511,134 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
             for (int d = std::min(domains - 1, rg * g / dt); d <= last_domain;
                     ++d) {
                 const double reread = rereads[d] ? l3 : 0.0;
+                const bool link = model.link_bound(first_of(d), end_of(d));
                 keep(cols * core,
-                        domain_cycles(d) + model.idle_tiles(cols) * idle
+                        domain_cycles(d) + model.idle_tiles(cols, link) * idle
                                 + reread,
                         domain_cycles(d) + reread, d);
+            }
+        }
+        return out;
+    }
+    if (q.unit_tiles == 0 && g > 0 && g <= workers && g <= q.n_tiles
+            && native_row_groups_any_shape(q.kind)) {
+        // Row groups of g adjacent workers, the last of the workers left, as
+        // native_partition_t takes them: a group's rows in whole row units
+        // in proportion to its workers, its tiles (its row blocks of each
+        // column tile, column by column) split evenly over its workers.
+        const int unit = std::max(1, q.row_unit);
+        const int64_t row_units = (static_cast<int64_t>(M) + unit - 1) / unit;
+        const auto row_at = [&](int w) {
+            return static_cast<int>(
+                    std::min<int64_t>(M, row_units * w / workers * unit));
+        };
+        // Worker w's tiles, of them the last row block of a column, its first
+        // and one past its last column tile, its first tile of its group's
+        // order and the row blocks of a column of its group.
+        struct group_share_t {
+            int64_t count = 0, lasts = 0, c0 = 0, c1 = 0, u0 = 0, blocks = 1;
+        };
+        const auto share_of = [&](int w) {
+            group_share_t s;
+            const int g0 = w / g * g;
+            const int size = std::min(g, workers - g0);
+            const int64_t blocks = (static_cast<int64_t>(row_at(g0 + size))
+                                           - row_at(g0) + q.mb - 1)
+                    / q.mb;
+            const int64_t n = blocks * q.n_tiles;
+            const int64_t u0 = n * (w - g0) / size;
+            const int64_t u1 = n * (w - g0 + 1) / size;
+            s.count = u1 - u0;
+            if (s.count > 0) {
+                s.lasts = u1 / blocks - u0 / blocks;
+                s.c0 = u0 / blocks;
+                s.c1 = (u1 - 1) / blocks + 1;
+                s.u0 = u0;
+                s.blocks = blocks;
+            }
+            return s;
+        };
+        // A domain streams each tile its workers read once while its share
+        // of the weights times cm_reuse_pct percent fits its share of L3,
+        // else once per worker that reads it.  A whole group of a domain
+        // reads every tile; the parts of at most two groups the domain
+        // holds read the columns between their first and last workers'.
+        const double weight_kib = static_cast<double>(q.n_tiles) * tile_kib;
+        const double l3_share_kib = static_cast<double>(uarch.l3_domain_bytes)
+                * hp.l3_pct / 100.0 / 1024.0;
+        const bool reuse
+                = weight_kib / ceil_div(workers, dt) * hp.cm_reuse_pct / 100.0
+                <= l3_share_kib;
+        bool rereads[kMaxDomains] = {};
+        for (int d = 0; d < domains; ++d) {
+            const int a = first_of(d), b = end_of(d);
+            int64_t reads = 0, distinct = 0, lo[2] = {}, hi[2] = {};
+            int parts = 0;
+            bool whole = false;
+            for (int g0 = a / g * g; g0 < b; g0 += g) {
+                const int g1 = std::min(workers, g0 + g);
+                const int w0 = std::max(a, g0), w1 = std::min(b, g1);
+                int64_t first = q.n_tiles, end = 0;
+                for (int w = w0; w < w1; ++w) {
+                    const group_share_t s = share_of(w);
+                    if (s.count == 0) continue;
+                    reads += s.c1 - s.c0;
+                    first = std::min(first, s.c0);
+                    end = std::max(end, s.c1);
+                }
+                if (end <= first) continue;
+                if (w0 == g0 && w1 == g1) {
+                    whole = true;
+                } else if (parts < 2) {
+                    lo[parts] = first;
+                    hi[parts] = end;
+                    ++parts;
+                }
+            }
+            if (whole) {
+                distinct = q.n_tiles;
+            } else {
+                for (int i = 0; i < parts; ++i)
+                    distinct += hi[i] - lo[i];
+                if (parts == 2)
+                    distinct -= std::max<int64_t>(
+                            0, std::min(hi[0], hi[1]) - std::max(lo[0], lo[1]));
+            }
+            domain_kib[d] = (reuse ? distinct : reads) * tile_kib;
+            rereads[d] = reuse && reads > distinct;
+        }
+        const tile_cost_t full = model.tile(q.mb);
+        for (int g0 = 0; g0 < workers; g0 += g) {
+            const int size = std::min(g, workers - g0);
+            const int rows = row_at(g0 + size) - row_at(g0);
+            if (rows <= 0) continue;
+            const int blocks = ceil_div(rows, q.mb);
+            const tile_cost_t last = model.tile(rows - (blocks - 1) * q.mb);
+            for (int w = g0; w < g0 + size; ++w) {
+                const group_share_t s = share_of(w);
+                if (s.count == 0) continue;
+                // A tile the worker's domain reads twice comes from L3 the
+                // second time.
+                const int d = std::min(domains - 1, w / dt);
+                const int64_t cols = s.c1 - s.c0;
+                const double reread
+                        = rereads[d] ? cols * tile_kib * hp.cm_l3_cycles : 0.0;
+                const double stream = domain_cycles(d) + reread;
+                // The stream idles behind each of the worker's tiles, of its
+                // first idle_tiles columns.
+                const int64_t end = std::min(s.u0 + s.count,
+                        static_cast<int64_t>(s.c0
+                                + model.idle_tiles(cols,
+                                        model.link_bound(
+                                                first_of(d), end_of(d))))
+                                * s.blocks);
+                const int64_t idled = std::max<int64_t>(0, end - s.u0);
+                const int64_t idled_lasts
+                        = idled > 0 ? end / s.blocks - s.u0 / s.blocks : 0;
+                keep((s.count - s.lasts) * full.core + s.lasts * last.core,
+                        stream + (idled - idled_lasts) * full.idle
+                                + idled_lasts * last.idle,
+                        stream, d);
             }
         }
         return out;
@@ -485,6 +699,7 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
     c = walk_t {};
     for (int d = 0; d < domains; ++d) {
         const double memory = domain_cycles(d);
+        const bool link = model.link_bound(first_of(d), end_of(d));
         for (int w = first_of(d); w < end_of(d); ++w) {
             const share_t s = step(c);
             if (s.count == 0) continue;
@@ -493,7 +708,7 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
                     = fulls * full_tile.core + s.lasts * last_tile.core;
             // The first row block of each column streams the column's
             // weights.
-            const double idle = model.idle_tiles(s.cols)
+            const double idle = model.idle_tiles(s.cols, link)
                     * (mbs > 1 || s.lasts == 0 ? full_tile.idle
                                                : last_tile.idle);
             keep(core, memory + idle, memory, d);

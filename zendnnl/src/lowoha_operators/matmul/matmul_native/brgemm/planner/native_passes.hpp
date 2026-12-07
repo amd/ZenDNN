@@ -54,9 +54,15 @@ int64_t native_fit_pass_k(const native_problem_t &p, const UarchParams &uarch,
 bool native_short_tall_pass(const native_problem_t &p, const native_plan_t &q,
         const heuristic_params_t &hp, int64_t fit, int64_t l1, int64_t equal);
 
-/// The L2 caches the threads of the plan q use: one a thread, at most one a
-/// physical core of the machine m, whose SMT siblings share its L2.
-int native_plan_l2_caches(const native_plan_t &q, const native_machine_t &m);
+/// The L2 caches the workers of the plan q use, one a physical core they
+/// run on, whose SMT siblings share its L2.  The workers are the first
+/// q.threads threads of the team of team threads: where hp gives the cores
+/// of the team's places (heuristic_params_t::place_cores), those of the
+/// places the workers are bound to (native_places_threads_cores); else
+/// those of the cores the team runs on (native_machine_t::physical_cores)
+/// native_team_threads_cores gives them.
+int native_plan_l2_caches(const native_plan_t &q, const native_machine_t &m,
+        int team, const heuristic_params_t &hp);
 
 /// Whether the tile of q is a decode block of the rule of l1_pct -1: the
 /// single row block of at most l1_pass_max_mb rows and of more than two

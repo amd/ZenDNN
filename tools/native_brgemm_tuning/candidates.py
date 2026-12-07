@@ -34,8 +34,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 from . import cost as cm
 from .plan import (
-    FAMILY, FAMILY_MODULES, GEMV_KEYS, Plan, any_team_build, builtin_plan, ceil_div, effective_signature, mirrored,
-    resolve, slab_tile_width, worker_threads)
+    FAMILY_MODULES, GEMV_KEYS, Plan, any_team_family, builtin_plan, ceil_div, effective_signature, mirrored,
+    resolve, slab_tile_width, team_domain_threads, team_uarch, worker_threads)
 from .problems import Problem
 from .schema import Schema
 
@@ -207,8 +207,11 @@ def _value_rule(key: str, p: Problem, schema: Schema, uarch: Any = None, plan: O
     kind = route.family
     t = p.threads
     uarch = uarch if uarch is not None else schema.uarch
-    # The L3 domain the plan takes when domain_threads is unset.
-    dt = cm.domain_cores(uarch) if uarch is not None else t
+    if uarch is not None:
+        uarch = team_uarch(uarch, t)
+    # The threads of an L3 domain the plan takes when domain_threads is unset, on the team's topology
+    # (team_uarch): on shared cores the team's (team_domain_threads), else the domain's cores.
+    dt = (team_domain_threads(t, uarch) or cm.domain_cores(uarch)) if uarch is not None else t
     if key == "nr":
         # The widths of the route's kernels: 16 and 32 within a block, tiles of slabs where the
         # build has them (every kind, or BF16 only in an older one), and a slab of two blocks
@@ -238,13 +241,13 @@ def _value_rule(key: str, p: Problem, schema: Schema, uarch: Any = None, plan: O
         return [p.k] + [v for v in (256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192) if v < p.k]
     if key == "col_groups":
         # The divisors of the team, among them its L3 domains and their threads where those divide it, and
-        # its half; for a family of row groups of any team also the values next to those that do not.
+        # its half; for a family of row groups of any team in the schema's build (any_team_family) also the
+        # values next to those that do not.
         divs = _divisors(t)
         anchors = [1, t] + ([dt, t // dt] if t % dt == 0 else []) + ([t // 2] if t % 2 == 0 else [])
         powers = [g for g in divs if g & (g - 1) == 0]
-        fam = FAMILY.get(kind)
         near: List[int] = []
-        if fam is not None and fam.row_groups_any_team and any_team_build(schema):
+        if any_team_family(kind, schema):
             near = sorted({v for x in (dt, t / dt, t / 2) for v in _near(x) if 1 <= v <= t and t % v})
         return [0] + _bounded(anchors + powers + near, divs)
     if key == "threads_cap":

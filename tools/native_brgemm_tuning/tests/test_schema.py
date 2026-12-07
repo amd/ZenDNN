@@ -63,6 +63,24 @@ class TestFixture(unittest.TestCase):
             text = f.read()
         self.assertEqual(S.schema_text(json.loads(text)), text)
 
+    def test_places_and_assumed_domain_of_the_dump(self):
+        # The dump's CPU set, the cores of its team's places, the set's cores and domain, whether the plan took the
+        # set's cores as one domain, and the machine's cores and domain reach the machine model, which carries them
+        # through its overrides.
+        u = SCHEMA.uarch
+        self.assertEqual((u.cpuset_cpus, u.place_cores, u.domain_assumed, u.machine_cores, u.machine_domain),
+                         (0, (), False, 64, 8))
+        doc = json.loads(json.dumps(SCHEMA.doc))
+        doc["hw"].update(cpuset_cpus=16, cpuset_cores=8, cpuset_l3_cores=8, place_cores=[2, 4, 6, 8],
+                         domain_assumed=False, l3_domain_threads=0)
+        u = S.Schema(doc, "placed").uarch
+        fields = ("cpuset_cpus", "cpuset_cores", "set_domain", "place_cores", "domain_assumed", "machine_domain")
+        want = (16, 8, 8, (2, 4, 6, 8), False, 0)
+        self.assertEqual(tuple(getattr(u, f) for f in fields), want)
+        self.assertEqual(tuple(getattr(u.with_overrides("l2_bytes=2097152"), f) for f in fields), want)
+        doc["hw"].update(domain_assumed=True)
+        self.assertTrue(S.Schema(doc, "assumed").uarch.domain_assumed)
+
     def test_keys_in_design_order(self):
         # The blocks schedule's pins: nb, its unit in columns, follows mb; unit_tiles, its unit in
         # tiles, follows traversal.

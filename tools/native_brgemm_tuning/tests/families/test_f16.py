@@ -42,13 +42,15 @@ class TestTable(FamilyTable, unittest.TestCase):
     def test_its_rows(self):
         family = families.f16
         row = PL.FAMILY["f16"]
-        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows), (32, False, False))
-        self.assertEqual([m for m in PL.FamilyPlan._fields[3:] if getattr(row, m) is not None],
+        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
+                         (32, False, False, False))
+        self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
                          ["plan_line_pass", "rows_reasons"])
         self.assertIs(family.PLANS["f16"], row)
         row = PL.FAMILY["f16_ph"]
-        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows), (32, False, True))
-        self.assertEqual([m for m in PL.FamilyPlan._fields[3:] if getattr(row, m) is not None],
+        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
+                         (32, False, True, False))
+        self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
                          ["tile_cols", "gemv_kernels", "plan_line_pass", "rows_reasons"])
         self.assertIs(family.PLANS["f16_ph"], row)
 

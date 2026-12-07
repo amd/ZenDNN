@@ -72,6 +72,8 @@ nat::native_hw_t cpu(int l3) {
     hw.uarch.family_l3_cores = 1;
     hw.smt = 1;
     hw.l3_domain_threads = 8;
+    hw.logical_cpus = hw.physical_cores = 32;
+    hw.cpuset_cpus = hw.cpuset_cores = hw.cpuset_l3_threads = hw.cpuset_smt = 0;
     return hw;
 }
 

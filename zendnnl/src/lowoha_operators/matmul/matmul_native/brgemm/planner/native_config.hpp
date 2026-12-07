@@ -85,7 +85,10 @@ struct heuristic_params_t {
     native_kc_split_t kc_split = native_kc_split_t::budget;
     int l3_pct = 100; ///< L3 share of the row-group test
     /// Threads of one L3 domain; 0: UarchParams::l3_domain_cores, or
-    /// family_l3_cores when that is 0.  Thread w of a team is taken to run
+    /// family_l3_cores when that is 0, and for a team of more threads than
+    /// the physical cores the process runs on (UarchParams::physical_cores)
+    /// that domain's cores times the team's threads a core, rounded up
+    /// (native_team_domain_threads).  Thread w of a team is taken to run
     /// in L3 domain w / domain_threads, as a compact binding of the team to
     /// cores gives (OMP_PROC_BIND=close with OMP_PLACES=cores, or a binding
     /// of thread w to core w): the blocks schedule and the cost model's row
@@ -93,6 +96,16 @@ struct heuristic_params_t {
     /// l1_pct, l1_pass_max_mb and int8_blocks_min_m) read the machine's
     /// domain, whatever this sets.
     int domain_threads = 0;
+    /// Not a key: the team runs on shared cores (heuristic_plan, whether
+    /// domain_threads is set or not), and the memory terms of the cost model
+    /// read the cores of a domain, whose link its threads share.
+    bool shared_cores = false;
+    /// Not a key: the places entries of native_hw_t::place_cores where the
+    /// process's planner plans a team its CPU set holds and the team is
+    /// bound to places, else none; the L2 caches of the plan's workers read
+    /// them (native_plan_l2_caches).
+    const int *place_cores = nullptr;
+    int places = 0;
     // Source preparation.
     int copy_block = 64;
     /// BF16 transpose goes parallel at M * K >= this.
@@ -103,6 +116,9 @@ struct heuristic_params_t {
     /// when the slice leaves more than idle_pct percent of the team idle;
     /// either replaces the grid of the narrowing and the row split, or the
     /// slice, only for a makespan more than min_gain_pct percent smaller.
+    /// Row groups that do not divide the team, the column tiles and the
+    /// domain stand only where every L3 domain reads no more bytes than
+    /// under the groups that do (native_groups_traffic_holds).
     int makespan = 1;
     /// The makespan's margin (above), and the extra work, in percent of the
     /// busiest worker's, that bf16_narrow_n lets a wider tile cost.
@@ -136,17 +152,19 @@ struct heuristic_params_t {
     int l1_pct = -1;
     int l1_pass_max_mb = 64;
     /// col_groups by the source and weight bytes an L3 domain reads from
-    /// memory, whether or not the column tiles divide over the threads; for a
-    /// BF16 plan row groups of a domain's threads for any team, the last group
-    /// the threads left.  A BF16 weight that fits twice the L2, up to K 2048,
-    /// takes no row groups by it.  It also gives the domain's row groups to a
-    /// BF16 team over several domains that is not a multiple of the domain,
-    /// whose column tiles do not split evenly over the team, for a weight
-    /// above a third of the l3_pct share and up to one L3 domain, with two and
-    /// a half row blocks (block_rows, or a pinned mb) a group.  0: row groups
-    /// by the L3 test instead, when the source and one domain's B slabs exceed
-    /// the l3_pct share of its L3 and the column tiles do not divide over the
-    /// threads.
+    /// memory, whether or not the column tiles divide over the threads: row
+    /// groups of a domain's threads for any team, the last group the threads
+    /// left, which but for BF16's stand only where every L3 domain reads no
+    /// more bytes than under the groups that divide the team (also those of
+    /// the L3 test below).  A BF16 weight that fits twice the L2, up to
+    /// K 2048, takes no row groups by it.  It also gives the domain's row
+    /// groups to a BF16 team over several domains that is not a multiple of
+    /// the domain, whose column tiles do not split evenly over the team, for
+    /// a weight above a third of the l3_pct share and up to one L3 domain,
+    /// with two and a half row blocks (block_rows, or a pinned mb) a group.
+    /// 0: the domain's row groups by the L3 test instead, when the source and
+    /// one domain's B slabs exceed the l3_pct share of its L3 and the column
+    /// tiles do not divide over the threads.
     int traffic_groups = 1;
     /// BF16 rows per call at most bf16_alias_mr above decode_m when K is a
     /// multiple of 2048, for a block of more than bf16_alias_mr rows: source
@@ -177,14 +195,15 @@ struct heuristic_params_t {
     int bf16_blocks_min_m = 1024;
     /// 1: a BF16 plan of tiles of 32 columns or more and at least as many
     /// column tiles as threads gives way to the variant of the rules
-    /// (cm_short_rows rows per call, two row groups for a single row block)
-    /// or pair of variants that the cost model rates more than cm_gain_pct
-    /// percent faster, and to the model's rules for long weight streams
-    /// (cm_pass_kib, cm_block_kib); a per-channel INT8 plan likewise to two
-    /// row groups, and with cm_int8_l1_pct to its rule for blocks of three
-    /// calls; an s4 plan to M blocks (cm_int4_min_m) and, over one group, to
-    /// its K passes (int4_l1_pct).  The model places the team's threads in
-    /// L3 domains in order, domain_threads to a domain.
+    /// (cm_short_rows rows per call, two row groups for a single row block,
+    /// those of an odd team only where no L3 domain reads more bytes than in
+    /// the slice) or pair of variants that the cost model rates more than
+    /// cm_gain_pct percent faster, and to the model's rules for long weight
+    /// streams (cm_pass_kib, cm_block_kib); a per-channel INT8 plan likewise
+    /// to two row groups, and with cm_int8_l1_pct to its rule for blocks of
+    /// three calls; an s4 plan to M blocks (cm_int4_min_m) and, over one
+    /// group, to its K passes (int4_l1_pct).  The model places the team's
+    /// threads in L3 domains in order, domain_threads to a domain.
     int cost_model = 1;
     int cm_gain_pct = 5;
     // Cost model (native_cost_model.hpp): the inputs of the modeled time of
@@ -220,19 +239,23 @@ struct heuristic_params_t {
     /// Cycles per KiB one thread streams weights from memory while every
     /// thread of its L3 domain streams; 0: the machine's
     /// (UarchParams::mem_cycles, 2400 where not measured) over the square
-    /// root of the threads of an L3 domain (domain_threads).
+    /// root of the threads of an L3 domain (domain_threads).  The threads of
+    /// a domain of fewer threads each take this times their count over
+    /// domain_threads, at least the one-core rate (cm_stream_cycles, at most
+    /// this).
     int cm_mem_cycles = 0;
     /// KiB a weight stream is fetched ahead: the calls after the first of a
     /// K pass read no new weight, and the stream idles for the part of them
     /// beyond the cm_mem_cycles this many KiB take.
     int cm_prefetch_kib = 4;
-    /// Cycles per KiB one core streams weights at most: while cm_mem_cycles
-    /// is slower, the link of the L3 domain limits the streams, and the
-    /// other streams of the domain fill the link while one idles, past the
-    /// first cm_sync_tiles tiles of each worker (the workers start in step);
-    /// while it is faster, one core's stream limits, and the long K pass
-    /// (cm_drift_kib), the INT8 rule of cm_int8_l1_pct and the K bound of
-    /// the M blocks of cm_block_kib (cm_block_k) apply.
+    /// Cycles per KiB one core streams weights at most: while the link's time
+    /// per KiB for the threads of an L3 domain (cm_mem_cycles for a full
+    /// domain) is slower, the link limits their streams, and the other
+    /// streams of the domain fill the link while one idles, past the first
+    /// cm_sync_tiles tiles of each worker (the workers start in step);
+    /// while cm_mem_cycles is faster, one core's stream limits, and the long
+    /// K pass (cm_drift_kib), the INT8 rule of cm_int8_l1_pct and the K bound
+    /// of the M blocks of cm_block_kib (cm_block_k) apply.
     /// At a tie neither holds: the derived cm_mem_cycles of 16 threads to a
     /// domain is 600 where neither is measured.  -1: the machine's
     /// (UarchParams::stream_cycles, 600 where not measured).

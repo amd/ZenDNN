@@ -18,12 +18,14 @@
 // plan fixture.
 //
 // Reads one case per line, "cfg l1d l2 l3 family_l3 dom wei scheme N K M
-// threads pack_nr group scale_bytes" (cfg: an override setting list, or -; l3
-// 0: a machine without an L3; wei: a format's name, bf16, s8, s4, f16 or f32;
-// scheme: per_channel or per_group, read for a quantized weight of other than
-// group scales only (s8); group and scale_bytes: the group size along K and the
-// bytes of one weight scale of a weight of group scales only (s4), 0 for other
-// weights). make_native_problem builds the planner's problem of a call with a
+// threads pack_nr group scale_bytes [cores]" (cfg: an override setting list,
+// or -; l3 0: a machine without an L3; wei: a format's name, bf16, s8, s4, f16
+// or f32; scheme: per_channel or per_group, read for a quantized weight of
+// other than group scales only (s8); group and scale_bytes: the group size
+// along K and the bytes of one weight scale of a weight of group scales only
+// (s4), 0 for other weights; cores: the physical cores the process runs on,
+// UarchParams::physical_cores, 0 or absent where unknown). make_native_problem
+// builds the planner's problem of a call with a
 // bf16 source and dst (a float call: of the weight's type); a call over a
 // quantized weight quantizes its source. Prints per line the problem's N and
 // every plan field (the INT8 tile's for a quantized weight only, whose plans
@@ -81,6 +83,19 @@ bool scale_type(
     return false;
 }
 
+/// The case's physical cores, its optional last field, from is into cores:
+/// 0 when absent; false for a field that is not a count up to 2^20.
+bool read_cores(std::istringstream &is, int &cores) {
+    std::string text;
+    cores = 0;
+    if (!(is >> text)) return true;
+    char *end = nullptr;
+    const long v = std::strtol(text.c_str(), &end, 10);
+    if (*end != '\0' || v < 0 || v > (1 << 20)) return false;
+    cores = static_cast<int>(v);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -111,13 +126,14 @@ int main() {
         std::string cfg, wei, scheme;
         int l1d, l2, l3, family_l3, dom, N, K, M, threads, pack_nr, group,
                 scale_bytes;
+        int cores = 0;
         const nat::native_format_desc_t *f = nullptr;
         data_type_t scale_dt = data_type_t::none;
         bool grouped = false;
         if (!(is >> cfg >> l1d >> l2 >> l3 >> family_l3 >> dom >> wei >> scheme
                     >> N >> K >> M >> threads >> pack_nr >> group
                     >> scale_bytes)
-                || (f = format_named(wei)) == nullptr
+                || !read_cores(is, cores) || (f = format_named(wei)) == nullptr
                 || (scheme != "per_channel" && scheme != "per_group")
                 || ((grouped = (nat::native_type_bit(f->wei_dt)
                                        & nat::kNativeGroupedTypes)
@@ -143,6 +159,7 @@ int main() {
         u.l3_detected = l3 > 0;
         u.family_l3_cores = family_l3;
         u.l3_domain_cores = dom;
+        u.physical_cores = cores;
         u.avx512f = u.avx512bf16 = u.avx512vnni = true;
         const bool int8 = f->quantized();
         nat::GemmDescriptor desc;

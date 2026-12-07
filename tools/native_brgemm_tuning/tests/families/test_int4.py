@@ -45,15 +45,16 @@ class TestTable(FamilyTable, unittest.TestCase):
     def test_its_rows(self):
         family = families.int4
         row = PL.FAMILY["int4"]
-        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows), (0, False, False))
-        self.assertEqual([m for m in PL.FamilyPlan._fields[3:] if getattr(row, m) is not None],
+        self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
+                         (0, False, False, False))
+        self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
                          ["schedule_terms", "fields", "model_plan", "validate", "tile_terms", "plan_line_tile",
                           "signature", "features"])
         self.assertIs(family.PLANS["int4"], row)
         # The row of the INT8 tile's family (native_int8_tile_family_plan) gives the members of the tile.
         tile = families.int8.int8_tile_family_plan()
-        for m in ("tall_cols", "row_groups_any_team", "alias_rows", "schedule_terms", "tile_terms", "signature",
-                  "features"):
+        for m in ("tall_cols", "row_groups_any_team", "alias_rows", "domain_groups_by_rules", "schedule_terms",
+                  "tile_terms", "signature", "features"):
             self.assertEqual(getattr(row, m), getattr(tile, m), m)
 
 
@@ -94,6 +95,15 @@ class TestOneGroupS4(unittest.TestCase):
 
 
 class TestInt4Choices(unittest.TestCase):
+    def test_rules_keep_their_groups_of_any_team(self):
+        # As NativeCostModel.RulesKeepTheirGroupsOfAnyTeam states it.
+        def at(t, text=""):
+            return plan(DOMAINS8, int4(1536, 8192, 28672, t, 28672), text)
+
+        for t in range(120, 125):
+            self.assertEqual(at(t).col_groups, 0 if t == 121 else 8, t)
+            self.assertEqual(at(t).col_groups, at(t, "cost_model=0").col_groups, t)
+
     def test_row_blocks(self):
         for u in BOTH:
             for n, k, mb in ((6656, 19968, 64), (3840, 15360, 32)):

@@ -54,19 +54,19 @@ constexpr int kInt4StreamL1Pct = 125;
 
 /// The share of L1 the batches of the s4 plan q's groups take in a plan of at
 /// most decode_m rows: int4_l1_pct, or at -1 kInt4FitL1Pct where the weight of
-/// N x K elements of wei_elem bytes fits the L2 caches of q's threads on the
-/// machine m (native_plan_l2_caches) and the source rows of its row block
-/// (q.mb rows of K elements of src_elem bytes) fit one L2, else
-/// kInt4StreamL1Pct.
+/// N x K elements of wei_elem bytes fits the L2 caches of q's workers of a
+/// team of team threads on the machine m (native_plan_l2_caches) and the
+/// source rows of its row block (q.mb rows of K elements of src_elem bytes)
+/// fit one L2, else kInt4StreamL1Pct.
 int int4_batch_l1_pct(const native_plan_t &q, int N, int K, int src_elem,
         double wei_elem, const UarchParams &uarch, const native_machine_t &m,
-        const heuristic_params_t &hp) {
+        int team, const heuristic_params_t &hp) {
     if (hp.int4.l1_pct >= 0) return hp.int4.l1_pct;
     const int64_t l2 = uarch.l2_bytes;
     const int64_t weight
             = static_cast<int64_t>(static_cast<double>(N) * K * wei_elem);
     const int64_t rows = static_cast<int64_t>(q.mb) * K * src_elem;
-    return weight <= l2 * native_plan_l2_caches(q, m) && rows <= l2
+    return weight <= l2 * native_plan_l2_caches(q, m, team, hp) && rows <= l2
             ? kInt4FitL1Pct
             : kInt4StreamL1Pct;
 }
@@ -155,8 +155,8 @@ void native_int4_fields(const native_plan_ctx_t &c, native_plan_t &q) {
     // in a plan of at most decode_m rows, batches of the int4_l1_pct share of
     // L1 (int4_batch_l1_pct).
     const int l1_pct = p.M <= hp.decode_m
-            ? int4_batch_l1_pct(
-                      q, p.N, p.K, c.esz, c.wei_esz, uarch, c.machine, hp)
+            ? int4_batch_l1_pct(q, p.N, p.K, c.esz, c.wei_esz, uarch, c.machine,
+                      p.threads, hp)
             : 0;
     if (l1_pct > 0)
         q.int8.pass_budget = std::min(q.int8.pass_budget,

@@ -112,9 +112,9 @@ struct UarchParams {
     /// alone (cm_stream_cycles).
     int mem_cycles;
     int stream_cycles;
-    /// Physical cores, each with one L2 that its SMT siblings share; 0 when
-    /// unknown.  detect_uarch() leaves it 0: only the native BRGEMM plan
-    /// reads it (native_plan_uarch).
+    /// The physical cores the process runs on, each with one L2 that its
+    /// SMT siblings share; 0 when unknown.  detect_uarch() leaves it 0: only
+    /// the native BRGEMM plan reads it (native_plan_uarch).
     int physical_cores;
 
     UarchParams()

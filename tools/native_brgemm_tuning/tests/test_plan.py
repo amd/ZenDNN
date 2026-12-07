@@ -15,7 +15,9 @@
 # ******************************************************************************
 """The heuristic port (DESIGN 4.4) and its rules, validation (11.2), resolution and plan identity."""
 
+import contextlib
 import dataclasses
+import io
 import os
 import random
 import sys
@@ -25,8 +27,8 @@ import unittest.mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan_cases  # noqa: E402
 from helpers import (ACCEL, ACCEL_INT8, ACCEL_ROW_BYTES, ACCEL_ROWS, BF16_SLABS, DESIGN,  # noqa: E402
-                     EVERY_RULE, GRID, LARGE, MS, NEWER, NO_BLOCKS, OLDER, PASS, RULES_OFF, SCHEDULE, SCHEMA, SHAPES,
-                     SMALL, UARCH, builtin, changed_fields, only, plan_of, rules_off)
+                     DOMAINS8, EVERY_RULE, GRID, LARGE, MS, NEWER, NO_BLOCKS, OLDER, PASS, RULES_OFF, SCHEDULE,
+                     SCHEMA, SHAPES, SMALL, UARCH, builtin, changed_fields, only, plan_of, rules_off)
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import problems as P  # noqa: E402
@@ -82,13 +84,15 @@ class TestHeuristic(unittest.TestCase):
         q = builtin(p)
         self.assertIsNone(PL.validate_plan(q, p, SCHEMA))
         broken = [dict(nr=256), dict(n_tiles=1), dict(mb=65), dict(mr=13), dict(threads=33),
-                  dict(col_groups=3), dict(col_groups=4096), dict(row_unit=0), dict(int8_cw_mask=2),
+                  dict(col_groups=33), dict(col_groups=4096), dict(row_unit=0), dict(int8_cw_mask=2),
                   dict(int8_rows_nv2=13), dict(int8_pass_quads=-1), dict(scratch_floats=1)]
         for change in broken:
             r = dataclasses.replace(q, **change)
             if "nr" in change:
                 r = dataclasses.replace(r, n_tiles=p.n // change["nr"], scratch_floats=r.mb * change["nr"])
             self.assertIsNotNone(PL.validate_plan(r, p, SCHEMA), change)
+        # Column groups of any count up to the team and the column tiles.
+        self.assertIsNone(PL.validate_plan(dataclasses.replace(q, col_groups=3), p, SCHEMA))
         b = Problem("bf16", 64, 4096, 4096)
         qb = builtin(b)
         odd_kc = dataclasses.replace(qb, kc=1001, scratch_floats=qb.mb * qb.nr)
@@ -237,22 +241,37 @@ class TestRules(unittest.TestCase):
             m = PL.ceil_div(M, mb)
             g = PL.Grid(nr, 6, mb, m, n_tiles)
             workers, by_bytes = rng.randint(1, 40), rng.random() < 0.5
-            # The busiest slice of the m_inner order, tile by tile; the longer slices spread as the library does.
-            busiest, t0, err = 0, 0, 0
-            per, extra = divmod(m * n_tiles, workers)
-            for _w in range(workers):
-                err += extra
-                size = per + (err >= workers)
-                err -= workers if err >= workers else 0
-                work = sum(PL.tile_work(nr, M - (m - 1) * mb if t % m == m - 1 else mb, by_bytes)
-                           for t in range(t0, t0 + size))
-                busiest, t0 = max(busiest, work), t0 + size
-            self.assertEqual(PL.slice_makespan(g, M, workers, by_bytes), busiest, (g, M, workers, by_bytes))
-            bound = rng.randint(1, busiest + 2)
-            got = PL.slice_makespan(g, M, workers, by_bytes, bound)
-            self.assertEqual(got < bound, busiest < bound)
-            if busiest < bound:
-                self.assertEqual(got, busiest)
+            # The busiest slice of each order, tile by tile (m_inner: the row blocks of each column tile;
+            # n_inner: the column tiles of each row block); the longer slices spread as the library does.
+            for order, in_last in (("m_inner", lambda t: t % m == m - 1), ("n_inner", lambda t: t // n_tiles == m - 1)):
+                busiest, t0, err = 0, 0, 0
+                per, extra = divmod(m * n_tiles, workers)
+                for _w in range(workers):
+                    err += extra
+                    size = per + (err >= workers)
+                    err -= workers if err >= workers else 0
+                    work = sum(PL.tile_work(nr, M - (m - 1) * mb if in_last(t) else mb, by_bytes)
+                               for t in range(t0, t0 + size))
+                    busiest, t0 = max(busiest, work), t0 + size
+                case = (g, M, workers, by_bytes, order)
+                self.assertEqual(PL.slice_makespan(g, M, workers, by_bytes, PL.INT64_MAX, order), busiest, case)
+                bound = rng.randint(1, busiest + 2)
+                got = PL.slice_makespan(g, M, workers, by_bytes, bound, order)
+                self.assertEqual(got < bound, busiest < bound, case)
+                if busiest < bound:
+                    self.assertEqual(got, busiest, case)
+        # As NativeCostModel.SliceMakespanFollowsTheOrder states it.
+        g = PL.Grid(32, 12, 132, 32, 4)
+        self.assertEqual([PL.slice_makespan(g, 4096, w, 0, b, o) for w, b, o in (
+            (126, PL.INT64_MAX, "m_inner"), (126, PL.INT64_MAX, "n_inner"), (126, 5000, "n_inner"),
+            (128, PL.INT64_MAX, "n_inner"))], [132 * 32 + 4 * 32, 2 * 132 * 32, 5000, 132 * 32])
+
+    def test_idle_row_groups_of_any_team(self):
+        # As NativeCostModel.IdleRowGroupsOfAnyTeam states it.
+        q = PL.Plan()
+        q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.threads, q.row_unit = 32, 12, 48, 4, 6, 5, 12
+        self.assertEqual([PL.idle_col_groups(q, 192, 8, 0, PL.INT64_MAX, a) for a in (True, False)], [3, 1])
+        self.assertLess(PL.row_group_work(q, 3, 16, 192, 0), PL.row_group_work(q, 1, 16, 192, 0))
 
     def test_worked_examples(self):
         def plan(text, m, n, k, dtype="bf16", uarch=SMALL):
@@ -396,6 +415,124 @@ class TestRules(unittest.TestCase):
         self.assertEqual(plan(wide, 128, 4096, 4096, "s8", SMALL).int8_pass_quads, 256)
         q = plan(wide, 2048, 4096, 4096, "s8", SMALL, threads=64)
         self.assertEqual((q.unit_tiles, q.domain_threads), (1, 32))
+
+    def test_a_team_on_shared_cores_takes_their_domain(self):
+        """A team of more threads than the physical cores it runs on plans as a domain_threads pin of the cores of
+        an L3 domain times its threads a core, rounded up, its memory terms on the cores of a domain
+        (shared_cores); a team that fits the cores keeps the plan of unknown cores, and a domain_threads pin stays
+        (NativeTuningPlanDomain.TeamOnSharedCoresTakesTheirDomain)."""
+        cores = SMALL.with_overrides("physical_cores=24")
+        self.assertEqual([PL.team_domain_threads(t, cores) for t in (1, 24, 25, 30, 37, 48, 61, 96)],
+                         [0, 0, 9, 10, 13, 16, 21, 32])
+        self.assertEqual(PL.team_domain_threads(48, SMALL), 0)
+        hp = PL.params_from_config({}, SCHEMA)
+        for threads in (8, 24, 25, 37, 48, 61, 96):
+            dt = PL.team_domain_threads(threads, cores)
+            for n, k in SHAPES:
+                for m in MS:
+                    for dtype in ("bf16", "s8"):
+                        p = Problem(dtype, m, n, k, threads=threads)
+                        want = (PL.heuristic_plan(p, cores, dict(hp, domain_threads=dt, shared_cores=True), SCHEMA)
+                                if dt else plan_of("", p, SMALL))
+                        self.assertEqual(plan_of("", p, cores), want, p)
+                        q = plan_of("schedule=blocks,domain_threads=8", p, cores)
+                        self.assertEqual(q.domain_threads, 8, p)
+
+    def test_domain_threads_on_shared_cores_keep_the_link(self):
+        """A domain_threads setting on a team of more threads than its cores keeps its domains and the memory terms
+        the cores of a domain: 64 threads on 32 cores of 8-core domains plan with domain_threads 16 as without it,
+        not as the setting on cores the plan does not know
+        (NativeTuningPlanDomain.DomainThreadsOnSharedCoresKeepTheLink)."""
+        cores = DOMAINS8.with_overrides("physical_cores=32")
+        self.assertEqual(PL.team_domain_threads(64, cores), 16)
+        linked = 0
+        for n, k in SHAPES:
+            for m in MS:
+                for dtype in ("bf16", "s8"):
+                    p = Problem(dtype, m, n, k, threads=64)
+                    automatic = plan_of("", p, cores)
+                    self.assertEqual(plan_of("domain_threads=16", p, cores), automatic, p)
+                    linked += plan_of("domain_threads=16", p, DOMAINS8) != automatic
+        self.assertGreater(linked, 0)
+
+    def test_a_team_takes_its_topology(self):
+        """As native_team_uarch: a campaign's machine whose dump read its CPU set gives each team the cores of its
+        first places (else the set's) and the set's domain, and a team the set does not hold the machine's: 32
+        places of one core each, its two CPUs, on 8-core domains, dumped at 16 threads (16 cores), give a team of 64
+        all 32 cores and domains of 16 threads; a machine of no set read keeps its own."""
+        by_core = tuple(range(1, 33))
+        machine = dict(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=8, l3_domain_cores=8)
+        u = Uarch(physical_cores=16, cpuset_cpus=64, place_cores=by_core, cpuset_cores=32, set_domain=8,
+                  machine_cores=128, machine_domain=8, **machine)
+        self.assertEqual([PL.team_uarch(u, t).physical_cores for t in (16, 64, 65)], [16, 32, 128])
+        self.assertEqual(PL.team_domain_threads(64, PL.team_uarch(u, 64)), 16)
+        self.assertIs(PL.team_uarch(SMALL, 64), SMALL)
+        p = Problem("bf16", 256, 4096, 4096, threads=64)
+        self.assertEqual(plan_of("", p, u), plan_of("", p, Uarch(physical_cores=32, **machine)))
+        # A topology pinned through --uarch holds for every team; a pinned domain alone leaves the cores to the team.
+        teams = (16, 64, 65)
+        pinned = u.with_overrides("physical_cores=12,l3_domain_cores=4")
+        self.assertEqual([(PL.team_uarch(pinned, t).physical_cores, PL.team_uarch(pinned, t).l3_domain_cores)
+                          for t in teams], [(12, 4)] * 3)
+        self.assertEqual(PL.team_place_cores(pinned, 32), ())
+        domain = u.with_overrides("l3_domain_cores=4")
+        self.assertEqual([(PL.team_uarch(domain, t).physical_cores, PL.team_uarch(domain, t).l3_domain_cores)
+                          for t in teams], [(16, 4), (32, 4), (128, 4)])
+        bare = Uarch(**dict(machine, physical_cores=12, l3_domain_cores=4))
+        self.assertEqual(plan_of("", p, pinned), plan_of("", p, bare))
+        # The library dumps the cores of regular places only (no two share a CPU or a physical core, each holds the
+        # same number of cores): nine places of 2 cores give a team of 6 the cores of its first places and a team
+        # of 18 all of them; places of 1, 1 and 16 cores, or a place of 16 cores and places of one of its CPUs each,
+        # give none, and 6 threads take the cores of the set.  So does a table no regular places give, where a
+        # place adds fewer cores than the first: places of 2 cores, the two CPUs of each core in two of them (2, 2,
+        # 4, 4), or places of one CPU, the two of a core next to each other (1, 1, 2, 2, ...).
+        common = dict(physical_cores=18, cpuset_cpus=18, cpuset_cores=18, set_domain=8, machine_cores=128,
+                      machine_domain=8, **machine)
+        regular = Uarch(place_cores=tuple(range(2, 19, 2)), **common)
+        self.assertEqual([PL.team_uarch(regular, t).physical_cores for t in (6, 18)], [12, 18])
+        self.assertEqual(PL.team_place_cores(regular, 6), tuple(range(2, 19, 2)))
+        self.assertEqual(PL.team_uarch(Uarch(**common), 6).physical_cores, 18)
+        self.assertEqual(PL.team_domain_threads(6, PL.team_uarch(Uarch(**common), 6)), 0)
+        for shared in ((2, 2, 4, 4), tuple((n + 1) // 2 for n in range(1, 19))):
+            crossed = Uarch(place_cores=shared, **common)
+            self.assertEqual((PL.team_uarch(crossed, 4).physical_cores, PL.team_place_cores(crossed, 4)), (18, ()),
+                             shared)
+
+    def test_workers_use_the_l2_caches_of_their_cores(self):
+        """The L2 caches a plan counts are those of its workers' cores, the first threads of the team, which on
+        shared cores take them in order (NativeTuningPlanDomain.WorkersUseTheL2CachesOfTheirCores)."""
+        mach = PL.Machine(False, 24)
+        for workers, team, caches in ((8, 48, 4), (8, 24, 8), (8, 8, 8), (48, 48, 24), (7, 36, 5), (1, 48, 1)):
+            self.assertEqual(PL.plan_l2_caches(PL.Plan(threads=workers), mach, team, {}), caches, (workers, team))
+        self.assertEqual(PL.plan_l2_caches(PL.Plan(threads=8), PL.Machine(False, 0), 48, {}), 8)
+        u = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=8, l3_domain_cores=6,
+                  physical_cores=24)
+        p = Problem("s8", 32, 1536, 4096, threads=48)
+        capped = plan_of("threads_cap=8", p, u)
+        shared = plan_of("threads_cap=8,l1_pct=100", p, u)
+        self.assertEqual(capped.threads, 8)
+        self.assertNotEqual(shared.int8_pass_quads, plan_of("threads_cap=8,l1_pct=75", p, u).int8_pass_quads)
+        self.assertEqual((capped.int8_pass_quads, capped.domain_threads),
+                         (shared.int8_pass_quads, shared.domain_threads))
+        # The cores of the team's places where the machine's schema dump gives them and its CPU set holds the team,
+        # as the library's process planner gives them: a team of 16 on 12 places of one core, the first 4 of both
+        # its CPUs, binds two threads to each of those 4, so 8 workers use 4 caches, not the team's proportion of 6.
+        table = tuple(range(1, 13))
+        mach = PL.Machine(False, 12)
+        self.assertEqual(PL.plan_l2_caches(PL.Plan(threads=8), mach, 16, {}), 6)
+        self.assertEqual(PL.plan_l2_caches(PL.Plan(threads=8), mach, 16, {"place_cores": table}), 4)
+        placed = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=8, l3_domain_cores=6,
+                       physical_cores=12, cpuset_cpus=16, place_cores=table)
+        self.assertEqual((PL.team_place_cores(placed, 16), PL.team_place_cores(placed, 17)), (table, ()))
+        self.assertEqual(PL.team_place_cores(placed.with_overrides("l2_bytes=1048576"), 16), table)
+        p16 = Problem("s8", 32, 1536, 4096, threads=16)
+        on_places = plan_of("threads_cap=8", p16, placed)
+        self.assertEqual(on_places.threads, 8)
+        self.assertEqual(on_places.int8_pass_quads, plan_of("threads_cap=8,l1_pct=100", p16, placed).int8_pass_quads)
+        unplaced = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=8,
+                         l3_domain_cores=6, physical_cores=12)
+        self.assertEqual(plan_of("threads_cap=8", p16, unplaced).int8_pass_quads,
+                         plan_of("threads_cap=8,l1_pct=75", p16, unplaced).int8_pass_quads)
 
     def test_single_row_block_passes_of_an_older_build(self):
         """A schema whose l1_pct has no auto value is a build without the K passes of a single row block of more
@@ -795,6 +932,86 @@ class TestAnyN(unittest.TestCase):
         self.assertEqual(Problem("bf16", 1, 100, 64, pack_nr=64).plan_n, 128)
         self.assertEqual(plan_cases.Case("-", 49152, 1 << 20, 32 << 20, 8, 8, "s8", "per_channel", 4113, 4096, 8,
                                          32, 32, 0, 0).problem().plan_n, 4128)
+
+    def test_a_case_carries_the_cores_of_its_cpu_set(self):
+        # plan_dump's optional last field, the physical cores the process runs on: a case without them is the line
+        # of the draws; a team of the case on shared cores plans as the pin of the domain's threads it occupies.
+        c = plan_cases.Case("-", 49152, 1 << 20, 32 << 20, 1, 8, "bf16", "per_channel", 4096, 4096, 4096, 48, 32, 0, 0)
+        s = c._replace(cores=24)
+        self.assertEqual(len(c.line().split()), 15)
+        self.assertEqual(s.line(), c.line() + " 24")
+        self.assertEqual((c.uarch().physical_cores, s.uarch().physical_cores), (0, 24))
+        hp = PL.params_from_config({}, SCHEMA)
+        self.assertEqual(PL.heuristic_plan(s.problem(), s.uarch(), hp, SCHEMA),
+                         PL.heuristic_plan(s.problem(), s.uarch(), dict(hp, domain_threads=16, shared_cores=True),
+                                           SCHEMA))
+        self.assertNotEqual(PL.heuristic_plan(s.problem(), s.uarch(), hp, SCHEMA),
+                            PL.heuristic_plan(c.problem(), c.uarch(), hp, SCHEMA))
+
+    def test_the_cores_draw(self):
+        # The cases and compare commands of the main draw add the cores draw after it, whose cases set the cores
+        # below and above their teams; the main draw keeps its lines, and the fixtures leave the cores draw out:
+        # the fixture command takes the dump of the cases command without its last CORES_COUNT lines.
+        cs = plan_cases.cores_cases()
+        self.assertEqual(len(cs), plan_cases.CORES_COUNT)
+        self.assertTrue(all(c.cores > 0 for c in cs))
+        self.assertGreater(sum(c.cores < c.threads for c in cs), plan_cases.CORES_COUNT // 3)
+        self.assertGreater(sum(c.cores >= c.threads for c in cs), plan_cases.CORES_COUNT // 5)
+        self.assertTrue(all(c.cores == 0 for c in plan_cases.cases(count=2000)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(plan_cases.main(["cases", "--count", "3"]), 0)
+        self.assertEqual(out.getvalue().splitlines(), [c.line() for c in plan_cases.cases(count=3)])
+        dump = ["main"] * 3 + ["cores"] * plan_cases.CORES_COUNT
+        self.assertEqual(plan_cases.fixture_dump(dump, 3), ["main"] * 3)
+        self.assertEqual(plan_cases.fixture_dump(dump[:3], 3), ["main"] * 3)
+        self.assertEqual(plan_cases.fixture_dump(dump[:4], 3), dump[:4])
+
+    def test_a_schema_states_the_families_of_row_groups_of_any_team(self):
+        # The schema's families state which take row groups of any team; a dump without that field is of a
+        # build where only BF16's do: there an INT8 plan of three groups over 32 threads and 128 column tiles is
+        # not legal, and an odd team plans the INT8 groups that divide it.  A dump without formats and families
+        # takes the fixture's without that field: BF16's alone in a build of its rules, none in the design's.
+        older = Schema(dict(SCHEMA.doc, families=[{k: v for k, v in f.items() if k != "row_groups_any_team"}
+                                                  for f in SCHEMA.doc["families"]]))
+        bare = Schema({k: v for k, v in SCHEMA.doc.items() if k not in ("formats", "families")}, "no families")
+        self.assertTrue(all(PL.any_team_family(f, SCHEMA) for f in SCHEMA.families))
+        self.assertEqual([f for f in older.families if PL.any_team_family(f, older)], ["bf16"])
+        self.assertEqual([f for f in bare.families if PL.any_team_family(f, bare)], ["bf16"])
+        self.assertEqual([f for f in DESIGN.families if PL.any_team_family(f, DESIGN)], [])
+        self.assertEqual(sorted(DESIGN.families), sorted(SCHEMA.families))
+        self.assertTrue(all(f.row_groups_any_team is None for f in DESIGN.families.values()))
+        hp = PL.params_from_config({}, SCHEMA)
+        for schema, legal in ((SCHEMA, True), (older, False), (bare, False)):
+            p = Problem("s8", 64, 4096, 4096, threads=32)
+            q = PL.heuristic_plan(p, DOMAINS8, PL.params_from_config({"col_groups": 3}, schema), schema)
+            self.assertEqual(q.col_groups, 3)
+            self.assertEqual(PL.validate_plan(q, p, schema) is None, legal, schema.source)
+        p = Problem("s8", 8192, 4096, 4096, threads=31)
+        self.assertEqual(PL.heuristic_plan(p, DOMAINS8, hp, SCHEMA).col_groups, 8)
+        g = PL.heuristic_plan(p, DOMAINS8, PL.params_from_config({}, older), older).col_groups
+        self.assertTrue(g == 0 or (31 % g == 0 and 128 % g == 0), g)
+
+    def test_plans_of_any_team_and_machine(self):
+        # As NativeTuningPlanDomain.PlansOfAnyTeamAndMachine states it, over fewer shapes.
+        hp = PL.params_from_config({}, SCHEMA)
+        for dom in (6, 7, 8, 12, 32):
+            for cores in (256, 64):
+                u = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=(4 * dom) << 20, family_l3_cores=8,
+                          l3_domain_cores=dom, physical_cores=cores)
+                for n, k in ((4096, 4096), (4128, 4096)):
+                    for m in (16, 4096):
+                        for t in (37, 61, 127, 65, 97, 129, 191, 255):
+                            for dtype in ("bf16", "s8"):
+                                p = Problem(dtype, m, n, k, threads=t)
+                                q = PL.heuristic_plan(p, u, hp, SCHEMA)
+                                where = (dom, cores, dtype, m, n, k, t)
+                                self.assertTrue(1 <= q.threads <= t and 0 <= q.col_groups <= min(q.threads, q.n_tiles),
+                                                where)
+                                self.assertIsNone(PL.validate_plan(q, p, SCHEMA), where)
+                                if t > cores:
+                                    pin = dict(hp, domain_threads=PL.team_domain_threads(t, u), shared_cores=True)
+                                    self.assertEqual(q, PL.heuristic_plan(p, u, pin, SCHEMA), where)
 
 
 class TestGemv(unittest.TestCase):

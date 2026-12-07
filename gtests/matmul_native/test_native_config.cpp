@@ -35,11 +35,15 @@
 #include <thread>
 #include <vector>
 
+#include <omp.h>
+
 #include "common/zendnnl_global.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
@@ -722,8 +726,10 @@ TEST(NativeConfigValidate, BuiltInPlansAreLegal) {
                 for (const int K : {64, 100, 4096, 14336})
                     for (const int T : {1, 8, 24, 64, 128, 256}) {
                         const native_problem_t p = problem(M, N, K, bf16, T);
-                        const native_plan_t q = heuristic_plan(
-                                p, native_plan_uarch(), heuristic_params_t {});
+                        const native_plan_t q = heuristic_plan(p,
+                                native_team_uarch(
+                                        native_plan_uarch(), native_hw(), T),
+                                heuristic_params_t {});
                         const char *why = validate_native_plan(q, p);
                         ASSERT_EQ(why, nullptr)
                                 << why << " M=" << M << " N=" << N << " K=" << K
@@ -932,9 +938,12 @@ TEST(NativeConfigValidate, RejectsEachRule) {
     }
     EXPECT_TRUE(rejects(
             ip, i, [](native_plan_t &q) { q.int8.cw_mask = kNativeInt8Cw32; }));
-    // Outside BF16, column groups divide the team and the column tiles.
-    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 5; }));
-    EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 3; }));
+    // Column groups of any count up to the team and the column tiles; more
+    // break the rule.
+    EXPECT_FALSE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 5; }));
+    EXPECT_FALSE(rejects(ip, i, [](native_plan_t &q) { q.col_groups = 3; }));
+    EXPECT_TRUE(rejects(
+            ip, i, [](native_plan_t &q) { q.col_groups = q.threads + 1; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv1 = 13; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv1 = 0; }));
     EXPECT_TRUE(rejects(ip, i, [](native_plan_t &q) { q.int8.rows_nv2 = 13; }));
@@ -1318,6 +1327,33 @@ TEST(NativeConfigTuningFile, HardwareFields) {
             "hardware.model=16 does not hold 17");
 }
 
+// The cores key reads the physical cores of the process's CPU set where it
+// holds the default team (thread_guard::max_threads() threads), else the
+// machine's: a set of 24 cores holds 24, not 128, also while a call runs a
+// team of more threads than the set; a set of one CPU, read from a thread
+// bound to it, and a set not read hold the machine's 128.
+TEST(NativeConfigTuningFile, CoresReadTheProcessCpuSet) {
+    native_hw_t hw = identified_hw();
+    const int team = zendnnl::lowoha::thread_guard::max_threads();
+    hw.cpuset_cpus = std::max(48, team);
+    hw.cpuset_cores = 24;
+    hw.cpuset_l3_threads = 16;
+    hw.cpuset_smt = 2;
+    EXPECT_EQ(native_hw_process_cores(hw, team), 24);
+    EXPECT_TRUE(hardware_applies(R"({"cores": 24})", hw));
+    hardware_ignored(
+            R"({"cores": 128})", hw, "hardware.cores=128 does not hold 24");
+    {
+        const zendnnl::lowoha::thread_guard call(hw.cpuset_cpus + 1);
+        ASSERT_EQ(omp_get_max_threads(), hw.cpuset_cpus + 1);
+        EXPECT_TRUE(hardware_applies(R"({"cores": 24})", hw));
+    }
+    hw.cpuset_cpus = hw.cpuset_cores = 1;
+    if (team > 1) { EXPECT_TRUE(hardware_applies(R"({"cores": 128})", hw)); }
+    hw.cpuset_cpus = hw.cpuset_cores = 0;
+    EXPECT_TRUE(hardware_applies(R"({"cores": 128})", hw));
+}
+
 TEST(NativeConfigTuningFile, HardwareListsAndRanges) {
     const native_hw_t hw = identified_hw();
     for (const char *yes : {R"({"model": [16, 17, 81]})",
@@ -1513,10 +1549,7 @@ TEST(NativeConfigTuningFile, HardwareBlockOfThisCpu) {
     EXPECT_GE(hw.model, 0);
     EXPECT_GE(hw.stepping, 0);
     EXPECT_EQ(m.at("l2_kib"), hw.uarch.l2_bytes / 1024);
-    const UarchParams &plan = native_plan_uarch();
-    EXPECT_EQ(m.at("l3_cores"),
-            plan.l3_domain_cores > 0 ? plan.l3_domain_cores
-                                     : plan.family_l3_cores);
+    EXPECT_EQ(m.at("l3_cores"), native_hw_domain_cores(hw));
     // Every key the block gives is a hardware key of the loader, in its
     // order.
     const nlohmann::ordered_json ordered = nlohmann::ordered_json::parse(
@@ -2437,8 +2470,10 @@ TEST(NativeConfigPlanner, MachineFileModel) {
     EXPECT_EQ(u.l3_domain_cores, host.l3_domain_cores);
     EXPECT_EQ(u.physical_cores, host.physical_cores);
     for (const native_problem_t &p : model_corpus())
-        EXPECT_TRUE(
-                same_grid(planner->plan(p), heuristic_plan(p, env, builtin)))
+        EXPECT_TRUE(same_grid(planner->plan(p),
+                heuristic_plan(p,
+                        native_team_uarch(env, native_hw(), p.threads),
+                        builtin)))
                 << "M=" << p.M << " N=" << p.N << " K=" << p.K
                 << " threads=" << p.threads << " "
                 << native_format(p.wei_dt).name;
@@ -2452,7 +2487,10 @@ TEST(NativeConfigPlanner, MachineFileModel) {
     const heuristic_params_t pinned_params = params_of(pins);
     for (const native_problem_t &p : model_corpus()) {
         const native_plan_t q = pinned_planner->plan(p);
-        EXPECT_TRUE(same_grid(q, heuristic_plan(p, host, pinned_params)))
+        EXPECT_TRUE(same_grid(q,
+                heuristic_plan(p,
+                        native_team_uarch(host, native_hw(), p.threads),
+                        pinned_params)))
                 << "M=" << p.M << " N=" << p.N << " K=" << p.K
                 << " threads=" << p.threads << " "
                 << native_format(p.wei_dt).name;
@@ -2769,7 +2807,9 @@ TEST(NativeConfigPlanner, RuleSwitchThroughTheOverride) {
             for (const int N : {1536, 4096}) {
                 const native_problem_t p = problem(M, N, 4096, bf16, 32);
                 const native_plan_t q = planner->plan(p);
-                EXPECT_TRUE(same_grid(q, heuristic_plan(p, u, off)))
+                EXPECT_TRUE(same_grid(q,
+                        heuristic_plan(
+                                p, native_team_uarch(u, native_hw(), 32), off)))
                         << "M=" << M << " N=" << N << " bf16=" << bf16;
                 EXPECT_EQ(top_source(q), source_kind::override);
                 EXPECT_EQ(native_plan_config_text(q), "makespan=0");
@@ -3079,8 +3119,10 @@ TEST(NativeConfigRegistry, MatchesTheSelectors) {
     }
 }
 
-// The CPU's topology and the L3 domain the built-in plan uses: the physical
-// cores of one L3 when the topology gives them, else the family's.
+// The CPU's topology and the L3 domain the built-in plan uses: for a default
+// team the process's CPU set holds, the physical cores of one L3 of those
+// CPUs when the topology gives them, else those cores as one domain, else
+// the family's; for another team, the machine's.
 TEST(NativeConfigHw, Probe) {
     const UarchParams &u = detect_uarch();
     const native_hw_t &hw = native_hw();
@@ -3093,10 +3135,25 @@ TEST(NativeConfigHw, Probe) {
     if (hw.smt > 0) { EXPECT_EQ(hw.physical_cores, hw.logical_cpus / hw.smt); }
 #endif
     EXPECT_EQ(u.l3_domain_cores, 0);
-    const int smt = hw.smt > 0 ? hw.smt : 1;
-    const int cores = hw.l3_domain_threads / smt;
-    EXPECT_EQ(plan.l3_domain_cores,
-            hw.l3_domain_threads > 0 ? (cores > 0 ? cores : 1) : 0);
+    const int team = zendnnl::lowoha::thread_guard::max_threads();
+    if (hw.cpuset_cpus > 0 && team <= hw.cpuset_cpus) {
+        const bool set = hw.cpuset_l3_threads > 0;
+        const int threads = set ? hw.cpuset_l3_threads : hw.l3_domain_threads;
+        const int smt = std::max(
+                1, set && hw.cpuset_smt > 0 ? hw.cpuset_smt : hw.smt);
+        const int cores
+                = hw.cpuset_cores > 0 ? hw.cpuset_cores : hw.physical_cores;
+        EXPECT_EQ(plan.physical_cores, native_hw_team_cores(hw, team));
+        EXPECT_EQ(plan.l3_domain_cores,
+                threads > 0 ? std::max(1, threads / smt) : std::max(0, cores));
+    } else {
+        EXPECT_EQ(plan.physical_cores, std::max(0, hw.physical_cores));
+        EXPECT_EQ(plan.l3_domain_cores,
+                hw.l3_domain_threads > 0
+                        ? std::max(
+                                  1, hw.l3_domain_threads / std::max(1, hw.smt))
+                        : 0);
+    }
     EXPECT_GE(domain, 1);
     EXPECT_EQ(plan.family_l3_cores, u.family_l3_cores);
     EXPECT_EQ(plan.l1d_bytes, u.l1d_bytes);
@@ -3260,7 +3317,11 @@ nlohmann::ordered_json schema_json() {
             {"l3_kib", hw.uarch.l3_domain_bytes / 1024},
             {"logical_cpus", hw.logical_cpus}, {"smt", hw.smt},
             {"physical_cores", hw.physical_cores},
-            {"l3_domain_threads", hw.l3_domain_threads}};
+            {"l3_domain_threads", hw.l3_domain_threads},
+            {"cpuset_cpus", hw.cpuset_cpus}, {"cpuset_cores", hw.cpuset_cores},
+            {"cpuset_l3_cores", native_plan_uarch(hw).l3_domain_cores},
+            {"domain_assumed", native_plan_domain_assumed(hw)},
+            {"place_cores", hw.place_cores}};
     json accel_ops = json::array();
     for (int i = 0; i < kNativeAccelOps; ++i)
         if ((hw.accel.ops & (1u << i)) != 0)
@@ -3393,7 +3454,8 @@ nlohmann::ordered_json schema_json() {
                 {"engine", kNativeEngineNames[static_cast<int>(e.engine)]},
                 {"acc", kNativeAccHomeNames[static_cast<int>(e.acc)]},
                 {"a_layout", kNativeALayoutNames[static_cast<int>(e.a_layout)]},
-                {"accel_ops", ops}});
+                {"accel_ops", ops},
+                {"row_groups_any_team", native_row_groups_any_shape(f.id)}});
     }
     doc["families"] = families;
     nlohmann::ordered_json kernels = nlohmann::ordered_json::array();
@@ -3560,12 +3622,20 @@ TEST(NativeConfigSchema, SchemaDump) {
     const native_hw_t &hw = native_hw();
     EXPECT_EQ(doc.at("hw").at("vendor"), hw.vendor);
     EXPECT_EQ(doc.at("hw").at("smt"), hw.smt);
+    EXPECT_EQ(doc.at("hw").at("cpuset_cpus"), hw.cpuset_cpus);
+    EXPECT_EQ(doc.at("hw").at("cpuset_cores"), hw.cpuset_cores);
+    EXPECT_EQ(doc.at("hw").at("cpuset_l3_cores"),
+            native_plan_uarch(hw).l3_domain_cores);
+    EXPECT_EQ(
+            doc.at("hw").at("domain_assumed"), native_plan_domain_assumed(hw));
+    EXPECT_EQ(doc.at("hw").at("place_cores"), json(hw.place_cores));
     EXPECT_EQ(doc.at("uarch").at("l2_bytes"), detect_uarch().l2_bytes);
     EXPECT_EQ(doc.at("uarch").at("family_l3_cores"),
             detect_uarch().family_l3_cores);
     EXPECT_EQ(doc.at("uarch").at("l3_domain_cores"),
             native_plan_uarch().l3_domain_cores);
-    EXPECT_EQ(doc.at("uarch").at("physical_cores"), hw.physical_cores);
+    EXPECT_EQ(doc.at("uarch").at("physical_cores"),
+            native_plan_uarch().physical_cores);
     size_t count = 0;
     const native_config_key_t *keys = native_config_keys(count);
     const json &k = doc.at("keys");
@@ -3866,7 +3936,11 @@ TEST(NativeConfigSchema, SchemaDump) {
                     "k_step": 1, "k_block": 256, "slab_cols": 64,
                     "operand_bits": 16, "vector_cols": 32, "path": "fp16",
                     "engine": "vec", "acc": "regs", "a_layout": "rows",
-                    "accel_ops": []})"));
+                    "accel_ops": [], "row_groups_any_team": true})"));
+    for (size_t i = 0; i < std::size(kNativeFamilies); ++i)
+        EXPECT_EQ(doc.at("families")[i].at("row_groups_any_team"),
+                native_row_groups_any_shape(kNativeFamilies[i].id))
+                << doc.at("families")[i].at("name");
     for (const json &c : doc.at("kernels"))
         EXPECT_EQ(std::make_tuple(
                           c.at("engine"), c.at("tile_mt"), c.at("tile_nt")),
