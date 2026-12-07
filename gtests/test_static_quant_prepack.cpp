@@ -92,6 +92,10 @@ protected:
         params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         params.mem_format_a = 'n';
         params.mem_format_b = mem_format_b;
+        if (mem_format_b == 'r') {
+            params.reorder_format.format
+                    = zendnnl::lowoha::packed_format::aocl_dlp;
+        }
         // Out-of-place weight caching: never mutate the caller's raw weight
         // buffer (keeps the reference run and the prepack input pristine).
         params.weight_cache_type = 1;
@@ -196,7 +200,7 @@ TEST_P(TestStaticQuantPrepack, PrepackedMatchesReferenceAndFallback) {
     // --- Prepack the weights WITH the appended column-sum buffer ---
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = p.src_dt;
     rp.prepack.K = k;
@@ -332,7 +336,7 @@ TEST_P(TestStaticQuantPrepack, TransposedPrepackedMatchesReferenceAndFallback) {
     // --- Prepack the TRANSPOSED weights ---
     reorder_params_t rp_t;
     rp_t.is_prepack = true;
-    rp_t.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp_t.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp_t.prepack.wei_dtype = data_type_t::s8;
     rp_t.prepack.src_dtype = p.src_dt;
     rp_t.prepack.K = k;
@@ -380,7 +384,8 @@ TEST_P(TestStaticQuantPrepack, TransposedPrepackedMatchesReferenceAndFallback) {
     {
         reorder_params_t rp_n;
         rp_n.is_prepack = true;
-        rp_n.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        rp_n.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         rp_n.prepack.wei_dtype = data_type_t::s8;
         rp_n.prepack.src_dtype = p.src_dt;
         rp_n.prepack.K = k;
@@ -468,7 +473,7 @@ TEST_P(TestStaticQuantPrepack, SymmetricUnaffectedByColsumBuffer) {
 
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = p.src_dt;
     rp.prepack.K = k;
@@ -555,7 +560,7 @@ TEST_P(TestStaticQuantPrepack, PrepackedBothZeroPointsMatchesFallback) {
     // --- Prepack the weights WITH the appended column-sum buffer ---
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = p.src_dt;
     rp.prepack.K = k;
@@ -599,7 +604,7 @@ INSTANTIATE_TEST_SUITE_P(StaticQuantPrepack, TestStaticQuantPrepack,
 TEST(StaticQuantPrepackGuard, U8SrcWithSymGroupRejected) {
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = data_type_t::u8;
     rp.prepack.K = 32;
@@ -637,7 +642,7 @@ TEST(StaticQuantPrepackGuard, S8SrcAsymmetricPrepackedRejected) {
     // Prepack s8 weights (s8 source path -> no appended colsum).
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = data_type_t::s8;
     rp.prepack.K = k;
@@ -663,6 +668,7 @@ TEST(StaticQuantPrepackGuard, S8SrcAsymmetricPrepackedRejected) {
         params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         params.mem_format_a = 'n';
         params.mem_format_b = 'r';
+        params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         params.weight_cache_type = 1;
         params.quant_params.src_scale.buff = &one_f;
         params.quant_params.src_scale.dt = data_type_t::f32;

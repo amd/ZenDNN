@@ -96,19 +96,6 @@ native_layout_query_t native_layout_query_for(
     return q;
 }
 
-bool selected_prepacked_weight_is_aocl(
-        const matmul_params &params, int K, int N, bool transB) {
-    if (params.mem_format_b != 'r') return false;
-    const bool selected = is_native_brgemm_algo(params.lowoha_algo)
-            || (params.lowoha_algo == matmul_algo_t::none
-                    && matmul_config_t::get_native_brgemm_algo()
-                            == matmul_algo_t::native_brgemm_blocked);
-    if (!selected) return false;
-    return !decide_native_layout(
-            native_layout_query_for(params, K, N, transB ? K : N, transB))
-                    .native;
-}
-
 namespace {
 
 /// Why the kernel did not serve a call it was given.
@@ -521,11 +508,6 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
         pack_nr = rule.pack_nr;
         return true;
     };
-    // The corresponding prepack request must have stayed on AOCL because the
-    // native layout rule declined this weight. Leave those AOCL bytes to the
-    // caller, which tags the fallback route with their actual provenance.
-    if (selected_prepacked_weight_is_aocl(params, K, N, transB))
-        return native_source_t::none;
     // A native prepack is the layout as the caller wrote it, which only this
     // route reads (either explicit native provenance, or unset provenance
     // under process-wide native_brgemm_blocked).
@@ -604,6 +586,14 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
         return refuse("a buffer the custom kernel rewrote in place",
                 status_t::failure);
     }
+    // AOCL-DLP and oneDNN record caller buffers they rewrote at WC=2. Their
+    // images are not raw native input. This also closes the legacy-image case
+    // for BF16's new implicit native default; explicit non-native BF16 calls
+    // are kept out of place so they cannot create a new conflicting image.
+    if (weights_rewritten_in_place(weight)) {
+        return refuse(
+                "a buffer another backend rewrote in place", status_t::failure);
+    }
     return native_source_t::raw;
 }
 
@@ -664,7 +654,9 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     int pack_nr = 0;
     reason = nullptr;
     status = status_t::success;
-    const size_t reads = weight_read_bytes(layout, params, K, N, ldb, transB);
+    const size_t reads = params.mem_format_b == 'r'
+            ? handed_back_weight_bytes(layout, params, K, N, ldb, transB)
+            : weight_read_bytes(layout, params, K, N, ldb, transB);
     const size_t owned = std::max(reads, params.wei_buffer_capacity_bytes);
     native_weight_ref_t ref;
     // The transient native mode never retains a packed weight. A buffer
@@ -680,6 +672,17 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                 = effective_weight_cache_type(params.weight_cache_type);
         ref.weight_cache_mode = mode == 2 && !process_blocked ? 1 : mode;
     }
+    // The implicit BF16 default races legacy AOCL/oneDNN WC=2 publication
+    // unless their image check and this native raw read share one lease. Keep
+    // the lease narrowly on that out-of-place path: process-native WC=1 may
+    // wait on a same-buffer native WC=2 pack, whose exclusive publication
+    // would otherwise deadlock behind this shared lease.
+    const bool hold_raw_against_backend_rewrite = params.mem_format_b == 'n'
+            && params.packing.pack_format_b == 0 && batch_count == 1
+            && params.lowoha_algo == matmul_algo_t::none
+            && process_algo == matmul_algo_t::none
+            && is_default_native_bf16(params);
+    weight_raw_read_guard backend_raw_read(hold_raw_against_backend_rewrite);
     const native_source_t source
             = classify_source(params, weight, K, N, ldb, transB, batch_count,
                     requested, process_blocked, ref.weight_cache_mode, owned,

@@ -2862,8 +2862,7 @@ TEST_P(TestGroupMatmulAutoSelectAlgo, MatchesExpected) {
             << p.expected_algo << "  [" << p.label << "]";
 }
 
-TEST(TestGroupMatmulAutoSelectAlgo,
-        AoclPackedCkRouteRejectsPostopsAndForeignProvenance) {
+TEST(TestGroupMatmulAutoSelectAlgo, AoclPackedCkRouteRejectsPostops) {
     using namespace zendnnl::lowoha::matmul;
     using namespace moe_test_utils;
     AlgoEnvGuard reset_algo(0);
@@ -2879,6 +2878,7 @@ TEST(TestGroupMatmulAutoSelectAlgo,
         p.dtypes.wei = data_type_t::bf16;
         p.dtypes.dst = data_type_t::bf16;
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     }
     EXPECT_EQ(
@@ -2897,14 +2897,6 @@ TEST(TestGroupMatmulAutoSelectAlgo,
 
     for (auto &p : params) {
         p.postop_.clear();
-        p.lowoha_algo = matmul_algo_t::onednn_blocked;
-    }
-    EXPECT_EQ(
-            group_matmul_algo_select(layout, M, N, K, params, /*threads=*/E), 1)
-            << "packed bytes explicitly owned by another backend must never "
-               "reach AOCL unreorder or CK";
-
-    for (auto &p : params) {
         p.dtypes.src = data_type_t::bf16;
         p.dtypes.wei = data_type_t::s8;
         p.dtypes.dst = data_type_t::bf16;
@@ -4267,6 +4259,8 @@ inline MinRunResult run_min_grp_matmul(
         // while experts 1..3 execute from raw weights.
         gv.Ms[0] = 0;
         params[0].mem_format_b = 'r';
+        params[0].reorder_format.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     }
     EXPECT_EQ(group_matmul_direct(gv.layout, gv.transA, gv.transB, gv.Ms, gv.Ns,
@@ -4483,6 +4477,7 @@ UnsupportedFusedPhaseSplitResult<T> run_unsupported_fused_phase_split(
         p.weight_cache_type = 2;
         if (primary_aocl_prepacked) {
             p.mem_format_b = 'r';
+            p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
             p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         }
     }
@@ -6504,6 +6499,7 @@ TEST(TestGroupMatmulAutoPhaseEnv, Bf16MoeScopeCountsDeclaredPool) {
             /*num_ops=*/8, /*num_threads=*/64);
     for (auto &p : packed.params) {
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     }
     EXPECT_EQ(group_matmul_algo_select(packed.layout, packed.M, packed.N,

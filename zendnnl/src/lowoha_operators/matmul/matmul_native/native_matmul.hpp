@@ -32,31 +32,75 @@ namespace native {
 native_layout_query_t native_layout_query_for(
         const matmul_params &params, int K, int N, int ldb, bool transB);
 
-/// A reordered weight under a native selection whose prepack request the same
-/// native layout rule necessarily leaves on AOCL-DLP.
-bool selected_prepacked_weight_is_aocl(
-        const matmul_params &params, int K, int N, bool transB);
-
 inline bool is_native_brgemm_algo(matmul_algo_t algo) {
     return algo == matmul_algo_t::native_brgemm_blocked
             || algo == matmul_algo_t::native_brgemm;
 }
 
-/// The native BRGEMM looks at the call when either native algorithm is
-/// selected per call or process-wide. The process-wide blocked mode examines
-/// every call so no other route can read a buffer it rewrote in place.
-inline bool native_brgemm_selected(const matmul_params &params) {
-    return is_native_brgemm_algo(params.lowoha_algo)
-            || matmul_config_t::is_native_brgemm_algo();
+inline bool is_default_native_bf16(const matmul_params &params) {
+    return params.dtypes.src == data_type_t::bf16
+            && params.dtypes.wei == data_type_t::bf16 && native_bf16_isa();
 }
 
-/// The native algorithm requested by this call. A per-call algorithm wins;
-/// otherwise a process-wide native algorithm applies only to a single matmul.
+inline packed_format effective_prepacked_format(
+        const matmul_params &params, matmul_algo_t configured) {
+    return resolve_runtime_packed_format(
+            params.reorder_format, params.dtypes.wei, configured);
+}
+
+/// The native BRGEMM looks at a native-tagged prepack, an explicit native
+/// selection, or an otherwise-unset single BF16xBF16 call.
+inline bool native_brgemm_selected(const matmul_params &params) {
+    if (params.mem_format_b == 'r') {
+        const auto configured = static_cast<matmul_algo_t>(
+                matmul_config_t::instance().get_algo());
+        return params.reorder_format.valid()
+                && effective_prepacked_format(params, configured)
+                == packed_format::native_brgemm;
+    }
+    const matmul_algo_t process = static_cast<matmul_algo_t>(
+            matmul_config_t::instance().get_algo());
+    // A process-native GGML call must enter the native ownership check even
+    // when an explicit non-native API algorithm wins execution. With a raw
+    // normalization it is handed back to that API backend; with a WC=2 native
+    // image it fails closed instead of letting another backend read the image.
+    if (params.packing.pack_format_b == 1 && is_native_brgemm_algo(process))
+        return true;
+    // Per-call API policy outranks the process environment for raw weights.
+    // A concrete non-native request must not enter native merely because the
+    // process is pinned to ALGO 3 and rely on a later hand-back.
+    if (params.lowoha_algo != matmul_algo_t::none)
+        return is_native_brgemm_algo(params.lowoha_algo);
+    if (is_native_brgemm_algo(process)) return true;
+    return process == matmul_algo_t::none && is_default_native_bf16(params);
+}
+
+/// The native algorithm requested by this call. Explicit policy wins;
+/// otherwise an unset single BF16xBF16 call defaults to blocked native.
 inline matmul_algo_t native_brgemm_requested_algo(
         const matmul_params &params, int batch_count) {
+    if (params.mem_format_b == 'r') {
+        const auto configured = static_cast<matmul_algo_t>(
+                matmul_config_t::instance().get_algo());
+        if (!params.reorder_format.valid()
+                || effective_prepacked_format(params, configured)
+                        != packed_format::native_brgemm)
+            return matmul_algo_t::none;
+        if (is_native_brgemm_algo(params.lowoha_algo))
+            return params.lowoha_algo;
+        const matmul_algo_t process = matmul_config_t::get_native_brgemm_algo();
+        return is_native_brgemm_algo(process)
+                ? process
+                : matmul_algo_t::native_brgemm_blocked;
+    }
     if (is_native_brgemm_algo(params.lowoha_algo)) return params.lowoha_algo;
-    if (params.lowoha_algo == matmul_algo_t::none && batch_count == 1)
-        return matmul_config_t::get_native_brgemm_algo();
+    if (params.lowoha_algo == matmul_algo_t::none && batch_count == 1) {
+        const matmul_algo_t process = static_cast<matmul_algo_t>(
+                matmul_config_t::instance().get_algo());
+        if (is_native_brgemm_algo(process)) return process;
+        if (process == matmul_algo_t::none && is_default_native_bf16(params))
+            return matmul_algo_t::native_brgemm_blocked;
+    }
     return matmul_algo_t::none;
 }
 
@@ -89,14 +133,9 @@ inline bool native_bmm_selected(const matmul_params &params) {
     return native_bmm_environment_selected();
 }
 
-/// The tiles of a batched call on native prepacks run on the native BRGEMM
-/// over them: in a process that names a native algorithm for its single
-/// calls (ZENDNNL_MATMUL_ALGO=3 or 6) or for its batched ones
-/// (ZENDNNL_BMM_ALGO=3 or 6), whatever the other names, on a CPU with the
-/// instruction set every native kernel needs.  In a process that names no
-/// native algorithm such a call, which names the native BRGEMM itself, keeps
-/// the route it had: a prepack the batch shares is converted for AOCL-DLP,
-/// and several prepacks are refused.
+/// Whether process/BMM policy independently selects native prepacked BMM.
+/// matmul_direct also routes a concrete native format directly, regardless
+/// of this process-policy predicate.
 inline bool native_bmm_prepacks_selected() {
     const matmul_algo_t bmm = static_cast<matmul_algo_t>(
             matmul_config_t::instance().get_bmm_algo());
@@ -134,16 +173,16 @@ void native_note_default_route(const char *reason);
 ///     compute correctly keep their error;
 ///   * a call on a buffer an earlier native call rewrote in place (whatever
 ///     algorithm the call selects);
-///   * a call on an aocl_dlp_blocked prepack under a process-wide native mode
-///     whose pack has an inverse, when the native BRGEMM serves it.
+/// Explicit AOCL-DLP prepacks stay on AOCL-DLP; their API format/algo pair
+/// outranks a process-wide native mode.
 /// Returns false for any other call, with the weight and dst untouched: the
 /// caller continues on its other routes.  Returns true otherwise, with
 /// status the call's status.  The native BRGEMM serves a call whose weight
-/// decide_native_layout places on the layout (a raw ('n') weight, the
-/// prepack's raw weight, the image, or a native prepack: mem_format_b 'r'
-/// with lowoha_algo native_brgemm, or lowoha_algo unset under process-wide
-/// native_brgemm_blocked; the layout a reorder_direct prepack under the same
-/// selection wrote, read where it lies with no cache or rewrite),
+/// decide_native_layout places on the layout (a raw ('n') weight, an image, or
+/// a native prepack: mem_format_b 'r' with lowoha_algo native_brgemm, or
+/// lowoha_algo unset under process-wide native_brgemm_blocked; the layout a
+/// reorder_direct prepack under the same selection wrote, read where it lies
+/// with no cache or rewrite),
 /// single and row-major, with a plain
 /// source, that uses only what the native BRGEMM implements, over the
 /// weight's layout: M = 1 on the GEMV kernels, every other M on the native

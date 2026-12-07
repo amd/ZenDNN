@@ -830,7 +830,13 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         // format that stores them in its pack (`W4ScaleStore::kE8M0InPack`:
         // f8_e8m0 `{G, N}` bytes, each expert with its own N).
         const std::vector<const void *> &pack_scales = {},
-        const std::vector<int> &pack_scale_ld = {});
+        const std::vector<int> &pack_scale_ld = {},
+        // Per-expert native-BRGEMM-packed provenance. These buffers are
+        // unreordered and converted to the CK layout after validation.
+        const std::vector<bool> &weights_native_prepacked = {},
+        // Concrete width carried by caller-prepacked CK tags. Zero keeps the
+        // ordinary planner/env selection used for raw/AOCL/native weights.
+        int caller_prepacked_pack_nr = 0);
 
 // (`PackProbeStats` and `warm_pack_all_custom_kernel_experts` moved
 // to `group_matmul/prepack/prepack_custom_kernel.{hpp,cpp}` so the

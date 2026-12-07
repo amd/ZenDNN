@@ -1264,7 +1264,7 @@ TEST(PromptTileTopology, ContiguousMap) {
 }
 
 TEST(PromptTileTopology, DomainMapSplitsIntoSubTeams) {
-    // Two 8-thread L3s, sub-teams of 4: siblings are stolen from first.
+    // Two 8-thread L3s, sub-teams of 4: siblings are assigned from the first.
     {
         std::vector<int> dom(16);
         for (int t = 0; t < 16; ++t)
@@ -2541,6 +2541,7 @@ TEST(PromptTileAuto, AutoSendsF16PromptsToAlgo3) {
                 300, 1024, 2048, 8, data_type_t::f16, data_type_t::f16);
         for (auto &p : packed.params) {
             p.mem_format_b = 'r';
+            p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
             p.lowoha_algo = zendnnl::common::matmul_algo_t::aocl_dlp_blocked;
         }
         EXPECT_FALSE(mm::grp_matmul_auto_algo3_call(

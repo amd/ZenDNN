@@ -783,6 +783,8 @@ TEST(TestGroupMatmulAutoPhaseEnv, SingleDenseExpertPerPhaseKnobs) {
             /*num_ops=*/1, /*num_threads=*/8);
     auto prepacked = decode;
     prepacked.params[0].mem_format_b = 'r';
+    prepacked.params[0].reorder_format.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     EXPECT_STREQ(select_reason(prepacked), kDecode);
     if (custom_kernel::avx512vnni_available()) {
         auto int8_prepacked = prepacked;
@@ -1096,6 +1098,8 @@ TEST(TestGroupMatmulAutoPhaseEnv, SingleExpertForceCkRoutesEveryFamily) {
     auto bf16_prepacked = build_auto_probe(/*M=*/1, /*K=*/1280, /*N=*/1280,
             /*num_ops=*/1, /*num_threads=*/32);
     bf16_prepacked.params[0].mem_format_b = 'r';
+    bf16_prepacked.params[0].reorder_format.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     EXPECT_STREQ(select_reason(bf16_prepacked),
             "auto_rule046_single_expert_force_ck_decode")
             << "the custom kernel converts an AOCL-prepacked BF16 weight";

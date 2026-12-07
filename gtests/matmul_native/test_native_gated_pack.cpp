@@ -699,9 +699,9 @@ TEST(NativeGatedPack, FloatHalvesPairWithTheStagedBits) {
 }
 
 // gelu_tanh_and_mul, the tanh form of gelu_and_mul, runs on the native
-// BRGEMM only: with the algorithm unset the call returns unimplemented and
-// leaves dst as it was; with the native BRGEMM asked for, per call or for
-// the process, it is served and matches the scalar model.
+// BRGEMM only.  An untagged BF16 call now reaches native by default, just as
+// an explicit per-call or process-wide native selection does; every form
+// matches the scalar model.
 TEST(NativeGatedPack, GeluTanhOnlyOnTheNativeBrgemm) {
     if (!cpu_ok(kBf16)) GTEST_SKIP() << "needs AVX512-BF16";
     const int M = 3, N = 64, K = 64;
@@ -727,18 +727,11 @@ TEST(NativeGatedPack, GeluTanhOnlyOnTheNativeBrgemm) {
                         : matmul_algo_t::none);
         buffer_t dst = nt::make_buffer(out * 2);
         std::memset(dst.get(), 0x5a, out * 2);
-        const buffer_t before = copy_of(dst);
         buffer_t src_scale;
         nt::call_t c = make_call(kBf16, M, N, K, 0, gated_t::gelu_tanh_and_mul,
                 o, o.raw.get(), dst.get(), src_scale);
         if (route == 1)
             c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
-        if (route == 0) {
-            if (!nt::default_route_reachable()) continue;
-            EXPECT_EQ(nt::run_matmul(c), status_t::unimplemented);
-            EXPECT_EQ(std::memcmp(dst.get(), before.get(), out * 2), 0);
-            continue;
-        }
         ASSERT_EQ(nt::run_matmul(c), status_t::success);
         int bad = 0;
         for (size_t i = 0; i < out; ++i) {

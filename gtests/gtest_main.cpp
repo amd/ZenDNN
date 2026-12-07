@@ -16,6 +16,8 @@
 
 #include "ai_gtests/gtest_utils_ai.hpp"
 #include "gtest_utils.hpp"
+#include "lowoha_operators/matmul/lowoha_matmul.hpp"
+#include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
 #include <gtest/gtest.h>
 // Group-matmul-specific declarations (`GroupQuantMatmulType`,
 // `quant_matmul_test`) live under `group_matmul/`.  This is the only
@@ -29,6 +31,9 @@
 // `group_embag_test`) live under `group_embag/`.  Same pattern as
 // `group_matmul/`: extern in the helpers header, definition + resize
 // loop in this TU.
+#include <array>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include "group_embag/group_embag_test_helpers.hpp"
 #include <unordered_set>
@@ -97,6 +102,83 @@ uint32_t ndims = 2;
 std::string ai_test_mode_str {};
 CLIParams cli_params {};
 
+namespace {
+
+int cold_prepack_probe() {
+    const char *expected = std::getenv("ZENDNNL_GTEST_COLD_PREPACK_EXPECT");
+    if (expected == nullptr) return -1;
+
+    using zendnnl::common::data_type_t;
+    using zendnnl::lowoha::packed_format;
+    namespace reorder = zendnnl::lowoha::reorder;
+
+    packed_format format = packed_format::unspecified;
+    if (std::strcmp(expected, "aocl_dlp") == 0) {
+        format = packed_format::aocl_dlp;
+    } else if (std::strcmp(expected, "moe_custom_kernel") == 0) {
+        format = packed_format::moe_custom_kernel;
+    } else {
+        return 2;
+    }
+
+    reorder::reorder_params_t any;
+    any.is_prepack = true;
+    any.prepack.wei_dtype = data_type_t::bf16;
+    any.prepack.src_dtype = data_type_t::bf16;
+    any.prepack.K = 200;
+    any.prepack.N = 128;
+    any.prepack.ldb = 128;
+
+    const size_t any_bytes = reorder::weight_prepack_size(any);
+    reorder::reorder_params_t explicit_format = any;
+    explicit_format.prepack.format_tag.format = format;
+    const size_t explicit_bytes = reorder::weight_prepack_size(explicit_format);
+    return any_bytes != 0 && any_bytes == explicit_bytes ? 0 : 3;
+}
+
+int cold_group_format_probe() {
+    if (std::getenv("ZENDNNL_GTEST_COLD_GROUP_AOCL") == nullptr) return -1;
+#if !ZENDNNL_DEPENDS_AOCLDLP
+    return 0;
+#else
+    using zendnnl::common::bfloat16_t;
+    using zendnnl::common::data_type_t;
+    using zendnnl::common::matmul_algo_t;
+    using zendnnl::error_handling::status_t;
+    namespace matmul = zendnnl::lowoha::matmul;
+
+    constexpr int M = 1, N = 1, K = 1;
+    const bfloat16_t zero(0.0f);
+    std::array<bfloat16_t, M * K> src {zero};
+    std::array<bfloat16_t, M * N> dst {bfloat16_t(7.0f)};
+    alignas(64) std::array<uint8_t, 4096> packed {};
+
+    matmul::matmul_params params;
+    params.dtypes.src = data_type_t::bf16;
+    params.dtypes.wei = data_type_t::bf16;
+    params.dtypes.dst = data_type_t::bf16;
+    params.dtypes.bias = data_type_t::none;
+    params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::any;
+    params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+    params.num_threads = 1;
+
+    const status_t st = matmul::group_matmul_direct(std::vector<char> {'r'},
+            std::vector<bool> {false}, std::vector<bool> {false},
+            std::vector<int> {M}, std::vector<int> {N}, std::vector<int> {K},
+            std::vector<float> {1.0f}, std::vector<const void *> {src.data()},
+            std::vector<int> {K}, std::vector<const void *> {packed.data()},
+            std::vector<int> {N}, std::vector<const void *> {nullptr},
+            std::vector<float> {0.0f}, std::vector<void *> {dst.data()},
+            std::vector<int> {N}, std::vector<bool> {true},
+            std::vector<matmul::matmul_params> {params});
+    return st == status_t::success && static_cast<float>(dst[0]) == 0.0f ? 0
+                                                                         : 4;
+#endif
+}
+
+} // namespace
+
 /** @brief matmul_test Data Structure(vector of structures) to hold random Matmul Parameters */
 std::vector<MatmulType> matmul_test {};
 
@@ -131,6 +213,10 @@ std::vector<SoftmaxType> softmax_test {};
 
 int main(int argc, char **argv) {
     try {
+        const int probe_status = cold_prepack_probe();
+        if (probe_status >= 0) return probe_status;
+        const int group_probe_status = cold_group_format_probe();
+        if (group_probe_status >= 0) return group_probe_status;
         // Load global config (env/defaults) before tests read it.
         (void)zendnnl::common::zendnnl_global_block();
         dtype_arr = {data_type_t::f32, data_type_t::bf16, data_type_t::s8,

@@ -32,6 +32,7 @@
 #include "common/post_op.hpp"
 #include "lowoha_operators/matmul/lru_cache/lru_cache.hpp"
 #include "lowoha_operators/matmul/lru_cache/zendnnl_key.hpp"
+#include "lowoha_operators/reorder/reorder_format_tag.hpp"
 #include "memory/memory_utils.hpp"
 
 namespace zendnnl {
@@ -52,6 +53,8 @@ namespace matmul {
 
 using namespace zendnnl::memory;
 using namespace zendnnl::common;
+using zendnnl::lowoha::packed_format;
+using zendnnl::lowoha::reorder_format_tag;
 
 /**
  * @brief Structure to hold data types for matrix multiplication operands
@@ -322,30 +325,15 @@ struct matmul_params {
     ///<         @c reorder_direct() prepack call; the matmul backend skips
     ///<         its internal weight-reorder / cache-blocking step and uses
     ///<         the buffer as-is.  The PHYSICAL layout of an 'r' buffer is
-    ///<         NOT implied by 'r' alone — it is selected by @c lowoha_algo,
-    ///<         which MUST match the algo the prepack targeted:
-    ///<           * @c lowoha_algo == matmul_algo_t::aocl_dlp_blocked
-    ///<               AOCL DLP blocked layout (single-op / group ALGO 1
-    ///<               AOCL DLP path).
-    ///<           * @c lowoha_algo == matmul_algo_t::moe_custom_kernel
-    ///<               group_matmul custom-kernel VNNI layout, consumed
-    ///<               directly by the ALGO 3 (N-tile) custom kernel.  This
-    ///<               weight is CK-only: a call that cannot route to the
-    ///<               custom kernel fails rather than mis-reading it.
-    ///<           * @c lowoha_algo == matmul_algo_t::none (default)
-    ///<               AOCL DLP blocked layout normally. Under process-wide
-    ///<               ZENDNNL_MATMUL_ALGO=3, supported prepack requests use
-    ///<               native BRGEMM and unsupported ones remain AOCL DLP.
-    ///<           * @c lowoha_algo == matmul_algo_t::native_brgemm or
-    ///<             @c matmul_algo_t::native_brgemm_blocked
-    ///<               explicitly selected native BRGEMM layout, read in place
-    ///<               by matmul_direct with no native weight-cache lookup.
-    ///<               A safe native refusal converts it to a cached AOCL-DLP
-    ///<               prepack for fallback without changing caller bytes.
-    ///<         The prepack must also have used matching
-    ///<         K / N / ldb / dtypes / transposed / sym_group_size --
-    ///<         a mismatch (including a wrong @c lowoha_algo) produces
-    ///<         silently wrong results.
+    ///<         NOT implied by 'r' alone — it is described by
+    ///<         @c reorder_format. Packing provenance is independent of
+    ///<         @c lowoha_algo execution policy. The `any` format defaults
+    ///<         bf16 weights to native BRGEMM and all other dtypes to AOCL-DLP.
+    ///<         Native-packed A16W4 WOQ derives cached AOCL-DLP. Grouped BF16
+    ///<         derives cached custom-kernel weights when eligible and cached
+    ///<         AOCL-DLP otherwise. Other direct/BMM native refusals fail closed.
+    ///<         The prepack must also have used matching K / N / ldb / dtypes
+    ///<         / transposed / quantization metadata.
     char mem_format_b;
     matmul_algo_t lowoha_algo; ///< Selected algorithm
     //num_threads is int32_t to match the type used by OpenMP APIs
@@ -429,12 +417,11 @@ struct matmul_params {
         , active_matmul(0)
         , weight_cache_type(2) {}
 
-    /// Bytes the caller guarantees are writable at each weight pointer.
-    /// 0 (default) means "exactly the logical extent", which is what
-    /// ZenDNN assumes today -- no framework currently reports its
-    /// allocation size, so the backends derive `K*N*sizeof(elem)`
-    /// themselves.  Set this to the real allocation to let int8 take the
-    /// in-place weight-cache path; see `wei_inplace_fits` above.
+    /// Bytes available at each weight pointer. 0 (default) means no explicit
+    /// capacity was supplied, so ZenDNN derives the raw logical extent. Set
+    /// this to the real allocation to let int8 take the in-place weight-cache
+    /// path, or to validate a caller-prepacked `mem_format_b == 'r'` buffer
+    /// against its selected packed format; see `wei_inplace_fits` above.
     size_t wei_buffer_capacity_bytes = 0;
 
     /// Set when the weight handed to this call is one COLUMN TILE of a larger
@@ -450,6 +437,11 @@ struct matmul_params {
     /// tile, which also keeps the tile's cache key equal to the one the
     /// per-tile warm-pack builds.
     bool wei_is_column_tile = false;
+
+    /// Physical layout when mem_format_b == 'r'. The `any` default mirrors
+    /// reorder_direct: BF16 resolves native, every other weight dtype AOCL.
+    /// Kept at the tail so format provenance does not move existing offsets.
+    reorder_format_tag reorder_format {};
 };
 
 /// The chain of params has a sum post-op.

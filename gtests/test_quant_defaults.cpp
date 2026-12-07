@@ -115,6 +115,7 @@ mm::matmul_params w4a8_params(bool packed) {
     p.weight_cache_type = 1;
     if (packed) {
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     }
     return p;
@@ -125,7 +126,7 @@ std::vector<uint8_t> prepack(const void *raw, data_type_t wei, data_type_t src,
         int K, int N, bool transposed, int group) {
     zendnnl::lowoha::reorder::reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = wei;
     rp.prepack.src_dtype = src;
     rp.prepack.K = K;
@@ -486,6 +487,7 @@ TEST(QuantDefaultsPrepacked, SymQuantPrepackNeedsItsWeightScale) {
         p.dtypes.wei = data_type_t::s8;
         p.dtypes.dst = data_type_t::f32;
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         set_quant(p.quant_params.src_scale, &one, data_type_t::f32,
                 std::move(src_dims));
@@ -830,6 +832,8 @@ TEST(QuantDefaultsInt8, OmittedSourceScaleIsOne) {
                         p.weight_cache_type = 1;
                         if (packed) {
                             p.mem_format_b = 'r';
+                            p.reorder_format.format
+                                    = zendnnl::lowoha::packed_format::aocl_dlp;
                             p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
                         }
                         if (per_channel)
@@ -894,6 +898,8 @@ TEST(QuantDefaultsInt8, PerTensorSourceScaleOnClassicPrepack) {
                         p.weight_cache_type = 1;
                         if (packed) {
                             p.mem_format_b = 'r';
+                            p.reorder_format.format
+                                    = zendnnl::lowoha::packed_format::aocl_dlp;
                             p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
                         }
                         set_quant(p.quant_params.src_scale, &s,
@@ -952,6 +958,7 @@ TEST(QuantDefaultsInt8, PerTensorSourceScaleOnSymQuantPrepackAtOneRow) {
         p.dtypes.dst = data_type_t::f32;
         p.weight_cache_type = 1;
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         set_quant(p.quant_params.src_scale, &s, data_type_t::f32, sd);
         set_quant(

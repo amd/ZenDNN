@@ -37,36 +37,64 @@ namespace matmul {
  */
 std::mutex &get_lowoha_mutex();
 
-inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
-    return params.mem_format_b == 'r'
-            && (params.lowoha_algo == matmul_algo_t::aocl_dlp_blocked
-                    || (params.lowoha_algo == matmul_algo_t::none
-                            && matmul_config_t::get_native_brgemm_algo()
-                                    != matmul_algo_t::native_brgemm_blocked));
+inline bool is_prepacked_weight(const matmul_params &params) noexcept {
+    return params.mem_format_b == 'r';
 }
 
-/// A weight in the native BRGEMM layout (reorder_direct prepack with algo
-/// native_brgemm), selected by either explicit native reader. Unset provenance
-/// is native only under process-wide native_brgemm_blocked: the same setting
-/// switches reorder_direct's legacy/default AOCL prepack to this layout.
+inline bool has_valid_prepacked_format(const matmul_params &params) noexcept {
+    return !is_prepacked_weight(params) || params.reorder_format.valid();
+}
+
+/// Resolve the physical bytes exactly as reorder_direct did. `any` is a
+/// producer/consumer input tag, so it follows initialized environment and the
+/// dtype default; a MatMul-only lowoha_algo must not reinterpret an already
+/// produced buffer. Callers overriding that policy pass the same concrete tag
+/// to both APIs, after which format/algo compatibility is enforced below.
+packed_format prepacked_weight_format(const matmul_params &params) noexcept;
+
+inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
+    return is_prepacked_weight(params) && params.reorder_format.valid()
+            && prepacked_weight_format(params) == packed_format::aocl_dlp;
+}
+
+/// A weight in the native BRGEMM layout. Automatic provenance resolves to
+/// native only for BF16 weights; explicit tags remain authoritative.
 inline bool is_native_prepacked_weight(const matmul_params &params) noexcept {
-    return params.mem_format_b == 'r'
-            && (params.lowoha_algo == matmul_algo_t::native_brgemm
-                    || params.lowoha_algo
-                            == matmul_algo_t::native_brgemm_blocked
-                    || (params.lowoha_algo == matmul_algo_t::none
-                            && matmul_config_t::get_native_brgemm_algo()
-                                    == matmul_algo_t::native_brgemm_blocked));
+    return is_prepacked_weight(params) && params.reorder_format.valid()
+            && prepacked_weight_format(params) == packed_format::native_brgemm;
+}
+
+inline bool is_custom_kernel_prepacked_weight(
+        const matmul_params &params) noexcept {
+    return is_prepacked_weight(params) && params.reorder_format.valid()
+            && is_moe_custom_kernel_format(prepacked_weight_format(params));
+}
+
+inline bool is_split_halves_custom_kernel_prepacked_weight(
+        const matmul_params &params) noexcept {
+    return is_prepacked_weight(params) && params.reorder_format.valid()
+            && prepacked_weight_format(params)
+            == packed_format::moe_custom_kernel_split_halves;
 }
 
 inline bool is_foreign_prepacked_weight(const matmul_params &params) noexcept {
-    return params.mem_format_b == 'r'
-            && params.lowoha_algo != matmul_algo_t::none
-            && params.lowoha_algo != matmul_algo_t::aocl_dlp_blocked
-            && params.lowoha_algo != matmul_algo_t::moe_custom_kernel
-            && params.lowoha_algo != matmul_algo_t::native_brgemm
-            && params.lowoha_algo != matmul_algo_t::native_brgemm_blocked;
+    return is_prepacked_weight(params) && !params.reorder_format.valid();
 }
+
+inline bool prepacked_format_algo_compatible(
+        const matmul_params &params) noexcept {
+    if (!is_prepacked_weight(params)
+            || params.lowoha_algo == matmul_algo_t::none)
+        return true;
+    return is_format_directed_matmul_algo(params.lowoha_algo)
+            && packed_format_matches_matmul_algo(
+                    prepacked_weight_format(params), params.lowoha_algo);
+}
+
+/// Required bytes for the resolved caller-prepacked format, or zero when the
+/// descriptor/geometry cannot represent the weight.
+size_t prepacked_weight_required_bytes(
+        const matmul_params &params, int K, int N, int ldb, bool transB);
 
 inline int64_t divup(int64_t x, int64_t y) {
     return (x + y - 1) / y;

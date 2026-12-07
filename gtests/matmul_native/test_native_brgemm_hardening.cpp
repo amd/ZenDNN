@@ -447,9 +447,10 @@ TEST_F(NativeBrgemmHardeningInPlace, PerCallSelectionNeverRewritesInPlace) {
     EXPECT_EQ(std::memcmp(w.get(), a.get(), a.bytes), 0);
 }
 
-// Under ALGO 3 a call that selects another algorithm on an image is served
-// from the image.
-TEST_F(NativeBrgemmHardeningInPlace, OtherAlgorithmOnImageIsServedFromIt) {
+// Under ALGO 3, an explicit non-native algorithm must not reinterpret a
+// native in-place image as raw input.  It fails closed and leaves dst and the
+// image untouched.
+TEST_F(NativeBrgemmHardeningInPlace, OtherAlgorithmOnImageFailsClosed) {
     pin(matmul_algo_t::native_brgemm_blocked);
     bf16_dense_t d(4, 64, 64, false);
     const nt::buffer_t a = raw_bf16(64 * 64, 51);
@@ -461,9 +462,9 @@ TEST_F(NativeBrgemmHardeningInPlace, OtherAlgorithmOnImageIsServedFromIt) {
             {matmul_algo_t::aocl_dlp_blocked, matmul_algo_t::onednn_blocked}) {
         SCOPED_TRACE(static_cast<int>(other));
         std::fill(d.dst.begin(), d.dst.end(), -777.0f);
-        ASSERT_EQ(nt::run_matmul(d.call(w.get(), 2, other)), status_t::success);
-        // Another route would read the image as a raw weight.
-        EXPECT_TRUE(d.matches(a));
+        EXPECT_EQ(nt::run_matmul(d.call(w.get(), 2, other)), status_t::failure);
+        EXPECT_TRUE(std::all_of(d.dst.begin(), d.dst.end(),
+                [](float v) { return v == -777.0f; }));
         EXPECT_TRUE(nat::native_weight_packed_in_place(w.get(), w.bytes));
     }
 }

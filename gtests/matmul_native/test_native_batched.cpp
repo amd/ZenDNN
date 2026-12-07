@@ -1147,7 +1147,9 @@ TEST_F(NativeBatched, ZeroWeightStrideSharesOneWeight) {
     ASSERT_NE(packed.get(), nullptr);
     mm::matmul_params packed_p = raw_p;
     packed_p.mem_format_b = 'r';
-    packed_p.lowoha_algo = matmul_algo_t::native_brgemm;
+    packed_p.reorder_format.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+    packed_p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     packed_p.wei_buffer_capacity_bytes = stride - 128;
     nt::buffer_t prepacked = nt::make_buffer(d.dst_bytes());
     ASSERT_EQ(mm::matmul_direct('r', false, false, d.M, d.N, d.K, 1.0f,
@@ -1549,7 +1551,8 @@ nt::buffer_t prepacks_of(
         const batch_t &d, size_t &stride, data_type_t packed_src) {
     ro::reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::native_brgemm;
+    rp.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
     rp.prepack.wei_dtype = d.t.wei;
     rp.prepack.src_dtype
             = packed_src == data_type_t::none ? d.t.src : packed_src;
@@ -1573,13 +1576,9 @@ nt::buffer_t prepacks_of(
 
 // A batched call on native prepacks, one per weight of the batch
 // batch_stride_wei elements apart or one the batch shares, runs its tiles on
-// the native BRGEMM over them where they lie in a process that names a
-// native algorithm for its single calls (ZENDNNL_MATMUL_ALGO=3) or for its
-// batched ones (ZENDNNL_BMM_ALGO=3), whatever the other names: the result
-// has the bits of one native call per matrix on the raw weight.  In a
-// process that names none, the call, which names the native BRGEMM itself,
-// keeps the route it had: several prepacks are refused with dst untouched,
-// and one the batch shares is converted for AOCL-DLP.  The prepacks keep
+// the native BRGEMM over them where they lie. Packed-format provenance wins
+// over process-wide MatMul/BMM policy, so every setting below produces the
+// bits of one native call per matrix on the raw weight. The prepacks keep
 // their bytes in every case.
 TEST_F(NativeBatched, PrepacksOfTheBatchAreReadWhereTheyLie) {
     uint32_t seed = 47000;
@@ -1601,7 +1600,9 @@ TEST_F(NativeBatched, PrepacksOfTheBatchAreReadWhereTheyLie) {
                 const mm::matmul_params raw_p = d.params(4);
                 mm::matmul_params p = raw_p;
                 p.mem_format_b = 'r';
-                p.lowoha_algo = matmul_algo_t::native_brgemm;
+                p.reorder_format.format
+                        = zendnnl::lowoha::packed_format::native_brgemm;
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
                 mm::matmul_batch_params_t batch;
                 batch.Batch_A = B;
                 batch.Batch_B = batch_b;
@@ -1645,21 +1646,9 @@ TEST_F(NativeBatched, PrepacksOfTheBatchAreReadWhereTheyLie) {
                     EXPECT_EQ(
                             std::memcmp(packed.get(), kept.get(), packed.bytes),
                             0);
-                    if (s.tiles) {
-                        ASSERT_EQ(st, status_t::success);
-                        for (int b = 0; b < B; ++b)
-                            EXPECT_TRUE(d.same_bits(b, dst, want));
-                    } else if (batch_b > 1) {
-                        // Several prepacks: refused, as before.
-                        EXPECT_EQ(st, status_t::unimplemented);
-                        const uint8_t *bytes = dst.as<uint8_t>();
-                        EXPECT_TRUE(std::all_of(bytes, bytes + d.dst_bytes(),
-                                [](uint8_t v) { return v == 0x5A; }));
-                    } else if (st == status_t::success) {
-                        // One the batch shares: converted for AOCL-DLP.
-                        for (int b = 0; b < B; ++b)
-                            EXPECT_TRUE(d.matches_reference(b, raw_p, dst));
-                    }
+                    ASSERT_EQ(st, status_t::success);
+                    for (int b = 0; b < B; ++b)
+                        EXPECT_TRUE(d.same_bits(b, dst, want));
                 }
                 ::reset_grp_matmul_caches();
             }
@@ -1677,7 +1666,8 @@ TEST_F(NativeBatched, ABatchOfPrepacksNeedsItsStride) {
     ASSERT_NE(packed.get(), nullptr);
     mm::matmul_params p = d.params(2);
     p.mem_format_b = 'r';
-    p.lowoha_algo = matmul_algo_t::native_brgemm;
+    p.reorder_format.format = zendnnl::lowoha::packed_format::native_brgemm;
+    p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     mm::matmul_batch_params_t batch;
     batch.Batch_A = 2;
     batch.Batch_B = 2;
@@ -1711,7 +1701,9 @@ TEST_F(NativeBatched, PrepackStrideAndCapacityCoverEveryImage) {
         ASSERT_EQ(stride % elem, 0u);
         mm::matmul_params base = d.params(2);
         base.mem_format_b = 'r';
-        base.lowoha_algo = matmul_algo_t::native_brgemm;
+        base.reorder_format.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+        base.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         mm::matmul_batch_params_t batch;
         batch.Batch_A = B;
         batch.Batch_B = B;
@@ -1990,7 +1982,9 @@ TEST_F(NativeBatched, ACallThatQuantizesItsSourceRunsOnTheTiles) {
         std::memcpy(packed_before.get(), packed.get(), packed.bytes);
         mm::matmul_params packed_p = params();
         packed_p.mem_format_b = 'r';
-        packed_p.lowoha_algo = matmul_algo_t::native_brgemm;
+        packed_p.reorder_format.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+        packed_p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
         packed_p.wei_buffer_capacity_bytes = packed.bytes;
         mm::matmul_batch_params_t batch;
         batch.Batch_A = batch_a;
@@ -2219,7 +2213,9 @@ TEST_F(NativeBatched, ABatchedCallLogsOneLine) {
             } else {
                 mm::matmul_params p = d.params(4);
                 p.mem_format_b = 'r';
-                p.lowoha_algo = matmul_algo_t::native_brgemm;
+                p.reorder_format.format
+                        = zendnnl::lowoha::packed_format::native_brgemm;
+                p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
                 p.wei_buffer_capacity_bytes = packed.bytes;
                 mm::matmul_batch_params_t batch;
                 batch.Batch_A = 2;
@@ -2624,6 +2620,8 @@ int forms_off_the_tiles() {
                     } else if (packed.get() != nullptr) {
                         // As a framework passes them: no algorithm named.
                         p.mem_format_b = 'r';
+                        p.reorder_format.format
+                                = zendnnl::lowoha::packed_format::native_brgemm;
                         mm::matmul_batch_params_t batch;
                         batch.Batch_A = B;
                         batch.Batch_B = batch_b;

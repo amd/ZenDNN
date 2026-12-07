@@ -21,6 +21,7 @@
 #include <limits>
 
 #include "common/data_types.hpp"
+#include "lowoha_operators/reorder/reorder_format_tag.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -101,6 +102,19 @@ native_layout_decision_t decide_native_layout(const native_layout_query_t &q);
 /// AVX-512 F, BW, VL and DQ and FMA: what the native kernels and epilogue
 /// use besides AVX512-BF16 / AVX512-VNNI (native_hw_t::base_isa).
 bool native_base_isa();
+
+/// Whether this host can execute the implicit BF16 native default. Explicit
+/// native requests remain explicit and may report isa_unsupported instead.
+bool native_bf16_isa();
+
+/// Resolve an input tag to the physical producer/consumer format. Only the
+/// implicit BF16 dtype default is ISA-gated; concrete tags and an explicit
+/// process algorithm remain authoritative and may later report ISA failure.
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, common::matmul_algo_t configured_algo,
+        bool native_bf16_available);
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, common::matmul_algo_t configured_algo);
 
 } // namespace native
 } // namespace matmul

@@ -35,6 +35,7 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/executors/n_tile/prompt_tile/prompt_tile_tunables.hpp"
+#include "lowoha_operators/matmul/group_matmul/selection/native_prepack_policy.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_policy.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_route.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
@@ -97,7 +98,13 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
         bool direct_group = false, float alpha_value = 1.0f,
         bool probe_derived_cache = true, bool relu_postop = false,
         matmul_algo_t per_op_algo = matmul_algo_t::none,
-        matmul_algo_t global_algo = matmul_algo_t::aocl_dlp_blocked) {
+        matmul_algo_t global_algo = matmul_algo_t::aocl_dlp_blocked,
+        zendnnl::lowoha::packed_format input_format
+        = zendnnl::lowoha::packed_format::aocl_dlp,
+        bool custom_enabled = true,
+        status_t expected_status = status_t::success,
+        zendnnl::ops::post_op_type_t extra_postop
+        = zendnnl::ops::post_op_type_t::none) {
     if (!ck::bf16_isa_supported()) {
         GTEST_SKIP() << "AVX-512 BF16 custom kernel is unavailable";
     }
@@ -130,12 +137,13 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
         bias[n] = 0.001f * static_cast<float>(n % 7 - 3);
 
     aligned_ptr_t packed;
+    zendnnl::lowoha::reorder_format_tag packed_tag;
     const void *route_weight = weight.data();
     if (packed_input) {
         reorder::reorder_params_t prepack;
         prepack.is_prepack = true;
         prepack.num_threads = threads;
-        prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        prepack.prepack.format_tag.format = input_format;
         prepack.prepack.wei_dtype = data_type_t::bf16;
         prepack.prepack.src_dtype = data_type_t::bf16;
         prepack.prepack.K = K;
@@ -148,6 +156,7 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
         ASSERT_NE(packed, nullptr);
         ASSERT_EQ(reorder::reorder_direct(weight.data(), packed.get(), prepack),
                 status_t::success);
+        packed_tag = prepack.prepack.format_tag;
         route_weight = packed.get();
     }
 
@@ -155,48 +164,57 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
     matmul_config_t::instance().set_algo(static_cast<int32_t>(global_algo));
     WeightCacheGuard cache_mode(weight_cache_mode);
     mt::AlgoEnvGuard auto_algo(0);
-    mt::CustomKernelOverride custom_on(true);
+    mt::CustomKernelOverride custom_on(custom_enabled);
     mt::NTileStrategyOverride rounds(2);
     matmul::clear_aocl_ck_weight_cache();
 
-    std::vector<bfloat16_t> dst(static_cast<size_t>(M) * N);
+    std::vector<bfloat16_t> dst(static_cast<size_t>(M) * N, bfloat16_t(7.0f));
+    const std::vector<bfloat16_t> dst_before = dst;
     matmul::matmul_params params;
     params.dtypes.src = data_type_t::bf16;
     params.dtypes.wei = data_type_t::bf16;
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.bias = data_type_t::f32;
     params.mem_format_b = packed_input ? 'r' : 'n';
-    params.lowoha_algo = packed_input && per_op_algo == matmul_algo_t::none
-            ? matmul_algo_t::aocl_dlp_blocked
-            : per_op_algo;
+    if (packed_input) params.reorder_format = packed_tag;
+    params.lowoha_algo = per_op_algo;
     params.num_threads = threads;
     if (relu_postop) {
         matmul::matmul_post_op relu;
         relu.po_type = zendnnl::ops::post_op_type_t::relu;
         params.postop_.push_back(relu);
     }
+    if (extra_postop != zendnnl::ops::post_op_type_t::none) {
+        matmul::matmul_post_op post_op;
+        post_op.po_type = extra_postop;
+        params.postop_.push_back(post_op);
+    }
     matmul::matmul_batch_params_t batch;
 
     mt::ExecutionPathCaptureGuard mode_capture;
+    status_t call_status = status_t::success;
     if (direct_group) {
-        ASSERT_EQ(matmul::group_matmul_direct(
-                          /*layout=*/ {'r'}, /*transA=*/ {false},
-                          /*transB=*/ {trans_b}, /*M=*/ {M}, /*N=*/ {N},
-                          /*K=*/ {K},
-                          /*alpha=*/ {alpha_value}, /*src=*/ {src.data()},
-                          /*lda=*/ {K}, /*weight=*/ {route_weight},
-                          /*ldb=*/ {ldb},
-                          /*bias=*/ {bias.data()}, /*beta=*/ {0.0f},
-                          /*dst=*/ {dst.data()}, /*ldc=*/ {N},
-                          /*is_weights_const=*/ {true}, /*params=*/ {params},
-                          /*moe_postop=*/nullptr, /*gated_act=*/nullptr),
-                status_t::success);
+        call_status = matmul::group_matmul_direct(
+                /*layout=*/ {'r'}, /*transA=*/ {false},
+                /*transB=*/ {trans_b}, /*M=*/ {M}, /*N=*/ {N}, /*K=*/ {K},
+                /*alpha=*/ {alpha_value}, /*src=*/ {src.data()},
+                /*lda=*/ {K}, /*weight=*/ {route_weight}, /*ldb=*/ {ldb},
+                /*bias=*/ {bias.data()}, /*beta=*/ {0.0f},
+                /*dst=*/ {dst.data()}, /*ldc=*/ {N},
+                /*is_weights_const=*/ {true}, /*params=*/ {params},
+                /*moe_postop=*/nullptr, /*gated_act=*/nullptr);
     } else {
-        ASSERT_EQ(
-                matmul::matmul_direct('r', false, trans_b, M, N, K, alpha_value,
-                        src.data(), K, route_weight, ldb, bias.data(), 0.0f,
-                        dst.data(), N, true, batch, params),
-                status_t::success);
+        call_status = matmul::matmul_direct('r', false, trans_b, M, N, K,
+                alpha_value, src.data(), K, route_weight, ldb, bias.data(),
+                0.0f, dst.data(), N, true, batch, params);
+    }
+    ASSERT_EQ(call_status, expected_status);
+    if (call_status != status_t::success) {
+        EXPECT_EQ(std::memcmp(dst.data(), dst_before.data(),
+                          dst.size() * sizeof(bfloat16_t)),
+                0);
+        ::reset_grp_matmul_caches();
+        return;
     }
     const char *mode
             = matmul::test_api::s_last_group_matmul_direct_execution_path.load(
@@ -211,10 +229,15 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
     if (packed_input && probe_derived_cache) {
         std::shared_ptr<void> ck_weight;
         bool hit = false;
-        ASSERT_EQ(matmul::get_or_cache_aocl_ck_weight(packed.get(), K, N, ldb,
+        const status_t cache_status
+                = input_format == zendnnl::lowoha::packed_format::native_brgemm
+                ? matmul::get_or_cache_native_ck_weight(packed.get(), K, N, ldb,
                           trans_b, threads, ck::plan_pack_nr(K, N),
-                          /*interleave_split_halves=*/false, ck_weight, &hit),
-                status_t::success);
+                          /*interleave_split_halves=*/false, ck_weight, &hit)
+                : matmul::get_or_cache_aocl_ck_weight(packed.get(), K, N, ldb,
+                          trans_b, threads, ck::plan_pack_nr(K, N),
+                          /*interleave_split_halves=*/false, ck_weight, &hit);
+        ASSERT_EQ(cache_status, status_t::success);
         EXPECT_EQ(hit, expect_derived_cache_hit);
     }
 
@@ -241,6 +264,297 @@ void run_route_case(bool packed_input, int M = 8, bool expect_custom = true,
 
 TEST(TestMatmulUnreorderRoute, PackedWeightUsesCachedDerivedCkPath) {
     run_route_case(true);
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedBf16ConvertsToCk) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/true,
+            /*expect_derived_cache_hit=*/true, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/true, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::native_brgemm_blocked,
+            /*global_algo=*/matmul_algo_t::onednn_blocked,
+            zendnnl::lowoha::packed_format::native_brgemm);
+}
+
+TEST(TestMatmulUnreorderRoute, AnyBf16InputTagRoutesToCk) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/true,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::none,
+            zendnnl::lowoha::packed_format::any,
+            /*custom_enabled=*/true);
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedBf16FallsBackWhenCkIsDisabled) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/false,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::aocl_dlp_blocked,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/false);
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedBf16FallsBackWhenCkRejectsAlpha) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/false,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/2.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::none,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/true);
+}
+
+TEST(TestMatmulUnreorderRoute,
+        NativePackedBf16RejectsUnmappedPostopBeforeOneDnnFallback) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/false,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::onednn_blocked,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/true, status_t::unimplemented,
+            zendnnl::ops::post_op_type_t::square);
+}
+
+TEST(TestMatmulUnreorderRoute,
+        NativePackedBf16MappedReluFallsBackWithCorrectValues) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/false,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/1,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/true,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::onednn_blocked,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/true);
+}
+
+TEST(TestMatmulUnreorderRoute,
+        NativePackedBf16ChecksMixedRawExpertsBeforeSelectingCk) {
+    if (!ck::bf16_isa_supported()) {
+        GTEST_SKIP() << "AVX-512 BF16 custom kernel is unavailable";
+    }
+#if !ZENDNNL_DEPENDS_AOCLDLP
+    GTEST_SKIP() << "native-to-AOCL group fallback needs AOCL-DLP";
+#else
+    ::reset_grp_matmul_caches();
+    constexpr int E = 2, M = 4, N = 256, K = 64, threads = 4;
+    const std::vector<int> rows(E, M), cols(E, N), depth(E, K);
+    std::vector<std::vector<bfloat16_t>> src(E), raw_weight(E), dst(E);
+    std::vector<const void *> src_ptr(E), weight_ptr(E), bias(E, nullptr);
+    std::vector<void *> dst_ptr(E);
+    for (int e = 0; e < E; ++e) {
+        src[e].resize(static_cast<size_t>(M) * K);
+        raw_weight[e].resize(static_cast<size_t>(N) * K);
+        dst[e].assign(static_cast<size_t>(M) * N, bfloat16_t(7.0f));
+        for (size_t i = 0; i < src[e].size(); ++i) {
+            src[e][i] = bfloat16_t(0.01f
+                    * static_cast<float>(
+                            static_cast<int>((i + e * 5) % 17) - 8));
+        }
+        for (int n = 0; n < N; ++n)
+            for (int k = 0; k < K; ++k)
+                raw_weight[e][static_cast<size_t>(n) * K + k] = bfloat16_t(
+                        logical_weight(k, n) + 0.0005f * static_cast<float>(e));
+        src_ptr[e] = src[e].data();
+        weight_ptr[e] = raw_weight[e].data();
+        dst_ptr[e] = dst[e].data();
+    }
+
+    reorder::reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+    rp.prepack.wei_dtype = data_type_t::bf16;
+    rp.prepack.src_dtype = data_type_t::bf16;
+    rp.prepack.K = K;
+    rp.prepack.N = N;
+    rp.prepack.ldb = K;
+    rp.prepack.transposed = true;
+    const size_t packed_bytes = reorder::weight_prepack_size(rp);
+    ASSERT_GT(packed_bytes, 0u);
+    aligned_ptr_t native_packed(zendnnl_aligned_alloc(64, packed_bytes));
+    ASSERT_NE(native_packed, nullptr);
+    ASSERT_EQ(reorder::reorder_direct(
+                      raw_weight[0].data(), native_packed.get(), rp),
+            status_t::success);
+    std::vector<uint8_t> packed_before(packed_bytes);
+    std::memcpy(packed_before.data(), native_packed.get(), packed_bytes);
+    weight_ptr[0] = native_packed.get();
+
+    std::vector<matmul::matmul_params> params(E);
+    for (auto &p : params) {
+        p.dtypes.src = data_type_t::bf16;
+        p.dtypes.wei = data_type_t::bf16;
+        p.dtypes.dst = data_type_t::bf16;
+        p.dtypes.bias = data_type_t::none;
+        p.weight_cache_type = 1;
+        p.num_threads = threads;
+    }
+    params[0].mem_format_b = 'r';
+    params[0].reorder_format = rp.prepack.format_tag;
+    params[0].wei_buffer_capacity_bytes = packed_bytes;
+
+    const std::vector<char> layout(E, 'r');
+    const std::vector<bool> transA(E, false), transB(E, true);
+    const std::vector<int> leading(E, K), ldc(E, N);
+    const std::vector<float> alpha {1.0f, 2.0f}, beta(E, 0.0f);
+    const std::vector<bool> weights_const(E, true);
+
+    RouteConfigGuard route_config;
+    WeightCacheGuard cache_mode(1);
+    mt::AlgoEnvGuard auto_algo(0);
+    mt::CustomKernelOverride custom_on(true);
+    mt::NTileStrategyOverride rounds(2);
+    std::string mode;
+    {
+        mt::ExecutionPathCaptureGuard mode_capture;
+        ASSERT_EQ(
+                matmul::group_matmul_direct(layout, transA, transB, rows, cols,
+                        depth, alpha, src_ptr, leading, weight_ptr, leading,
+                        bias, beta, dst_ptr, ldc, weights_const, params),
+                status_t::success);
+        const char *captured
+                = matmul::test_api::s_last_group_matmul_direct_execution_path
+                          .load(std::memory_order_relaxed);
+        ASSERT_NE(captured, nullptr);
+        mode = captured;
+    }
+    EXPECT_EQ(mode.find("custom"), std::string::npos) << mode;
+    EXPECT_EQ(std::memcmp(
+                      native_packed.get(), packed_before.data(), packed_bytes),
+            0);
+    for (int e = 0; e < E; ++e) {
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                float product = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    product += static_cast<float>(
+                                       src[e][static_cast<size_t>(m) * K + k])
+                            * static_cast<float>(
+                                    raw_weight[e]
+                                              [static_cast<size_t>(n) * K + k]);
+                }
+                const float expected
+                        = static_cast<float>(bfloat16_t(alpha[e] * product));
+                const float actual = static_cast<float>(
+                        dst[e][static_cast<size_t>(m) * N + n]);
+                EXPECT_NEAR(
+                        actual, expected, std::abs(expected) * 0.02f + 1.0e-3f)
+                        << "expert=" << e << " m=" << m << " n=" << n;
+            }
+    }
+    ::reset_grp_matmul_caches();
+#endif
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedBf16CacheOffUsesCallScopedCk) {
+    run_route_case(/*packed_input=*/true, /*M=*/8, /*expect_custom=*/true,
+            /*expect_derived_cache_hit=*/false, /*trans_b=*/true,
+            /*ldb_padding=*/0, /*weight_cache_mode=*/0,
+            /*direct_group=*/true, /*alpha_value=*/1.0f,
+            /*probe_derived_cache=*/false, /*relu_postop=*/false,
+            /*per_op_algo=*/matmul_algo_t::none,
+            /*global_algo=*/matmul_algo_t::aocl_dlp_blocked,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/true);
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedSequentialChainFallsBackToAocl) {
+    constexpr int ops = 2, M = 4, K0 = 32, N0 = 64, N1 = 16;
+    const std::vector<int> K {K0, N0};
+    const std::vector<int> N {N0, N1};
+    std::vector<bfloat16_t> src(static_cast<size_t>(M) * K0);
+    std::vector<std::vector<bfloat16_t>> raw_weight(ops);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = bfloat16_t(
+                0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
+    for (int op = 0; op < ops; ++op) {
+        raw_weight[op].resize(static_cast<size_t>(K[op]) * N[op]);
+        for (size_t i = 0; i < raw_weight[op].size(); ++i)
+            raw_weight[op][i] = bfloat16_t(0.005f
+                    * static_cast<float>(
+                            static_cast<int>((i + op * 3) % 19) - 9));
+    }
+
+    std::vector<aligned_ptr_t> packed(ops);
+    std::vector<reorder::reorder_params_t> rp(ops);
+    for (int op = 0; op < ops; ++op) {
+        rp[op].is_prepack = true;
+        rp[op].prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+        rp[op].prepack.wei_dtype = data_type_t::bf16;
+        rp[op].prepack.src_dtype = data_type_t::bf16;
+        rp[op].prepack.K = K[op];
+        rp[op].prepack.N = N[op];
+        rp[op].prepack.ldb = N[op];
+        const size_t bytes = reorder::weight_prepack_size(rp[op]);
+        ASSERT_GT(bytes, 0u);
+        packed[op].reset(zendnnl_aligned_alloc(64, bytes));
+        ASSERT_NE(packed[op], nullptr);
+        ASSERT_EQ(reorder::reorder_direct(
+                          raw_weight[op].data(), packed[op].get(), rp[op]),
+                status_t::success);
+    }
+
+    const std::vector<char> layout(ops, 'r');
+    const std::vector<bool> trans(ops, false);
+    const std::vector<int> rows(ops, M), lda {K0, N0}, ldb = N, ldc = N;
+    const std::vector<float> alpha(ops, 1.0f), beta(ops, 0.0f);
+    const std::vector<const void *> src_ptr {src.data()};
+    const std::vector<const void *> no_bias(ops, nullptr);
+    const std::vector<bool> weights_const(ops, true);
+    std::vector<std::vector<bfloat16_t>> expected(ops), got(ops);
+    std::vector<void *> expected_ptr(ops), got_ptr(ops);
+    for (int op = 0; op < ops; ++op) {
+        expected[op].resize(static_cast<size_t>(M) * N[op]);
+        got[op].assign(static_cast<size_t>(M) * N[op], bfloat16_t(7.0f));
+        expected_ptr[op] = expected[op].data();
+        got_ptr[op] = got[op].data();
+    }
+
+    std::vector<matmul::matmul_params> raw_params(ops), packed_params(ops);
+    for (int op = 0; op < ops; ++op) {
+        raw_params[op].dtypes.src = data_type_t::bf16;
+        raw_params[op].dtypes.wei = data_type_t::bf16;
+        raw_params[op].dtypes.dst = data_type_t::bf16;
+        raw_params[op].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        raw_params[op].weight_cache_type = 1;
+        packed_params[op] = raw_params[op];
+        packed_params[op].mem_format_b = 'r';
+        packed_params[op].reorder_format = rp[op].prepack.format_tag;
+        packed_params[op].lowoha_algo = matmul_algo_t::none;
+    }
+    std::vector<const void *> raw_ptr {
+            raw_weight[0].data(), raw_weight[1].data()};
+    std::vector<const void *> packed_ptr {packed[0].get(), packed[1].get()};
+
+    RouteConfigGuard route_config;
+    matmul_config_t::instance().set_algo(
+            static_cast<int32_t>(matmul_algo_t::aocl_dlp_blocked));
+    WeightCacheGuard cache_mode(1);
+    ASSERT_EQ(matmul::group_matmul_direct(layout, trans, trans, rows, N, K,
+                      alpha, src_ptr, lda, raw_ptr, ldb, no_bias, beta,
+                      expected_ptr, ldc, weights_const, raw_params),
+            status_t::success);
+    ASSERT_EQ(matmul::group_matmul_direct(layout, trans, trans, rows, N, K,
+                      alpha, src_ptr, lda, packed_ptr, ldb, no_bias, beta,
+                      got_ptr, ldc, weights_const, packed_params),
+            status_t::success);
+    EXPECT_EQ(std::memcmp(got.back().data(), expected.back().data(),
+                      got.back().size() * sizeof(bfloat16_t)),
+            0);
 }
 
 TEST(TestMatmulUnreorderRoute,
@@ -300,7 +614,8 @@ TEST(TestMatmulUnreorderRoute, F16PackedWeightRoutesAndReusesDerivedCkCache) {
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = threads;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::f16;
     prepack.prepack.src_dtype = data_type_t::f16;
     prepack.prepack.K = K;
@@ -330,6 +645,7 @@ TEST(TestMatmulUnreorderRoute, F16PackedWeightRoutesAndReusesDerivedCkCache) {
     params.dtypes.dst = data_type_t::f16;
     params.dtypes.bias = data_type_t::f32;
     params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.num_threads = threads;
     matmul::matmul_batch_params_t batch;
@@ -388,6 +704,190 @@ TEST(TestMatmulUnreorderRoute, F16PackedWeightRoutesAndReusesDerivedCkCache) {
     first_cached_weight.reset();
     ::reset_grp_matmul_caches();
 #endif
+}
+
+TEST(TestMatmulUnreorderRoute,
+        NativePackedF16SubknobExcludesIncompatibleAlgo3Reader) {
+    constexpr int E = 2, M = 8, K = 64, N = 256;
+    const std::vector<char> layout(E, 'r');
+    const std::vector<bool> transA(E, false), transB(E, true);
+    const std::vector<int> rows(E, M), cols(E, N), depth(E, K), ldb(E, K),
+            ldc(E, N);
+    const std::vector<float> alpha(E, 1.0f), beta(E, 0.0f);
+    const std::vector<const void *> bias(E, nullptr);
+    const std::vector<bool> weights_const(E, true);
+    std::vector<matmul::matmul_params> params(E);
+    for (auto &p : params) {
+        p.dtypes.src = data_type_t::f16;
+        p.dtypes.wei = data_type_t::f16;
+        p.dtypes.dst = data_type_t::f16;
+        p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::native_brgemm;
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    }
+
+    mt::CustomKernelOverride custom_on(true);
+    mt::CustomKernelF16Override f16_off(false);
+    mt::AlgoEnvGuard force_algo3(3);
+    const bool custom_kernel_en = matmul::group_matmul_custom_kernel_candidate(
+            params, rows, cols, matmul::grp_matmul_gated_act_t::none);
+    EXPECT_FALSE(custom_kernel_en);
+    const bool eligible = matmul::grouped_native_ck_eligible(transA, transB,
+            rows, cols, depth, alpha, ldb, bias, beta, ldc, weights_const,
+            params, matmul::grp_matmul_gated_act_t::none, data_type_t::f16,
+            custom_kernel_en);
+    EXPECT_FALSE(eligible);
+
+    matmul::grp_matmul_call_route route;
+    route.native_ck_eligible = eligible;
+    EXPECT_NE(
+            matmul::group_matmul_algo_select(layout, rows, cols, depth, params,
+                    /*num_threads=*/4, nullptr,
+                    matmul::grp_matmul_gated_act_t::none,
+                    /*single_expert_epilogue_ok=*/true, &route),
+            3);
+    for (const int scheduler : {5, 6}) {
+        mt::AlgoEnvGuard explicit_scheduler(scheduler);
+        EXPECT_EQ(matmul::group_matmul_algo_select(layout, rows, cols, depth,
+                          params, /*num_threads=*/4, nullptr,
+                          matmul::grp_matmul_gated_act_t::none,
+                          /*single_expert_epilogue_ok=*/true, &route),
+                scheduler);
+    }
+}
+
+TEST(TestMatmulUnreorderRoute,
+        MixedNativeAoclBf16RequiresAoclToCkConversionPolicy) {
+    constexpr int E = 2, M = 8, K = 64, N = 256;
+    const std::vector<bool> transA(E, false), transB(E, true);
+    const std::vector<int> rows(E, M), cols(E, N), depth(E, K), ldb(E, K),
+            ldc(E, N);
+    const std::vector<float> alpha(E, 1.0f), beta(E, 0.0f);
+    const std::vector<const void *> bias(E, nullptr);
+    const std::vector<bool> weights_const(E, true);
+    std::vector<matmul::matmul_params> params(E);
+    for (auto &p : params) {
+        p.dtypes.src = data_type_t::bf16;
+        p.dtypes.wei = data_type_t::bf16;
+        p.dtypes.dst = data_type_t::bf16;
+        p.mem_format_b = 'r';
+        p.weight_cache_type = 1;
+    }
+    params[0].reorder_format.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+    params[0].lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    params[1].reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
+    params[1].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+
+    mt::CustomKernelOverride custom_on(true);
+    const bool custom_kernel_en = matmul::group_matmul_custom_kernel_candidate(
+            params, rows, cols, matmul::grp_matmul_gated_act_t::none);
+    ASSERT_TRUE(custom_kernel_en);
+    auto eligible = [&] {
+        return matmul::grouped_native_ck_eligible(transA, transB, rows, cols,
+                depth, alpha, ldb, bias, beta, ldc, weights_const, params,
+                matmul::grp_matmul_gated_act_t::none, data_type_t::bf16,
+                custom_kernel_en);
+    };
+
+    auto &config = matmul_config_t::instance();
+    const uint32_t old_capacity = config.get_lru_cache_capacity();
+    const int64_t old_m_hint = config.get_dlp_m_hint();
+    struct Restore {
+        matmul_config_t &config;
+        uint32_t capacity;
+        int64_t m_hint;
+        ~Restore() {
+            config.set_lru_cache_capacity(capacity);
+            config.set_dlp_m_hint(m_hint);
+        }
+    } restore {config, old_capacity, old_m_hint};
+
+    params[1].weight_cache_type = 0;
+    EXPECT_FALSE(eligible());
+    params[1].weight_cache_type = 1;
+    config.set_lru_cache_capacity(0);
+    EXPECT_FALSE(eligible());
+    config.set_lru_cache_capacity(std::numeric_limits<uint32_t>::max());
+    config.set_dlp_m_hint(16);
+    EXPECT_FALSE(eligible());
+    config.set_dlp_m_hint(0);
+    EXPECT_EQ(eligible(), ck::bf16_isa_supported());
+}
+
+TEST(TestMatmulUnreorderRoute,
+        WideSwigluNativeBf16IsIneligibleForCustomKernel) {
+    constexpr int E = 2, M = 8, K = 64, N = 256;
+    const std::vector<bool> transA(E, false), transB(E, true);
+    const std::vector<int> rows(E, M), cols(E, N), depth(E, K), ldb(E, K);
+    const std::vector<float> alpha(E, 1.0f), beta(E, 0.0f);
+    const std::vector<const void *> bias(E, nullptr);
+    const std::vector<bool> weights_const(E, true);
+    std::vector<matmul::matmul_params> params(E);
+    for (auto &p : params) {
+        p.dtypes.src = data_type_t::bf16;
+        p.dtypes.wei = data_type_t::bf16;
+        p.dtypes.dst = data_type_t::bf16;
+        p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::native_brgemm;
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    }
+
+    mt::CustomKernelOverride custom_on(true);
+    const auto act = matmul::grp_matmul_gated_act_t::swiglu_oai_mul;
+    const bool custom_kernel_en = matmul::group_matmul_custom_kernel_candidate(
+            params, rows, cols, act);
+    std::vector<int> wide_ldc(E, N);
+    EXPECT_FALSE(matmul::grouped_native_ck_eligible(transA, transB, rows, cols,
+            depth, alpha, ldb, bias, beta, wide_ldc, weights_const, params, act,
+            data_type_t::bf16, custom_kernel_en));
+
+    std::vector<int> tight_ldc(E, N / 2);
+    EXPECT_EQ(matmul::grouped_native_ck_eligible(transA, transB, rows, cols,
+                      depth, alpha, ldb, bias, beta, tight_ldc, weights_const,
+                      params, act, data_type_t::bf16, custom_kernel_en),
+            ck::bf16_isa_supported());
+}
+
+TEST(TestMatmulUnreorderRoute,
+        FusedNativeBf16AlphaMismatchExcludesTightCustomRoute) {
+    constexpr int E = 2, M = 8, K = 64, N = 256;
+    const std::vector<char> layout(E, 'r');
+    const std::vector<bool> transA(E, false), transB(E, true);
+    const std::vector<int> rows(E, M), cols(E, N), depth(E, K), ldb(E, K),
+            ldc(E, N / 2);
+    const std::vector<float> alpha {1.0f, 2.0f}, beta(E, 0.0f);
+    const std::vector<const void *> bias(E, nullptr);
+    const std::vector<bool> weights_const(E, true);
+    std::vector<matmul::matmul_params> params(E);
+    for (auto &p : params) {
+        p.dtypes.src = data_type_t::bf16;
+        p.dtypes.wei = data_type_t::bf16;
+        p.dtypes.dst = data_type_t::bf16;
+        p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::native_brgemm;
+        p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    }
+
+    mt::CustomKernelOverride custom_on(true);
+    mt::AlgoEnvGuard force_algo3(3);
+    const auto act = matmul::grp_matmul_gated_act_t::silu_and_mul;
+    const bool custom_kernel_en = matmul::group_matmul_custom_kernel_candidate(
+            params, rows, cols, act);
+    ASSERT_TRUE(custom_kernel_en);
+    const bool eligible = matmul::grouped_native_ck_eligible(transA, transB,
+            rows, cols, depth, alpha, ldb, bias, beta, ldc, weights_const,
+            params, act, data_type_t::bf16, custom_kernel_en,
+            /*assume_tight_destination=*/true);
+    EXPECT_FALSE(eligible);
+
+    matmul::grp_matmul_call_route route;
+    route.native_ck_eligible = eligible;
+    EXPECT_NE(
+            matmul::group_matmul_algo_select(layout, rows, cols, depth, params,
+                    /*num_threads=*/4, nullptr, act,
+                    /*single_expert_epilogue_ok=*/true, &route),
+            3);
 }
 
 TEST(TestMatmulUnreorderRoute, RawWeightUsesDirectGroupPath) {
@@ -505,7 +1005,8 @@ static void run_narrow_prompt_case(bool packed_input, bool knob_on) {
         reorder::reorder_params_t prepack;
         prepack.is_prepack = true;
         prepack.num_threads = threads;
-        prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        prepack.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         prepack.prepack.wei_dtype = data_type_t::bf16;
         prepack.prepack.src_dtype = data_type_t::bf16;
         prepack.prepack.K = K;
@@ -536,6 +1037,9 @@ static void run_narrow_prompt_case(bool packed_input, bool knob_on) {
     params.dtypes.wei = data_type_t::bf16;
     params.dtypes.dst = data_type_t::bf16;
     params.mem_format_b = packed_input ? 'r' : 'n';
+    if (packed_input) {
+        params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
+    }
     params.lowoha_algo = packed_input ? matmul_algo_t::aocl_dlp_blocked
                                       : matmul_algo_t::none;
     params.num_threads = threads;
@@ -668,7 +1172,8 @@ TEST(TestMatmulUnreorderRoute, StaticU8S8AoclPackedUsesCachedDerivedCkPath) {
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = threads;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::u8;
     prepack.prepack.K = K;
@@ -691,6 +1196,7 @@ TEST(TestMatmulUnreorderRoute, StaticU8S8AoclPackedUsesCachedDerivedCkPath) {
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.bias = data_type_t::f32;
     params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
@@ -795,7 +1301,8 @@ void run_symmetric_quant_aocl_packed_route(
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = threads;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = s4 ? data_type_t::s4 : data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::s8;
     prepack.prepack.K = K;
@@ -819,6 +1326,7 @@ void run_symmetric_quant_aocl_packed_route(
     params.dtypes.compute = data_type_t::s8;
     params.dynamic_quant = true;
     params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
@@ -937,7 +1445,8 @@ TEST(TestMatmulUnreorderRoute, DynamicAsymmetricAoclPackedKeepsAoclFallback) {
 
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::u8;
     prepack.prepack.K = K;
@@ -959,6 +1468,7 @@ TEST(TestMatmulUnreorderRoute, DynamicAsymmetricAoclPackedKeepsAoclFallback) {
     params.dtypes.compute = data_type_t::u8;
     params.dynamic_quant = true;
     params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
@@ -1008,7 +1518,8 @@ TEST(TestMatmulUnreorderRoute, PlainS8AoclPackDoesNotUseSymmetricInverse) {
 
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::s8;
     prepack.prepack.K = K;
@@ -1031,6 +1542,7 @@ TEST(TestMatmulUnreorderRoute, PlainS8AoclPackDoesNotUseSymmetricInverse) {
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.compute = data_type_t::s8;
     params.mem_format_b = 'r';
+    params.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     params.weight_cache_type = 1;
     params.num_threads = threads;
@@ -1062,8 +1574,10 @@ TEST(TestMatmulUnreorderRoute, PlainS8AoclPackDoesNotUseSymmetricInverse) {
     ::reset_grp_matmul_caches();
 }
 
-void run_multi_expert_prepacked_int8(
-        bool heterogeneous_k, bool ck_prepacked = false) {
+void run_multi_expert_prepacked_int8(bool heterogeneous_k,
+        zendnnl::lowoha::packed_format format
+        = zendnnl::lowoha::packed_format::aocl_dlp,
+        bool custom_enabled = true) {
     if (!ck::avx512vnni_available()) {
         GTEST_SKIP() << "AVX-512 VNNI custom kernel is unavailable";
     }
@@ -1088,8 +1602,13 @@ void run_multi_expert_prepacked_int8(
         params[e].dtypes.compute = data_type_t::s8;
         params[e].dynamic_quant = true;
         params[e].mem_format_b = 'r';
-        params[e].lowoha_algo = ck_prepacked ? matmul_algo_t::moe_custom_kernel
-                                             : matmul_algo_t::aocl_dlp_blocked;
+        params[e].reorder_format.format = format;
+        params[e].lowoha_algo
+                = format == zendnnl::lowoha::packed_format::moe_custom_kernel
+                ? matmul_algo_t::moe_custom_kernel
+                : format == zendnnl::lowoha::packed_format::native_brgemm
+                ? matmul_algo_t::native_brgemm_blocked
+                : matmul_algo_t::aocl_dlp_blocked;
         params[e].weight_cache_type = 1;
         params[e].num_threads = threads;
         params[e].quant_params.src_scale.dt = data_type_t::f32;
@@ -1118,15 +1637,15 @@ void run_multi_expert_prepacked_int8(
 
         reorder::reorder_params_t prepack;
         prepack.is_prepack = true;
-        prepack.prepack.algo = ck_prepacked ? matmul_algo_t::moe_custom_kernel
-                                            : matmul_algo_t::aocl_dlp_blocked;
+        prepack.prepack.format_tag.format = format;
         prepack.prepack.wei_dtype = data_type_t::s8;
         prepack.prepack.src_dtype = data_type_t::s8;
         prepack.prepack.K = K[e];
         prepack.prepack.N = N;
         prepack.prepack.ldb = K[e];
         prepack.prepack.transposed = true;
-        prepack.prepack.sym_group_size = ck_prepacked ? 0 : K[e];
+        prepack.prepack.sym_group_size
+                = format == zendnnl::lowoha::packed_format::aocl_dlp ? K[e] : 0;
         const size_t packed_bytes = reorder::weight_prepack_size(prepack);
         ASSERT_GT(packed_bytes, 0u);
         packed[e].reset(zendnnl_aligned_alloc(64, packed_bytes));
@@ -1134,6 +1653,7 @@ void run_multi_expert_prepacked_int8(
         ASSERT_EQ(reorder::reorder_direct(
                           raw_weight[e].data(), packed[e].get(), prepack),
                 status_t::success);
+        params[e].reorder_format = prepack.prepack.format_tag;
 
         params[e].quant_params.src_scale.buff = src_scale[e].data();
         params[e].quant_params.wei_scale.buff = wei_scale[e].data();
@@ -1154,23 +1674,26 @@ void run_multi_expert_prepacked_int8(
     RouteConfigGuard route_config;
     WeightCacheGuard cache_mode(1);
     mt::AlgoEnvGuard algo3(3);
-    mt::CustomKernelOverride custom_on(true);
-    mt::CustomKernelInt8Override int8_on(true);
+    mt::CustomKernelOverride custom_on(custom_enabled);
+    mt::CustomKernelInt8Override int8_on(custom_enabled);
     mt::NTileStrategyOverride rounds(2);
     ::reset_grp_matmul_caches();
 
     {
         mt::ExecutionPathCaptureGuard mode_capture;
-        ASSERT_EQ(matmul::group_matmul_direct(layout, transA, transB, M, N_vec,
-                          K, alpha, src_ptr, lda, weight_ptr, ldb, bias, beta,
-                          dst_ptr, ldc, weights_const, params,
-                          /*moe_postop=*/nullptr, /*gated_act=*/nullptr),
-                status_t::success);
+        const status_t st = matmul::group_matmul_direct(layout, transA, transB,
+                M, N_vec, K, alpha, src_ptr, lda, weight_ptr, ldb, bias, beta,
+                dst_ptr, ldc, weights_const, params,
+                /*moe_postop=*/nullptr, /*gated_act=*/nullptr);
+        ASSERT_EQ(st, status_t::success);
         const char *mode
                 = matmul::test_api::s_last_group_matmul_direct_execution_path
                           .load(std::memory_order_relaxed);
         ASSERT_NE(mode, nullptr);
-        if (heterogeneous_k && !ck_prepacked) {
+        if (!custom_enabled
+                || (heterogeneous_k
+                        && format
+                                == zendnnl::lowoha::packed_format::aocl_dlp)) {
             EXPECT_EQ(std::string(mode).find("custom"), std::string::npos)
                     << mode;
         } else {
@@ -1216,7 +1739,22 @@ TEST(TestMatmulUnreorderRoute,
 
 TEST(TestMatmulUnreorderRoute, HeterogeneousCkPrepackedInt8StaysOnCk) {
     run_multi_expert_prepacked_int8(
-            /*heterogeneous_k=*/true, /*ck_prepacked=*/true);
+            /*heterogeneous_k=*/true,
+            zendnnl::lowoha::packed_format::moe_custom_kernel);
+}
+
+TEST(TestMatmulUnreorderRoute, NativePackedInt8ConvertsToCk) {
+    run_multi_expert_prepacked_int8(
+            /*heterogeneous_k=*/false,
+            zendnnl::lowoha::packed_format::native_brgemm);
+}
+
+TEST(TestMatmulUnreorderRoute,
+        NativePackedInt8KeepsMainFallbackWhenCkDisabled) {
+    run_multi_expert_prepacked_int8(
+            /*heterogeneous_k=*/false,
+            zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/false);
 }
 
 void run_heterogeneous_s4_effective_group_case(
@@ -1269,7 +1807,8 @@ void run_heterogeneous_s4_effective_group_case(
         reorder::reorder_params_t prepack;
         prepack.is_prepack = true;
         prepack.num_threads = threads;
-        prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        prepack.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         prepack.prepack.wei_dtype = data_type_t::s4;
         prepack.prepack.src_dtype = data_type_t::s8;
         prepack.prepack.K = K[e];
@@ -1294,6 +1833,7 @@ void run_heterogeneous_s4_effective_group_case(
         p.dtypes.compute = data_type_t::s8;
         p.dynamic_quant = true;
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         p.weight_cache_type = 1;
         p.num_threads = threads;
@@ -1398,7 +1938,8 @@ TEST(TestMatmulUnreorderRoute,
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = threads;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::s8;
     prepack.prepack.K = K;
@@ -1441,6 +1982,7 @@ TEST(TestMatmulUnreorderRoute,
         p.dtypes.dst = data_type_t::bf16;
         p.dtypes.compute = data_type_t::s8;
         p.mem_format_b = e == 0 ? 'n' : 'r';
+        if (e != 0) p.reorder_format = prepack.prepack.format_tag;
         p.lowoha_algo = e == 0 ? matmul_algo_t::none
                                : matmul_algo_t::aocl_dlp_blocked;
         p.weight_cache_type = 2;
@@ -1500,6 +2042,7 @@ TEST(TestMatmulUnreorderRoute, SimulatedW4A8SkipsAoclBlockedPlainConversion) {
     params[0].dtypes.compute = data_type_t::s8;
     params[0].dynamic_quant = true;
     params[0].mem_format_b = 'r';
+    params[0].reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     static float src_scale = 1.0f, wei_scale = 1.0f;
     params[0].quant_params.src_scale.buff = &src_scale;
@@ -1527,7 +2070,8 @@ TEST(TestMatmulUnreorderRoute, ScalarCkPrepackedWeightFailsClosed) {
 
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
-    prepack.prepack.algo = matmul_algo_t::moe_custom_kernel;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::moe_custom_kernel;
     prepack.prepack.wei_dtype = data_type_t::bf16;
     prepack.prepack.src_dtype = data_type_t::bf16;
     prepack.prepack.K = K;
@@ -1546,6 +2090,8 @@ TEST(TestMatmulUnreorderRoute, ScalarCkPrepackedWeightFailsClosed) {
     params.dtypes.wei = data_type_t::bf16;
     params.dtypes.dst = data_type_t::bf16;
     params.mem_format_b = 'r';
+    params.reorder_format.format
+            = zendnnl::lowoha::packed_format::moe_custom_kernel;
     params.lowoha_algo = matmul_algo_t::moe_custom_kernel;
     matmul::matmul_batch_params_t batch;
 
@@ -1629,7 +2175,8 @@ TEST(TestMatmulUnreorderRoute,
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = threads;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::bf16;
     prepack.prepack.src_dtype = data_type_t::bf16;
     prepack.prepack.K = K;
@@ -1674,6 +2221,7 @@ TEST(TestMatmulUnreorderRoute,
         p.num_threads = threads;
     }
     params[0].mem_format_b = 'r';
+    params[0].reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
 
     mt::ExecutionPathCaptureGuard mode_capture;
@@ -1740,6 +2288,8 @@ TEST(TestMatmulUnreorderRoute,
     params[0].dtypes.wei = data_type_t::bf16;
     params[0].dtypes.dst = data_type_t::bf16;
     params[0].mem_format_b = 'r';
+    params[0].reorder_format.format
+            = static_cast<zendnnl::lowoha::packed_format>(99);
     params[0].lowoha_algo = matmul_algo_t::onednn_blocked;
 
     mt::AlgoEnvGuard algo1(1);
@@ -1765,6 +2315,8 @@ TEST(TestMatmulUnreorderRoute, RejectsForeignPackedProvenanceAtScalarBoundary) {
     params.dtypes.wei = data_type_t::bf16;
     params.dtypes.dst = data_type_t::bf16;
     params.mem_format_b = 'r';
+    params.reorder_format.format
+            = static_cast<zendnnl::lowoha::packed_format>(99);
     params.lowoha_algo = matmul_algo_t::onednn_blocked;
     matmul::matmul_batch_params_t batch;
 
@@ -1801,6 +2353,7 @@ TEST(TestMatmulUnreorderRoute, RejectsAoclBlockedFallbackWithoutAocl) {
     params[0].dtypes.wei = data_type_t::bf16;
     params[0].dtypes.dst = data_type_t::bf16;
     params[0].mem_format_b = 'r';
+    params[0].reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     params[0].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
 
     mt::AlgoEnvGuard algo3(3);

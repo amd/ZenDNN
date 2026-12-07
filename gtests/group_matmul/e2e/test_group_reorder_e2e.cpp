@@ -47,10 +47,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "common/op_config.hpp"
@@ -142,7 +145,8 @@ TEST(GroupReorderModelE2E, WarmUpThenInferenceFetchesReorderedWeights) {
     std::vector<void *> prepacked(E, nullptr);
     for (int e = 0; e < E; ++e) {
         rp[e].is_prepack = true;
-        rp[e].prepack.algo = matmul_algo_t::moe_custom_kernel;
+        rp[e].prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
         rp[e].prepack.wei_dtype = data_type_t::bf16;
         rp[e].prepack.src_dtype = data_type_t::bf16;
         rp[e].prepack.K = K;
@@ -188,9 +192,9 @@ TEST(GroupReorderModelE2E, WarmUpThenInferenceFetchesReorderedWeights) {
         params[e].dtypes.dst = data_type_t::bf16;
         params[e].dtypes.bias = data_type_t::none;
         params[e].mem_format_b = 'r'; // already reordered -> consume directly
-        // 'r' is ambiguous on its own; lowoha_algo disambiguates the packed
-        // layout: moe_custom_kernel => the CK VNNI buffer group_reorder
-        // produced above (vs aocl_dlp_blocked => AOCL DLP blocked layout).
+        params[e].reorder_format = rp[e].prepack.format_tag;
+        // 'r' is ambiguous on its own; the copied format tag identifies the
+        // CK VNNI bytes group_reorder produced above.
         params[e].lowoha_algo = matmul_algo_t::moe_custom_kernel;
         params[e].num_threads = 0;
     }
@@ -298,7 +302,8 @@ TEST(GroupReorderModelE2E, F16WarmUpThenInferenceFetchesReorderedWeights) {
     std::vector<void *> prepacked(E, nullptr);
     for (int e = 0; e < E; ++e) {
         rp[e].is_prepack = true;
-        rp[e].prepack.algo = matmul_algo_t::moe_custom_kernel;
+        rp[e].prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
         rp[e].prepack.wei_dtype = data_type_t::f16;
         rp[e].prepack.src_dtype = data_type_t::f16;
         rp[e].prepack.K = K;
@@ -338,6 +343,7 @@ TEST(GroupReorderModelE2E, F16WarmUpThenInferenceFetchesReorderedWeights) {
         params[e].dtypes.dst = data_type_t::f16;
         params[e].dtypes.bias = data_type_t::none;
         params[e].mem_format_b = 'r';
+        params[e].reorder_format = rp[e].prepack.format_tag;
         params[e].lowoha_algo = matmul_algo_t::moe_custom_kernel;
         params[e].num_threads = 0;
     }
@@ -381,25 +387,15 @@ TEST(GroupReorderModelE2E, F16WarmUpThenInferenceFetchesReorderedWeights) {
 }
 
 // ===============================================================================
-// Caller-prepacked CK weights must NOT reach a non-CK executor.
+// Caller-prepacked CK weights select their corresponding executor.
 //
-// `mem_format_b == 'r'` + `lowoha_algo == moe_custom_kernel` means the caller
-// handed us custom-kernel VNNI bytes.  Only ALGO 3 + the custom kernel can read
-// that layout; every other executor runs the regular AOCL / BRGEMM kernel, which
-// would consume the packed bytes as if they were plain row-major — producing
-// silently wrong output rather than an error.
+// `mem_format_b == 'r'` plus the CK format tag means the caller handed us
+// custom-kernel VNNI bytes. Only ALGO 3 can read that layout, so provenance
+// overrides a pinned ALGO 5 scheduler and routes to the custom kernel.
 //
-// `group_matmul_execute` has always enforced this
-// (`error_prepacked_no_ck`, any `use_algo != 3`), but the fused ALGO 5 pipeline
-// executes `execute_expert_slice` directly and never reaches that dispatcher, so
-// it bypassed the contract.  Pinning ALGO 5 over prepacked weights must FAIL,
-// not succeed: the fused pipeline declines the layout, the call falls through to
-// the two-pass, and the dispatcher's guard rejects it there.
-//
-// Asserting `failure` rather than a numeric check is deliberate — the bug's
-// signature is `success` with corrupt output, so a value comparison could only
-// catch it by knowing what the corruption looks like.
-TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
+// The execution-path assertion below prevents a non-CK kernel from
+// accidentally consuming these bytes as raw row-major storage.
+TEST(GroupReorderModelE2E, PrepackedCkWeightsRunFusedTightFlow) {
     using zendnnl::lowoha::matmul::group_matmul_direct;
     using zendnnl::ops::matmul_algo_t;
 
@@ -409,12 +405,9 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
     constexpr int N = 64; // gate_up width (even: gated act halves it)
 
     reset_grp_matmul_caches();
-    mt::AlgoEnvGuard algo_guard(5); // pin the per-expert scheduler
-    // Leave vertical fusion at its default (ON) — the point is that the
-    // DEFAULT-on fused path must honour the contract.
 
     tensor_factory_t tf {};
-    std::vector<tensor_t> inp(E), w13(E), w2(E), d1(E), d2(E);
+    std::vector<tensor_t> inp(E), w13(E), w2(E), d2(E), d1_ref(E), d2_ref(E);
     std::vector<const void *> w13_raw(E), w2_raw(E);
     for (int e = 0; e < E; ++e) {
         inp[e] = tf.uniform_dist_tensor({M, K}, data_type_t::bf16, 2.0, false);
@@ -422,27 +415,36 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
         // Down weight: consumes the post-activation width (N/2) -> hidden.
         w2[e] = tf.uniform_dist_tensor(
                 {N / 2, K}, data_type_t::bf16, 2.0, false);
-        d1[e] = tf.uniform_dist_tensor({M, N}, data_type_t::bf16, 2.0);
         d2[e] = tf.uniform_dist_tensor({M, K}, data_type_t::bf16, 2.0);
+        d1_ref[e] = tf.zero_tensor({M, N}, data_type_t::bf16);
+        d2_ref[e] = tf.zero_tensor({M, K}, data_type_t::bf16);
         w13_raw[e] = w13[e].get_raw_handle_unsafe();
         w2_raw[e] = w2[e].get_raw_handle_unsafe();
     }
 
-    // Prepack BOTH halves into caller-owned CK VNNI buffers, exactly as the
-    // tests above do for the ALGO 3 path.
-    auto prepack_half = [&](const std::vector<const void *> &src_w, int k_dim,
-                                int n_dim, std::vector<void *> &out_bufs) {
+    // Prepack W13 into caller-owned CK VNNI buffers. The public fused-MoE
+    // struct has no independent Op2 format tag, so down_weight remains raw.
+    auto prepack_half
+            = [&](const std::vector<const void *> &src_w, int k_dim, int n_dim,
+                      bool interleave, std::vector<void *> &out_bufs,
+                      std::vector<zendnnl::lowoha::reorder_format_tag>
+                              &out_tags) {
         std::vector<rdr::reorder_params_t> rp(E);
         for (int e = 0; e < E; ++e) {
             rp[e].is_prepack = true;
-            rp[e].prepack.algo = matmul_algo_t::moe_custom_kernel;
+            rp[e].prepack.format_tag.format
+                    = zendnnl::lowoha::packed_format::moe_custom_kernel;
             rp[e].prepack.wei_dtype = data_type_t::bf16;
             rp[e].prepack.src_dtype = data_type_t::bf16;
             rp[e].prepack.K = k_dim;
             rp[e].prepack.N = n_dim;
             rp[e].prepack.ldb = n_dim;
             rp[e].prepack.transposed = false;
-            rp[e].prepack.pack_nr = 0;
+            rp[e].prepack.interleave_split_halves = interleave;
+            if (interleave) {
+                rp[e].prepack.format_tag.format = zendnnl::lowoha::
+                        packed_format::moe_custom_kernel_split_halves;
+            }
             const size_t bytes = rdr::weight_prepack_size(rp[e]);
             ASSERT_GT(bytes, 0u);
             out_bufs[e] = zendnnl_aligned_alloc(64, bytes);
@@ -450,38 +452,42 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
         }
         ASSERT_EQ(rdr::group_reorder(src_w, out_bufs, rp),
                 zendnnl::memory::status_t::success);
+        for (int e = 0; e < E; ++e)
+            out_tags[e] = rp[e].prepack.format_tag;
     };
 
-    std::vector<void *> pk13(E, nullptr), pk2(E, nullptr);
-    prepack_half(w13_raw, K, N, pk13);
-    prepack_half(w2_raw, N / 2, K, pk2);
+    std::vector<void *> pk13(E, nullptr);
+    std::vector<zendnnl::lowoha::reorder_format_tag> pk13_tags(E);
+    prepack_half(w13_raw, K, N, /*interleave=*/true, pk13, pk13_tags);
 
     std::vector<char> layouts(E, 'r');
     std::vector<bool> transAs(E, false), transBs(E, false), is_wc(E, true);
     std::vector<int> Ms(E, M), Ns(E, N), Ks(E, K);
     std::vector<float> alphas(E, 1.0f), betas(E, 0.0f);
-    std::vector<int> ldas(E, K), ldbs(E, N), ldcs(E, N);
+    std::vector<int> ldas(E, K), ldbs(E, N), ldcs(E, 0);
     std::vector<const void *> srcs(E), weis(E), no_bias(E, nullptr);
-    std::vector<void *> dsts(E), dsts2(E);
+    std::vector<void *> dsts(E, nullptr), dsts2(E), d1_ref_ptr(E),
+            d2_ref_ptr(E);
     std::vector<matmul_params> params(E);
     for (int e = 0; e < E; ++e) {
         srcs[e] = inp[e].get_raw_handle_unsafe();
         weis[e] = pk13[e];
-        dsts[e] = d1[e].get_raw_handle_unsafe();
         dsts2[e] = d2[e].get_raw_handle_unsafe();
+        d1_ref_ptr[e] = d1_ref[e].get_raw_handle_unsafe();
+        d2_ref_ptr[e] = d2_ref[e].get_raw_handle_unsafe();
         params[e].dtypes.src = data_type_t::bf16;
         params[e].dtypes.wei = data_type_t::bf16;
         params[e].dtypes.dst = data_type_t::bf16;
         params[e].dtypes.bias = data_type_t::none;
         params[e].mem_format_b = 'r'; // caller-prepacked ...
+        params[e].reorder_format = pk13_tags[e];
         params[e].lowoha_algo
                 = matmul_algo_t::moe_custom_kernel; // ... as CK VNNI
         params[e].num_threads = 0;
     }
 
     // Fused MoE: W13 -> silu_and_mul -> W2, the shape ALGO 5 fuses.
-    std::vector<const void *> pk2_const(pk2.begin(), pk2.end());
-    auto fused = mt::make_fused_moe_op2(E, K, pk2_const, no_bias);
+    auto fused = mt::make_fused_moe_op2(E, K, w2_raw, no_bias);
     fused.dst_down = dsts2;
     fused.ldc_down = std::vector<int>(E, K);
     for (int e = 0; e < E; ++e) {
@@ -490,20 +496,76 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
     grp_matmul_gated_act_params act {};
     act.act = grp_matmul_gated_act_t::silu_and_mul;
 
+    ASSERT_EQ(mt::run_legacy_2call_ref(std::vector<int>(E, M), K, N, N / 2, K,
+                      data_type_t::bf16, act.act, srcs, w13_raw, w2_raw,
+                      d1_ref_ptr, d2_ref_ptr),
+            status_t::success);
+
+    // The CK fused path supports a tight library-owned Op1 arena. A
+    // caller-owned wide Op1 destination disables CK and cannot consume CK
+    // bytes safely.
+    mt::FusedMoeTightOverride tight_guard(true);
+    mt::AlgoEnvGuard algo_guard(3);
+    mt::ExecutionPathCaptureGuard mode_capture;
     const status_t st = group_matmul_direct(layouts, transAs, transBs, Ms, Ns,
             Ks, alphas, srcs, ldas, weis, ldbs, no_bias, betas, dsts, ldcs,
             is_wc, params, /*moe_postop=*/nullptr, &act, &fused);
 
-    EXPECT_EQ(st, status_t::failure)
-            << "a caller-prepacked CK VNNI weight pinned to ALGO 5 must fail "
-               "closed via the CK-only contract (error_prepacked_no_ck); "
-               "returning success means a non-CK kernel consumed the packed "
-               "bytes as raw row-major and the output is silently corrupt";
-
+    EXPECT_EQ(st, status_t::success);
+    const char *mode = zendnnl::lowoha::matmul::test_api::
+                               s_last_group_matmul_direct_execution_path.load(
+                                       std::memory_order_relaxed);
+    ASSERT_NE(mode, nullptr);
+    EXPECT_NE(std::string(mode).find("custom"), std::string::npos) << mode;
+    double reference_l1 = 0.0;
     for (int e = 0; e < E; ++e) {
-        zendnnl_aligned_free(pk13[e]);
-        zendnnl_aligned_free(pk2[e]);
+        const auto *actual = static_cast<const mt::bfloat16_t *>(
+                d2[e].get_raw_handle_unsafe());
+        const auto *reference = static_cast<const mt::bfloat16_t *>(
+                d2_ref[e].get_raw_handle_unsafe());
+        for (int m = 0; m < M; ++m) {
+            float row_peak = 0.0f;
+            for (int n = 0; n < K; ++n) {
+                const float expected = static_cast<float>(reference[m * K + n]);
+                row_peak = std::max(row_peak, std::abs(expected));
+                reference_l1 += std::abs(expected);
+            }
+            for (int n = 0; n < K; ++n) {
+                const float expected = static_cast<float>(reference[m * K + n]);
+                EXPECT_NEAR(static_cast<float>(actual[m * K + n]), expected,
+                        0.03f * row_peak + 0.05f)
+                        << "expert=" << e << " row=" << m << " col=" << n;
+            }
+        }
     }
+    EXPECT_GT(reference_l1, 1.0e-3);
+
+    std::vector<matmul_params> wrong_tags = params;
+    for (auto &p : wrong_tags) {
+        p.reorder_format.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
+    }
+    std::vector<std::vector<uint8_t>> wrong_dst_before(E);
+    for (int e = 0; e < E; ++e) {
+        wrong_dst_before[e].resize(
+                static_cast<size_t>(M) * K * sizeof(mt::bfloat16_t));
+        std::memcpy(wrong_dst_before[e].data(), dsts2[e],
+                wrong_dst_before[e].size());
+    }
+    EXPECT_EQ(group_matmul_direct(layouts, transAs, transBs, Ms, Ns, Ks, alphas,
+                      srcs, ldas, weis, ldbs, no_bias, betas, dsts, ldcs, is_wc,
+                      wrong_tags, /*moe_postop=*/nullptr, &act, &fused),
+            status_t::failure)
+            << "a canonical CK tag must not alias split-interleaved bytes";
+    for (int e = 0; e < E; ++e) {
+        EXPECT_EQ(std::memcmp(wrong_dst_before[e].data(), dsts2[e],
+                          wrong_dst_before[e].size()),
+                0)
+                << "expert=" << e;
+    }
+
+    for (int e = 0; e < E; ++e)
+        zendnnl_aligned_free(pk13[e]);
 }
 
 // ===============================================================================
@@ -513,8 +575,12 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsRejectedOnFusedAlgo5) {
 //
 // Runs one ALGO 3 call over `E` caller-prepacked bf16 experts and checks every
 // output element against a double-precision reference on the raw weights.
-void expect_prepacked_ck_call_matches_reference(
-        int E, int M, int K, int N, int num_threads) {
+enum class ck_tag_corruption_t { none, capacity, algorithm };
+
+void expect_prepacked_ck_call_matches_reference(int E, int M, int K, int N,
+        int num_threads,
+        ck_tag_corruption_t corruption = ck_tag_corruption_t::none,
+        int requested_pack_nr = 0) {
     using zendnnl::lowoha::matmul::group_matmul_direct;
     using zendnnl::ops::matmul_algo_t;
 
@@ -536,14 +602,15 @@ void expect_prepacked_ck_call_matches_reference(
     std::vector<void *> packed(E, nullptr);
     for (int e = 0; e < E; ++e) {
         rp[e].is_prepack = true;
-        rp[e].prepack.algo = matmul_algo_t::moe_custom_kernel;
+        rp[e].prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
         rp[e].prepack.wei_dtype = data_type_t::bf16;
         rp[e].prepack.src_dtype = data_type_t::bf16;
         rp[e].prepack.K = K;
         rp[e].prepack.N = N;
         rp[e].prepack.ldb = N;
         rp[e].prepack.transposed = false;
-        rp[e].prepack.pack_nr = 0;
+        rp[e].prepack.pack_nr = requested_pack_nr;
         const size_t bytes = rdr::weight_prepack_size(rp[e]);
         ASSERT_GT(bytes, 0u);
         packed[e] = zendnnl_aligned_alloc(64, bytes);
@@ -569,12 +636,24 @@ void expect_prepacked_ck_call_matches_reference(
         params[e].dtypes.dst = data_type_t::bf16;
         params[e].dtypes.bias = data_type_t::none;
         params[e].mem_format_b = 'r';
+        params[e].reorder_format = rp[e].prepack.format_tag;
         params[e].lowoha_algo = matmul_algo_t::moe_custom_kernel;
         params[e].num_threads = num_threads;
+        if (corruption == ck_tag_corruption_t::capacity) {
+            params[e].wei_buffer_capacity_bytes = 1;
+        } else if (corruption == ck_tag_corruption_t::algorithm) {
+            params[e].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        }
     }
     const status_t st = group_matmul_direct(layouts, transAs, transBs, Ms, Ns,
             Ks, alphas, srcs, ldas, weis, ldbs, no_bias, betas, dsts, ldcs,
             is_wc, params, /*moe_postop=*/nullptr);
+    if (corruption != ck_tag_corruption_t::none) {
+        EXPECT_EQ(st, status_t::failure);
+        for (int e = 0; e < E; ++e)
+            zendnnl_aligned_free(packed[e]);
+        return;
+    }
     EXPECT_EQ(st, status_t::success);
 
     if (st == status_t::success) {
@@ -630,6 +709,87 @@ TEST(GroupReorderModelE2E, PrepackedCkWeightsThinNUnderAutoStrategy) {
             /*E=*/2, /*M=*/4, /*K=*/64, /*N=*/128, /*num_threads=*/16);
 }
 
+TEST(GroupReorderModelE2E, PrepackedCkExplicitPackWidthSelectsMatchingKernel) {
+    if (!ck::bf16_isa_supported()) {
+        GTEST_SKIP() << "AVX-512 BF16 not available";
+    }
+    reset_grp_matmul_caches();
+    mt::AlgoEnvGuard algo3(3);
+    mt::CustomKernelOverride ck_on(true);
+    mt::CustomKernelNROverride nr64(64);
+    expect_prepacked_ck_call_matches_reference(/*E=*/2, /*M=*/4, /*K=*/64,
+            /*N=*/64, /*num_threads=*/2, ck_tag_corruption_t::none,
+            /*requested_pack_nr=*/ck::kNRMax);
+}
+
+TEST(GroupReorderModelE2E, PrepackedCkRejectsCapacityAndAlgorithmMismatch) {
+    if (!ck::bf16_isa_supported()) {
+        GTEST_SKIP() << "AVX-512 BF16 not available";
+    }
+    reset_grp_matmul_caches();
+    mt::AlgoEnvGuard algo3(3);
+    mt::CustomKernelOverride ck_on(true);
+    for (const ck_tag_corruption_t corruption :
+            {ck_tag_corruption_t::capacity, ck_tag_corruption_t::algorithm}) {
+        SCOPED_TRACE(static_cast<int>(corruption));
+        expect_prepacked_ck_call_matches_reference(/*E=*/1, /*M=*/2, /*K=*/64,
+                /*N=*/64, /*num_threads=*/1, corruption);
+    }
+}
+
+TEST(GroupReorderModelE2E, NativeTagRejectsUnrepresentableGroupedWeight) {
+    constexpr int M = 1, K = 8, N = 8;
+    std::vector<float> src(static_cast<size_t>(M) * K, 1.0f);
+    std::vector<int32_t> weight(static_cast<size_t>(K) * N, 1);
+    std::vector<float> dst(static_cast<size_t>(M) * N, 7.0f);
+    std::vector<char> layouts {'r'};
+    std::vector<bool> transAs {false}, transBs {false}, is_wc {true};
+    std::vector<int> Ms {M}, Ns {N}, Ks {K}, ldas {K}, ldbs {N}, ldcs {N};
+    std::vector<float> alphas {1.0f}, betas {0.0f};
+    std::vector<const void *> srcs {src.data()}, weights {weight.data()},
+            biases {nullptr};
+    std::vector<void *> dsts {dst.data()};
+    std::vector<matmul_params> params(1);
+    params[0].dtypes.src = data_type_t::f32;
+    params[0].dtypes.wei = data_type_t::s32;
+    params[0].dtypes.dst = data_type_t::f32;
+    params[0].mem_format_b = 'r';
+    params[0].reorder_format.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+
+    EXPECT_EQ(group_matmul_direct(layouts, transAs, transBs, Ms, Ns, Ks, alphas,
+                      srcs, ldas, weights, ldbs, biases, betas, dsts, ldcs,
+                      is_wc, params),
+            status_t::failure);
+    for (float value : dst)
+        EXPECT_EQ(value, 7.0f);
+}
+
+TEST(GroupReorderModelE2E, ReorderedAndGgmlDescriptorsConflict) {
+    constexpr int M = 1, K = 8, N = 8;
+    std::vector<float> src(static_cast<size_t>(M) * K, 1.0f);
+    std::vector<float> weight(static_cast<size_t>(K) * N, 1.0f);
+    std::vector<float> dst(static_cast<size_t>(M) * N, 7.0f);
+    std::vector<matmul_params> params(1);
+    params[0].dtypes.src = data_type_t::f32;
+    params[0].dtypes.wei = data_type_t::f32;
+    params[0].dtypes.dst = data_type_t::f32;
+    params[0].mem_format_b = 'r';
+    params[0].reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
+    params[0].packing.pack_format_b = 1;
+
+    EXPECT_EQ(group_matmul_direct(/*layout=*/ {'r'}, /*transA=*/ {false},
+                      /*transB=*/ {false}, /*M=*/ {M}, /*N=*/ {N}, /*K=*/ {K},
+                      /*alpha=*/ {1.0f}, /*src=*/ {src.data()}, /*lda=*/ {K},
+                      /*weight=*/ {weight.data()}, /*ldb=*/ {N},
+                      /*bias=*/ {nullptr}, /*beta=*/ {0.0f},
+                      /*dst=*/ {dst.data()}, /*ldc=*/ {N},
+                      /*is_weights_const=*/ {true}, params),
+            status_t::failure);
+    for (float value : dst)
+        EXPECT_EQ(value, 7.0f);
+}
+
 // Under AUTO with ZENDNNL_MATMUL_WEIGHT_CACHE=2 the prepack packs every expert
 // of a call in place, so it must skip a call that carries a caller-prepacked
 // expert, even an idle one, whose bytes would be packed a second time.
@@ -660,7 +820,8 @@ TEST(GroupReorderModelE2E, IdlePrepackedCkWeightsKeepTheirBytes) {
     size_t bytes = 0;
     for (auto &r : rp) {
         r.is_prepack = true;
-        r.prepack.algo = matmul_algo_t::moe_custom_kernel;
+        r.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
         r.prepack.wei_dtype = data_type_t::bf16;
         r.prepack.src_dtype = data_type_t::bf16;
         r.prepack.K = K;
@@ -702,6 +863,7 @@ TEST(GroupReorderModelE2E, IdlePrepackedCkWeightsKeepTheirBytes) {
         params[e].dtypes.bias = data_type_t::none;
         if (e >= 2) {
             params[e].mem_format_b = 'r';
+            params[e].reorder_format = rp[e - 2].prepack.format_tag;
             params[e].lowoha_algo = matmul_algo_t::moe_custom_kernel;
         }
     }

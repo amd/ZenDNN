@@ -486,7 +486,8 @@ status_t lowoha_prepack_weight_test(tensor_t &weight, const ReorderType &params,
         reorder_params_t reorder_params;
         reorder_params.is_prepack = true;
         reorder_params.num_threads = params.num_threads;
-        reorder_params.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        reorder_params.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         reorder_params.prepack.wei_dtype = wei_dtype;
         reorder_params.prepack.src_dtype = src_dtype;
         reorder_params.prepack.K = K;
@@ -531,7 +532,8 @@ status_t lowoha_unreorder_weight_test(const void *packed, tensor_t &plain_out,
         reorder_params_t reorder_params;
         reorder_params.is_unreorder = true;
         reorder_params.num_threads = params.num_threads;
-        reorder_params.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        reorder_params.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         reorder_params.prepack.wei_dtype = wei_dtype;
         reorder_params.prepack.src_dtype = src_dtype;
         reorder_params.prepack.K = K;

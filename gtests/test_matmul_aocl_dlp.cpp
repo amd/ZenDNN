@@ -983,8 +983,10 @@ TEST(AoclDlpPerGroupWeights, Bf16WeightScales) {
 
 namespace {
 
-// The default route, aocl_dlp and aocl_dlp_blocked: a call with a post-op
-// the AOCL-DLP chain does not take runs on the reference kernel on each.
+// Process-wide AOCL with no per-call algorithm, aocl_dlp and
+// aocl_dlp_blocked: a call with a post-op the AOCL-DLP chain does not take
+// runs on the reference kernel on each.  Pinning the process for the
+// no-algorithm case keeps this AOCL test independent of BF16's native default.
 const matmul_algo_t kAoclDlpRoutes[] = {matmul_algo_t::none,
         matmul_algo_t::aocl_dlp, matmul_algo_t::aocl_dlp_blocked};
 
@@ -1057,7 +1059,9 @@ struct float_call_t {
         p.postop_ = postops;
         p.num_threads = num_threads;
         mm::matmul_batch_params_t batch;
-        const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
+        const native_brgemm_test::algo_pin_t process(algo == matmul_algo_t::none
+                        ? matmul_algo_t::aocl_dlp_blocked
+                        : matmul_algo_t::none);
         return mm::matmul_direct(layout, false, false, M, N, K, alpha,
                 src.data(), K, weight.data(), N,
                 bias ? bias_values.data() : nullptr, beta, dst.data(), N, true,
@@ -1515,6 +1519,7 @@ TEST(AoclDlpUnmappedPostOps, CallsTheReferenceKernelDoesNotServeFail) {
         c.prepare();
         mm::matmul_params p = c.params();
         p.mem_format_b = 'r';
+        p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
         mm::matmul_batch_params_t batch;
         const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
         EXPECT_EQ(mm::matmul_direct('r', false, false, c.M, c.N, c.K, 1.0f,
@@ -1568,6 +1573,7 @@ TEST(AoclDlpUnmappedPostOps, CallsTheReferenceKernelDoesNotServeFail) {
         gp.dtypes.src = data_type_t::bf16;
         gp.dtypes.wei = data_type_t::bf16;
         gp.dtypes.dst = data_type_t::bf16;
+        gp.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
         gp.postop_ = {eltwise_op(t)};
         mm::matmul_gated_act_params gated;
         gated.act = mm::matmul_gated_act_t::silu_and_mul;

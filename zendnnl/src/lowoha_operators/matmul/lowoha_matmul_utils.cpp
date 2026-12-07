@@ -21,7 +21,12 @@
 #include <sstream>
 #include <string>
 #include "common/zendnnl_global.hpp"
+#include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
+#include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
+#include "lowoha_operators/reorder/lowoha_reorder.hpp"
+#include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "aocl_dlp.h"
 #endif
@@ -34,6 +39,76 @@ namespace matmul {
 std::mutex &get_lowoha_mutex() {
     static std::mutex lowoha_mutex;
     return lowoha_mutex;
+}
+
+packed_format prepacked_weight_format(const matmul_params &params) noexcept {
+    const auto configured_algo = static_cast<matmul_algo_t>(
+            matmul_config_t::instance().get_algo());
+    return native::resolve_runtime_packed_format(
+            params.reorder_format, params.dtypes.wei, configured_algo);
+}
+
+size_t prepacked_weight_required_bytes(
+        const matmul_params &params, int K, int N, int ldb, bool transB) {
+    if (!is_prepacked_weight(params) || !params.reorder_format.valid() || K <= 0
+            || N <= 0 || ldb <= 0)
+        return 0;
+    const packed_format format = prepacked_weight_format(params);
+    if (format == packed_format::native_brgemm) {
+        const data_type_t storage_dt
+                = native::native_storage_weight_dtype(params.dtypes.wei);
+        if (!native::native_layout_fits(
+                    storage_dt, K, N, native::kNativeLayoutPackNr))
+            return 0;
+        return native::native_packed_bytes(
+                storage_dt, K, N, native::kNativeLayoutPackNr);
+    }
+    if (is_moe_custom_kernel_format(format)) {
+        const int pack_nr = custom_kernel::plan_pack_nr(K, N);
+        if ((pack_nr != custom_kernel::kNRMin
+                    && pack_nr != custom_kernel::kNRMax)
+                || N % pack_nr != 0)
+            return 0;
+        if (params.dtypes.wei == data_type_t::bf16)
+            return custom_kernel::packed_weight_size_bf16(K, N, pack_nr);
+        if (params.dtypes.wei == data_type_t::f16)
+            return custom_kernel::packed_weight_size_f16(K, N, pack_nr);
+        if (params.dtypes.wei == data_type_t::s8)
+            return custom_kernel::packed_weight_size_int8(K, N, pack_nr);
+        return 0;
+    }
+    if (format != packed_format::aocl_dlp) return 0;
+
+    data_type_t effective_src = params.dtypes.src;
+    if (params.dynamic_quant
+            && (effective_src == data_type_t::bf16
+                    || effective_src == data_type_t::f32)
+            && (params.dtypes.compute == data_type_t::s8
+                    || params.dtypes.compute == data_type_t::u8)) {
+        effective_src = params.dtypes.compute;
+    }
+    reorder::reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.num_threads = params.num_threads;
+    rp.prepack.format_tag.format = packed_format::aocl_dlp;
+    rp.prepack.wei_dtype = params.dtypes.wei;
+    rp.prepack.src_dtype = effective_src;
+    rp.prepack.K = K;
+    rp.prepack.N = N;
+    rp.prepack.ldb = ldb;
+    rp.prepack.transposed = transB;
+    const std::vector<int64_t> &scale_dims = params.quant_params.wei_scale.dims;
+    const bool symmetric_pack_family
+            = (params.dtypes.wei == data_type_t::s8
+                      && (effective_src == data_type_t::bf16
+                              || effective_src == data_type_t::s8))
+            || (params.dtypes.wei == data_type_t::s4
+                    && effective_src == data_type_t::s8);
+    if (symmetric_pack_family && scale_dims.size() == 2 && scale_dims[0] > 0
+            && scale_dims[1] == N && K % scale_dims[0] == 0) {
+        rp.prepack.sym_group_size = static_cast<int>(K / scale_dims[0]);
+    }
+    return reorder::weight_prepack_size(rp);
 }
 
 size_t get_postop_batch_stride(const matmul_post_op &po) {
@@ -1129,12 +1204,9 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
                 kernel_to_string(kernel));
     }
 
-    // AOCL-prepacked weights (mem_format_b == 'r') — from GGML unpack or
-    // reorder_direct prepack — are only consumable by aocl_dlp_blocked when
-    // AOCL-DLP is linked in.  Honor this before the explicit reference
-    // fast-path below; otherwise a ZENDNNL_MATMUL_ALGO=reference (or
-    // params.lowoha_algo=reference) run would hit the mem_format_b guard in
-    // matmul_direct and fail.
+    // An explicit physical format wins over dynamic dispatch, auto tuning and
+    // oneDNN selection. AOCL-prepacked bytes are consumable only by the
+    // blocked AOCL reader.
     //
     // When AOCL-DLP is unavailable, keep selecting aocl_dlp_blocked here to
     // avoid matmul_direct's mem_format_b=='r' guard. In this configuration the
@@ -1300,12 +1372,6 @@ matmul_algo_t kernel_select(matmul_params &params, int Batch_A, int Batch_B,
                     || kernel == matmul_algo_t::onednn_blocked)
             && params.dtypes.src == data_type_t::f32) {
         log_info("M=1 and src is F32, switching to aocl_dlp_blocked kernel");
-        kernel = matmul_algo_t::aocl_dlp_blocked;
-    }
-
-    // TODO: Update the conditon once prepack supports other formats
-    // Current prepack supports only AOCL blocked kernel
-    if (params.mem_format_b == 'r') {
         kernel = matmul_algo_t::aocl_dlp_blocked;
     }
 

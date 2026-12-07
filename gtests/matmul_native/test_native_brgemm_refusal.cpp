@@ -1343,7 +1343,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
             s8, static_cast<size_t>(K) * N, 8700, -8.0f, 8.0f);
     rdr::reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = s8;
     rp.prepack.src_dtype = u8;
     rp.prepack.K = K;
@@ -1352,8 +1352,8 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
     size_t bytes = 0;
     nt::buffer_t packed;
     {
-        // Produce an AOCL image before process ALGO 3 is enabled. Once ALGO 3
-        // is active, every public AOCL prepack request becomes native.
+        // Produce the explicit AOCL image used by the handed-back reader.
+        // Its concrete format tag remains authoritative under process ALGO 3.
         const nt::algo_pin_t prepack_pin(matmul_algo_t::none);
         bytes = rdr::weight_prepack_size(rp);
         packed = nt::kept_until_exit(nt::make_buffer(bytes));
@@ -1374,8 +1374,10 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
     p.dtypes.wei = s8;
     p.dtypes.dst = f32;
     p.mem_format_b = 'r';
+    p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
     p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     p.weight_cache_type = 2;
+    p.wei_buffer_capacity_bytes = bytes;
     p.quant_params.src_scale.buff = &src_scale;
     p.quant_params.src_scale.dt = f32;
     p.quant_params.src_scale.dims = {1};
@@ -1405,6 +1407,7 @@ TEST(NativeBrgemmRefusal, AHandedBackCallHoldsAllOfItsPrepack) {
                 bytes - sums, K, N, N, false);
     }
     std::vector<float> dst(static_cast<size_t>(M) * N, 123.0f);
+    EXPECT_TRUE(nat::native_weight_packed_in_place(packed.get(), bytes, bytes));
     EXPECT_EQ(call(packed.get(), dst.data()), status_t::failure);
     EXPECT_TRUE(std::all_of(dst.begin(), dst.end(), [](float v) {
         return v == 123.0f;
@@ -2505,15 +2508,18 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
             "refused a call these tests expect it to serve");
 }
 
-// The same calls with the algorithm unset are not the native BRGEMM's:
-// native_brgemm_refusal gives success.
-TEST(NativeBrgemmRefusal, CallsThatDoNotAskForItAreNotRefused) {
+// With the process algorithm unset, only the implicit BF16×BF16 default asks
+// for native BRGEMM. Every other form remains outside the native route.
+TEST(NativeBrgemmRefusal, UnsetCallsFollowTheScopedBf16Default) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     const nt::algo_pin_t pin(matmul_algo_t::none);
     for (const auto &rp : refused_cases()) {
         SCOPED_TRACE(rp->name);
-        EXPECT_EQ(nt::refusal_of(rp->c), status_t::success);
+        const status_t expected = nat::native_brgemm_selected(rp->c.params)
+                ? rp->status
+                : status_t::success;
+        EXPECT_EQ(nt::refusal_of(rp->c), expected);
     }
 }
 

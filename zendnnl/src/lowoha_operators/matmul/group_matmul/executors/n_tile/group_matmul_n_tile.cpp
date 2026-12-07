@@ -4120,8 +4120,8 @@ static bool has_ck_only_weight(const std::vector<const void *> &weight,
         const std::vector<int> &M, const std::vector<matmul_params> &params) {
     for (size_t i = 0; i < M.size() && i < params.size(); ++i) {
         if (M[i] <= 0) continue;
-        if (params[i].mem_format_b == 'r'
-                && params[i].lowoha_algo == matmul_algo_t::moe_custom_kernel) {
+        if (is_custom_kernel_prepacked_weight(params[i])
+                || is_native_prepacked_weight(params[i])) {
             return true;
         }
         const auto *fmt = custom_kernel::w4_format_entry(params[i].dtypes.wei);
@@ -4627,14 +4627,10 @@ void n_tile_execute(const std::vector<char> &layout,
                 ? data_type_t::u8
                 : params[rep].dtypes.compute;
     }
-    // Per-expert "weight already CK-VNNI-packed" flags.  `mem_format_b ==
-    // 'r'` alone is ambiguous — it marks ANY pre-reordered weight, and the
-    // physical layout depends on `lowoha_algo`:
-    //   * lowoha_algo == aocl_dlp_blocked  -> AOCL DLP blocked layout
-    //     (e.g. a caller AOCL prepack, or a GGML unpack+reorder result);
-    //   * lowoha_algo == moe_custom_kernel -> the custom-kernel VNNI
-    //     layout this executor consumes directly.
-    // ONLY the moe_custom_kernel case is CK-VNNI and may be aliased directly.
+    // Per-expert packed-format flags. `mem_format_b == 'r'` marks a
+    // pre-reordered weight and reorder_format identifies AOCL-DLP, native
+    // BRGEMM, or the custom-kernel VNNI layout. Only the custom-kernel case may
+    // be aliased directly; native/AOCL inputs need a validated conversion.
     // It is CK-ONLY: any standard/AOCL fallback would read the packed bytes as
     // raw and silently corrupt results, so the no-CK guard below refuses it.
     // AOCL-blocked provenance is separate: prepare_for_call unreorders it only
@@ -4642,22 +4638,41 @@ void n_tile_execute(const std::vector<char> &layout,
     std::vector<bool> weights_prepacked(static_cast<size_t>(num_ops), false);
     std::vector<bool> weights_aocl_prepacked(
             static_cast<size_t>(num_ops), false);
+    std::vector<bool> weights_native_prepacked(
+            static_cast<size_t>(num_ops), false);
     std::vector<bool> weights_aocl_sym_prepacked(
             static_cast<size_t>(num_ops), false);
     bool any_ck_prepacked_b = false;
     bool any_aocl_prepacked_b = false;
+    bool any_native_prepacked_b = false;
     bool any_q4k = false;
     bool any_unsupported_prepacked_b = false;
+    int caller_prepacked_pack_nr = 0;
     for (int i = 0; i < num_ops; ++i) {
         if (M[i] <= 0 || static_cast<size_t>(i) >= params.size()
                 || params[i].mem_format_b != 'r') {
             continue;
         }
-        if (params[i].lowoha_algo == matmul_algo_t::moe_custom_kernel) {
+        if (is_custom_kernel_prepacked_weight(params[i])) {
+            const bool split_halves_tag
+                    = is_split_halves_custom_kernel_prepacked_weight(params[i]);
+            const bool split_halves_execution
+                    = custom_act == grp_matmul_gated_act_t::silu_and_mul
+                    || custom_act == grp_matmul_gated_act_t::gelu_and_mul;
+            if (split_halves_tag != split_halves_execution) {
+                any_unsupported_prepacked_b = true;
+                continue;
+            }
+            const int tag_nr = custom_kernel::plan_pack_nr(K[i], N[i]);
+            if (caller_prepacked_pack_nr != 0
+                    && caller_prepacked_pack_nr != tag_nr) {
+                any_unsupported_prepacked_b = true;
+                continue;
+            }
+            caller_prepacked_pack_nr = tag_nr;
             weights_prepacked[i] = true;
             any_ck_prepacked_b = true;
-        } else if (params[i].lowoha_algo == matmul_algo_t::none
-                || params[i].lowoha_algo == matmul_algo_t::aocl_dlp_blocked) {
+        } else if (is_aocl_prepacked_weight(params[i])) {
             // Do not unreorder here. The CK dispatcher performs it only after
             // every CK contract check succeeds; standard fallbacks continue
             // to consume this original blocked pointer. Scalar prepack
@@ -4682,6 +4697,9 @@ void n_tile_execute(const std::vector<char> &layout,
                                 p.quant_params, src_scale_count, M[i], N[i])
                             || pending_dynamic_sym_scale);
             any_aocl_prepacked_b = true;
+        } else if (is_native_prepacked_weight(params[i])) {
+            weights_native_prepacked[i] = true;
+            any_native_prepacked_b = true;
         } else {
             any_unsupported_prepacked_b = true;
         }
@@ -4854,11 +4872,12 @@ void n_tile_execute(const std::vector<char> &layout,
                 ck_group_size, ck_w4_wei_scale_grp_stride,
                 weights_aocl_prepacked, num_threads, ck_weight_cache_mode,
                 /*allow_in_place=*/(!fused_epilogue || tight_fused_epilogue)
-                        && !any_aocl_prepacked_b
+                        && !any_aocl_prepacked_b && !any_native_prepacked_b
                         && (q8_ck_inplace || ck_inplace_licence
                                 || !is_grp_auto_mixed_inplace_active()),
                 ck_wei_caps, ck_w4_src_scale_groups, weights_aocl_sym_prepacked,
-                aocl_unreorder_group_size, ck_pack_scales, ck_pack_scale_ld);
+                aocl_unreorder_group_size, ck_pack_scales, ck_pack_scale_ld,
+                weights_native_prepacked, caller_prepacked_pack_nr);
     }
     custom_kernel::Bf16DecodeRoute qwen_bf16_route
             = custom_kernel::Bf16DecodeRoute::none;
@@ -5082,13 +5101,15 @@ void n_tile_execute(const std::vector<char> &layout,
     // Checked again after the DQ-INT8 fused fallback below, which can still
     // clear `use_custom`.
     const auto ck_only_weights_without_ck = [&]() {
-        if (use_custom || (!any_ck_prepacked_b && !any_in_place_b)) {
+        if (use_custom
+                || (!any_ck_prepacked_b && !any_native_prepacked_b
+                        && !any_in_place_b)) {
             return false;
         }
-        if (any_ck_prepacked_b) {
-            apilog_error(
-                    "n_tile_execute: mem_format_b='r' (pre-reordered VNNI "
-                    "weight) "
+        if (any_ck_prepacked_b || any_native_prepacked_b) {
+            apilog_error("n_tile_execute: mem_format_b='r' (",
+                    any_native_prepacked_b ? "native BRGEMM" : "CK VNNI",
+                    " weight) "
                     "but the custom kernel did not engage (kctx.enabled=",
                     kctx.enabled,
                     "); a prepacked weight has no safe non-CK "
@@ -5107,7 +5128,7 @@ void n_tile_execute(const std::vector<char> &layout,
                     "that also feed calls the custom kernel cannot serve.");
         }
         if (execution_path_out != nullptr) {
-            *execution_path_out = any_ck_prepacked_b
+            *execution_path_out = (any_ck_prepacked_b || any_native_prepacked_b)
                     ? kGrpMatmulErrPrepackedNoCk
                     : kGrpMatmulErrPackedInPlaceNoCk;
         }
@@ -5593,14 +5614,16 @@ void n_tile_execute(const std::vector<char> &layout,
     }
     if (ck_only_weights_without_ck()) { return; }
 
-    // Caller CK-VNNI bytes have no non-CK interpretation. Hoist validation is
-    // deliberately later than initial CK preparation, so re-check after it:
-    // otherwise one bad INT8 expert can send a tile to AOCL with the original
-    // CK-packed pointer and silently treat it as raw.
-    if (any_int8_tile_falls_back && any_ck_prepacked_b) {
+    // Caller CK-VNNI and native-BRGEMM bytes have no direct AOCL
+    // interpretation. Hoist validation is deliberately later than initial CK
+    // preparation, so re-check after it: otherwise one bad INT8 expert can
+    // send a tile to AOCL with the original packed pointer and silently treat
+    // it as raw/blocked weights.
+    if (any_int8_tile_falls_back
+            && (any_ck_prepacked_b || any_native_prepacked_b)) {
         apilog_error(
                 "n_tile_execute: INT8 source setup declined after accepting a "
-                "CK-prepacked weight; no raw/AOCL fallback exists");
+                "CK/native-prepacked weight; no raw/AOCL fallback exists");
         if (execution_path_out != nullptr) {
             *execution_path_out = kGrpMatmulErrPrepackedNoCk;
         }
@@ -5685,8 +5708,8 @@ void n_tile_execute(const std::vector<char> &layout,
     // A call that must stay on the custom kernel skips the planner's AUTO
     // demotions: an ALGO-3 MoE call, or weights only the kernel can read.
     const bool ck_required = use_custom
-            && (auto_algo3_moe || any_ck_prepacked_b || any_in_place_b
-                    || any_q4k || mxfp4_ck_only);
+            && (auto_algo3_moe || any_ck_prepacked_b || any_native_prepacked_b
+                    || any_in_place_b || any_q4k || mxfp4_ck_only);
     GroupNTilePlan plan = plan_group_n_tile(topo, algo, nr_align,
             fused_epilogue, use_custom, /*ck_int8_at_plan_time=*/is_int8_call,
             ck_required, M, N, K);
@@ -6133,8 +6156,8 @@ void n_tile_execute(const std::vector<char> &layout,
                             "split. "
                             "Sequential CK wiring is a planned follow-up.");
                 }
-                if (any_q4k || any_ck_prepacked_b || any_in_place_b
-                        || mxfp4_ck_only) {
+                if (any_q4k || any_ck_prepacked_b || any_native_prepacked_b
+                        || any_in_place_b || mxfp4_ck_only) {
                     apilog_error(any_q4k
                                     ? "n_tile_execute: Sequential drops the "
                                       "Q4_K offset; failing the call"
@@ -6147,7 +6170,7 @@ void n_tile_execute(const std::vector<char> &layout,
                                       "Failing the call.");
                     if (execution_path_out != nullptr) {
                         *execution_path_out = any_q4k ? kGrpNTileErrUndefinedDst
-                                : any_ck_prepacked_b
+                                : any_ck_prepacked_b || any_native_prepacked_b
                                 ? kGrpMatmulErrPrepackedNoCk
                                 : any_in_place_b
                                 ? kGrpMatmulErrPackedInPlaceNoCk

@@ -767,28 +767,23 @@ inline bool m_tile_supported(const std::vector<char> &layout,
         //       identical to ALGO 1's per-expert call, just sliced over M, so
         //       there is no reason to demote it to ALGO 1.
         //
-        // Separately, `allow_prepacked_b` (set only by the N-tile safety probe)
-        // accepts a caller-prepacked custom-kernel VNNI 'r' weight that ALGO 3
-        // can consume directly.  'r' alone is ambiguous (it also marks
-        // AOCL-DLP-blocked and GGML unpack+reorder outputs, whose physical
-        // layout the CK kernel cannot read), so the carve-out ALSO requires
-        // lowoha_algo==moe_custom_kernel — matching the CK-VNNI classifier in
-        // n_tile_execute and the CK-only-or-fail guard.  (The N-tile path itself
-        // still re-validates the reordered-weight case in `n_tile_supported`,
-        // which column-slices the weight.)  Everything else still requires
-        // plain row-major ('n') + unpacked (pack_format_b == 0).
+        // Separately, `allow_prepacked_b` accepts caller-prepacked CK VNNI
+        // directly and AOCL/native formats through their validated CK
+        // conversions. reorder_format disambiguates the three layouts.
         const bool reordered_pergroup_dyn_s8
                 = params[i].dtypes.wei == data_type_t::s8
                 && params[i].dtypes.compute == data_type_t::s8
                 && params[i].quant_params.src_zp.buff == nullptr
-                && params[i].dynamic_quant && params[i].mem_format_b == 'r'
+                && params[i].dynamic_quant
+                && is_aocl_prepacked_weight(params[i])
                 && params[i].quant_params.src_scale.dims.size() == 2
                 && params[i].quant_params.src_scale.dims[1] > 1;
         const bool reordered_pergroup_static_s8
                 = params[i].dtypes.wei == data_type_t::s8
                 && params[i].dtypes.compute == data_type_t::s8
                 && params[i].quant_params.src_zp.buff == nullptr
-                && !params[i].dynamic_quant && params[i].mem_format_b == 'r'
+                && !params[i].dynamic_quant
+                && is_aocl_prepacked_weight(params[i])
                 && params[i].quant_params.src_scale.buff != nullptr
                 && params[i].quant_params.src_scale.dims.size() == 2
                 && params[i].quant_params.src_scale.dims[0]
@@ -797,9 +792,7 @@ inline bool m_tile_supported(const std::vector<char> &layout,
         const bool reordered_pergroup_s8
                 = reordered_pergroup_dyn_s8 || reordered_pergroup_static_s8;
         const bool ck_prepacked_b_ok = allow_prepacked_b
-                && params[i].mem_format_b == 'r'
-                && params[i].lowoha_algo
-                        == zendnnl::common::matmul_algo_t::moe_custom_kernel;
+                && is_custom_kernel_prepacked_weight(params[i]);
         const bool aocl_prepacked_bf16
                 = params[i].dtypes.src == data_type_t::bf16
                 && params[i].dtypes.wei == data_type_t::bf16
@@ -827,17 +820,19 @@ inline bool m_tile_supported(const std::vector<char> &layout,
                 && params[i].postop_.empty();
         const bool aocl_prepacked_for_ck_ok = allow_prepacked_b
                 && get_grp_matmul_custom_kernel()
-                && params[i].mem_format_b == 'r'
-                && (params[i].lowoha_algo
-                                == zendnnl::common::matmul_algo_t::none
-                        || params[i].lowoha_algo
-                                == zendnnl::common::matmul_algo_t::
-                                        aocl_dlp_blocked)
+                && is_aocl_prepacked_weight(params[i])
+                && (aocl_prepacked_bf16 || aocl_prepacked_f16
+                        || aocl_prepacked_static_u8s8 || aocl_prepacked_sym_int8
+                        || aocl_prepacked_s4);
+        const bool native_prepacked_for_ck_ok = allow_prepacked_b
+                && get_grp_matmul_custom_kernel()
+                && is_native_prepacked_weight(params[i])
                 && (aocl_prepacked_bf16 || aocl_prepacked_f16
                         || aocl_prepacked_static_u8s8 || aocl_prepacked_sym_int8
                         || aocl_prepacked_s4);
         if (params[i].mem_format_b != 'n' && !reordered_pergroup_s8
-                && !ck_prepacked_b_ok && !aocl_prepacked_for_ck_ok) {
+                && !ck_prepacked_b_ok && !aocl_prepacked_for_ck_ok
+                && !native_prepacked_for_ck_ok) {
             return false;
         }
         if (params[i].packing.pack_format_b != 0 && !reordered_pergroup_s8) {

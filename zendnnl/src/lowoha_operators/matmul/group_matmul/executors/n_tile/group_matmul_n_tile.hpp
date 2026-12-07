@@ -275,7 +275,9 @@ inline void prepare_n_tile_custom_kernel(grp_matmul_gated_act_t act,
         // Per-expert scales a four-bit format stores in its pack (MXFP4's
         // f8_e8m0 `{G, N}`) and their row strides; empty for every other call.
         const std::vector<const void *> &pack_scales = {},
-        const std::vector<int> &pack_scale_ld = {}) {
+        const std::vector<int> &pack_scale_ld = {},
+        const std::vector<bool> &weights_native_prepacked = {},
+        int caller_prepacked_pack_nr = 0) {
     if (!get_grp_matmul_custom_kernel()) { return; }
     // Master CK env is ON; gate the DQ-INT8 sub-toggle separately so
     // operators can toggle int8 without disabling bf16.  The int8 CK path
@@ -306,7 +308,7 @@ inline void prepare_n_tile_custom_kernel(grp_matmul_gated_act_t act,
             weights_aocl_prepacked, num_threads, weight_cache_mode,
             allow_in_place, wei_capacities, src_scale_groups,
             weights_aocl_sym_prepacked, aocl_unreorder_group_size, pack_scales,
-            pack_scale_ld);
+            pack_scale_ld, weights_native_prepacked, caller_prepacked_pack_nr);
 }
 
 /// Effective N-column alignment for the per-thread split:

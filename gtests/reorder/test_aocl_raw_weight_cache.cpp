@@ -112,7 +112,8 @@ void run_derived_ck_cache_case(
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = 4;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::bf16;
     prepack.prepack.src_dtype = data_type_t::bf16;
     prepack.prepack.K = K;
@@ -212,7 +213,8 @@ void run_derived_ck_cache_f16_case(
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
     prepack.num_threads = 4;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = data_type_t::f16;
     prepack.prepack.src_dtype = data_type_t::f16;
     prepack.prepack.K = K;
@@ -296,7 +298,8 @@ void run_derived_ck_cache_quant_case(bool s4) {
 
     reorder::reorder_params_t prepack;
     prepack.is_prepack = true;
-    prepack.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    prepack.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::aocl_dlp;
     prepack.prepack.wei_dtype = s4 ? data_type_t::s4 : data_type_t::s8;
     prepack.prepack.src_dtype = data_type_t::s8;
     prepack.prepack.K = K;

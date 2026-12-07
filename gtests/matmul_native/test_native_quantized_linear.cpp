@@ -81,7 +81,7 @@ enum class route_t {
     process,
     per_call, ///< the raw weight, lowoha_algo native_brgemm_blocked
     /// The weight prepacked for the native BRGEMM (a reorder_direct prepack
-    /// of algo native_brgemm), passed with lowoha_algo native_brgemm.
+    /// of format native_brgemm), passed with blocked native execution.
     prepacked,
 };
 
@@ -191,7 +191,8 @@ struct linear_t {
     nt::buffer_t prepacked() const {
         ro::reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = matmul_algo_t::native_brgemm;
+        rp.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
         rp.prepack.src_dtype
                 = wei_dt == data_type_t::s8 ? data_type_t::u8 : wei_dt;
         rp.prepack.wei_dtype = wei_dt;
@@ -231,7 +232,9 @@ struct linear_t {
             if (packed.get() == nullptr) return status_t::failure;
             c.wei = packed.get();
             c.params.mem_format_b = 'r';
-            c.params.lowoha_algo = matmul_algo_t::native_brgemm;
+            c.params.reorder_format.format
+                    = zendnnl::lowoha::packed_format::native_brgemm;
+            c.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
             status_t checked = status_t::success;
             const char *why = nullptr;
             prepacked_served
@@ -319,10 +322,28 @@ mm::matmul_post_op op_of(post_op_type_t type,
     return po;
 }
 
+/// The reference backend retains its finite-bounds contract.  Give it the
+/// finite representation equivalent to native's open clip sides.
+nt::buffer_t reference_with_open_clips(const linear_t &l) {
+    linear_t reference = l;
+    const bool int_dst = l.dst_dt == data_type_t::s32
+            || l.dst_dt == data_type_t::s8 || l.dst_dt == data_type_t::u8;
+    const float top
+            = int_dst ? 2147483520.0f : std::numeric_limits<float>::max();
+    const float bottom
+            = int_dst ? -2147483648.0f : std::numeric_limits<float>::lowest();
+    for (mm::matmul_post_op &po : reference.ops) {
+        if (po.po_type != post_op_type_t::clip) continue;
+        if (std::isinf(po.alpha)) po.alpha = po.alpha > 0 ? top : bottom;
+        if (std::isinf(po.beta)) po.beta = po.beta > 0 ? top : bottom;
+    }
+    return reference.reference();
+}
+
 /// Runs l on every route and compares each result with the reference; the
 /// native BRGEMM serves every one.
 void expect_native_matches_reference(const linear_t &l) {
-    const nt::buffer_t ref = l.reference();
+    const nt::buffer_t ref = reference_with_open_clips(l);
     for (const route_t route : kRoutes) {
         SCOPED_TRACE(route_name(route));
         nt::buffer_t dst = l.fresh_dst();
@@ -612,8 +633,8 @@ TEST(NativeQuantizedLinear, ClipWithAnInfiniteBound) {
             // A finite bound no result reaches is no bound either.
             EXPECT_TRUE(same(result({op_of(post_op_type_t::clip, -inf, 2.0f)}),
                     result({op_of(post_op_type_t::clip, -1e30f, 2.0f)})));
-            // The reference kernel takes the bound too under a selection of
-            // the native BRGEMM.
+            // Compare every native selection with the reference kernel's
+            // equivalent finite-bound representation.
             const nt::algo_pin_t on(matmul_algo_t::native_brgemm_blocked);
             l.ops = {op_of(post_op_type_t::clip, -inf, 2.0f)};
             expect_native_matches_reference(l);
@@ -640,12 +661,10 @@ TEST(NativeQuantizedLinear, ClipWithAnInfiniteBound) {
     }
 }
 
-// The same clips off the native BRGEMM.  A call of a process that names no
-// native algorithm, which names none itself, is held to finite bounds as
-// before: it fails and writes nothing.  Under ZENDNNL_MATMUL_ALGO=3 a call
-// that runs on another route (here one that names AOCL-DLP blocked) takes
-// an infinite bound as the largest finite value of its side, which no
-// result reaches.
+// The same clips off the native BRGEMM.  A non-native call is held to finite
+// bounds and writes nothing on failure.  An explicit AOCL API selection keeps
+// that contract even under ZENDNNL_MATMUL_ALGO=3 because API policy outranks
+// the process environment.
 TEST(NativeQuantizedLinear, ClipWithAnInfiniteBoundOffTheNativeBrgemm) {
     const float inf = std::numeric_limits<float>::infinity();
     uint32_t seed = 25000;
@@ -662,11 +681,6 @@ TEST(NativeQuantizedLinear, ClipWithAnInfiniteBoundOffTheNativeBrgemm) {
             SCOPED_TRACE("clip " + std::to_string(bounds.first) + " .. "
                     + std::to_string(bounds.second));
             l.ops = {op_of(post_op_type_t::clip, bounds.first, bounds.second)};
-            nt::buffer_t ref;
-            {
-                const nt::algo_pin_t on(matmul_algo_t::native_brgemm_blocked);
-                ref = l.reference();
-            }
             for (const matmul_algo_t process :
                     {matmul_algo_t::none, kAlgoOffNative}) {
                 const nt::algo_pin_t off(process);
@@ -682,9 +696,9 @@ TEST(NativeQuantizedLinear, ClipWithAnInfiniteBoundOffTheNativeBrgemm) {
             nt::call_t c = l.call(dst.get());
             c.params.weight_cache_type = 0;
             c.params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
-            ASSERT_EQ(nt::run_matmul(c), status_t::success);
+            EXPECT_EQ(nt::run_matmul(c), status_t::failure);
+            EXPECT_EQ(std::memcmp(dst.get(), l.held.get(), l.dst_bytes()), 0);
             EXPECT_EQ(nt::native_layouts(l.wei.get()), 0u);
-            EXPECT_TRUE(l.matches(dst, ref));
         }
     }
     mm::clear_matmul_weight_caches();

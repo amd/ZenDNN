@@ -4255,7 +4255,8 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
         tensor_t &output_tensor_ref, uint64_t batch_size, uint64_t m,
         uint64_t n, uint64_t k, const float rtol, const float epsilon,
         bool &is_comparison_successful, bool enable_f32_relaxation, float alpha,
-        float beta) {
+        float beta, const std::vector<post_op_type_t> *po_types,
+        const std::vector<tensor_t> *binary_tensors) {
 #if ENABLE_F32_RELAXATION
     enable_f32_relaxation = true;
 #endif
@@ -4273,6 +4274,7 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
     constexpr float F32_EPS_SLACK = 9e-4f;
 
     const bool is_f32 = output_tensor.get_data_type() == data_type_t::f32;
+    const auto scale_operands = make_scale_operands(po_types, binary_tensors);
 
     log_verbose("abs_bound: ", abs_bound);
 
@@ -4300,21 +4302,41 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
             float actual_val = output_tensor.at({bs, i, j});
             float ref_val = output_tensor_ref.at({bs, i, j});
             float abs_err = fabs(ref_val - actual_val);
+            // Match the 2D comparator's propagation through binary_mul/div.
+            // A 2D operand is shared by every batch; a 3D operand names the
+            // corresponding batch (or broadcasts a leading dimension of 1).
+            float amplification = 1.0f;
+            for (const scale_operand_t &operand : scale_operands) {
+                const auto dims = operand.tensor->get_size();
+                const uint64_t row = operand.bcast_row ? 0 : i;
+                const uint64_t col = operand.bcast_col ? 0 : j;
+                const float factor = std::fabs(dims.size() >= 3
+                                ? operand.tensor->at(
+                                          {dims[dims.size() - 3] == 1 ? 0 : bs,
+                                                  row, col})
+                                : operand.tensor->at({row, col}));
+                amplification = operand.divides ? amplification / factor
+                                                : amplification * factor;
+            }
+            if (!scale_operands.empty()) {
+                amplification = std::max(amplification, 1.0f);
+            }
+            const float scaled_bound = abs_bound * amplification;
 
             float allowed_err;
             if (enable_f32_relaxation && is_f32) {
                 if (fabs(ref_val) < ZERO_REF_THRESH) {
                     // Zero-reference F32 path
-                    allowed_err = std::max(abs_bound, ABS_ZERO_TOL_F32)
+                    allowed_err = std::max(scaled_bound, ABS_ZERO_TOL_F32)
                             + F32_EPS_SLACK;
                 } else {
                     // Normal F32 path with small slack
-                    allowed_err
-                            = abs_bound + rtol * fabs(ref_val) + F32_EPS_SLACK;
+                    allowed_err = scaled_bound + rtol * fabs(ref_val)
+                            + F32_EPS_SLACK;
                 }
             } else {
                 // Default path
-                allowed_err = abs_bound + rtol * fabs(ref_val);
+                allowed_err = scaled_bound + rtol * fabs(ref_val);
             }
 
             // A skipped store leaves the prefilled NaN. `NaN > allowed_err`
@@ -4327,7 +4349,8 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
                         " , ref(", bs, ",", i, ",", j, "): ", ref_val);
                 log_verbose("abs_error: ", abs_err,
                         " , allowed_err: ", allowed_err,
-                        " , abs_bound: ", abs_bound);
+                        " , abs_bound: ", abs_bound,
+                        " , scaled_bound: ", scaled_bound);
                 is_comparison_successful = false;
             }
         }

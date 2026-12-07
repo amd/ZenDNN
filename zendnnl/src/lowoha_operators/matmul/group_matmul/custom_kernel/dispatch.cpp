@@ -527,7 +527,9 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         const std::vector<bool> &weights_aocl_sym_prepacked,
         int aocl_unreorder_group_size,
         const std::vector<const void *> &pack_scales,
-        const std::vector<int> &pack_scale_ld) {
+        const std::vector<int> &pack_scale_ld,
+        const std::vector<bool> &weights_native_prepacked,
+        int caller_prepacked_pack_nr) {
 
     // Reset the full CallContext to defaults on entry.  Callers may
     // reuse a single context across calls (e.g. an OMP region that
@@ -926,11 +928,13 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
 
     // ── Pack-NR planner — uniform across experts in any call we
     // accept (the caller has already asserted N uniformity diagnostically). ──
-    int pack_nr = 0;
-    for (int i = 0; i < num_ops; ++i) {
-        if (M[i] <= 0) continue;
-        pack_nr = plan_pack_nr(K[i], N[i]);
-        break; // first active expert is representative
+    int pack_nr = caller_prepacked_pack_nr;
+    if (pack_nr == 0) {
+        for (int i = 0; i < num_ops; ++i) {
+            if (M[i] <= 0) continue;
+            pack_nr = plan_pack_nr(K[i], N[i]);
+            break; // first active expert is representative
+        }
     }
     if (pack_nr != kNRMin && pack_nr != kNRMax) {
         return refuse("N_not_multiple_of_pack_nr",
@@ -1216,10 +1220,15 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         const bool aocl_sym_prepacked_i = !weights_aocl_sym_prepacked.empty()
                 && static_cast<size_t>(i) < weights_aocl_sym_prepacked.size()
                 && weights_aocl_sym_prepacked[i];
-        if (prepacked_i && aocl_prepacked_i) {
+        const bool native_prepacked_i = !weights_native_prepacked.empty()
+                && static_cast<size_t>(i) < weights_native_prepacked.size()
+                && weights_native_prepacked[i];
+        const int provenance_count = static_cast<int>(prepacked_i)
+                + static_cast<int>(aocl_prepacked_i)
+                + static_cast<int>(native_prepacked_i);
+        if (provenance_count > 1) {
             return refuse("conflicting_prepacked_weight_provenance",
-                    "one expert cannot be both CK-VNNI-packed and "
-                    "AOCL-DLP-blocked");
+                    "one expert cannot carry more than one packed format");
         }
         if (prepacked_i) {
             if (variant_is_w4) {
@@ -1259,9 +1268,10 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         // into the arena before publication.
         const void *ck_weight = weight[i];
         int ck_ldb = ldb[i];
-        if (aocl_prepacked_i) {
+        if (aocl_prepacked_i || native_prepacked_i) {
             // AOCL's one four-bit inverse is INT4's.
-            const bool aocl_s4 = variant_is_w4 && wei_dtype == data_type_t::s4;
+            const bool packed_s4
+                    = variant_is_w4 && wei_dtype == data_type_t::s4;
             const bool bf16_variant
                     = out.variant == KernelVariant::kBF16_BF16_BF16
                     || out.variant == KernelVariant::kBF16_BF16_F32;
@@ -1272,8 +1282,9 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                     && !static_u8s8_variant
                     && out.compute_int == IntCompute::kS8_Sym
                     && aocl_sym_prepacked_i;
-            if (!bf16_variant && !variant_is_f16 && !aocl_s4
-                    && !static_u8s8_variant && !sym_int8_variant) {
+            if (aocl_prepacked_i && !bf16_variant && !variant_is_f16
+                    && !packed_s4 && !static_u8s8_variant
+                    && !sym_int8_variant) {
                 return refuse("aocl_unreorder_unsupported_variant",
                         "AOCL unreorder-to-CK does not support this variant; "
                         "dynamic asymmetric INT8 keeps its AOCL fallback");
@@ -1282,7 +1293,31 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
             std::shared_ptr<void> derived_ck_weight;
             status_t conversion_status = status_t::failure;
             const char *family_name = "bf16";
-            if (aocl_s4) {
+            if (native_prepacked_i && packed_s4) {
+                family_name = "native_s8s4";
+                conversion_status = get_or_cache_native_ck_weight_s4(weight[i],
+                        K[i], N[i], ldb[i], transB[i], num_threads, pack_nr,
+                        interleave_split_halves, group_size, derived_ck_weight,
+                        &derived_cache_hit, wc_mode);
+            } else if (native_prepacked_i && variant_is_int8) {
+                family_name = "native_s8";
+                conversion_status = get_or_cache_native_ck_weight_int8(
+                        weight[i], K[i], N[i], ldb[i], transB[i], num_threads,
+                        pack_nr, interleave_split_halves, derived_ck_weight,
+                        &derived_cache_hit, wc_mode);
+            } else if (native_prepacked_i && variant_is_f16) {
+                family_name = "native_f16";
+                conversion_status = get_or_cache_native_ck_weight_f16(weight[i],
+                        K[i], N[i], ldb[i], transB[i], num_threads, pack_nr,
+                        interleave_split_halves, derived_ck_weight,
+                        &derived_cache_hit, wc_mode);
+            } else if (native_prepacked_i) {
+                family_name = "native_bf16";
+                conversion_status = get_or_cache_native_ck_weight(weight[i],
+                        K[i], N[i], ldb[i], transB[i], num_threads, pack_nr,
+                        interleave_split_halves, derived_ck_weight,
+                        &derived_cache_hit, wc_mode);
+            } else if (packed_s4) {
                 family_name = "s8s4_sym";
                 conversion_status = get_or_cache_aocl_ck_weight_s4(weight[i],
                         K[i], N[i], ldb[i], transB[i], num_threads, pack_nr,
@@ -1314,12 +1349,14 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                         &derived_cache_hit, wc_mode);
             }
             if (conversion_status != status_t::success || !derived_ck_weight) {
-                return refuse("aocl_to_ck_conversion_failed",
-                        "CK declined; AOCL fallback keeps the original "
-                        "blocked weight");
+                return refuse("packed_to_ck_conversion_failed",
+                        native_prepacked_i
+                                ? "native-to-CK conversion failed"
+                                : "CK declined; AOCL fallback keeps the "
+                                  "original blocked weight");
             }
             out.aocl_custom_kernel_weight_leases[i] = derived_ck_weight;
-            if (aocl_s4) {
+            if (packed_s4) {
                 out.packed_ptrs_w4[i]
                         = static_cast<const int8_t *>(derived_ck_weight.get());
             } else if (variant_is_int8) {
@@ -1332,7 +1369,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                 out.packed_ptrs[i] = static_cast<const bfloat16_t *>(
                         derived_ck_weight.get());
             }
-            apilog_verbose("[GRP_MATMUL.CK AOCL->CK] expert=", i,
+            apilog_verbose("[GRP_MATMUL.CK PACKED->CK] expert=", i, " source=",
+                    (native_prepacked_i ? "native_brgemm" : "aocl_dlp"),
                     " family=", family_name,
                     " cache=", (derived_cache_hit ? "hit" : "miss"),
                     " K=", K[i], " N=", N[i], " transB=", (transB[i] ? 1 : 0));

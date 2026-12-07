@@ -108,9 +108,7 @@ inline matmul_algo_t resolve_expert_backend(int group_schedule,
     // A reordered weight with AOCL (or legacy unset) provenance must remain
     // on AOCL even when the process-wide backend resolves differently.
     // Reinterpreting those blocked bytes as oneDNN/native/raw is invalid.
-    if (params.mem_format_b == 'r'
-            && (params.lowoha_algo == matmul_algo_t::none
-                    || params.lowoha_algo == matmul_algo_t::aocl_dlp_blocked)) {
+    if (is_aocl_prepacked_weight(params)) {
         return matmul_algo_t::aocl_dlp_blocked;
     }
     return is_w4a8_config(params)

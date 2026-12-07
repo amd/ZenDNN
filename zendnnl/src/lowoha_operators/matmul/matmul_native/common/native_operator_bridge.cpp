@@ -39,7 +39,7 @@ namespace {
 reorder::reorder_params_t aocl_prepack_params(
         int K, int N, int ldb, bool transB, bool int8_u8s8) {
     reorder::reorder_params_t params;
-    params.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    params.prepack.format_tag.format = packed_format::aocl_dlp;
     params.prepack.wei_dtype = int8_u8s8 ? data_type_t::s8 : data_type_t::bf16;
     params.prepack.src_dtype = int8_u8s8 ? data_type_t::u8 : data_type_t::bf16;
     params.prepack.K = K;
@@ -109,8 +109,7 @@ size_t aocl_prepack_bytes(int K, int N, int ldb, bool transB, bool int8_u8s8) {
     reorder::reorder_params_t params
             = aocl_prepack_params(K, N, ldb, transB, int8_u8s8);
     params.is_prepack = true;
-    const size_t bytes
-            = reorder::weight_prepack_size_for_requested_algo(params);
+    const size_t bytes = reorder::weight_prepack_size(params);
     if (bytes != 0) {
         entry_t &e = entries[next];
         e.K = K;
@@ -146,7 +145,7 @@ size_t aocl_prepack_bytes(data_type_t src, data_type_t wei, int group, int K,
             && (wei == data_type_t::s8 || wei == data_type_t::s4))
         params.prepack.sym_group_size = group;
     params.is_prepack = true;
-    return reorder::weight_prepack_size_for_requested_algo(params);
+    return reorder::weight_prepack_size(params);
 #endif
 }
 

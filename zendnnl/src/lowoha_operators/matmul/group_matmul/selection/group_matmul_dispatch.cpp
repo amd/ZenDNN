@@ -36,6 +36,7 @@
 #include <climits>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,7 +55,9 @@
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
 #include "lowoha_operators/matmul/group_matmul/executors/sequential/sequential_experts.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/multilevel/parallel_multilevel.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "mxfp4_route.hpp"
+#include "native_prepack_policy.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -281,6 +284,9 @@ bool group_matmul_execute(const std::vector<char> &layout,
     // serial Sequential.
     const bool custom_kernel_en
             = group_matmul_custom_kernel_candidate(params, M, N, fused_act);
+    bool native_ck_eligible = grouped_native_ck_eligible(transA, transB, M, N,
+            K, alpha, ldb, bias, beta, ldc, is_weights_const, params, fused_act,
+            act_dtype, custom_kernel_en);
 
     // ── WEIGHT_CACHE=2 (in-place) safety downgrade for grouped matmul ─────
     // In-place reorder/pack mutates the caller's weight buffer into a
@@ -326,6 +332,7 @@ bool group_matmul_execute(const std::vector<char> &layout,
     const bool single_expert_epilogue_ok = M.size() != 1
             || single_expert_ck_epilogue_supported(alpha[0], beta[0], bias[0],
                     /*tight=*/ldc[0] == N[0] / 2, fused_act, act_dtype);
+    native_ck_eligible = native_ck_eligible && single_expert_epilogue_ok;
     // The call's verdicts, classified once for the licence, the selector,
     // the executor and prepack (`grp_matmul_call_route`).
     grp_matmul_call_route route;
@@ -334,6 +341,7 @@ bool group_matmul_execute(const std::vector<char> &layout,
                       M, N, K, params, fused_act, num_threads)
             : single_expert_ck_t {};
     route.moe_family = grp_matmul_auto_algo3_family(M, N, K, params);
+    route.native_ck_eligible = native_ck_eligible;
     // The custom-kernel layout licence matters only where the pack can take
     // the caller's buffer: a BF16 / FP16 MoE layer or a covered single
     // expert.  An INT8 / W4A8 MoE layer's pack is out of place, so it keeps
@@ -385,6 +393,43 @@ bool group_matmul_execute(const std::vector<char> &layout,
     const int use_algo
             = group_matmul_algo_select(layout, M, N, K, params, num_threads,
                     &algo_trace, fused_act, single_expert_epilogue_ok, &route);
+
+    std::vector<const void *> fallback_weight;
+    std::vector<std::shared_ptr<void>> native_aocl_leases;
+    const std::vector<const void *> *effective_weight = &weight;
+    if (use_algo != 3 || !native_ck_eligible) {
+        for (size_t i = 0; i < params.size() && i < M.size(); ++i) {
+            if (M[i] <= 0 || !is_native_prepacked_weight(params[i])) continue;
+            if (fallback_weight.empty()) {
+                fallback_weight = weight;
+                native_aocl_leases.resize(params.size());
+            }
+            bool cache_hit = false;
+            const status_t st = get_or_cache_native_aocl_weight(weight[i], K[i],
+                    N[i], ldb[i], transB[i], num_threads, params[i],
+                    is_weights_const[i], native_aocl_leases[i], &cache_hit,
+                    /*allow_group_fallback=*/true, M[i]);
+            if (st != status_t::success || !native_aocl_leases[i]) {
+                log_error(
+                        "group_matmul: native-to-AOCL fallback conversion "
+                        "failed for expert ",
+                        i);
+                if (execution_path_out != nullptr)
+                    *execution_path_out = kGrpMatmulErrPrepackedNoCk;
+                return false;
+            }
+            fallback_weight[i] = native_aocl_leases[i].get();
+            params[i].reorder_format.format = packed_format::aocl_dlp;
+            params[i].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+            params[i].wei_buffer_capacity_bytes = 0;
+            params[i].weight_cache_type = 0;
+            apilog_verbose("[GRP_MATMUL NATIVE->AOCL] expert=", i,
+                    " cache=", (cache_hit ? "hit" : "miss"), " K=", K[i],
+                    " N=", N[i]);
+        }
+        if (!fallback_weight.empty()) effective_weight = &fallback_weight;
+    }
+    const std::vector<const void *> &exec_weight = *effective_weight;
 
     bool any_q4k = false;
     for (size_t i = 0; i < M.size() && i < params.size(); ++i) {
@@ -700,12 +745,9 @@ bool group_matmul_execute(const std::vector<char> &layout,
     // _direct returns status_t::failure on this value).  ALGO 3 itself
     // re-checks CK engagement and raises the same sentinel from n_tile_execute.
     //
-    // Detection MUST match the CK-VNNI classifier in n_tile_execute:
-    // `mem_format_b == 'r'` is ambiguous (it also marks AOCL-DLP-blocked
-    // and GGML unpack+reorder outputs), so gate on
-    // `lowoha_algo == moe_custom_kernel`.  An AOCL-blocked / GGML-reordered
-    // 'r' weight is legitimately consumable by the non-CK executors, so it
-    // must NOT trip this guard.
+    // Detection MUST match the packed-format classifier in n_tile_execute.
+    // CK and native formats require ALGO 3 (native is converted there), while
+    // an AOCL-DLP 'r' weight remains consumable by non-CK executors.
     //
     // A buffer an earlier in-place CK pack (WEIGHT_CACHE=2) rewrote is in the
     // same position while still marked 'n': it holds the custom-kernel image,
@@ -718,7 +760,8 @@ bool group_matmul_execute(const std::vector<char> &layout,
 #endif
         for (size_t i = 0; i < params.size() && i < M.size(); ++i) {
             if (M[i] <= 0 || params[i].mem_format_b != 'r') { continue; }
-            if (params[i].lowoha_algo == matmul_algo_t::moe_custom_kernel) {
+            if (is_custom_kernel_prepacked_weight(params[i])
+                    || is_native_prepacked_weight(params[i])) {
                 has_prepacked_b = true;
             } else if (is_aocl_prepacked_weight(params[i])) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
@@ -751,7 +794,7 @@ bool group_matmul_execute(const std::vector<char> &layout,
             return false;
         }
         if (use_algo != 3
-                && custom_kernel::any_weight_packed_in_place(weight, M)) {
+                && custom_kernel::any_weight_packed_in_place(exec_weight, M)) {
             log_error(
                     "group_matmul: an active expert's weight was packed in "
                     "place for the custom kernel by an earlier ALGO 3 call "
@@ -817,8 +860,8 @@ bool group_matmul_execute(const std::vector<char> &layout,
                                               resolve_matmul_backend())
             == matmul_algo_t::aocl_dlp;
     if ((use_algo == 3 || use_algo == 0) && w4a8_algo3_simulated) {
-        if (!w4a8_populate_plain_s8_cache(weight, K, N, ldb, transB, params,
-                    is_weights_const, dispatch_num_ops, w4a8_s8_ptrs,
+        if (!w4a8_populate_plain_s8_cache(exec_weight, K, N, ldb, transB,
+                    params, is_weights_const, dispatch_num_ops, w4a8_s8_ptrs,
                     any_w4a8)) {
             log_error(
                     "group_matmul: simulated W4A8 refuses a non-constant "
@@ -838,14 +881,15 @@ bool group_matmul_execute(const std::vector<char> &layout,
     // call turns into a failed call rather than a dst nobody reordered for.
     const uint64_t mutated_conflicts_before
             = aocl_mutated_source_conflict_count(
-                    weight, /*secondary_weights=*/nullptr, &M);
+                    exec_weight, /*secondary_weights=*/nullptr, &M);
 
     switch (use_algo) {
         case 1:
             set_mode("sequential_execute");
             sequential_execute(layout, transA, transB, M, N, K, alpha, src, lda,
-                    weight, ldb, bias, beta, dst, ldc, is_weights_const, params,
-                    num_threads, fused_act, act_dtype, execution_path_out);
+                    exec_weight, ldb, bias, beta, dst, ldc, is_weights_const,
+                    params, num_threads, fused_act, act_dtype,
+                    execution_path_out);
             break;
         case 2:
             // m_tile_execute owns its execution_path — it writes the concrete branch it ran
@@ -853,8 +897,9 @@ bool group_matmul_execute(const std::vector<char> &layout,
             // like n_tile_execute does, so the post-exec [GRP_MATMUL.CALL] line reflects
             // the real M-tile path rather than a generic "m_tile_execute".
             m_tile_execute(layout, transA, transB, M, N, K, alpha, src, lda,
-                    weight, ldb, bias, beta, dst, ldc, fused_act, act_dtype,
-                    is_weights_const, params, num_threads, execution_path_out);
+                    exec_weight, ldb, bias, beta, dst, ldc, fused_act,
+                    act_dtype, is_weights_const, params, num_threads,
+                    execution_path_out);
             break;
         case 3:
             // n_tile_execute handles both the legacy non-fused path and the fused
@@ -868,8 +913,8 @@ bool group_matmul_execute(const std::vector<char> &layout,
             // profiler output reveals whether the custom BF16 microkernel
             // engaged for this call without needing APILOG enabled.
             n_tile_execute(layout, transA, transB, M, N, K, alpha, src, lda,
-                    weight, ldb, bias, beta, dst, ldc, is_weights_const, params,
-                    num_threads,
+                    exec_weight, ldb, bias, beta, dst, ldc, is_weights_const,
+                    params, num_threads,
                     a3_fuses ? fused_act : grp_matmul_gated_act_t::none,
                     act_dtype, execution_path_out,
                     any_w4a8 ? &w4a8_s8_ptrs : nullptr, &route);
@@ -878,21 +923,23 @@ bool group_matmul_execute(const std::vector<char> &layout,
             // hierarchical_execute owns its execution_path (multilevel_concurrent /
             // multilevel_rounds), written into execution_path_out.
             hierarchical_execute(layout, transA, transB, M, N, K, alpha, src,
-                    lda, weight, ldb, bias, beta, dst, ldc, is_weights_const,
-                    params, num_threads, fused_act, act_dtype,
+                    lda, exec_weight, ldb, bias, beta, dst, ldc,
+                    is_weights_const, params, num_threads, fused_act, act_dtype,
                     execution_path_out);
             break;
         case 5:
             set_mode("per_expert");
             expert_parallel_execute(layout, transA, transB, M, N, K, alpha, src,
-                    lda, weight, ldb, bias, beta, dst, ldc, is_weights_const,
-                    params, num_threads, fused_act, act_dtype);
+                    lda, exec_weight, ldb, bias, beta, dst, ldc,
+                    is_weights_const, params, num_threads, fused_act,
+                    act_dtype);
             break;
         default:
             set_mode("sequential_execute");
             sequential_execute(layout, transA, transB, M, N, K, alpha, src, lda,
-                    weight, ldb, bias, beta, dst, ldc, is_weights_const, params,
-                    num_threads, fused_act, act_dtype, execution_path_out);
+                    exec_weight, ldb, bias, beta, dst, ldc, is_weights_const,
+                    params, num_threads, fused_act, act_dtype,
+                    execution_path_out);
             break;
     }
 
@@ -903,7 +950,7 @@ bool group_matmul_execute(const std::vector<char> &layout,
     // than testing for non-zero, so an unrelated earlier refusal in the
     // process cannot fail an otherwise good call.
     if (aocl_mutated_source_conflict_count(
-                weight, /*secondary_weights=*/nullptr, &M)
+                exec_weight, /*secondary_weights=*/nullptr, &M)
             != mutated_conflicts_before) {
         set_mode(kGrpMatmulErrMutatedWeightMiss);
     }

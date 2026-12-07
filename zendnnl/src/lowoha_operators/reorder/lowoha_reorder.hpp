@@ -45,8 +45,7 @@ using zendnnl::memory::status_t;
  *   - Weight prepack
  *       Selected when @c params.is_prepack is true. Reorders a weight
  *       matrix into the backend-specific blocked layout consumed by
- *       the matching supported matmul algorithm named in
- *       @c params.prepack.algo. The caller
+ *       the physical layout named in @c params.prepack.format_tag. The caller
  *       must have queried the destination size via
  *       @c weight_prepack_size(params) and allocated at least that
  *       many bytes at @p dst.

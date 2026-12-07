@@ -372,7 +372,7 @@ TEST_P(TestBatchMatmul, F32) {
     if (is_test_successful) {
         compare_tensor_3D_matrix(output_tensor, output_tensor_ref, batch_size,
                 m, n, k, rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, beta);
+                enable_f32_relaxation, alpha, beta, &po_types, &binary_tensors);
     }
     EXPECT_TRUE(is_test_successful);
 }
@@ -428,12 +428,14 @@ TEST_P(TestBatchMatmul, BF16) {
         if (out_bf16) {
             compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
                     batch_size, m, n, k, rtol_bf16, epsilon_bf16,
-                    is_test_successful, false, alpha, beta);
+                    is_test_successful, false, alpha, beta, &po_types,
+                    &binary_tensors);
         } else {
             bool enable_f32_relaxation = false;
             compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
                     batch_size, m, n, k, rtol_f32, epsilon_f32,
-                    is_test_successful, enable_f32_relaxation, alpha, beta);
+                    is_test_successful, enable_f32_relaxation, alpha, beta,
+                    &po_types, &binary_tensors);
         }
     }
     EXPECT_TRUE(is_test_successful);
@@ -505,11 +507,12 @@ TEST_P(TestBatchMatmul, F16) {
                     : epsilon_bf16;
             compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
                     batch_size, m, n, k, rtol, epsilon, is_test_successful,
-                    false, alpha, beta);
+                    false, alpha, beta, &po_types, &binary_tensors);
         } else {
             compare_tensor_3D_matrix(output_tensor, output_tensor_ref,
                     batch_size, m, n, k, rtol_bf16, epsilon_bf16,
-                    is_test_successful, false, alpha, beta);
+                    is_test_successful, false, alpha, beta, &po_types,
+                    &binary_tensors);
         }
     }
     EXPECT_TRUE(is_test_successful);

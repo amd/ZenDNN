@@ -936,7 +936,9 @@ void compare_tensor_3D_matrix(tensor_t &output_tensor,
         tensor_t &output_tensor_ref, uint64_t batch_size, uint64_t m,
         uint64_t n, uint64_t k, const float rtol, const float epsilon,
         bool &flag, bool enable_f32_relaxation = false, float alpha = 1.0f,
-        float beta = 0.0f);
+        float beta = 0.0f,
+        const std::vector<post_op_type_t> *po_types = nullptr,
+        const std::vector<tensor_t> *binary_tensors = nullptr);
 
 /** @fn get_aligned_size
  *  @brief Function to align the given size_ according to the alignment

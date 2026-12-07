@@ -86,16 +86,40 @@ status_t get_or_cache_aocl_ck_weight_s4(const void *aocl_packed, int K, int N,
         std::shared_ptr<void> &ck_weight, bool *was_hit = nullptr,
         int32_t weight_cache_mode = -1);
 
+/** Native-packed siblings of the AOCL-to-CK adapters above. */
+status_t get_or_cache_native_ck_weight(const void *native_packed, int K, int N,
+        int ldb, bool transB, int32_t num_threads, int pack_nr,
+        bool interleave_split_halves, std::shared_ptr<void> &ck_weight,
+        bool *was_hit = nullptr, int32_t weight_cache_mode = -1);
+
+status_t get_or_cache_native_ck_weight_f16(const void *native_packed, int K,
+        int N, int ldb, bool transB, int32_t num_threads, int pack_nr,
+        bool interleave_split_halves, std::shared_ptr<void> &ck_weight,
+        bool *was_hit = nullptr, int32_t weight_cache_mode = -1);
+
+status_t get_or_cache_native_ck_weight_int8(const void *native_packed, int K,
+        int N, int ldb, bool transB, int32_t num_threads, int pack_nr,
+        bool interleave_split_halves, std::shared_ptr<void> &ck_weight,
+        bool *was_hit = nullptr, int32_t weight_cache_mode = -1);
+
+status_t get_or_cache_native_ck_weight_s4(const void *native_packed, int K,
+        int N, int ldb, bool transB, int32_t num_threads, int pack_nr,
+        bool interleave_split_halves, int group_size,
+        std::shared_ptr<void> &ck_weight, bool *was_hit = nullptr,
+        int32_t weight_cache_mode = -1);
+
 /**
- * Convert a caller-owned native BRGEMM prepack to an AOCL-DLP prepack for a
- * fallback call. Native unreorder writes temporary raw storage and the AOCL
- * prepack API writes the retained final arena. The returned shared pointer is
- * a call-scoped lease.
+ * Convert caller-owned native weights to an AOCL-DLP prepack. Direct/BMM
+ * callers admit only A16W4 WOQ; group MatMul may opt into its existing
+ * full-width fallback when CK is ineligible. Native unreorder writes temporary
+ * raw storage and the AOCL prepack API writes the retained final arena. The
+ * returned shared pointer is a call-scoped lease.
  */
 status_t get_or_cache_native_aocl_weight(const void *native_packed, int K,
         int N, int ldb, bool transB, int32_t num_threads,
         const matmul_params &params, bool is_weights_const,
-        std::shared_ptr<void> &aocl_weight, bool *was_hit = nullptr);
+        std::shared_ptr<void> &aocl_weight, bool *was_hit = nullptr,
+        bool allow_group_fallback = false, int M = 1);
 
 /** Clear every AOCL-derived custom-kernel weight. */
 void clear_aocl_ck_weight_cache();

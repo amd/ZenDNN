@@ -169,7 +169,7 @@ struct reorder_params_t {
    *        reorder_direct.
    *
    * When @c is_prepack is true, @ref reorder_direct dispatches to the
-   * weight-prepack pipeline using the fields in @c prepack (algo,
+   * weight-prepack pipeline using the fields in @c prepack (format_tag,
    * wei_dtype, K, N, ldb, ...). The other reorder fields — src_dtype,
    * dst_dtype, shape, quant_params, ... — are then ignored. Default-
    * constructed @c is_prepack is false, so existing reorder_direct
@@ -181,7 +181,7 @@ struct reorder_params_t {
    * both flags returns @c status_t::failure.
    *
    * Prepack workflow:
-   *   1. Fill @c reorder_params_t::prepack fields (algo / wei_dtype /
+   *   1. Fill @c reorder_params_t::prepack fields (format_tag / wei_dtype /
    *      K / N / ldb / transposed / ...) and set @c is_prepack = true.
    *   2. @c size_t size = weight_prepack_size(rp); — returns 0 on error.
    *   3. Allocate a buffer of that size.

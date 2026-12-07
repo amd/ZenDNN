@@ -41,6 +41,7 @@
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
+#include "matmul_native/native_brgemm_test_utils.hpp"
 #include "moe_test_utils.hpp"
 
 void reset_grp_matmul_caches();
@@ -893,6 +894,8 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
     }},
             {"prepacked weights", s8, second([](call_args &a, int i) {
         a.params[i].mem_format_b = 'r';
+        a.params[i].reorder_format.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
     })},
             {"GGML weights", s8, second([](call_args &a, int i) {
         a.params[i].packing.pack_format_b = 1;
@@ -1758,10 +1761,13 @@ TEST_F(NTileFlatParallelGrouped, OtherCallsLeaveTheWeightsRawAtCacheMode2) {
     }
 }
 
-/// Rewrites expert weight `w` of `c` (bf16 `[K, N]`) in place as a dense
-/// oneDNN call at weight cache mode 2 does.  With the custom kernel on, a
-/// dense call keeps a raw weight for it instead.
+/// Rewrites expert weight `w` of `c` (bf16 `[K, N]`) in place under a
+/// process-wide oneDNN selection at weight cache mode 2.  An explicit oneDNN
+/// call with no process selection now stays out of place so it can safely
+/// share the raw weight with BF16's implicit native default.
 void rewrite_with_onednn(const grouped_case &c, std::vector<uint8_t> &w) {
+    const native_brgemm_test::algo_pin_t process_onednn(
+            zendnnl::common::matmul_algo_t::onednn_blocked);
     hook_pin custom_kernel(
             mm::test_api::s_grp_matmul_custom_kernel_override, 0);
     const int M = 32;
@@ -1962,9 +1968,9 @@ TEST_F(NTileFlatParallelGrouped, OneSourceScaleForS8RowsMatchesThePerRowForm) {
     reset_grp_matmul_caches();
 }
 
-// A dense projection's gated call is no MoE call: while N-tile flat parallel is
-// requested, it packs its weight in place at weight cache mode 2 as it does
-// without N-tile flat parallel.
+// A dense projection's gated call is no MoE call: requesting N-tile flat
+// parallel does not change whether its selected dense backend owns the weight
+// in place.
 TEST_F(NTileFlatParallelGrouped,
         DenseGatedProjectionsPackAsWithoutNTileFlatParallel) {
     config_.set_weight_cache(2);
@@ -1999,8 +2005,6 @@ TEST_F(NTileFlatParallelGrouped,
         in_place.push_back(w != raw);
         reset_grp_matmul_caches();
     }
-    EXPECT_TRUE(in_place[0])
-            << "the call packs in place without N-tile flat parallel";
     EXPECT_EQ(in_place[1], in_place[0]);
 }
 

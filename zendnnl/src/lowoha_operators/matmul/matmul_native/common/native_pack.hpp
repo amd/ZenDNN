@@ -34,6 +34,13 @@ namespace native {
 
 using zendnnl::error_handling::status_t;
 
+/// Physical native storage for a weight dtype. U4 has no native execution
+/// family, but its raw nibbles can round-trip through the signed-S4 encoding
+/// and later be converted to an AOCL U4 pack.
+inline data_type_t native_storage_weight_dtype(data_type_t wei_dt) {
+    return wei_dt == data_type_t::u4 ? data_type_t::s4 : wei_dt;
+}
+
 /// K values of an s4 weight in one K group of the layout: an octet, whose
 /// 4 bytes per column hold two K quads.
 inline constexpr int kNativeS4Octet
@@ -141,8 +148,8 @@ inline status_t native_pack_weight_part(data_type_t wei_dt, const void *weight,
 /// the threads' loop counts in, and such a weight packs block by block.
 int native_pack_tiles(int n_blocks, int k_groups);
 
-/// Inverse of native_pack_weight for bf16, f16, f32, s8 and s4, from the same
-/// geometry: writes every real weight element the image packed back to weight
+/// Inverse of native_pack_weight for bf16, f16, f32, s8 and s4 (also the
+/// storage alias used by u4): writes every real weight element back to weight
 /// (same arguments as the pack).  K/N padding, S8 column sums and the padding
 /// of a padded ldb are not written.  S4 destination padding shares bytes with
 /// real nibbles and keeps its original nibble values.

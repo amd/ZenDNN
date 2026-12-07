@@ -114,8 +114,10 @@ document.
 ## Prepack, unreorder, memory, and lifetime
 
 - `weight_prepack_size` and `weight_prepack_into` validate the same K/N/ldb,
-  transpose, dtype, algorithm, group-size, pack-NR, and interleave contract.
+  transpose, dtype, packed-format tag, group-size, pack-NR, and interleave contract.
   Callers reuse identical params between size query and write.
+- The `any` packed format resolves BF16 weights to native BRGEMM and every
+  other dtype to AOCL-DLP. Non-BF16 defaults must retain main-flow behavior.
 - Every prepack writes into caller storage. The API does not know capacity:
   the caller allocates at least the queried, alignment-rounded byte count.
   Any size-formula change updates writer, consumer, documentation, and a
@@ -133,10 +135,11 @@ document.
 - Reorder prepack itself does not publish a persistent weight-cache entry or
   retain the caller pointer. A change must not create both a caller-owned
   packed buffer and an unbounded duplicate cache image.
-- `prepack.cached_size` resets before every size query, records only a
-  successful prepack size, and is not overwritten by unreorder.
-- Unreorder accepts only AOCL-DLP f32/bf16/f16/s8 layouts with no symmetric
-  group pack. It preserves the packed source, writes the caller's plain
+- `prepack.format_tag` carries only the physical format. Prepack capacity is
+  returned by `weight_prepack_size`; MatMul may validate a non-zero
+  `wei_buffer_capacity_bytes` without duplicating capacity in the tag.
+- Unreorder accepts the supported AOCL-DLP and native-BRGEMM layouts. It
+  preserves the packed source, writes the caller's plain
   buffer using destination ldb/transpose, and uses the same m-hint contract
   as the matching pack.
 - Temporary f32 scale vectors used to narrow bf16/f16 dynamic scales are

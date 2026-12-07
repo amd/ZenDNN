@@ -1897,7 +1897,8 @@ void expect_ck_prepack_refuses_e2m1() {
     constexpr int K = 256, N = 128;
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::moe_custom_kernel;
+    rp.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::moe_custom_kernel;
     rp.prepack.wei_dtype = data_type_t::f4_e2m1;
     rp.prepack.src_dtype = data_type_t::bf16;
     rp.prepack.K = K;

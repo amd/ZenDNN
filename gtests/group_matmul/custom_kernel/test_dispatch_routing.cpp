@@ -55,6 +55,8 @@
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_policy.hpp"
 #include "lowoha_operators/matmul/group_matmul/single_expert/single_expert_route.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
+#include "lowoha_operators/reorder/lowoha_reorder.hpp"
+#include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
 #include "moe_test_utils.hpp"
 #include "route_test_utils.hpp"
 
@@ -1363,6 +1365,8 @@ TEST(CkDispatchRouting,
     params.dtypes.dst = data_type_t::bf16;
     params.dtypes.bias = data_type_t::none;
     params.mem_format_b = 'r';
+    params.reorder_format.format
+            = zendnnl::lowoha::packed_format::moe_custom_kernel;
     params.lowoha_algo = zendnnl::common::matmul_algo_t::moe_custom_kernel;
     params.num_threads = 4;
 
@@ -1379,6 +1383,76 @@ TEST(CkDispatchRouting,
             std::vector<int> {N}, std::vector<bool> {true},
             std::vector<matmul_params> {params});
     EXPECT_EQ(result, status_t::failure);
+    for (const auto value : dst)
+        EXPECT_FLOAT_EQ(static_cast<float>(value), static_cast<float>(canary));
+}
+
+TEST(CkDispatchRouting,
+        GroupedNativeInt8LateSourceSetupRefusalLeavesBuffersUntouched) {
+    CK_SKIP_IF_NO_INT8_ISA();
+    ::reset_grp_matmul_caches();
+
+    constexpr int M = 5, N = 256, K = 64;
+    std::vector<bfloat16_t> src(static_cast<size_t>(M) * K, bfloat16_t(0.5f));
+    std::vector<int8_t> raw_weight(static_cast<size_t>(N) * K, int8_t {1});
+
+    zendnnl::lowoha::reorder::reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+    rp.prepack.src_dtype = data_type_t::s8;
+    rp.prepack.wei_dtype = data_type_t::s8;
+    rp.prepack.K = K;
+    rp.prepack.N = N;
+    rp.prepack.ldb = K;
+    rp.prepack.transposed = true;
+    const size_t packed_bytes
+            = zendnnl::lowoha::reorder::weight_prepack_size(rp);
+    ASSERT_GT(packed_bytes, 0u);
+    std::vector<uint8_t> packed(packed_bytes);
+    ASSERT_EQ(zendnnl::lowoha::reorder::reorder_direct(
+                      raw_weight.data(), packed.data(), rp),
+            status_t::success);
+    const std::vector<uint8_t> packed_before = packed;
+
+    std::vector<zendnnl::common::float16_t> src_scale(
+            M, zendnnl::common::float16_t(0.5f));
+    std::vector<float> wei_scale(N, 0.25f);
+    matmul_params params;
+    params.dtypes.src = data_type_t::bf16;
+    params.dtypes.wei = data_type_t::s8;
+    params.dtypes.dst = data_type_t::bf16;
+    params.dtypes.bias = data_type_t::none;
+    params.dtypes.compute = data_type_t::s8;
+    params.dynamic_quant = true;
+    params.mem_format_b = 'r';
+    params.reorder_format = rp.prepack.format_tag;
+    params.lowoha_algo = zendnnl::common::matmul_algo_t::native_brgemm_blocked;
+    params.wei_buffer_capacity_bytes = packed_bytes;
+    params.num_threads = 4;
+    params.quant_params.src_scale.buff = src_scale.data();
+    params.quant_params.src_scale.dt = data_type_t::f16;
+    params.quant_params.src_scale.dims = {M, 1};
+    params.quant_params.wei_scale.buff = wei_scale.data();
+    params.quant_params.wei_scale.dt = data_type_t::f32;
+    params.quant_params.wei_scale.dims = {1, N};
+
+    const bfloat16_t canary(7.0f);
+    std::vector<bfloat16_t> dst(static_cast<size_t>(M) * N, canary);
+    mt::AlgoEnvGuard algo_guard(3);
+    mt::CustomKernelOverride ck_master(true);
+    mt::CustomKernelInt8Override ck_int8(true);
+    const status_t result = group_matmul_direct(std::vector<char> {'r'},
+            std::vector<bool> {false}, std::vector<bool> {true},
+            std::vector<int> {M}, std::vector<int> {N}, std::vector<int> {K},
+            std::vector<float> {1.0f}, std::vector<const void *> {src.data()},
+            std::vector<int> {K}, std::vector<const void *> {packed.data()},
+            std::vector<int> {K}, std::vector<const void *> {nullptr},
+            std::vector<float> {0.0f}, std::vector<void *> {dst.data()},
+            std::vector<int> {N}, std::vector<bool> {true},
+            std::vector<matmul_params> {params});
+    EXPECT_EQ(result, status_t::failure);
+    EXPECT_EQ(packed, packed_before);
     for (const auto value : dst)
         EXPECT_FLOAT_EQ(static_cast<float>(value), static_cast<float>(canary));
 }

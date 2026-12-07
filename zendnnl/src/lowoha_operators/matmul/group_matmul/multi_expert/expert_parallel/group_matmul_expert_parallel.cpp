@@ -363,9 +363,8 @@ expert_parallel_result try_fused_expert_parallel(
         // `allow_prepacked_b = false`.  Only ALGO 3 + the custom kernel can
         // read a caller-prepacked CK VNNI weight.
         //
-        // `mem_format_b == 'r'` is ambiguous: it marks caller-prepacked CK
-        // VNNI (with `lowoha_algo == moe_custom_kernel`), AOCL-DLP-blocked,
-        // and GGML unpack+reorder outputs alike.  None of their physical
+        // `mem_format_b == 'r'` marks caller-prepacked CK VNNI, native BRGEMM
+        // or AOCL-DLP bytes (disambiguated by reorder_format). None of their physical
         // layouts are what the regular GEMM here would read, so screen the
         // whole class rather than just the CK case, and screen it BEFORE
         // `prepack_expert_parallel` below, which would otherwise warm the regular

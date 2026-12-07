@@ -110,6 +110,7 @@
 #include "../multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "../prepack/prepack.hpp"
 #include "../selection/mxfp4_route.hpp"
+#include "../selection/native_prepack_policy.hpp"
 #include "../single_expert/single_expert_policy.hpp" // single_expert_ck_epilogue_supported
 #include "lowoha_operators/common/operator_instrumentation.hpp"
 #include "lowoha_operators/matmul/group_matmul/fused_moe/vertical_fusion_pipeline.hpp" // try_fused_m_tile
@@ -1663,16 +1664,28 @@ status_t group_matmul_fused_moe_execute(
     const bool single_expert_epilogue_ok = M.size() != 1
             || single_expert_ck_epilogue_supported(alpha[0], beta[0], bias[0],
                     /*tight=*/true, act, act_dtype);
-    const int resolved_algo = group_matmul_algo_select(layout, M, N, K, params,
-            num_threads, &algo_trace, act, single_expert_epilogue_ok);
+    const bool native_ck_eligible = grouped_native_ck_eligible(transA, transB,
+            M, N, K, alpha, ldb, bias, beta, ldc, is_weights_const, params, act,
+            act_dtype, custom_kernel_en,
+            /*assume_tight_destination=*/true);
+    grp_matmul_call_route op1_route;
+    op1_route.single_ck = single_expert_epilogue_ok && M.size() == 1
+            ? grp_matmul_single_expert_call_ck(
+                      M, N, K, params, act, num_threads)
+            : single_expert_ck_t {};
+    op1_route.moe_family = grp_matmul_auto_algo3_family(M, N, K, params);
+    op1_route.native_ck_eligible = native_ck_eligible;
+    const int resolved_algo
+            = group_matmul_algo_select(layout, M, N, K, params, num_threads,
+                    &algo_trace, act, single_expert_epilogue_ok, &op1_route);
     // MXFP4 has no backend to fall back to: it takes the tight arena only
     // where the kernel fuses its gated store, else the wide arena and the
     // separate activation pass.
     const bool tight_store_fuses = !grp_matmul_is_mxfp4(M, params, num_ops)
             || grp_matmul_mxfp4_fuses_gated_store(M, params, act, act_dtype);
     const bool want_tight = should_use_tight_intermediate(op1_internal, act,
-            custom_kernel_en && tight_store_fuses, env_algo_fused,
-            resolved_algo);
+            custom_kernel_en && native_ck_eligible && tight_store_fuses,
+            env_algo_fused, resolved_algo);
 
     // Publish the arena the DECODE call will get, for the prompt-side
     // cross-warm.  Under AUTO a prompt-shaped call outside an ALGO-3 MoE
@@ -1685,8 +1698,9 @@ status_t group_matmul_fused_moe_execute(
     // Asking the same predicate with `resolved_algo = 3` answers for the
     // decode instead.  Scoped to this call on this thread.
     const ScopedDecodeArenaHint decode_arena_hint(
-            should_use_tight_intermediate(op1_internal, act, custom_kernel_en,
-                    env_algo_fused, /*resolved_algo=*/3));
+            should_use_tight_intermediate(op1_internal, act,
+                    custom_kernel_en && native_ck_eligible, env_algo_fused,
+                    /*resolved_algo=*/3));
 
     // EXEC APILOG — one line per fused_moe call summarising arena
     // layout, per-side internal-alloc state, act-fusion choice, and

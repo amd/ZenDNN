@@ -246,13 +246,13 @@ or native change. Highlight any edit that moves them.
 
 ## Native matmul
 
-`matmul/matmul_native/` stays off the default run until an algorithm selects
-it. The cached route is `lowoha_algo == native_brgemm_blocked` or
-`ZENDNNL_MATMUL_ALGO=3`; ID 6 is the transient nonblocked route.
+`matmul/matmul_native/` is the default cached route only for single
+BF16×BF16 calls when both selectors are unset. It is also selected by
+`lowoha_algo == native_brgemm_blocked` or `ZENDNNL_MATMUL_ALGO=3`; ID 6 is
+the transient nonblocked route.
 
-- A change in this folder does not change the algorithm or the result of a
-  default call (`lowoha_algo == none`, algo unset), which stays on
-  `aocl_dlp_blocked`. Flag it if it does.
+- Non-BF16 default calls (`lowoha_algo == none`, algo unset) stay on the
+  existing main flow. Flag any native change that moves them.
 - Dynamic dispatch and the auto-tuner never return a native algorithm: the
   native BRGEMM runs only the calls that ask for it. Flag a PR that makes
   them pick it.

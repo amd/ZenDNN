@@ -44,6 +44,10 @@ struct grp_matmul_call_route {
     single_expert_ck_t single_ck {};
     /// `grp_matmul_auto_algo3_family` of the call.
     grp_matmul_algo3_family moe_family = grp_matmul_algo3_family::none;
+    /// Every active native-prepacked expert can derive the CK format for this
+    /// exact call. False is the fail-closed default for callers with no shared
+    /// preflight verdict.
+    bool native_ck_eligible = false;
     /// The custom-kernel pack may be written into the caller's weight buffer
     /// while AUTO mixed in-place mode is active.
     bool ck_inplace_licence = false;

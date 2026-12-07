@@ -313,7 +313,8 @@ void bmm_native_tile_params(matmul_params &params, int batch_idx, int m_start,
     // The tile reads a native prepack of its own: the buffer of the call's
     // weight, and its capacity, are not the tile's.
     params.mem_format_b = 'r';
-    params.lowoha_algo = matmul_algo_t::native_brgemm;
+    params.reorder_format.format = packed_format::native_brgemm;
+    params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
     params.wei_buffer_capacity_bytes = 0;
     params.num_threads = 1;
 }

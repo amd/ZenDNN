@@ -36,7 +36,8 @@ set(lowoha_reorder_sources
 set(lowoha_reorder_public_headers
   lowoha_reorder_common.hpp
   lowoha_reorder.hpp
-  lowoha_reorder_utils.hpp)
+  lowoha_reorder_utils.hpp
+  reorder_format_tag.hpp)
 
 set(lowoha_reorder_private_headers
   reorder_data_type/reorder_dtype_dispatch.hpp

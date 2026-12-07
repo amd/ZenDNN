@@ -88,7 +88,8 @@ void run_unreorder_roundtrip(tensor_factory_t &tf, const ReorderType &params,
     {
         reorder_params_t sized;
         sized.is_unreorder = true;
-        sized.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        sized.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::aocl_dlp;
         sized.prepack.wei_dtype = wei_dtype;
         sized.prepack.src_dtype = src_dtype;
         sized.prepack.K = static_cast<int64_t>(K);
@@ -148,7 +149,7 @@ void run_s4_unreorder_roundtrip(
 
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = wei_dtype;
     rp.prepack.src_dtype = data_type_t::bf16;
     rp.prepack.K = K;
@@ -193,7 +194,7 @@ void run_symmetric_s8_unreorder_roundtrip() {
 
     reorder_params_t rp;
     rp.is_prepack = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::s8;
     rp.prepack.src_dtype = data_type_t::s8;
     rp.prepack.K = K;
@@ -443,11 +444,12 @@ constexpr int64_t kGuardN = 16;
 
 reorder_params_t make_unreorder_params(data_type_t wei_dtype, int64_t K,
         int64_t N, int64_t ldb,
-        matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked,
+        zendnnl::lowoha::packed_format format
+        = zendnnl::lowoha::packed_format::aocl_dlp,
         data_type_t src_dtype = data_type_t::f32, int sym_group_size = 0) {
     reorder_params_t rp;
     rp.is_unreorder = true;
-    rp.prepack.algo = algo;
+    rp.prepack.format_tag.format = format;
     rp.prepack.wei_dtype = wei_dtype;
     rp.prepack.src_dtype = src_dtype;
     rp.prepack.K = K;
@@ -460,16 +462,17 @@ reorder_params_t make_unreorder_params(data_type_t wei_dtype, int64_t K,
 // ──────────────────────────────────────────────────────────────────
 // is_prepack and is_unreorder together -> failure.
 // ──────────────────────────────────────────────────────────────────
-TEST(AoclUnreorderGuard, PrepackAlgoDefaultsToAoclDlpBlocked) {
+TEST(AoclUnreorderGuard, PrepackFormatDefaultsToAny) {
     reorder_params_t rp;
-    EXPECT_EQ(rp.prepack.algo, matmul_algo_t::aocl_dlp_blocked);
+    EXPECT_EQ(
+            rp.prepack.format_tag.format, zendnnl::lowoha::packed_format::any);
 }
 
 TEST(AoclUnreorderGuard, BothFlagsFail) {
     reorder_params_t rp;
     rp.is_prepack = true;
     rp.is_unreorder = true;
-    rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
     rp.prepack.wei_dtype = data_type_t::f32;
     rp.prepack.K = kGuardK;
     rp.prepack.N = kGuardN;
@@ -488,24 +491,24 @@ TEST(AoclUnreorderGuard, BothFlagsFail) {
 }
 
 // ──────────────────────────────────────────────────────────────────
-// Only aocl_dlp_blocked can be unpacked. Other algos -> size 0.
+// AOCL and native can be unpacked. The CK format has no public inverse.
 // ──────────────────────────────────────────────────────────────────
-TEST(AoclUnreorderGuard, UnsupportedAlgoSizeZero) {
+TEST(AoclUnreorderGuard, UnsupportedFormatSizeZero) {
     tensor_factory_t tf;
     auto dst = tf.zero_tensor(
             {static_cast<uint64_t>(kGuardK), static_cast<uint64_t>(kGuardN)},
             data_type_t::f32);
-    for (matmul_algo_t algo :
-            {matmul_algo_t::moe_custom_kernel, matmul_algo_t::onednn_blocked}) {
+    for (zendnnl::lowoha::packed_format format :
+            {zendnnl::lowoha::packed_format::moe_custom_kernel}) {
         reorder_params_t rp = make_unreorder_params(
-                data_type_t::f32, kGuardK, kGuardN, kGuardN, algo);
+                data_type_t::f32, kGuardK, kGuardN, kGuardN, format);
         EXPECT_EQ(weight_unreorder_size(rp), 0u)
-                << "algo " << static_cast<int>(algo)
+                << "format " << static_cast<int>(format)
                 << " must not be unreorderable";
         char dummy = 0;
         EXPECT_EQ(reorder_direct(&dummy, dst.get_raw_handle_unsafe(), rp),
                 status_t::unimplemented)
-                << "algo " << static_cast<int>(algo);
+                << "format " << static_cast<int>(format);
     }
 }
 
@@ -517,7 +520,7 @@ TEST(AoclUnreorderGuard, UnsupportedDtypeSizeZero) {
     char dummy = 0;
 
     reorder_params_t wrong_source = make_unreorder_params(data_type_t::s8,
-            kGuardK, kGuardN, kGuardN, matmul_algo_t::aocl_dlp_blocked,
+            kGuardK, kGuardN, kGuardN, zendnnl::lowoha::packed_format::aocl_dlp,
             data_type_t::f32, /*sym_group_size=*/4);
     EXPECT_EQ(weight_unreorder_size(wrong_source), 0u);
     auto dst_s8 = tf.zero_tensor(
@@ -527,9 +530,10 @@ TEST(AoclUnreorderGuard, UnsupportedDtypeSizeZero) {
                       &dummy, dst_s8.get_raw_handle_unsafe(), wrong_source),
             status_t::unimplemented);
 
-    reorder_params_t wrong_dtype = make_unreorder_params(data_type_t::u4,
-            kGuardK, kGuardN, kGuardN, matmul_algo_t::aocl_dlp_blocked,
-            data_type_t::s8, /*sym_group_size=*/4);
+    reorder_params_t wrong_dtype
+            = make_unreorder_params(data_type_t::u4, kGuardK, kGuardN, kGuardN,
+                    zendnnl::lowoha::packed_format::aocl_dlp, data_type_t::s8,
+                    /*sym_group_size=*/4);
     EXPECT_EQ(weight_unreorder_size(wrong_dtype), 0u);
     auto dst_u4 = tf.zero_tensor(
             {static_cast<uint64_t>(kGuardK), static_cast<uint64_t>(kGuardN)},
@@ -538,16 +542,18 @@ TEST(AoclUnreorderGuard, UnsupportedDtypeSizeZero) {
             reorder_direct(&dummy, dst_u4.get_raw_handle_unsafe(), wrong_dtype),
             status_t::unimplemented);
 
-    reorder_params_t oversized = make_unreorder_params(data_type_t::s8, kGuardK,
-            kGuardN, kGuardN, matmul_algo_t::aocl_dlp_blocked,
-            data_type_t::bf16, /*sym_group_size=*/16);
+    reorder_params_t oversized
+            = make_unreorder_params(data_type_t::s8, kGuardK, kGuardN, kGuardN,
+                    zendnnl::lowoha::packed_format::aocl_dlp, data_type_t::bf16,
+                    /*sym_group_size=*/16);
     EXPECT_EQ(weight_unreorder_size(oversized), 0u);
     EXPECT_EQ(reorder_direct(&dummy, dst_s8.get_raw_handle_unsafe(), oversized),
             status_t::failure);
 
-    reorder_params_t misaligned = make_unreorder_params(data_type_t::s4,
-            kGuardK, kGuardN, kGuardN, matmul_algo_t::aocl_dlp_blocked,
-            data_type_t::s8, /*sym_group_size=*/6);
+    reorder_params_t misaligned
+            = make_unreorder_params(data_type_t::s4, kGuardK, kGuardN, kGuardN,
+                    zendnnl::lowoha::packed_format::aocl_dlp, data_type_t::s8,
+                    /*sym_group_size=*/6);
     EXPECT_EQ(weight_unreorder_size(misaligned), 0u);
     auto dst_s4 = tf.zero_tensor(
             {static_cast<uint64_t>(kGuardK), static_cast<uint64_t>(kGuardN)},
@@ -561,7 +567,7 @@ TEST(AoclUnreorderGuard, PrepackRejectsMismatchedSymmetricIdentity) {
     const auto prepack_size = [](data_type_t wei, data_type_t src, int group) {
         reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = matmul_algo_t::aocl_dlp_blocked;
+        rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
         rp.prepack.wei_dtype = wei;
         rp.prepack.src_dtype = src;
         rp.prepack.K = kGuardK;

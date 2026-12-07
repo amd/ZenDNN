@@ -6563,22 +6563,19 @@ int run_lowoha_reorder_bf16_scale_dynamic_quant_test() {
 //==============================================================================
 
 int run_lowoha_weight_prepack_f32_test() {
-    using zendnnl::common::matmul_algo_t;
     using zendnnl::common::size_of;
-    using zendnnl::lowoha::matmul::kernel_to_string;
 
-    // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (onednn_blocked is not supported by the prepack
-    // API -- see lowoha_prepack.hpp).
-    const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
+    // Tunable physical format. The API also supports native_brgemm and
+    // moe_custom_kernel; execution algorithms are selected separately.
+    const packed_format format = packed_format::aocl_dlp;
     const data_type_t wei_dtype = data_type_t::f32;
     constexpr int64_t K = 8;
     constexpr int64_t N = 16;
 
     try {
         log_info("========================================");
-        log_info("LOWOHA Weight Prepack (two-step): algo=",
-                kernel_to_string(algo));
+        log_info("LOWOHA Weight Prepack (two-step): format=",
+                packed_format_name(format));
         log_info("========================================");
 
         const uint32_t elem_size = size_of(wei_dtype);
@@ -6598,7 +6595,7 @@ int run_lowoha_weight_prepack_f32_test() {
         // mode; the other reorder_params_t fields are ignored.
         reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = algo;
+        rp.prepack.format_tag.format = format;
         rp.prepack.wei_dtype = wei_dtype;
         rp.prepack.src_dtype = wei_dtype;
         rp.prepack.K = K;
@@ -6619,8 +6616,8 @@ int run_lowoha_weight_prepack_f32_test() {
         std::vector<uint8_t> prepacked_buf(prepack_size);
 
         // Step 3: prepack into the caller-owned buffer via reorder_direct.
-        log_info("Calling reorder_direct (prepack): algo=",
-                kernel_to_string(algo), ", K=", K, ", N=", N,
+        log_info("Calling reorder_direct (prepack): format=",
+                packed_format_name(format), ", K=", K, ", N=", N,
                 ", ldb=", rp.prepack.ldb,
                 ", transposed=false, dst_size=", prepack_size);
 
@@ -6643,22 +6640,19 @@ int run_lowoha_weight_prepack_f32_test() {
 }
 
 int run_lowoha_weight_prepack_bf16_test() {
-    using zendnnl::common::matmul_algo_t;
     using zendnnl::common::size_of;
-    using zendnnl::lowoha::matmul::kernel_to_string;
 
-    // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (onednn_blocked is not supported by the prepack
-    // API -- see lowoha_prepack.hpp).
-    const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
+    // Tunable physical format. The API also supports native_brgemm and
+    // moe_custom_kernel; execution algorithms are selected separately.
+    const packed_format format = packed_format::aocl_dlp;
     const data_type_t wei_dtype = data_type_t::bf16;
     constexpr int64_t K = 8;
     constexpr int64_t N = 16;
 
     try {
         log_info("========================================");
-        log_info("LOWOHA Weight Prepack (in-place): algo=",
-                kernel_to_string(algo));
+        log_info("LOWOHA Weight Prepack (in-place): format=",
+                packed_format_name(format));
         log_info("========================================");
 
         const uint32_t elem_size = size_of(wei_dtype);
@@ -6670,7 +6664,7 @@ int run_lowoha_weight_prepack_bf16_test() {
         // Fill the prepack-specific fields directly on reorder_params_t.
         reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = algo;
+        rp.prepack.format_tag.format = format;
         rp.prepack.wei_dtype = wei_dtype;
         rp.prepack.src_dtype = wei_dtype;
         rp.prepack.K = K;
@@ -6706,8 +6700,8 @@ int run_lowoha_weight_prepack_bf16_test() {
         // Step 4: prepack in place -- same pointer for src and dst.
         // reorder_direct overwrites the buffer with the prepacked layout;
         // the original row-major weight is no longer accessible afterwards.
-        log_info("Calling reorder_direct (prepack, in-place): algo=",
-                kernel_to_string(algo), ", K=", K, ", N=", N,
+        log_info("Calling reorder_direct (prepack, in-place): format=",
+                packed_format_name(format), ", K=", K, ", N=", N,
                 ", ldb=", rp.prepack.ldb,
                 ", transposed=false, buf_size=", prepack_size,
                 ", src==dst=", static_cast<void *>(buf.data()));
@@ -6730,17 +6724,14 @@ int run_lowoha_weight_prepack_bf16_test() {
 }
 
 int run_lowoha_weight_prepack_s8_test() {
-    using zendnnl::common::matmul_algo_t;
     using zendnnl::common::size_of;
-    using zendnnl::lowoha::matmul::kernel_to_string;
 
-    // Tunable knobs. Only supported algo is aocl_dlp_blocked
-    // (onednn_blocked is not supported by the prepack
-    // API -- see lowoha_prepack.hpp).
+    // Tunable physical format. The API also supports native_brgemm and
+    // moe_custom_kernel; execution algorithms are selected separately.
     //   src_dtype:      s8 / bf16 / f32 -> s8s8 reorder; u8 -> u8s8 reorder.
     //   sym_group_size: > 0 selects the AOCL DLP s8s8 sym-quant variant;
     //                   0   selects the plain s8s8 reorder.
-    const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
+    const packed_format format = packed_format::aocl_dlp;
     const data_type_t wei_dtype = data_type_t::s8;
     const data_type_t src_dtype = data_type_t::s8;
     const int sym_group_size = 0;
@@ -6749,8 +6740,8 @@ int run_lowoha_weight_prepack_s8_test() {
 
     try {
         log_info("========================================");
-        log_info("LOWOHA Weight Prepack (two-step): algo=",
-                kernel_to_string(algo));
+        log_info("LOWOHA Weight Prepack (two-step): format=",
+                packed_format_name(format));
         log_info("========================================");
 
         const uint32_t elem_size = size_of(wei_dtype);
@@ -6768,7 +6759,7 @@ int run_lowoha_weight_prepack_s8_test() {
         // Fill the prepack-specific fields directly on reorder_params_t.
         reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = algo;
+        rp.prepack.format_tag.format = format;
         rp.prepack.wei_dtype = wei_dtype;
         rp.prepack.src_dtype = src_dtype;
         rp.prepack.K = K;
@@ -6790,8 +6781,8 @@ int run_lowoha_weight_prepack_s8_test() {
         std::vector<uint8_t> prepacked_buf(prepack_size);
 
         // Step 3: prepack into the caller-owned buffer via reorder_direct.
-        log_info("Calling reorder_direct (prepack): algo=",
-                kernel_to_string(algo), ", K=", K, ", N=", N,
+        log_info("Calling reorder_direct (prepack): format=",
+                packed_format_name(format), ", K=", K, ", N=", N,
                 ", ldb=", rp.prepack.ldb,
                 ", transposed=false, sym_group_size=", sym_group_size,
                 ", dst_size=", prepack_size);
@@ -6827,15 +6818,13 @@ int run_lowoha_weight_prepack_s8_test() {
 static int run_lowoha_weight_unreorder_demo(data_type_t wei_dtype,
         data_type_t src_dtype, int64_t K, int64_t N, const char *label) {
     using zendnnl::common::size_of;
-    using zendnnl::lowoha::matmul::kernel_to_string;
-    using zendnnl::ops::matmul_algo_t;
 
-    const matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked;
+    const packed_format format = packed_format::aocl_dlp;
 
     try {
         log_info("========================================");
         log_info("LOWOHA Weight Unreorder (round-trip): ", label,
-                ", algo=", kernel_to_string(algo));
+                ", format=", packed_format_name(format));
         log_info("========================================");
 
         const uint32_t elem_size = size_of(wei_dtype);
@@ -6855,7 +6844,7 @@ static int run_lowoha_weight_unreorder_demo(data_type_t wei_dtype,
         // is_prepack packs; the same rp is flipped to is_unreorder below.
         reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.algo = algo;
+        rp.prepack.format_tag.format = format;
         rp.prepack.wei_dtype = wei_dtype;
         rp.prepack.src_dtype = src_dtype;
         rp.prepack.K = K;

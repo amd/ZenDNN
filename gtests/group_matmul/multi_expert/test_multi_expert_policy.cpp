@@ -185,6 +185,7 @@ TEST_F(MoeAlgo3Quant, LayersOutsideTheKernelKeepTheShapeRules) {
         AutoProbeShape s = quant_layer(quant_t::dq_int8, 512, 8, 8);
         for (auto &p : s.params) {
             p.mem_format_b = 'r';
+            p.reorder_format.format = zendnnl::lowoha::packed_format::aocl_dlp;
             p.lowoha_algo = zendnnl::common::matmul_algo_t::aocl_dlp_blocked;
         }
         EXPECT_TRUE(algo3_call(s));
@@ -284,6 +285,8 @@ TEST_F(MoeAlgo3Quant, LayersOutsideTheKernelKeepTheShapeRules) {
             AutoProbeShape s = quant_layer(q, 512, 8, 8);
             for (auto &p : s.params) {
                 p.mem_format_b = 'r';
+                p.reorder_format.format
+                        = zendnnl::lowoha::packed_format::aocl_dlp;
                 p.lowoha_algo
                         = zendnnl::common::matmul_algo_t::aocl_dlp_blocked;
             }

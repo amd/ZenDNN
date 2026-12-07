@@ -35,9 +35,10 @@ using zendnnl::lowoha::matmul::matmul_params;
 
 class TestOnednnWeightCacheInplace : public ::testing::Test {
 protected:
-    // The scalar custom-kernel route caps a BF16 weight at weight-cache mode 1
-    // so a later grouped pack still sees raw bytes. These oneDNN blocked tests
-    // need WC=2 to reorder in place.
+    // Keep the custom-kernel route out of these oneDNN blocked ownership
+    // tests.  Under an unset process algorithm, explicit oneDNN BF16 stays
+    // out of place so the same raw buffer remains safe for the implicit native
+    // default; F16 retains its existing WC=2 in-place behavior.
     void SetUp() override {
         auto &config = zendnnl::common::matmul_config_t::instance();
         custom_kernel_route_ = config.get_custom_kernel_route();
@@ -224,7 +225,7 @@ status_t quantize_operand(tensor_factory_t &factory, int rows, int cols,
 
 } // namespace
 
-TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_InPlaceWeightReuse) {
+TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_OutOfPlaceWeightReuse) {
     const int m = 32, k = 256, n = 256;
     const data_type_t dtype = data_type_t::bf16;
 
@@ -244,8 +245,8 @@ TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_InPlaceWeightReuse) {
     for (int iter = 0; iter < 3; ++iter) {
         ASSERT_RUN_BLOCKED(
                 params, input, weight, bias.get_raw_handle_unsafe(), output, m);
-        EXPECT_FALSE(tensor_bytes_match(weight, pristine_weight))
-                << "WC=2 must mutate BF16 weights before cache reuse";
+        EXPECT_TRUE(tensor_bytes_match(weight, pristine_weight))
+                << "explicit oneDNN BF16 must preserve the shared raw weight";
         compare_onednn_blocked_output(output, reference, m, n, k,
                 /*is_quant=*/false, dtype,
                 "WEIGHT_CACHE=2 oneDNN BF16 output diverged from the "
@@ -303,11 +304,11 @@ TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_RectangularLdbUsesN) {
     compare_onednn_blocked_output(output, reference, m, n, k,
             /*is_quant=*/false, dtype,
             "onednn_blocked BF16 K!=N must use ldb=N");
-    EXPECT_FALSE(tensor_bytes_match(weight, pristine_weight))
-            << "WC=2 must mutate rectangular BF16 weights in place";
+    EXPECT_TRUE(tensor_bytes_match(weight, pristine_weight))
+            << "explicit oneDNN BF16 must keep rectangular weights raw";
 }
 
-TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_InPlaceSurvivesMChange) {
+TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_OutOfPlaceSurvivesMChange) {
     const int k = 256, n = 256, m_prompt = 32, m_decode = 1;
     const data_type_t dtype = data_type_t::bf16;
 
@@ -334,8 +335,8 @@ TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_InPlaceSurvivesMChange) {
     matmul_params params = make_params(dtype, 2);
     ASSERT_RUN_BLOCKED(params, input_prompt, weight,
             bias.get_raw_handle_unsafe(), out_prompt, m_prompt);
-    EXPECT_FALSE(tensor_bytes_match(weight, pristine_weight))
-            << "WC=2 must take the in-place path before the M=1 reuse";
+    EXPECT_TRUE(tensor_bytes_match(weight, pristine_weight))
+            << "the M=32 oneDNN call must keep the shared BF16 weight raw";
     ASSERT_RUN_BLOCKED(params, input_decode, weight,
             bias.get_raw_handle_unsafe(), out_decode, m_decode);
 
@@ -348,7 +349,7 @@ TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_InPlaceSurvivesMChange) {
 }
 
 TEST_F(TestOnednnWeightCacheInplace,
-        Bf16Blocked_InPlaceSurvivesDecodeThenPrompt) {
+        Bf16Blocked_OutOfPlaceSurvivesDecodeThenPrompt) {
     const int k = 256, n = 256, m_prompt = 32, m_decode = 1;
     const data_type_t dtype = data_type_t::bf16;
 
@@ -375,8 +376,8 @@ TEST_F(TestOnednnWeightCacheInplace,
     matmul_params params = make_params(dtype, 2);
     ASSERT_RUN_BLOCKED(params, input_decode, weight,
             bias.get_raw_handle_unsafe(), out_decode, m_decode);
-    EXPECT_FALSE(tensor_bytes_match(weight, pristine_weight))
-            << "WC=2 must take the in-place path on the first M=1 call";
+    EXPECT_TRUE(tensor_bytes_match(weight, pristine_weight))
+            << "the first M=1 oneDNN call must keep the shared BF16 weight raw";
     ASSERT_RUN_BLOCKED(params, input_prompt, weight,
             bias.get_raw_handle_unsafe(), out_prompt, m_prompt);
 

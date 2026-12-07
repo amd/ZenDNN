@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -34,7 +35,9 @@
 #include "lowoha_operators/common/operator_instrumentation.hpp"
 #include "lowoha_operators/matmul/auto_tuner/auto_tuner.hpp"
 #include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
+#include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "selection/algo_select.hpp"
 #include "selection/mxfp4_route.hpp"
@@ -879,6 +882,11 @@ bool grp_operation_skips_post_op(const matmul_params &params) {
     for (const auto &po : params.postop_)
         unmapped |= !aocl_dlp_maps_post_op(po.po_type);
     if (!unmapped) { return false; }
+    // Grouped native prepacks never execute on oneDNN. They either derive CK
+    // or are converted to AOCL, so an operation AOCL cannot map must be
+    // rejected before either conversion instead of being admitted by the
+    // process's nominal oneDNN selection.
+    if (is_native_prepacked_weight(params)) return true;
     const auto on_onednn = [](matmul_algo_t a) {
         return ZENDNNL_DEPENDS_ONEDNN
                 && (a == matmul_algo_t::onednn
@@ -989,6 +997,12 @@ status_t group_matmul_direct(const std::vector<char> &layout,
     if (M.empty() || params.empty() || src.empty()) {
         return status_t::failure;
     }
+
+    // Packed-format resolution reads the process MatMul policy. Force the
+    // global configuration to consume ZENDNNL_MATMUL_ALGO before resolving an
+    // `any` tag; otherwise a cold first grouped call can observe the
+    // zero-initialized policy and disagree with weight_prepack_size().
+    (void)zendnnl::common::zendnnl_platform_info();
 
     // ── Active-set count + single-expert routing predicate ───────────
     // `num_ops` (matmul-processing count; every dispatcher below iterates
@@ -1204,6 +1218,67 @@ status_t group_matmul_direct(const std::vector<char> &layout,
         }
         if (src.size() != 1 && inline_size_bad(src.size())) {
             return status_t::failure;
+        }
+        int caller_ck_pack_nr = 0;
+        for (size_t e = 0; e < no; ++e) {
+            if (M[e] <= 0 || params[e].mem_format_b != 'r') continue;
+            if (!params[e].reorder_format.valid()) {
+                log_error("group_matmul_direct: operation ", e,
+                        " does not have a valid packed-weight format tag");
+                return status_t::failure;
+            }
+            if (params[e].packing.pack_format_b != 0) {
+                log_error("group_matmul_direct: operation ", e,
+                        " cannot combine mem_format_b='r' with a GGML "
+                        "pack_format_b descriptor");
+                return status_t::failure;
+            }
+            if (!prepacked_format_algo_compatible(params[e])) {
+                log_error("group_matmul_direct: operation ", e,
+                        " packed format ",
+                        packed_format_name(prepacked_weight_format(params[e])),
+                        " does not match explicit matmul_algo=",
+                        static_cast<int32_t>(params[e].lowoha_algo));
+                return status_t::failure;
+            }
+            const packed_format format = prepacked_weight_format(params[e]);
+            if (format == packed_format::native_brgemm) {
+                const data_type_t storage_dt
+                        = native::native_storage_weight_dtype(
+                                params[e].dtypes.wei);
+                if (!native::native_layout_fits(storage_dt, K[e], N[e],
+                            native::kNativeLayoutPackNr)) {
+                    log_error("group_matmul_direct: operation ", e,
+                            " has native provenance for an unrepresentable "
+                            "weight");
+                    return status_t::failure;
+                }
+            }
+            if (is_moe_custom_kernel_format(format)) {
+                const int tag_nr = custom_kernel::plan_pack_nr(K[e], N[e]);
+                if ((tag_nr != custom_kernel::kNRMin
+                            && tag_nr != custom_kernel::kNRMax)
+                        || N[e] % tag_nr != 0
+                        || (caller_ck_pack_nr != 0
+                                && tag_nr != caller_ck_pack_nr)) {
+                    log_error("group_matmul_direct: operation ", e,
+                            " custom-kernel format has an incompatible or "
+                            "non-uniform planned pack width");
+                    return status_t::failure;
+                }
+                caller_ck_pack_nr = tag_nr;
+            }
+            if (params[e].wei_buffer_capacity_bytes != 0) {
+                const size_t required = prepacked_weight_required_bytes(
+                        params[e], K[e], N[e], ldb[e], transB[e]);
+                if (required == 0
+                        || params[e].wei_buffer_capacity_bytes < required) {
+                    log_error("group_matmul_direct: operation ", e,
+                            " has a packed-weight buffer smaller "
+                            "than its layout");
+                    return status_t::failure;
+                }
+            }
         }
         // An operation on AOCL-DLP takes only post-ops its chain applies
         // (aocl_dlp_maps_post_op).
@@ -1433,7 +1508,16 @@ status_t group_matmul_direct(const std::vector<char> &layout,
     };
     const bool run_gated_act = (gated_act != nullptr
             && gated_act->act != grp_matmul_gated_act_t::none);
-    if (src.size() != 1 && num_ops >= 2
+    bool has_format_directed_prepack = false;
+    for (size_t i = 0; i < num_ops && i < params.size(); ++i) {
+        if (M[i] > 0
+                && (is_native_prepacked_weight(params[i])
+                        || is_custom_kernel_prepacked_weight(params[i]))) {
+            has_format_directed_prepack = true;
+            break;
+        }
+    }
+    if (src.size() != 1 && num_ops >= 2 && !has_format_directed_prepack
             && ntile_flat_parallel_requested(
                     classify_grp_matmul_phase(M, num_ops))) {
         const status_t st = ntile_flat_parallel::execute_grouped(num_ops,
@@ -1498,6 +1582,15 @@ status_t group_matmul_direct(const std::vector<char> &layout,
     // were already rejected by the guards above.
     if (src.size() == 1 && !single_expert_parallel) {
         // ── Sequential chain dispatch ─────────────────────────────────────
+        for (size_t i = 0; i < num_ops; ++i) {
+            if (M[i] > 0 && is_custom_kernel_prepacked_weight(exec_params[i])) {
+                log_error(
+                        "group_matmul_direct: CK packed weights require the "
+                        "parallel ALGO-3 custom-kernel route; a sequential "
+                        "dependency chain cannot consume them");
+                return status_t::failure;
+            }
+        }
         // Every op runs on AOCL, so a weight the custom kernel packed in
         // place fails the chain.
         if (custom_kernel::any_weight_packed_in_place(weight, M)) {
@@ -1516,6 +1609,31 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                 return status_t::failure;
             }
         }
+        std::vector<const void *> chain_weight = weight;
+        std::vector<std::shared_ptr<void>> native_aocl_leases(num_ops);
+        for (size_t i = 0; i < num_ops; ++i) {
+            if (M[i] <= 0 || !is_native_prepacked_weight(exec_params[i]))
+                continue;
+            bool cache_hit = false;
+            const status_t st = get_or_cache_native_aocl_weight(weight[i], K[i],
+                    N[i], ldb[i], transB[i], num_threads, exec_params[i],
+                    is_weights_const[i], native_aocl_leases[i], &cache_hit,
+                    /*allow_group_fallback=*/true, M[i]);
+            if (st != status_t::success || !native_aocl_leases[i]) {
+                log_error(
+                        "group_matmul_direct: native-to-AOCL conversion "
+                        "failed for sequential op ",
+                        i);
+                return st == status_t::success ? status_t::failure : st;
+            }
+            chain_weight[i] = native_aocl_leases[i].get();
+            exec_params[i].reorder_format.format = packed_format::aocl_dlp;
+            exec_params[i].lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+            exec_params[i].wei_buffer_capacity_bytes = 0;
+            exec_params[i].weight_cache_type = 0;
+            apilog_verbose("[GRP_MATMUL.CHAIN NATIVE->AOCL] op=", i,
+                    " cache=", (cache_hit ? "hit" : "miss"));
+        }
         static unsigned int auto_version = get_auto_tuner_ver();
         for (size_t i = 0; i < num_ops; ++i) {
             matmul_batch_params_t bp;
@@ -1531,8 +1649,8 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                     is_weights_const[i]);
 
             matmul_execute(layout[i], transA[i], transB[i], M[i], N[i], K[i],
-                    alpha[i], cur_src, cur_lda, weight[i], ldb[i], bias[i],
-                    beta[i], dst[i], ldc[i], is_weights_const[i],
+                    alpha[i], cur_src, cur_lda, chain_weight[i], ldb[i],
+                    bias[i], beta[i], dst[i], ldc[i], is_weights_const[i],
                     size_of(exec_params[i].dtypes.src),
                     size_of(exec_params[i].dtypes.dst), num_threads, kernel,
                     exec_params[i], bp, auto_version);

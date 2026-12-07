@@ -105,8 +105,9 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  *       native_brgemm uses the same kernels but always packs transiently.
  *       As the algorithm a call names, both serve only a single matrix: a
  *       batched call that names one takes its kernel from the batched
- *       route. A safe refusal of a single call may go to the normal fallback
- *       route; native BMM selection is terminal and never falls back.
+ *       route. A safe refusal on raw weights may go to the normal fallback.
+ *       A native prepack fails closed unless it is A16W4 WOQ, which derives a
+ *       cached AOCL-DLP image. Native BMM selection is otherwise terminal.
  *
  * @note The tiles of a batched call without @c lowoha_algo run on the
  *       native BRGEMM under ZENDNNL_BMM_ALGO=3 or 6, and with no batched

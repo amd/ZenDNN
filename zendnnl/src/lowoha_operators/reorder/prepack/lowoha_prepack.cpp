@@ -24,6 +24,7 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder_common.hpp"
 
@@ -40,7 +41,6 @@ using namespace zendnnl::error_handling;
 using namespace zendnnl::profile;
 using zendnnl::common::is_profile_enabled;
 using zendnnl::common::op_instrumentation;
-using zendnnl::lowoha::matmul::kernel_to_string;
 using zendnnl::profile::profiler_t;
 
 namespace {
@@ -56,20 +56,14 @@ inline size_t round_up_align(size_t bytes, size_t align) {
     return (bytes + align - 1) & ~(align - 1);
 }
 
-// Resolve the custom-kernel pack width: honour an explicit
-// `params.pack_nr` (must be 32 or 64 and divide N) else auto-select
-// via the same `plan_pack_nr(K, N)` the dispatcher uses. Returns 0
-// when no supported NR divides N (caller treats as unsupported).
+// Resolve the custom-kernel pack width through the same deterministic policy
+// the consumer uses. An explicit prepack value may confirm that policy, but
+// cannot create an untagged physical variant the consumer cannot identify.
 int ck_resolve_pack_nr(const prepack_params_t &params) {
     const int K = static_cast<int>(params.K);
     const int N = static_cast<int>(params.N);
-    if (params.pack_nr != 0) {
-        const bool ok
-                = (params.pack_nr == ck::kNRMin || params.pack_nr == ck::kNRMax)
-                && (N % params.pack_nr) == 0;
-        return ok ? params.pack_nr : 0;
-    }
-    return ck::plan_pack_nr(K, N);
+    const int planned = ck::plan_pack_nr(K, N);
+    return params.pack_nr == 0 || params.pack_nr == planned ? planned : 0;
 }
 
 inline bool wants_colsum(const prepack_params_t &params) {
@@ -178,32 +172,8 @@ void reference_prepack_weights(
 }
 #endif
 
-// Effective source type the native BRGEMM multiplies the weight with: the
-// weight's own type for bf16 / f32 / f16, and s8 by default for s8 / s4.
-// An explicit source type is already after dynamic quantization; do not infer
-// s8 from a bf16 / f32 public source because the call may quantize to u8.
-data_type_t native_prepack_src_dtype(const prepack_params_t &params) {
-    const bool int_wei = params.wei_dtype == data_type_t::s8
-            || params.wei_dtype == data_type_t::s4;
-    if (params.src_dtype == data_type_t::none)
-        return int_wei ? data_type_t::s8 : params.wei_dtype;
-    return params.src_dtype;
-}
-
-nv::native_layout_query_t native_prepack_query(const prepack_params_t &params) {
-    nv::native_layout_query_t q;
-    q.wei_dt = params.wei_dtype;
-    q.src_dt = native_prepack_src_dtype(params);
-    q.K = static_cast<int>(params.K);
-    q.N = static_cast<int>(params.N);
-    q.ldb = static_cast<int>(params.ldb);
-    q.transB = params.transposed;
-    q.wei_group_size = params.sym_group_size > 0 ? params.sym_group_size : 0;
-    return q;
-}
-
-// Not diagnostic-gated: native_pack_weight assumes a weight the native layout
-// rule takes. unimplemented: the CPU lacks the native kernels' ISA.
+// Not diagnostic-gated: validates physical storage independently of native
+// execution admission.
 status_t native_prepack_check(
         const char *caller, const prepack_params_t &params) {
     constexpr int64_t int_max = std::numeric_limits<int>::max();
@@ -225,14 +195,31 @@ status_t native_prepack_check(
                 "layout; the native layout keeps the weight's columns");
         return status_t::failure;
     }
-    const nv::native_layout_query_t q = native_prepack_query(params);
-    const nv::native_layout_decision_t d = nv::decide_native_layout(q);
-    if (!d.native) {
-        apilog_error(caller, "(native_brgemm): no native layout for wei=",
-                dtype_info(q.wei_dt), " src=", dtype_info(q.src_dt), " K=", q.K,
-                " N=", q.N, " ldb=", q.ldb, " transposed=", q.transB, ": ",
-                d.reason);
-        return d.isa ? status_t::isa_unsupported : status_t::failure;
+    const data_type_t storage_dt
+            = nv::native_storage_weight_dtype(params.wei_dtype);
+    if (nv::native_format_of(storage_dt) == nullptr) {
+        apilog_error(caller, "(native_brgemm): no storage format for wei=",
+                dtype_info(params.wei_dtype),
+                " (supported: bf16 / f16 / f32 / s8 / s4 / u4)");
+        return status_t::unimplemented;
+    }
+    if (!nv::native_layout_fits(storage_dt, static_cast<int>(params.K),
+                static_cast<int>(params.N), nv::kNativeLayoutPackNr)
+            || nv::native_packed_bytes(storage_dt, static_cast<int>(params.K),
+                       static_cast<int>(params.N), nv::kNativeLayoutPackNr)
+                    == 0) {
+        apilog_error(caller,
+                "(native_brgemm): weight geometry cannot be represented "
+                "(wei=",
+                dtype_info(params.wei_dtype), ", K=", params.K,
+                ", N=", params.N, ")");
+        return status_t::failure;
+    }
+    if (!nv::native_base_isa()) {
+        apilog_error(caller,
+                "(native_brgemm): packing requires AVX-512 F/BW/VL/DQ or "
+                "FMA");
+        return status_t::isa_unsupported;
     }
     return status_t::success;
 }
@@ -243,6 +230,11 @@ status_t native_prepack_check(
 // entry point a user invoked (easier to triage from logs).
 status_t validate_prepack_params(
         const char *caller, const prepack_params_t &params) {
+    if (!params.format_tag.valid()) {
+        apilog_error(caller, ": invalid reorder format tag (format=",
+                packed_format_name(params.format_tag.format), ")");
+        return status_t::failure;
+    }
     if (params.K <= 0 || params.N <= 0) {
         apilog_error(caller, ": invalid K or N (K=", params.K, ", N=", params.N,
                 ")");
@@ -273,10 +265,18 @@ status_t validate_prepack_params(
     }
 
     // ── Custom-kernel (group_matmul) path ──────────────────────────
-    // Selected by `algo == moe_custom_kernel`; the pack family is chosen
+    // Selected by the moe_custom_kernel packed format; the pack family is chosen
     // from `wei_dtype`. Validate the constraints the CK pack imposes,
     // mirroring custom_kernel/dispatch.cpp::prepare_for_call.
-    if (params.algo == matmul_algo_t::moe_custom_kernel) {
+    if (is_moe_custom_kernel_format(params.format_tag.format)) {
+        const bool split_halves_tag = params.format_tag.format
+                == packed_format::moe_custom_kernel_split_halves;
+        if (params.interleave_split_halves != split_halves_tag) {
+            apilog_error(caller,
+                    ": custom-kernel interleave_split_halves must match its "
+                    "physical format tag");
+            return status_t::failure;
+        }
         if (params.wei_dtype != data_type_t::bf16
                 && params.wei_dtype != data_type_t::s8
                 && params.wei_dtype != data_type_t::f16) {
@@ -312,17 +312,17 @@ status_t validate_prepack_params(
         return status_t::success;
     }
 
-    if (params.algo == matmul_algo_t::native_brgemm) {
+    if (params.format_tag.format == packed_format::native_brgemm) {
         return native_prepack_check(caller, params);
     }
 
     // Otherwise only the AOCL DLP blocked layout. Other blocked layouts are
     // intentionally unsupported; see lowoha_prepack.hpp.
-    if (params.algo != matmul_algo_t::aocl_dlp_blocked) {
+    if (params.format_tag.format != packed_format::aocl_dlp) {
         apilog_error(caller,
-                ": prepack.algo must be aocl_dlp_blocked, moe_custom_kernel "
-                "or native_brgemm (got ",
-                kernel_to_string(params.algo), ")");
+                ": packed format must be aocl_dlp, moe_custom_kernel, "
+                "moe_custom_kernel_split_halves or native_brgemm (got ",
+                packed_format_name(params.format_tag.format), ")");
         return status_t::failure;
     }
     if (params.sym_group_size > 0 && !is_symmetric_pack_family(params)) {
@@ -360,15 +360,13 @@ status_t validate_prepack_inputs(const char *caller, const void *weights,
                     || params.src_dtype == data_type_t::u8);
 }
 
-// Not diagnostic-gated. failure: bad K/N/ldb.
-// unimplemented: unsupported algo or dtype.
-matmul_algo_t unreorder_algo(const prepack_params_t &params) {
-    return params.resolved_algo != matmul_algo_t::none ? params.resolved_algo
-                                                       : params.algo;
-}
-
 status_t validate_unreorder_params(
         const char *caller, const prepack_params_t &params) {
+    if (!params.format_tag.valid()) {
+        apilog_error(caller, ": invalid reorder format tag (format=",
+                packed_format_name(params.format_tag.format), ")");
+        return status_t::failure;
+    }
     if (params.K <= 0 || params.N <= 0) {
         apilog_error(caller, ": invalid K or N (K=", params.K, ", N=", params.N,
                 ")");
@@ -387,8 +385,8 @@ status_t validate_unreorder_params(
         return status_t::failure;
     }
 
-    const matmul_algo_t actual = unreorder_algo(params);
-    if (actual == matmul_algo_t::native_brgemm) {
+    const packed_format actual = params.format_tag.format;
+    if (actual == packed_format::native_brgemm) {
         constexpr int64_t int_max = std::numeric_limits<int>::max();
         if (params.K > int_max || params.N > int_max || params.ldb > int_max) {
             apilog_error(caller,
@@ -396,10 +394,12 @@ status_t validate_unreorder_params(
                     "INT_MAX");
             return status_t::failure;
         }
-        if (nv::native_format_of(params.wei_dtype) == nullptr) {
+        if (nv::native_format_of(
+                    nv::native_storage_weight_dtype(params.wei_dtype))
+                == nullptr) {
             apilog_error(caller, ": native_brgemm unreorder does not support ",
                     dtype_info(params.wei_dtype),
-                    " weights (supported: bf16 / f16 / f32 / s8 / s4)");
+                    " weights (supported: bf16 / f16 / f32 / s8 / s4 / u4)");
             return status_t::unimplemented;
         }
         if (params.pack_nr != 0 && params.pack_nr != nv::kNativeLayoutPackNr) {
@@ -417,11 +417,11 @@ status_t validate_unreorder_params(
         return status_t::success;
     }
 
-    if (actual != matmul_algo_t::aocl_dlp_blocked) {
+    if (actual != packed_format::aocl_dlp) {
         apilog_error(caller,
-                ": unreorder layout must be aocl_dlp_blocked or "
+                ": unreorder layout must be aocl_dlp or "
                 "native_brgemm (got ",
-                kernel_to_string(actual),
+                packed_format_name(actual),
                 "); custom-kernel / oneDNN layouts have no unreorder API");
         return status_t::unimplemented;
     }
@@ -882,8 +882,8 @@ status_t native_unreorder(const void *packed, const prepack_params_t &params,
     const int threads = num_threads > 0
             ? num_threads
             : zendnnl::lowoha::thread_guard::max_threads();
-    nv::native_unpack_weight(params.wei_dtype, packed,
-            static_cast<int>(params.K), static_cast<int>(params.N),
+    nv::native_unpack_weight(nv::native_storage_weight_dtype(params.wei_dtype),
+            packed, static_cast<int>(params.K), static_cast<int>(params.N),
             static_cast<int>(params.ldb), nv::kNativeLayoutPackNr,
             params.transposed, dst, threads);
     return status_t::success;
@@ -963,15 +963,16 @@ status_t ck_prepack(
 // (native_pack_weight):
 // blocks of kNativeLayoutPackNr columns, N padded with zero columns to
 // whole blocks; bf16 / f16 / f32 / s8 / s4 families as in native_pack.hpp.
-// Consumed by matmul_direct with mem_format_b = 'r' and
-// lowoha_algo = native_brgemm.
+// Consumed by matmul_direct with mem_format_b = 'r' and a copied native
+// reorder_format tag.
 // =====================================================================
 size_t native_compute_size(const prepack_params_t &params) {
     if (native_prepack_check("weight_prepack_size", params)
             != status_t::success)
         return 0;
     return round_up_align(
-            nv::native_packed_bytes(params.wei_dtype,
+            nv::native_packed_bytes(
+                    nv::native_storage_weight_dtype(params.wei_dtype),
                     static_cast<int>(params.K), static_cast<int>(params.N),
                     nv::kNativeLayoutPackNr),
             kPrepackAlign);
@@ -984,99 +985,91 @@ status_t native_prepack(const void *weights, const prepack_params_t &params,
     const int threads = num_threads > 0
             ? num_threads
             : zendnnl::lowoha::thread_guard::max_threads();
-    return nv::native_pack_weight(params.wei_dtype, weights,
+    return nv::native_pack_weight(
+            nv::native_storage_weight_dtype(params.wei_dtype), weights,
             static_cast<int>(params.K), static_cast<int>(params.N),
             static_cast<int>(params.ldb), nv::kNativeLayoutPackNr,
             params.transposed, dst, threads);
 }
 
-/// The prepack selected by the request and the process-wide matmul mode.
-/// ALGO 3 is a process-wide request for both the persistent native kernel and
-/// its caller-owned prepack, so it selects native where the layout rule takes
-/// the request and leaves unsupported forms on AOCL-DLP. Explicit native and
-/// custom-kernel layouts remain explicit.
-prepack_params_t effective_prepack_params(const prepack_params_t &params) {
-    // Prepack can be the process's first ZenDNN operation; initialize runtime
-    // configuration before reading the process-wide matmul selection.
-    (void)zendnnl::common::zendnnl_global_block();
-    prepack_params_t effective = params;
-    if (effective.algo == matmul_algo_t::aocl_dlp_blocked
-            && zendnnl::common::matmul_config_t::get_native_brgemm_algo()
-                    == matmul_algo_t::native_brgemm_blocked) {
-        prepack_params_t candidate = effective;
-        candidate.algo = matmul_algo_t::native_brgemm;
-        // AOCL symmetric S8 uses bf16 to describe the public activation that
-        // dynamic quantization turns into S8. Native layout validation takes
-        // the effective integer source type. Keep explicit-native requests
-        // strict: this normalization applies only while converting AOCL.
-        if (candidate.wei_dtype == data_type_t::s8
-                && candidate.src_dtype == data_type_t::bf16
-                && candidate.sym_group_size > 0)
-            candidate.src_dtype = data_type_t::s8;
-        constexpr int64_t int_max = std::numeric_limits<int>::max();
-        const bool native_dims = candidate.K > 0 && candidate.N > 0
-                && candidate.ldb > 0 && candidate.K <= int_max
-                && candidate.N <= int_max && candidate.ldb <= int_max;
-        if (native_dims
-                && nv::decide_native_layout(native_prepack_query(candidate))
-                           .native)
-            effective = candidate;
-    }
-    return effective;
+prepack_params_t resolve_input_descriptor(const prepack_params_t &params) {
+    prepack_params_t resolved = params;
+    // A size query can be the first ZenDNN call made by a framework. Ensure
+    // process configuration has consumed ZENDNNL_MATMUL_ALGO before resolving
+    // `any`; otherwise size() can use the zero-initialized singleton
+    // while reorder_direct() initializes it and chooses a different format.
+    zendnnl::common::zendnnl_global_block_t::get();
+    const auto configured_algo = static_cast<zendnnl::common::matmul_algo_t>(
+            zendnnl::common::matmul_config_t::instance().get_algo());
+    resolved.format_tag.format = nv::resolve_runtime_packed_format(
+            params.format_tag, params.wei_dtype, configured_algo);
+    return resolved;
+}
+
+int32_t descriptor_num_threads(const reorder_params_t &params) {
+    return params.num_threads;
+}
+
+bool ranges_overlap(
+        const void *lhs, size_t lhs_bytes, const void *rhs, size_t rhs_bytes) {
+    if (lhs_bytes == 0 || rhs_bytes == 0) return false;
+    const uintptr_t lhs_begin = reinterpret_cast<uintptr_t>(lhs);
+    const uintptr_t rhs_begin = reinterpret_cast<uintptr_t>(rhs);
+    return lhs_begin <= rhs_begin ? rhs_begin - lhs_begin < lhs_bytes
+                                  : lhs_begin - rhs_begin < rhs_bytes;
 }
 
 // =====================================================================
 // Backend dispatchers: AOCL DLP blocked layout, the group_matmul
-// custom-kernel VNNI pack-into-dst (algo == moe_custom_kernel), or the
-// native BRGEMM layout (algo == native_brgemm).
+// custom-kernel VNNI pack-into-dst, or the native BRGEMM layout.
 // =====================================================================
-size_t backend_size_by_algo(
+size_t backend_size_by_format(
         const prepack_params_t &params, int32_t num_threads = 0) {
-    if (params.algo == matmul_algo_t::moe_custom_kernel) {
+    if (is_moe_custom_kernel_format(params.format_tag.format)) {
         return ck_compute_size(params);
     }
-    if (params.algo == matmul_algo_t::native_brgemm) {
+    if (params.format_tag.format == packed_format::native_brgemm) {
         return native_compute_size(params);
     }
 #if !ZENDNNL_DEPENDS_AOCLDLP
     apilog_warning(
-            "backend_size_by_algo: ZenDNNL was built without AOCL-DLP "
+            "backend_size_by_format: ZenDNNL was built without AOCL-DLP "
             "support (ZENDNNL_DEPENDS_AOCLDLP=0); sizing reference (dense "
             "row-major) prepack fallback instead of aocl_dlp_blocked layout.");
     return round_up_align(dense_weight_bytes(params), kPrepackAlign);
 #endif
-    if (params.algo == matmul_algo_t::aocl_dlp_blocked) {
+    if (params.format_tag.format == packed_format::aocl_dlp) {
         return aocl_compute_size(params, num_threads);
     }
-    apilog_error("weight_prepack_size: algo not supported by prepack API (",
-            kernel_to_string(params.algo),
-            "); only aocl_dlp_blocked / moe_custom_kernel / native_brgemm "
+    apilog_error("weight_prepack_size: format not supported by prepack API (",
+            packed_format_name(params.format_tag.format),
+            "); only aocl_dlp / moe_custom_kernel / native_brgemm "
             "are supported");
     return 0;
 }
 
-status_t backend_prepack_by_algo(const void *weights,
+status_t backend_prepack_by_format(const void *weights,
         const prepack_params_t &params, void *dst, int32_t num_threads = 0) {
-    if (params.algo == matmul_algo_t::moe_custom_kernel) {
+    if (is_moe_custom_kernel_format(params.format_tag.format)) {
         return ck_prepack(weights, params, dst);
     }
-    if (params.algo == matmul_algo_t::native_brgemm) {
+    if (params.format_tag.format == packed_format::native_brgemm) {
         return native_prepack(weights, params, dst, num_threads);
     }
 #if !ZENDNNL_DEPENDS_AOCLDLP
     apilog_warning(
-            "backend_prepack_by_algo: ZenDNNL was built without AOCL-DLP "
+            "backend_prepack_by_format: ZenDNNL was built without AOCL-DLP "
             "support (ZENDNNL_DEPENDS_AOCLDLP=0); using reference (dense "
             "row-major) prepack fallback instead of aocl_dlp_blocked layout.");
     reference_prepack_weights(weights, params, dst);
     return status_t::success;
 #endif
-    if (params.algo == matmul_algo_t::aocl_dlp_blocked) {
+    if (params.format_tag.format == packed_format::aocl_dlp) {
         return aocl_prepack(weights, params, dst, num_threads);
     }
-    apilog_error("weight_prepack_into: algo not supported by prepack API (",
-            kernel_to_string(params.algo),
-            "); only aocl_dlp_blocked / moe_custom_kernel / native_brgemm "
+    apilog_error("weight_prepack_into: format not supported by prepack API (",
+            packed_format_name(params.format_tag.format),
+            "); only aocl_dlp / moe_custom_kernel / native_brgemm "
             "are supported");
     return status_t::unimplemented;
 }
@@ -1088,10 +1081,14 @@ status_t backend_prepack_by_algo(const void *weights,
 // ===========================================================================
 
 size_t weight_prepack_size(const reorder_params_t &params) {
-    const prepack_params_t pp = effective_prepack_params(params.prepack);
-
-    // Always reset the cache and recompute.
-    params.prepack.cached_size = 0;
+    if (!params.prepack.format_tag.valid()) {
+        apilog_error(
+                "weight_prepack_size: invalid reorder format tag "
+                "(format=",
+                packed_format_name(params.prepack.format_tag.format), ")");
+        return 0;
+    }
+    const prepack_params_t pp = resolve_input_descriptor(params.prepack);
 
     // Diagnostic-gated params validation (no weights pointer needed here).
     status_t val_status = op_instrumentation::validate([&]() {
@@ -1101,45 +1098,26 @@ size_t weight_prepack_size(const reorder_params_t &params) {
 
     if (apilog_info_enabled()) {
         std::ostringstream ss;
-        ss << "LOWOHA weight_prepack_size: algo=" << kernel_to_string(pp.algo)
-           << ", K=" << pp.K << ", N=" << pp.N
-           << ", wei_dtype=" << dtype_info(pp.wei_dtype);
+        ss << "LOWOHA weight_prepack_size: format="
+           << packed_format_name(pp.format_tag.format) << ", K=" << pp.K
+           << ", N=" << pp.N << ", wei_dtype=" << dtype_info(pp.wei_dtype);
         apilog_info(ss.str());
     }
 
-    const size_t size = backend_size_by_algo(pp, params.num_threads);
-    if (size > 0) {
-        params.prepack.cached_size = size;
-        params.prepack.resolved_algo = pp.algo;
-    }
-    return size;
-}
-
-size_t weight_prepack_size_for_requested_algo(const reorder_params_t &params) {
-    const prepack_params_t &pp = params.prepack;
-    const status_t val_status = op_instrumentation::validate([&]() {
-        return validate_prepack_params(
-                "weight_prepack_size_for_requested_algo", pp);
-    });
-    if (val_status != status_t::success) return 0;
-    return backend_size_by_algo(pp, params.num_threads);
-}
-
-status_t weight_prepack_into_for_requested_algo(
-        const void *weights, const reorder_params_t &params, void *dst) {
-    const prepack_params_t &pp = params.prepack;
-    const status_t val_status = op_instrumentation::validate([&]() {
-        return validate_prepack_inputs(
-                "weight_prepack_into_for_requested_algo", weights, pp);
-    });
-    if (val_status != status_t::success) return val_status;
-    if (dst == nullptr) return status_t::failure;
-    return backend_prepack_by_algo(weights, pp, dst, params.num_threads);
+    return backend_size_by_format(pp, descriptor_num_threads(params));
 }
 
 status_t weight_prepack_into(
         const void *weights, const reorder_params_t &params, void *dst) {
-    const prepack_params_t pp = effective_prepack_params(params.prepack);
+    if (!params.prepack.format_tag.valid()) {
+        apilog_error(
+                "weight_prepack_into: invalid reorder format tag "
+                "(format=",
+                packed_format_name(params.prepack.format_tag.format), ")");
+        return status_t::failure;
+    }
+    const prepack_params_t pp = resolve_input_descriptor(params.prepack);
+    const int32_t num_threads = descriptor_num_threads(params);
 
     // Backend-specific threading contract: AOCL receives num_threads as its
     // GEMM nt_hint, the custom-kernel pack ignores it, and native_brgemm uses
@@ -1155,11 +1133,21 @@ status_t weight_prepack_into(
         apilog_error("weight_prepack_into: dst pointer is null");
         return status_t::failure;
     }
-
-    // The caller is contractually required to have allocated at least
-    // weight_prepack_size(params) bytes at `dst`. No alignment check
-    // here: none of the supported backends require a specific alignment
-    // for correctness.
+    const size_t required = backend_size_by_format(pp, num_threads);
+    if (required == 0) return status_t::unimplemented;
+    if (pp.format_tag.format == packed_format::native_brgemm) {
+        const size_t source_bytes = nv::native_raw_weight_bytes(
+                nv::native_storage_weight_dtype(pp.wei_dtype),
+                static_cast<int>(pp.K), static_cast<int>(pp.N),
+                static_cast<int>(pp.ldb), pp.transposed);
+        if (ranges_overlap(weights, source_bytes, dst, required)) {
+            apilog_error(
+                    "weight_prepack_into(native_brgemm): source and "
+                    "destination must not overlap; native packing does not "
+                    "stage input");
+            return status_t::failure;
+        }
+    }
 
     profiler_t profiler;
     const bool is_profile = is_profile_enabled();
@@ -1167,8 +1155,9 @@ status_t weight_prepack_into(
     [[maybe_unused]] std::string log_str;
     if (apilog_info_enabled() || is_profile) {
         std::ostringstream ss;
-        ss << "LOWOHA weight_prepack_into: algo=" << kernel_to_string(pp.algo)
-           << ", K=" << pp.K << ", N=" << pp.N << ", ldb=" << pp.ldb
+        ss << "LOWOHA weight_prepack_into: format="
+           << packed_format_name(pp.format_tag.format) << ", K=" << pp.K
+           << ", N=" << pp.N << ", ldb=" << pp.ldb
            << ", trans=" << (pp.transposed ? 't' : 'n')
            << ", wei_dtype=" << dtype_info(pp.wei_dtype);
         log_str = ss.str();
@@ -1178,8 +1167,7 @@ status_t weight_prepack_into(
     if (is_profile) { profiler.tbp_start(); }
 
     const status_t st
-            = backend_prepack_by_algo(weights, pp, dst, params.num_threads);
-    if (st == status_t::success) params.prepack.resolved_algo = pp.algo;
+            = backend_prepack_by_format(weights, pp, dst, num_threads);
 
     if (is_profile) {
         profiler.tbp_stop();
@@ -1195,10 +1183,9 @@ status_t weight_prepack_into(
 // ===========================================================================
 
 size_t weight_unreorder_size(const reorder_params_t &params) {
-    const prepack_params_t &pp = params.prepack;
-    const matmul_algo_t actual = unreorder_algo(pp);
+    const prepack_params_t pp = resolve_input_descriptor(params.prepack);
+    const packed_format actual = pp.format_tag.format;
 
-    // Leave cached_size alone: it stores the last prepack size.
     if (validate_unreorder_params("weight_unreorder_size", pp)
             != status_t::success) {
         return 0;
@@ -1206,21 +1193,22 @@ size_t weight_unreorder_size(const reorder_params_t &params) {
 
     if (apilog_info_enabled()) {
         std::ostringstream ss;
-        ss << "LOWOHA weight_unreorder_size: algo=" << kernel_to_string(actual)
-           << ", K=" << pp.K << ", N=" << pp.N
+        ss << "LOWOHA weight_unreorder_size: format="
+           << packed_format_name(actual) << ", K=" << pp.K << ", N=" << pp.N
            << ", wei_dtype=" << dtype_info(pp.wei_dtype);
         apilog_info(ss.str());
     }
 
-    return actual == matmul_algo_t::native_brgemm
+    return actual == packed_format::native_brgemm
             ? native_unreorder_compute_size(pp)
             : aocl_unreorder_compute_size(pp);
 }
 
 status_t weight_unreorder_into(
         const void *packed, const reorder_params_t &params, void *dst) {
-    const prepack_params_t &pp = params.prepack;
-    const matmul_algo_t actual = unreorder_algo(pp);
+    const prepack_params_t pp = resolve_input_descriptor(params.prepack);
+    const packed_format actual = pp.format_tag.format;
+    const int32_t num_threads = descriptor_num_threads(params);
 
     if (!packed) {
         apilog_error("weight_unreorder_into: packed pointer is null");
@@ -1234,16 +1222,15 @@ status_t weight_unreorder_into(
     const status_t val_status
             = validate_unreorder_params("weight_unreorder_into", pp);
     if (val_status != status_t::success) { return val_status; }
-
     profiler_t profiler;
     const bool is_profile = is_profile_enabled();
 
     [[maybe_unused]] std::string log_str;
     if (apilog_info_enabled() || is_profile) {
         std::ostringstream ss;
-        ss << "LOWOHA weight_unreorder_into: algo=" << kernel_to_string(actual)
-           << ", K=" << pp.K << ", N=" << pp.N << ", ldb=" << pp.ldb
-           << ", trans=" << (pp.transposed ? 't' : 'n')
+        ss << "LOWOHA weight_unreorder_into: format="
+           << packed_format_name(actual) << ", K=" << pp.K << ", N=" << pp.N
+           << ", ldb=" << pp.ldb << ", trans=" << (pp.transposed ? 't' : 'n')
            << ", wei_dtype=" << dtype_info(pp.wei_dtype);
         log_str = ss.str();
         if (apilog_info_enabled()) { apilog_info(log_str); }
@@ -1251,9 +1238,9 @@ status_t weight_unreorder_into(
 
     if (is_profile) { profiler.tbp_start(); }
 
-    const status_t st = actual == matmul_algo_t::native_brgemm
-            ? native_unreorder(packed, pp, dst, params.num_threads)
-            : aocl_unreorder(packed, pp, dst, params.num_threads);
+    const status_t st = actual == packed_format::native_brgemm
+            ? native_unreorder(packed, pp, dst, num_threads)
+            : aocl_unreorder(packed, pp, dst, num_threads);
 
     if (is_profile) {
         profiler.tbp_stop();

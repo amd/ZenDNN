@@ -485,9 +485,36 @@ int group_matmul_algo_select(const std::vector<char> &layout,
     const bool m_tile_safe = m_tile_supported(layout, M, params, num_ops_eff);
     // ALGO 3 allows CK-VNNI and AOCL-prepacked B when CK can consume or
     // invert that family; a declined AOCL conversion falls back at full N.
-    const bool n_tile_safe = m_tile_supported(layout, M, params, num_ops_eff,
-                                     /*allow_prepacked_b=*/true)
+    bool n_tile_safe = m_tile_supported(layout, M, params, num_ops_eff,
+                               /*allow_prepacked_b=*/true)
             && n_tile_supported(M, N, params, num_ops_eff, fused_act);
+
+    // CK packs have one consumer and must run ALGO 3. Native prepacks force it
+    // only when the complete family/call contract can derive CK; otherwise
+    // they exclude ALGO 3 and continue ordinary scheduler selection.
+    bool has_native_prepacked = false;
+    for (int i = 0; i < num_ops_eff && i < static_cast<int>(params.size());
+            ++i) {
+        if (M[static_cast<size_t>(i)] <= 0) continue;
+        const matmul_params &p = params[static_cast<size_t>(i)];
+        if (is_custom_kernel_prepacked_weight(p)) {
+            if (!n_tile_safe) {
+                log_error(
+                        "group_matmul: packed custom-kernel weight "
+                        "requires the ALGO-3 custom-kernel route, but this "
+                        "call is outside its supported shape");
+                return 0;
+            }
+            return 3;
+        }
+        has_native_prepacked
+                = has_native_prepacked || is_native_prepacked_weight(p);
+    }
+    if (has_native_prepacked) {
+        if (n_tile_safe && route != nullptr && route->native_ck_eligible)
+            return 3;
+        n_tile_safe = false;
+    }
 
     // Q4_K's offset is applied only by the s4 kernel on ALGO 3.  Pin that
     // route so AUTO cannot send the call to an executor that drops it.

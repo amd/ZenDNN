@@ -14,6 +14,7 @@
 # * limitations under the License.
 # *******************************************************************************/
 
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -510,6 +511,57 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
         void *dst, const bool is_weights_const,
         const matmul_batch_params_t &batch_params, const matmul_params &params,
         const matmul_gated_act_params *gated_act, direct_call_t &call) {
+    if (params.mem_format_b == 'r') {
+        if (!params.reorder_format.valid()) {
+            log_error(
+                    "matmul_direct: packed weights require a valid format "
+                    "tag (format=",
+                    packed_format_name(params.reorder_format.format), ")");
+            return status_t::failure;
+        }
+        if (!prepacked_format_algo_compatible(params)) {
+            log_error("matmul_direct: packed format ",
+                    packed_format_name(prepacked_weight_format(params)),
+                    " does not match explicit matmul_algo=",
+                    static_cast<int32_t>(params.lowoha_algo),
+                    "; supported pairs are aocl_dlp/aocl_dlp_blocked, "
+                    "native_brgemm/native_brgemm_blocked, and "
+                    "moe_custom_kernel/moe_custom_kernel");
+            return status_t::failure;
+        }
+        if (params.packing.pack_format_b != 0) {
+            log_error(
+                    "matmul_direct: reorder_format and GGML pack_format_b "
+                    "cannot describe the same weight");
+            return status_t::failure;
+        }
+        const packed_format format = prepacked_weight_format(params);
+        if (format == packed_format::native_brgemm) {
+            const data_type_t storage_dt
+                    = native::native_storage_weight_dtype(params.dtypes.wei);
+            if (K <= 0 || N <= 0
+                    || !native::native_layout_fits(
+                            storage_dt, K, N, native::kNativeLayoutPackNr)) {
+                log_error(
+                        "matmul_direct: native packed-weight provenance is "
+                        "incompatible with weight dtype/geometry");
+                return status_t::failure;
+            }
+        }
+        if (params.wei_buffer_capacity_bytes != 0) {
+            const size_t required
+                    = prepacked_weight_required_bytes(params, K, N, N, false);
+            if (required == 0 || params.wei_buffer_capacity_bytes < required) {
+                log_error(
+                        "matmul_direct: packed-weight buffer is "
+                        "too small or incompatible (declared=",
+                        params.wei_buffer_capacity_bytes,
+                        ", required=", required, ")");
+                return status_t::failure;
+            }
+        }
+    }
+
     // The MX types have one reader, the custom kernel, and only in their
     // roles; every other backend would read them as a wider type.  Outside
     // the diagnostic gate.
@@ -997,6 +1049,46 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     const size_t out_type_size = size_of(exec_params.dtypes.dst);
 
     const int batch_count = call.batch_count;
+    // With no process algorithm, BF16's implicit default is native BRGEMM,
+    // while an explicit per-call choice may still select AOCL/oneDNN on the
+    // same raw tensor. Keep the explicit non-native reader out of place and
+    // hold the shared raw-read lock for its whole call. A concurrent backend
+    // may build an out-of-place layout, but cannot publish an in-place image
+    // until this reader has finished.
+    const matmul_algo_t process_algo = static_cast<matmul_algo_t>(
+            matmul_config_t::instance().get_algo());
+    const bool explicit_non_native_raw_bf16 = batch_count == 1
+            && exec_params.mem_format_b == 'n'
+            && exec_params.dtypes.src == data_type_t::bf16
+            && exec_params.dtypes.wei == data_type_t::bf16
+            && process_algo == matmul_algo_t::none
+            && exec_params.lowoha_algo != matmul_algo_t::none
+            && !native::is_native_brgemm_algo(exec_params.lowoha_algo)
+            && exec_params.packing.pack_format_b == 0;
+    if (explicit_non_native_raw_bf16
+            && effective_weight_cache_type(exec_params.weight_cache_type)
+                    == 2) {
+        exec_params.weight_cache_type = 1;
+        apilog_verbose(
+                "[MATMUL.BF16 SHARED RAW] capped weight cache at 1 so "
+                "implicit native and explicit non-native calls can reuse the "
+                "same raw weight safely");
+    }
+    weight_raw_read_guard explicit_backend_raw_read(
+            explicit_non_native_raw_bf16);
+    if (explicit_non_native_raw_bf16) {
+        const size_t raw_bytes = native::native_raw_weight_bytes(
+                data_type_t::bf16, K, N, ldb, transB);
+        const size_t owned
+                = std::max(raw_bytes, exec_params.wei_buffer_capacity_bytes);
+        if (native::native_weight_packed_in_place(weight, owned)) {
+            log_error(
+                    "matmul_direct: explicit non-native BF16 call cannot read "
+                    "a raw weight after the implicit native route rewrote it "
+                    "in place");
+            return status_t::failure;
+        }
+    }
     const grp_matmul_gated_act_params &group_gated_act = call.group_gated_act;
     const grp_matmul_gated_act_params *group_gated_act_ptr
             = call.has_gated_act ? &call.group_gated_act : nullptr;
@@ -1006,7 +1098,11 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             = resolve_num_threads(exec_params.num_threads, omp_mt);
     const bool native_prepacked_bmm = batch_count > 1 && !mxfp4
             && !run_gated_act && is_native_prepacked_weight(exec_params)
-            && native::native_bmm_prepacks_selected();
+            && native::native_format_of(exec_params.dtypes.wei) != nullptr
+            && exec_params.dtypes.wei != data_type_t::s4
+            && (!exec_params.dynamic_quant
+                    || exec_params.dtypes.wei == data_type_t::s8)
+            && native::native_base_isa();
     const bool named_native_raw_bmm = batch_count > 1
             && native::is_native_brgemm_algo(exec_params.lowoha_algo)
             && exec_params.mem_format_b == 'n'
@@ -1014,6 +1110,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             && native::native_bmm_environment_selected();
     const bool native_raw_bmm = batch_count > 1 && !mxfp4 && !run_gated_act
             && !is_native_prepacked_weight(exec_params)
+            && exec_params.mem_format_b == 'n'
             && exec_params.packing.pack_format_b == 0
             && (native::native_bmm_selected(exec_params)
                     || named_native_raw_bmm);
@@ -1057,6 +1154,18 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // Those and the calls it only inspects continue below as without it.
     // MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
+    const bool native_selected = native::native_brgemm_selected(exec_params);
+    if (matmul_config_t::is_native_brgemm_algo() && !native_selected) {
+        // A non-native prepack or explicitly selected backend still shares
+        // this process with in-place native packing. Hold/check its complete
+        // weight span before another reader can consume it.
+        const status_t held = native::native_hold_handed_back_weight(
+                handed_back_weight, layout, weight, K, N, ldb, transB,
+                exec_params, &exec_batch_params);
+        if (held != status_t::success) return held;
+        exec_params.weight_cache_type
+                = std::min<int32_t>(exec_params.weight_cache_type, 1);
+    }
     // A batched call on native prepacks runs its tiles on the native BRGEMM
     // over them in a process that names a native algorithm for its single or
     // its batched calls (native_bmm_prepacks_selected), whatever the other
@@ -1077,14 +1186,10 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         return tiles_status == status_t::success ? status_t::unimplemented
                                                  : tiles_status;
     }
-    if (!mxfp4 && native::native_brgemm_selected(exec_params)
-            && !native_bmm_terminal) {
+    if (!mxfp4 && native_selected && !native_bmm_terminal) {
         const bool native_requested
                 = native::native_brgemm_requested(exec_params, batch_count);
         const bool native_prepacked = is_native_prepacked_weight(exec_params);
-        const bool selected_aocl_prepacked
-                = native::selected_prepacked_weight_is_aocl(
-                        exec_params, K, N, transB);
         status_t native_status = status_t::success;
         const char *native_handback_reason = nullptr;
         if (native::native_layout_matmul(layout, transA, transB, M, N, K, alpha,
@@ -1119,13 +1224,25 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                     "(requires AVX512-FP16).");
             return status_t::isa_unsupported;
         }
-        if (native_requested || native_prepacked || selected_aocl_prepacked) {
-            // Native is a preferred backend, including an explicit per-call
-            // selection. A caller-owned native prepack that the kernel declines
-            // is converted once to an AOCL prepack; a prepack whose ALGO-3 size
-            // query already resolved to AOCL is merely tagged with that
-            // provenance. Raw weights stay raw and let AOCL own their normal
-            // reorder/cache path.
+        if (native_requested || native_prepacked) {
+            const bool native_prepacked_woq = native_prepacked
+                    && exec_params.dtypes.src == data_type_t::bf16
+                    && (exec_params.dtypes.wei == data_type_t::s4
+                            || exec_params.dtypes.wei == data_type_t::u4)
+                    && !exec_params.dynamic_quant;
+            // A native-packed buffer has one reader. The only direct-MatMul
+            // exception is A16W4 WOQ, which is unreordered once and cached in
+            // AOCL-DLP form. Every other declined native prepack fails closed;
+            // raw weights may still continue through their normal route.
+            if (native_prepacked && !native_prepacked_woq) {
+                log_error(
+                        "matmul_direct: native-prepacked weights were not "
+                        "served by native BRGEMM; only A16W4 WOQ may adapt "
+                        "to AOCL-DLP");
+                return native_status == status_t::success
+                        ? status_t::unimplemented
+                        : native_status;
+            }
             if (native_prepacked && exec_batch_params.Batch_B > 1
                     && exec_batch_params.batch_stride_wei != 0) {
                 log_error(
@@ -1133,13 +1250,14 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                         "shared weight (Batch_B=1 or batch_stride_wei=0)");
                 return status_t::unimplemented;
             }
-            if (native_prepacked && !selected_aocl_prepacked) {
+            if (native_prepacked) {
                 const status_t converted = get_or_cache_native_aocl_weight(
                         weight, K, N, ldb, transB, num_threads, exec_params,
                         is_weights_const, native_aocl_weight);
                 if (converted != status_t::success) return converted;
                 exec_weight = native_aocl_weight.get();
                 exec_params.mem_format_b = 'r';
+                exec_params.reorder_format.format = packed_format::aocl_dlp;
                 exec_params.wei_buffer_capacity_bytes = 0;
                 // The derived cache owns this pointer. Do not let AOCL retain
                 // a separate pointer-keyed sentinel beyond the shared lease.
@@ -1190,11 +1308,10 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
             exec_params.weight_cache_type
                     = std::min<int32_t>(exec_params.weight_cache_type, 1);
         } else if (matmul_config_t::is_native_brgemm_algo()
-                && (exec_params.lowoha_algo == matmul_algo_t::none
-                        || is_aocl_prepacked_weight(exec_params))) {
-            // A process-wide native mode inspects batched and other
-            // non-requested calls to protect them from a concurrent in-place
-            // native rewrite. They keep their original backend selection.
+                && !native_requested) {
+            // A process-wide native mode inspects every non-requested call for
+            // an in-place image. It keeps its original backend while holding
+            // all weight bytes that backend will read.
             if (!defer_ggml_hold) {
                 const status_t held = native::native_hold_handed_back_weight(
                         handed_back_weight, layout, exec_weight, K, N, ldb,
@@ -1413,8 +1530,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // grouped call packed in place -- has no scalar consumer. The grouped
     // route above is the only legal hand-off; if it did not engage, fail
     // closed before kernel_select reads the image as the weight.
-    if ((exec_params.mem_format_b == 'r'
-                && exec_params.lowoha_algo == matmul_algo_t::moe_custom_kernel)
+    if (is_custom_kernel_prepacked_weight(exec_params)
             || custom_kernel::weight_packed_in_place(weight)) {
         log_error(
                 "matmul_direct: CK-packed weight requires the grouped "

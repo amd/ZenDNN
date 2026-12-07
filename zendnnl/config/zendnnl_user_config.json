@@ -34,7 +34,7 @@
             "__description" : [
                 "sets matmul configs",
                 "acceptable values for mm_kernel are as follows",
-                "none, aocl_dlp, aocl_dlp_blocked,",
+                "none (BF16xBF16 defaults native; other dtypes use normal main flow), aocl_dlp, aocl_dlp_blocked,",
                 "onednn, onednn_blocked, native_brgemm_blocked, native_brgemm, auto, reference",
                 "acceptable values for bmm_kernel are as follows",
                 "none (inherits native mm_kernel 3/6; otherwise uses normal BMM default), aocl_dlp, aocl_dlp_blocked,",
