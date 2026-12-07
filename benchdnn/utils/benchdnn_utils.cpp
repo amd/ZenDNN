@@ -945,6 +945,18 @@ int parseCLArgs(benchdnn::global_options &options, std::string arg) {
             return NOT_OK;
         }
         options.num_weight_buffers = std::stoi(arg.substr(21));
+    } else if (arg.find("--weights_prepack=") == 0) {
+        std::string val = arg.substr(18);
+        std::transform(val.begin(), val.end(), val.begin(), ::tolower);
+        if (val == "true" || val == "1") {
+            options.weights_prepack = true;
+        } else if (val == "false" || val == "0") {
+            options.weights_prepack = false;
+        } else {
+            commonlog_error(
+                    "Invalid value for weights_prepack. Use true or false.");
+            return NOT_OK;
+        }
     }
     // ----------------------- SDPA-specific flags --------------------------
     else if (arg.find("--num_heads=") == 0) {

@@ -133,6 +133,14 @@ void add_tensor_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
         const tensor_t &tensor);
 
 /**
+ * @brief Appends the memory a call reads for weight @p raw: the prepacked
+ *        buffer in place of its raw buffer when @p packed is not null, and
+ *        its scales and zero points.
+ */
+void add_weight_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
+        const tensor_t &raw, const void *packed, size_t packed_bytes);
+
+/**
  * @brief The memory layer @p layer of a pipeline touches besides its
  *        weights: its source (the input, or the previous layer's output),
  *        its output, its bias and its binary post-op tensors.

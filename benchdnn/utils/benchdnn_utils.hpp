@@ -75,6 +75,10 @@ struct global_options {
     /**< Cache: cold, warm, or hot. Warm is matmul-only; main rejects warm for other --op. */
     CacheMode cache_mode;
     int num_weight_buffers; /**< Number of weight buffers to use. */
+    bool weights_prepack; /**< LOWOHA matmul: pack constant weights with
+                           reorder_direct into BenchDNN-owned buffers the
+                           call reads in place (default); false passes raw
+                           weights the library packs into its cache. */
     bool src_dynamic_quant; /**< Enable dynamic source quantization
                           (matmul W8A8 or W4A8 -> s8 compute). */
     std::string src_scale_granularity; /**< Source scale granularity:
@@ -156,6 +160,7 @@ struct global_options {
         , perf_profile_str("cache")
         , cache_mode(CacheMode::HOT)
         , num_weight_buffers(-1)
+        , weights_prepack(true)
         , src_dynamic_quant(false)
         , src_scale_granularity("per-tensor")
         , src_group_size(0)

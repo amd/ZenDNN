@@ -211,6 +211,9 @@ def cmd_run(a):
                     cmd += ["-d", a.dtypes]
                 # Template rows take the M sweep; the others run at their own M.
                 cmd += ["-m", m_sweep if name in TEMPLATES else "keep"]
+                prepack = a.base_prepack if side == "base" else a.pr_prepack
+                if prepack:
+                    cmd += ["--weights-prepack", prepack]
                 env = dict(os.environ)
                 env.setdefault("ZENDNNL_MATMUL_WEIGHT_CACHE", "1")
                 # The OpenMP runtime the frameworks ship (libgomp) unless asked.
@@ -229,7 +232,10 @@ def cmd_run(a):
                 "minutes: %.1f\niterations: at most %d, warm-up at most %d\n" % (
                     a.tier, a.repeats, a.threads, a.algo, a.modes, a.dtypes, m_sweep,
                     " ".join(os.path.basename(p) for p in inputs),
-                    " ".join(a.base_env or []) or "-", " ".join(a.pr_env or []) or "-",
+                    " ".join((a.base_env or []) + (["weights_prepack=" + a.base_prepack]
+                                                   if a.base_prepack else [])) or "-",
+                    " ".join((a.pr_env or []) + (["weights_prepack=" + a.pr_prepack]
+                                                 if a.pr_prepack else [])) or "-",
                     ",".join(map(str, quiet_log)), (time.time() - started) / 60,
                     a.max_iters, a.max_warmup))
     a.dir = a.outdir
@@ -477,6 +483,10 @@ def main():
     r.add_argument("--pr-bin", required=True, help="BenchDNN binary built from the PR")
     r.add_argument("--base-env", action="append", metavar="NAME=VALUE", help="environment of the base runs")
     r.add_argument("--pr-env", action="append", metavar="NAME=VALUE", help="environment of the PR runs")
+    r.add_argument("--base-prepack", choices=("true", "false"),
+                   help="--weights_prepack of the base runs (default: the binary's)")
+    r.add_argument("--pr-prepack", choices=("true", "false"),
+                   help="--weights_prepack of the PR runs (default: the binary's)")
     r.add_argument("--tier", choices=("smoke", "full"), default="smoke")
     r.add_argument("--input", action="append", help="input file instead of the tier's (repeatable)")
     r.add_argument("--modes", default="warm,hot", help="cache modes (default warm,hot)")

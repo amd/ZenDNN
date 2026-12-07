@@ -49,7 +49,9 @@ Cache behavior is selected at run time with `--cache_mode=<value>`. Values are c
 
 - **`hot`**: No flush between timed iterations: operands stay cached, as far as they fit (the compute-bound ceiling).
 - **`cold`**: Before each timed iteration, empty the caches of every core in the OpenMP team (each thread reads twice its share of the L2 and L3 it sits behind), outside the timer and the perf counters. Matmul also evicts its operands by address first, so nothing the call touches is cached (the memory-bound floor).
-- **`warm`** (matmul only): Each call finds the state a model's matmul finds: before each call, outside the timer and the perf counters, its operands other than the weights are evicted by address and every team thread sweeps its share of the caches, as the other ops a model runs between two matmuls do, and the call reads its weights from one of three weight sets used in turn, so they come from memory too. Every compulsory byte then comes from DRAM, for any problem size. See [matmul](doc/matmul.md#5-cache-mode) for which mode to use and for checking a mode against a real model.
+- **`warm`** (matmul only): Each call finds the state a model's matmul finds: before each call, outside the timer and the perf counters, its operands and the weight set it reads are evicted by address and every team thread sweeps its share of the caches, as the other ops a model runs between two matmuls do, and the call reads its weights from one of three weight sets used in turn. Every compulsory byte then comes from DRAM, for any problem size. See [matmul](doc/matmul.md#5-cache-mode) for which mode to use and for checking a mode against a real model.
+
+Matmul (LOWOHA) prepacks constant weights into buffers BenchDNN owns by default (`--weights_prepack=true`), so the flushes reach every weight byte the call reads; see [matmul](doc/matmul.md#prepacked-weights---weights_prepack).
 
 Matmul supports `cold`, `warm`, and `hot`. All other operators (reorder, embag, normalization, grp_matmul, sdpa, gdn, conv) support `cold` and `hot`; passing `--cache_mode=warm` with any non-matmul `--op` is rejected by `main()`. GDN defaults to `cold` when `--cache_mode` is not given, because back-to-back calls would keep its state pools in cache (see [gdn](doc/gdn.md)). Operator-specific examples are in the linked operator documentation.
 
@@ -139,6 +141,7 @@ To run a benchmark, specify the operator and input method as command-line argume
 - `[command-line options]`: Command-line arguments to specify all required parameters directly. These can be used in combination with model files.
 - `--lowoha`: Select Low Overhead API paths where applicable (`true`/`false` or `1`/`0`; default `true`). See the operator doc for input file layout when toggling.
 - `--cache_mode`: `cold`, `hot`, or (matmul only) `warm`; default `hot` (`cold` for gdn).
+- `--weights_prepack`: (matmul, LOWOHA) prepack constant weights into BenchDNN-owned buffers (`true`, default) or pass raw weights (`false`).
 
 The output CSV files (`timings_<timestamp>.csv`) are located in the `build` directory.
 

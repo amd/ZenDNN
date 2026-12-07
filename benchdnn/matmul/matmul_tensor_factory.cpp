@@ -511,6 +511,13 @@ void add_tensor_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
     }
 }
 
+void add_weight_ranges(std::vector<std::pair<const void *, size_t>> &ranges,
+        const tensor_t &raw, const void *packed, size_t packed_bytes) {
+    const size_t first = ranges.size();
+    add_tensor_ranges(ranges, raw);
+    if (packed != nullptr) { ranges[first] = {packed, packed_bytes}; }
+}
+
 std::vector<std::pair<const void *, size_t>> layer_operand_ranges(
         const tensor_t &input, const std::vector<tensor_t> &output,
         const std::vector<tensor_t> &bias,

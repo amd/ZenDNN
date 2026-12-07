@@ -48,7 +48,14 @@ left its source, output and the library's buffers out of cache.
 |------|-------------------|---------|------------|
 | `hot` | cached | cached | a kernel's compute (large M); layers whose weights stay cached between uses |
 | `warm` | from memory, caches holding other data | from memory | a model's layer (models whose weights exceed the caches) |
-| `cold` | from memory | from memory, one weight set | a flushed call that re-reads the same weights; faster than warm on memory-bound shapes |
+| `cold` | from memory | from memory, one weight set | a flushed call that re-reads the same weights |
+
+BenchDNN prepacks constant LOWOHA weights into buffers it owns by default
+(`--weights_prepack=true`), so the flushes reach every weight byte the call
+reads; each configuration's `[WEIGHTS]` line says which layout each layer
+runs on, or why it runs on raw weights. With `--weights_prepack=false` the
+call reads the library's packed copy, which only the sweep reaches, and
+raw `cold` is faster than warm on memory-bound shapes.
 
 - Work for a model: use `warm`, and check it with the model replay below
   before trusting it for a new model or machine.
@@ -94,10 +101,10 @@ left its source, output and the library's buffers out of cache.
   noise: rerun on idle CPUs before drawing conclusions.
 - `--perf-counters=mem` (sweep script `-P mem`) counts where each L2 fill came
   from: the core's own L3, another CCD, the other socket, or DRAM. Use it to
-  confirm a mode did what it says: per call, warm reads about every
-  operand's bytes from DRAM, cold somewhat less (the L3 keeps part of its
-  single weight set), and hot almost none for weights that fit in the
-  caches.
+  confirm a mode did what it says: per call, warm and cold read about every
+  operand's bytes from DRAM (raw-weight cold somewhat less: the L3 keeps part
+  of the library's copy of its single weight set), and hot almost none for
+  weights that fit in the caches.
 - A warm call starts with nothing of its working set cached, so its bound is
   the larger of FLOPs over the compute ceiling and compulsory bytes over the
   DRAM bandwidth, for any size: decode shapes against the DRAM roofline,

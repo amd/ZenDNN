@@ -17,7 +17,11 @@
 #include "matmul_lowoha.hpp"
 #include "common/op_config.hpp"
 #include "common/zendnnl_global.hpp"
+#include "matmul_prepack.hpp"
 #include "utils/perf_counters.hpp"
+
+#include <cstring>
+#include <new>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -418,39 +422,18 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 }
             }
 
-            if (cfg.cache_mode == CacheMode::WARM && is_weights_const) {
-                // Ensure environment/JSON configuration has populated the
-                // process-wide matmul cache settings before inspecting them.
-                (void)zendnnl::common::zendnnl_global_block();
-                auto &runtime_config
-                        = zendnnl::common::matmul_config_t::instance();
-                const uint64_t required_entries
-                        = static_cast<uint64_t>(num_weight_buffers)
-                        * cfg.n_values.size();
-                if (runtime_config.get_weight_cache() == 0) {
-                    commonlog_error(
-                            "--cache_mode=warm requires persistent weight "
-                            "caching; ZENDNNL_MATMUL_WEIGHT_CACHE=0 is "
-                            "incompatible.");
-                    log_benchmark_failure(cfg);
-                    return NOT_OK;
-                }
-                if (static_cast<uint64_t>(
-                            runtime_config.get_lru_cache_capacity())
-                        < required_entries) {
-                    commonlog_error(
-                            "--cache_mode=warm requires "
-                            "ZENDNNL_LRU_CACHE_CAPACITY >= ",
-                            required_entries, " for ", num_weight_buffers,
-                            " weight buffers x ", cfg.n_values.size(),
-                            " layer(s).");
-                    log_benchmark_failure(cfg);
-                    return NOT_OK;
-                }
+            const size_t layers = cfg.n_values.size();
+            // [set][layer]: the packed weight a call reads, empty for raw.
+            std::vector<std::vector<packed_weight_t>> packed(
+                    num_weight_buffers);
+            for (auto &set : packed) {
+                set.resize(layers);
             }
 
             const tensor_t no_bias;
-            auto run_layer = [&](int weight_idx, size_t i) -> status_t {
+            // cache_cap >= 0 caps the call's weight cache (0: none).
+            auto call_layer = [&](int weight_idx, size_t i, bool use_packed,
+                                      int cache_cap) -> status_t {
                 const int K = (i == 0) ? cfg.k : cfg.n_values[i - 1];
                 const int N = cfg.n_values[i];
                 const tensor_t &input_tensor_
@@ -466,6 +449,13 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 set_lowoha_matmul_params(params, lda, ldb, ldc, input_tensor_,
                         weight_tensor_, output_tensor_, bias_tensor,
                         binary_post_ops_tensors[i], cfg);
+                if (cache_cap >= 0) { params.weight_cache_type = cache_cap; }
+                const void *weights = weight_tensor_.get_raw_handle_unsafe();
+                const packed_weight_t &pw = packed[weight_idx][i];
+                if (use_packed && !pw.empty()) {
+                    pw.apply(params);
+                    weights = pw.data();
+                }
 
                 void *bias_data = cfg.isBiasEnabled
                         ? bias_tensor.get_raw_handle_unsafe()
@@ -473,20 +463,226 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 return matmul_direct('r', // layout: row-major
                         cfg.isTransA, cfg.isTransB, static_cast<int>(M), N, K,
                         alpha, input_tensor_.get_raw_handle_unsafe(), lda,
-                        weight_tensor_.get_raw_handle_unsafe(), ldb, bias_data,
-                        beta, output_tensor_.get_raw_handle_unsafe(), ldc,
+                        weights, ldb, bias_data, beta,
+                        output_tensor_.get_raw_handle_unsafe(), ldc,
                         is_weights_const, batch_params, params);
             };
+            auto run_layer = [&](int weight_idx, size_t i) -> status_t {
+                return call_layer(weight_idx, i, true, -1);
+            };
+
+            // Prepack: each layer's weights go into buffers BenchDNN owns,
+            // which the call reads where they lie, so the flushes reach
+            // every weight byte the call reads. A prepack must match the
+            // call exactly, so each is checked against the same call on the
+            // raw weights; a layer none matches runs on its raw weights.
+            std::vector<std::string> weight_notes(layers);
+            // The outputs as created, put back once every layer is checked:
+            // a call that accumulates into its output must start from them.
+            std::vector<std::vector<unsigned char>> out_start(layers);
+            for (size_t i = 0; i < layers; ++i) {
+                const int K = (i == 0) ? cfg.k : cfg.n_values[i - 1];
+                const int N = cfg.n_values[i];
+                tensor_t &raw = weights_buffer_pool[0][i];
+                tensor_t &out = output_tensor[i];
+                int lda, ldb, ldc;
+                matmul_params raw_params;
+                set_lowoha_matmul_params(raw_params, lda, ldb, ldc,
+                        (i == 0) ? input_tensor : output_tensor[i - 1], raw,
+                        out, cfg.isBiasEnabled ? bias[i] : no_bias,
+                        binary_post_ops_tensors[i], cfg);
+                const std::string refusal
+                        = prepack_refusal(cfg, options, raw_params);
+                if (!refusal.empty()) {
+                    weight_notes[i] = "raw (" + refusal + ")";
+                    continue;
+                }
+                unsigned char *raw_data = static_cast<unsigned char *>(
+                        raw.get_raw_handle_unsafe());
+                const size_t raw_bytes = raw.get_buffer_sz_bytes();
+                unsigned char *out_data = static_cast<unsigned char *>(
+                        out.get_raw_handle_unsafe());
+                const size_t out_bytes = out.get_buffer_sz_bytes();
+                const size_t out_elems
+                        = out_bytes / size_of(out.get_data_type());
+                std::string tried;
+                // The reference call caches nothing and leaves the raw
+                // weights as they are. A route that runs only with the
+                // weight cache gets a second try with it, from a backup:
+                // weight cache mode 2 rewrites raw weights in place.
+                std::vector<unsigned char> raw_copy;
+                try {
+                    out_start[i].assign(out_data, out_data + out_bytes);
+                    status_t ref_st = call_layer(0, i, false, 0);
+                    if (ref_st != status_t::success) {
+                        raw_copy.assign(raw_data, raw_data + raw_bytes);
+                        std::memcpy(out_data, out_start[i].data(), out_bytes);
+                        ref_st = call_layer(0, i, false, -1);
+                    }
+                    // A call that wrote nothing cannot tell a right prepack
+                    // from a wrong one, which would write nothing either.
+                    if (ref_st == status_t::success
+                            && std::memcmp(
+                                       out_data, out_start[i].data(), out_bytes)
+                                    == 0) {
+                        tried = "raw call left its output unchanged";
+                    } else if (ref_st == status_t::success) {
+                        const std::vector<unsigned char> reference(
+                                out_data, out_data + out_bytes);
+                        const void *source = raw_copy.empty()
+                                ? static_cast<const void *>(raw_data)
+                                : raw_copy.data();
+                        for (const auto &request : prepack_candidates(
+                                     cfg, raw_params, K, N, ldb)) {
+                            std::string why;
+                            if (!packed[0][i].pack(source, request, why)) {
+                                tried += why + "; ";
+                                continue;
+                            }
+                            std::memcpy(
+                                    out_data, out_start[i].data(), out_bytes);
+                            const status_t st = call_layer(0, i, true, -1);
+                            if (st == status_t::success
+                                    && outputs_agree(out_data, reference.data(),
+                                            out.get_data_type(), out_elems)) {
+                                break;
+                            }
+                            tried += std::string(st == status_t::success
+                                                     ? "output differs for "
+                                                     : "call refused ")
+                                    + request.describe() + "; ";
+                            packed[0][i].reset();
+                        }
+                        // The next layer is checked on this output: a real
+                        // one, so its check cannot pass on a zero source.
+                        std::memcpy(out_data, reference.data(), out_bytes);
+                    } else {
+                        tried = "raw call failed";
+                    }
+                } catch (const std::bad_alloc &) {
+                    packed[0][i].reset();
+                    tried += "out of memory; ";
+                }
+                if (!raw_copy.empty()) {
+                    std::memcpy(raw_data, raw_copy.data(), raw_bytes);
+                }
+                if (packed[0][i].empty()) {
+                    weight_notes[i] = "raw (" + tried + ")";
+                    commonlog_warning("LOWOHA: layer ", i,
+                            " runs on raw weights: no prepack matched (", tried,
+                            ")");
+                    continue;
+                }
+                weight_notes[i]
+                        = "prepacked " + packed[0][i].request().describe();
+            }
+            for (size_t i = 0; i < layers; ++i) {
+                if (!out_start[i].empty()) {
+                    std::memcpy(output_tensor[i].get_raw_handle_unsafe(),
+                            out_start[i].data(), out_start[i].size());
+                }
+            }
+            std::vector<std::vector<unsigned char>>().swap(out_start);
+            // A raw call retried with the weight cache left a packed copy.
+            zendnnl::lowoha::matmul::clear_matmul_weight_caches();
+
+            // The warm pool's cap counts each set's packed weights too: a
+            // native layout pads N to whole blocks of 32 columns.
+            size_t packed_set_bytes = 0;
+            for (const auto &w : packed[0]) {
+                packed_set_bytes += w.bytes();
+            }
+            if (cfg.cache_mode == CacheMode::WARM && packed_set_bytes > 0) {
+                const int sets = warm_weight_sets(
+                        weight_set_bytes(weights_buffer_pool[0])
+                                + packed_set_bytes,
+                        options);
+                if (sets < num_weight_buffers) {
+                    num_weight_buffers = sets;
+                    weights_buffer_pool.resize(sets);
+                    packed.resize(sets);
+                }
+            }
+            for (size_t i = 0; i < layers; ++i) {
+                if (packed[0][i].empty()) { continue; }
+                const prepack_request_t request = packed[0][i].request();
+                for (int s = 1; s < num_weight_buffers; ++s) {
+                    std::string why;
+                    if (!packed[s][i].pack(weights_buffer_pool[s][i]
+                                                   .get_raw_handle_unsafe(),
+                                request, why)) {
+                        for (auto &set : packed) {
+                            set[i].reset();
+                        }
+                        weight_notes[i] = "raw (" + why + ")";
+                        commonlog_warning("LOWOHA: layer ", i,
+                                " runs on raw weights: weight set ", s,
+                                " could not be prepacked (", why, ")");
+                        break;
+                    }
+                }
+            }
+            for (size_t i = 0; i < layers; ++i) {
+                std::cout << "[WEIGHTS] "
+                          << (layers > 1 ? "layer " + std::to_string(i) + ": "
+                                         : std::string())
+                          << weight_notes[i] << std::endl;
+            }
+            const size_t raw_layers = static_cast<size_t>(std::count_if(
+                    packed[0].begin(), packed[0].end(),
+                    [](const packed_weight_t &w) { return w.empty(); }));
+            // The result rows name the kernel that read the first layer.
+            MatmulConfig result_cfg = cfg;
+            if (!packed[0][0].empty()) {
+                result_cfg.kernel_name = algoToStr(
+                        packed[0][0].reader(strToAlgo(cfg.kernel_name)));
+            }
+
+            if (cfg.cache_mode == CacheMode::WARM && is_weights_const
+                    && raw_layers > 0) {
+                // Raw weights live in the library's weight cache: it must
+                // keep every set's packed copy.
+                // Ensure environment/JSON configuration has populated the
+                // process-wide matmul cache settings before inspecting them.
+                (void)zendnnl::common::zendnnl_global_block();
+                auto &runtime_config
+                        = zendnnl::common::matmul_config_t::instance();
+                const uint64_t required_entries
+                        = static_cast<uint64_t>(num_weight_buffers)
+                        * raw_layers;
+                if (runtime_config.get_weight_cache() == 0) {
+                    commonlog_error(
+                            "--cache_mode=warm requires persistent weight "
+                            "caching; ZENDNNL_MATMUL_WEIGHT_CACHE=0 is "
+                            "incompatible.");
+                    log_benchmark_failure(cfg);
+                    return NOT_OK;
+                }
+                if (static_cast<uint64_t>(
+                            runtime_config.get_lru_cache_capacity())
+                        < required_entries) {
+                    commonlog_error(
+                            "--cache_mode=warm requires "
+                            "ZENDNNL_LRU_CACHE_CAPACITY >= ",
+                            required_entries, " for ", num_weight_buffers,
+                            " weight buffers x ", raw_layers,
+                            " raw-weight layer(s).");
+                    log_benchmark_failure(cfg);
+                    return NOT_OK;
+                }
+            }
 
             // Cold: every byte a timed call touches comes from memory. The
-            // operands are flushed by address, which holds however the
-            // allocator placed them; the sweep then evicts the library's own
-            // packed copies of the weights, which BenchDNN cannot address.
+            // operands, prepacked weights included, are flushed by address,
+            // which holds however the allocator placed them; the sweep then
+            // evicts what BenchDNN cannot address: the library's packed
+            // copies of raw weights and its per-call buffers.
             std::vector<std::pair<const void *, size_t>> cold_ranges;
             if (cfg.cache_mode == CacheMode::COLD) {
                 add_tensor_ranges(cold_ranges, input_tensor);
                 for (size_t i = 0; i < cfg.n_values.size(); ++i) {
-                    add_tensor_ranges(cold_ranges, weights_buffer_pool[0][i]);
+                    add_weight_ranges(cold_ranges, weights_buffer_pool[0][i],
+                            packed[0][i].data(), packed[0][i].bytes());
                     add_tensor_ranges(cold_ranges, output_tensor[i]);
                     if (cfg.isBiasEnabled) {
                         add_tensor_ranges(cold_ranges, bias[i]);
@@ -498,21 +694,32 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
             }
 
             // Warm: a model runs other ops between two of its matmuls, so a
-            // call finds its source and output out of cache and every cache
-            // holding other data. Before each timed call, its operands other
-            // than the weights are flushed by address and every team thread
-            // reads its share of the caches. The weights are not flushed: no
-            // two consecutive calls read the same set, so the reads in between
-            // evict it even from a cache that keeps lines read again and
-            // again.
+            // call finds its operands out of cache and every cache holding
+            // other data. Before each timed call, its operands and the weight
+            // set it reads are flushed by address and every team thread reads
+            // its share of the caches. The sets rotate as well, so no two
+            // consecutive calls read the same weights.
             std::vector<std::vector<std::pair<const void *, size_t>>>
                     warm_ranges;
+            // [set][layer]
+            std::vector<
+                    std::vector<std::vector<std::pair<const void *, size_t>>>>
+                    weight_ranges;
             if (cfg.cache_mode == CacheMode::WARM) {
                 const std::vector<tensor_t> no_biases;
                 for (size_t i = 0; i < cfg.n_values.size(); ++i) {
                     warm_ranges.push_back(layer_operand_ranges(input_tensor,
                             output_tensor, cfg.isBiasEnabled ? bias : no_biases,
                             binary_post_ops_tensors, i));
+                }
+                weight_ranges.resize(num_weight_buffers);
+                for (int s = 0; s < num_weight_buffers; ++s) {
+                    weight_ranges[s].resize(cfg.n_values.size());
+                    for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+                        add_weight_ranges(weight_ranges[s][i],
+                                weights_buffer_pool[s][i], packed[s][i].data(),
+                                packed[s][i].bytes());
+                    }
                 }
             }
 
@@ -586,6 +793,7 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                     if (cfg.cache_mode == CacheMode::WARM) {
                         if (counting) { perf_ctrs.disable(); }
                         flush_ranges(warm_ranges[i]);
+                        flush_ranges(weight_ranges[weight_idx][i]);
                         flush_cache(cache_size);
                         if (counting) { perf_ctrs.enable(); }
                     }
@@ -628,7 +836,8 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                         = summarize_samples(layer_samples[i]);
                 time_stats_layer[i].pipeline_samples = pipeline_samples;
             }
-            print_matmul_execution_summary(cfg, time_stats_layer, options);
+            print_matmul_execution_summary(
+                    result_cfg, time_stats_layer, options);
 
             if (use_perf && perf_ctrs.is_available()) {
                 double elapsed_sec = 0;
@@ -648,7 +857,7 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 printf("\n");
                 perf_ctrs.print_raw_counters();
             }
-            matmul_results.emplace_back(cfg, time_stats_layer);
+            matmul_results.emplace_back(result_cfg, time_stats_layer);
         } catch (const exception_t &ex) {
             std::cout << ex.what() << std::endl;
             return NOT_OK;

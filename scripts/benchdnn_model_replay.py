@@ -387,27 +387,52 @@ def read_bench(path):
                            get(r, "Src Dynamic Quant", "0"))
             out[(mode, key, r[col["Kernel name"]].strip())] = median
         return out
+    # The console output says, in the [WEIGHTS] line before a config's rows,
+    # whether its first layer ran on prepacked weights.
+    prepacked = False
     for line in text:
+        if line.startswith("[WEIGHTS]"):
+            note = line[len("[WEIGHTS]"):].strip()
+            if note.startswith("layer "):
+                if not note.startswith("layer 0:"):
+                    continue
+                note = note[len("layer 0:"):].strip()
+            prepacked = note.startswith("prepacked")
+            continue
         f = [x.strip() for x in line.split(",")]
         if len(f) < 25 or not all(x.isdigit() for x in f[:4]) or f[-3] not in (
                 "hot", "warm", "cold"):
             continue
         key = call_key(f[0], f[1], f[2], f[4], f[5], f[6], f[7], f[8], f[11], f[12],
                        f[13], f[14], f[10], f[19])
-        out[(f[-3], key, f[9])] = float(f[-2])
+        out[(f[-3], key, f[9] + (PREPACKED if prepacked else ""))] = float(f[-2])
     return out
+
+
+# Marks a kernel name read from a row whose weights were prepacked.
+PREPACKED = "+prepacked"
 
 
 def match_kernel(by_kernel, model_kernel):
     """The BenchDNN time for a model class among its rows by kernel name. A
-    named kernel must match; a class replayed on the library's own choice
-    ("none") takes the one kernel the replay ran, which BenchDNN may report by
-    its executed name. None when missing or ambiguous."""
+    named kernel must match; a native_brgemm class also takes a prepacked row
+    of native_brgemm_blocked, the reader BenchDNN reports for a native prepack
+    (a raw row of it differs: it may read the library's persistent cache). A
+    class replayed on the library's own choice ("none") takes the one kernel
+    the replay ran, which BenchDNN may report by its executed name. None when
+    missing or ambiguous."""
+    by_name = {}
+    for kernel, ms in by_kernel.items():
+        by_name.setdefault(kernel.split(PREPACKED)[0], ms)
     if model_kernel in BENCHDNN_KERNELS:
-        return by_kernel.get(model_kernel)
-    if "none" in by_kernel:
-        return by_kernel["none"]
-    return next(iter(by_kernel.values())) if len(by_kernel) == 1 else None
+        if model_kernel in by_name:
+            return by_name[model_kernel]
+        if model_kernel == "native_brgemm":
+            return by_kernel.get("native_brgemm_blocked" + PREPACKED)
+        return None
+    if "none" in by_name:
+        return by_name["none"]
+    return next(iter(by_name.values())) if len(by_name) == 1 else None
 
 
 def compare(args):

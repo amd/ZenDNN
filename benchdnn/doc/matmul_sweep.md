@@ -60,6 +60,7 @@ quantization metadata.
 | `warmup_iters` | `-1` (unset) |
 | `alpha`, `beta` | `1.0`, `0.0` |
 | `num_weight_buffers` | `-1` (auto; warm mode only) |
+| `weights_prepack` | `true` (LOWOHA constant weights prepacked into BenchDNN-owned buffers) |
 | Per-group group size (catalog) | `32` |
 | Float kernel | `aocl_dlp_blocked` |
 | Quantized kernel | `aocl_dlp` (requires `--lowoha=true`) |
@@ -198,6 +199,7 @@ The runner adds process-level sweeps and forwards in-binary sweep flags:
 | `-m, --m-sweep M[:M:...]` | Forwarded as `--sweep=true --m_sweep=...` |
 | `-d, --dtype-sweep list\|all` | Forwarded as `--sweep=true --dtype_sweep=...` |
 | `--keep-duplicates` | Forwarded as `--sweep_dedup=false` (keep every expanded row) |
+| `--weights-prepack true\|false` | Forwarded as `--weights_prepack=...`: prepacked weights in BenchDNN-owned buffers (benchdnn default) or raw weights; recorded in the run record |
 | `-a, --algo N[,N,...]` | `ZENDNNL_MATMUL_ALGO` / `ZENDNNL_BMM_ALGO` |
 | `-i, --input shortcut\|path` | Input file: `llm`, `non_llm`, `vision` (the shape files above), `hf`, `timm`, `torchbench` (PyTorch model files), and the legacy eval shortcuts in the script header |
 | `-P, --perf-internal [profile]` | `--perf-counters=<profile>`: `cache`, `tlb`, `stalls` or `mem` |
@@ -309,6 +311,9 @@ numactl --cpunodebind=<node> --membind=<node> python3 scripts/benchdnn_ab_compar
 # The same comparison for a setting instead of a binary:
 python3 scripts/benchdnn_ab_compare.py run --base-bin B --pr-bin B \
     --base-env ZENDNNL_MATMUL_ALGO=1 --pr-env ZENDNNL_MATMUL_ALGO=3 -o ab_algo
+# Raw against prepacked weights on one binary:
+python3 scripts/benchdnn_ab_compare.py run --base-bin B --pr-bin B \
+    --base-prepack false --pr-prepack true -o ab_prepack
 # Re-report a run directory (another threshold, more rows listed):
 python3 scripts/benchdnn_ab_compare.py report ab_out --threshold 5 --top 20
 ```

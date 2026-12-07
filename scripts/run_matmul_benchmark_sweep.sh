@@ -41,6 +41,9 @@ set -euo pipefail
 #   --keep-duplicates             Forwarded as --sweep_dedup=false. Keep every expanded
 #                                 row (do not collapse identical DistilBERT/BERT shapes,
 #                                 or catalog dtypes that reduce to the same config).
+#   --weights-prepack <true|false> Forwarded as --weights_prepack=... (matmul): prepack
+#                                 constant weights into BenchDNN-owned buffers (benchdnn
+#                                 default true), or pass raw weights
 #   -p, --perf [profile]          External perf stat (matmul/bmm only);
 #                                 profile: cache (default), tlb, stalls
 #   -P, --perf-internal [profile] Internal perf counters (matmul/bmm only);
@@ -113,6 +116,7 @@ CACHE_MODES_ARG=""
 M_SWEEP_ARG=""
 DTYPE_SWEEP_ARG=""
 KEEP_DUPLICATES=0
+WEIGHTS_PREPACK_ARG=""
 OUTDIR="$REPO_ROOT/build"
 PERF_MODE=0
 PERF_PROFILE="cache"
@@ -142,6 +146,11 @@ while [[ $# -gt 0 ]]; do
         -m|--m-sweep)     M_SWEEP_ARG="$2"; shift 2 ;;
         -d|--dtype-sweep) DTYPE_SWEEP_ARG="$2"; shift 2 ;;
         --keep-duplicates) KEEP_DUPLICATES=1; shift ;;
+        --weights-prepack)
+            if [[ "${2:-}" != "true" && "${2:-}" != "false" ]]; then
+                echo "ERROR: --weights-prepack takes true or false" >&2; exit 1
+            fi
+            WEIGHTS_PREPACK_ARG="$2"; shift 2 ;;
         -o|--outdir)  OUTDIR="$2"; shift 2 ;;
         -p|--perf)
             PERF_MODE=1
@@ -267,6 +276,18 @@ if [[ -n "$M_SWEEP_ARG" || -n "$DTYPE_SWEEP_ARG" ]]; then
         echo "WARNING: -p/--perf runs one perf stat per input line; with -m/-d each line"
         echo "         expands to many configs, so counters aggregate across them."
     fi
+fi
+# Every matmul run takes SWEEP_ARGS: the prepack choice rides along with it.
+# Only LOWOHA matmul (not BMM or grp_matmul) prepacks; unset means the
+# binary's own default, whatever it is.
+SWEEP_BANNER="$SWEEP_ARGS"
+if [[ "$OP" == "grp_matmul" || "$OP" == "bmm" ]]; then
+    WEIGHTS_PREPACK_NOTE="n/a"
+elif [[ -n "$WEIGHTS_PREPACK_ARG" ]]; then
+    SWEEP_ARGS="${SWEEP_ARGS:+$SWEEP_ARGS }--weights_prepack=$WEIGHTS_PREPACK_ARG"
+    WEIGHTS_PREPACK_NOTE="$WEIGHTS_PREPACK_ARG"
+else
+    WEIGHTS_PREPACK_NOTE="binary default"
 fi
 
 # --- Validate args ---
@@ -420,7 +441,8 @@ else
 echo "  Cache   : hot (default)"
 fi
 echo "  Preload : ${LD_PRELOAD:-none}"
-if [[ -n "$SWEEP_ARGS" ]]; then
+echo "  Weights : prepack $WEIGHTS_PREPACK_NOTE"
+if [[ -n "$SWEEP_BANNER" ]]; then
 echo "  M sweep : ${M_SWEEP_ARG:-(binary default)}"
 echo "  Dtype   : ${DTYPE_SWEEP_ARG:-(file dtype)}"
 echo "  Dedup   : $([[ "$KEEP_DUPLICATES" -eq 1 ]] && echo off || echo on)"
@@ -460,7 +482,7 @@ fi
     echo "thp: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
     echo "governor: $(cat /sys/devices/system/cpu/cpu${ALLOWED_CPUS[0]}/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
     env | grep -E '^ZENDNNL_' | sort || true
-    echo "input: $INPUT_FILE"; echo "cache_modes: ${CACHE_MODES[*]:-hot}"; echo "sweep: $SWEEP_ARGS"
+    echo "input: $INPUT_FILE"; echo "cache_modes: ${CACHE_MODES[*]:-hot}"; echo "sweep: $SWEEP_ARGS"; echo "weights_prepack: $WEIGHTS_PREPACK_NOTE"
 } > "$OUTDIR/run_env_${RUN_STAMP}_${OMP_NUM_THREADS}c.txt"
 
 # ── Cache-mode sweep: run the operator dispatch once per cache mode ──────
