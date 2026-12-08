@@ -23,8 +23,9 @@ if(ZENDNNL_DEPENDS_JSON)
   list(APPEND JSON_CMAKE_ARGS "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}")
   list(APPEND JSON_CMAKE_ARGS "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
   list(APPEND JSON_CMAKE_ARGS "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>")
-  # Only the installed headers are consumed. JSON's own unit tests are not
-  # needed, and they do not compile with MSVC 19.50 and later.
+  # Only the installed headers and CMake package config are consumed. JSON's
+  # own unit tests are not needed, and at v3.12.0 they do not compile with
+  # MSVC 19.50 and later.
   list(APPEND JSON_CMAKE_ARGS "-DJSON_BuildTests=OFF")
 
   message(DEBUG "${ZENDNNL_MSG_PREFIX}JSON_CMAKE_ARGS=${JSON_CMAKE_ARGS}")
