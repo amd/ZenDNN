@@ -12,6 +12,7 @@ Three modes:
 import sys
 import os
 import re
+import csv
 import argparse
 from math import gcd
 
@@ -63,7 +64,29 @@ def _compute_ops_per_cycle():
 
 set_arch("zen5")   # default until [ARCH] detected
 
-ELEM_BYTES = {"u8":1, "s8":1, "s4":0.5, "bf16":2, "f16":2, "f32":4}
+HW_OVERRIDES = {}  # hardware values given on the command line
+
+def set_freq(ghz):
+    global CPU_FREQ_GHZ
+    CPU_FREQ_GHZ = ghz
+    _compute_ops_per_cycle()
+
+def apply_overrides():
+    global L2_BW_B_PER_CYCLE, L1D_KB, L2_KB, L3_KB, L3_BW_GBS, DRAM_BW_GBS
+    o = HW_OVERRIDES
+    if "freq" in o:    set_freq(o["freq"])
+    if "l2_bw" in o:   L2_BW_B_PER_CYCLE = o["l2_bw"]
+    if "l1d" in o:     L1D_KB = o["l1d"]
+    if "l2" in o:      L2_KB = o["l2"]
+    if "l3" in o:      L3_KB = o["l3"] * 1024
+    if "l3_bw" in o:   L3_BW_GBS = o["l3_bw"]
+    if "dram_bw" in o: DRAM_BW_GBS = o["dram_bw"]
+
+ELEM_BYTES = {"u8":1, "s8":1, "s4":0.5, "u4":0.5, "bf16":2, "f16":2,
+              "f32":4, "s32":4}
+
+THREADS = 1    # OMP team the analyzed files ran with
+CEIL = None    # op_perf_utility Ceilings measured on the machine (--ceilings)
 
 # ID 10 is retained only to label result files produced before the enum migration.
 ALGO_NAMES = {
@@ -76,11 +99,21 @@ ALGO_NAMES = {
 def esz(tag):
     return ELEM_BYTES.get(tag.lower(), 4)
 
-def classify(dt):
+def classify(dt, dyn=None, batched=False):
+    """Compute type of the kernel: an int8 source, or a dynamically
+    quantized one, multiplies in int8; a 4-bit weight with a floating source
+    (weight-only quantization) is widened to the source type, as is a
+    dynamic 4-bit one with a batched source (dynamic quantization takes a 2D
+    source). dyn None means unknown (console text), where an 8-bit weight
+    implies int8 compute."""
     p = dt.lower().split(":")
     s, w = p[0], p[1] if len(p) > 1 else p[0]
-    if s in ("u8","s8") or w in ("s8","u8","s4"): return "int8"
-    if "bf16" in s or "bf16" in w:                 return "bf16"
+    if s in ("u8", "s8"):                           return "int8"
+    # Dynamic quantization takes signed weights (s8, s4) only.
+    if w == "s4" and dyn and batched:               return "bf16" if "bf16" in s else "fp32"
+    if w in ("s8", "s4") and dyn:                   return "int8"
+    if w in ("s8", "u8") and dyn is None:           return "int8"
+    if "bf16" in s or "bf16" in w:                  return "bf16"
     return "fp32"
 
 def peak_gops(cls):
@@ -89,9 +122,47 @@ def peak_gops(cls):
 def l2_peak_gbs():
     return L2_BW_B_PER_CYCLE * CPU_FREQ_GHZ
 
-def ws_bytes(m, k, n, dt):
+def team_ccds():
+    return -(-max(1, THREADS) // CORES_PER_CCD)
+
+def team_peak_gops(cls):
+    """Compute peak of the team: measured with --ceilings, else per core x N."""
+    if CEIL is not None and CEIL.has_compute(cls):
+        return CEIL.compute_gflops(cls, THREADS)
+    return peak_gops(cls) * THREADS
+
+def level_bw(level, nt=None):
+    """Read bandwidth (GB/s) nt threads (default: the team) get from l2, l3
+    or dram. Without --ceilings L2 and L3 scale per core, and DRAM per CCD
+    spanned: one CCD's cores share its link to memory."""
+    nt = max(1, nt or THREADS)
+    if CEIL is not None and CEIL.has_level(level):
+        return CEIL.bandwidth_gbps(level, nt)
+    if level == "l2":
+        return l2_peak_gbs() * nt
+    if level == "l3":
+        return L3_BW_GBS * nt
+    return DRAM_BW_GBS * -(-nt // CORES_PER_CCD)
+
+def team_cache_kb(level):
+    """Capacity (KB) of a cache level summed over the cores or CCDs the team
+    spans (with --ceilings, physical cores: SMT siblings share them)."""
+    if CEIL is not None and level == "l1" and CEIL.uarch.get("l1d_bytes"):
+        return CEIL.uarch["l1d_bytes"] * CEIL.cores(THREADS) / 1024
+    if CEIL is not None and level == "l2":
+        return CEIL.team_l2_bytes(THREADS) / 1024
+    if CEIL is not None and level == "l3" and CEIL.team_l3_bytes(THREADS) > 0:
+        return CEIL.team_l3_bytes(THREADS) / 1024
+    if level == "l1":
+        return L1D_KB * THREADS
+    if level == "l2":
+        return L2_KB * THREADS
+    return L3_KB * team_ccds()
+
+def ws_bytes(m, k, n, dt, bs=1):
     p = dt.lower().split(":")
-    return int(m*k*esz(p[0]) + k*n*esz(p[1]) + m*n*esz(p[2] if len(p)>2 else "f32"))
+    return int(bs * (m*k*esz(p[0]) + k*n*esz(p[1])
+                     + m*n*esz(p[2] if len(p) > 2 else "f32")))
 
 def zone_label(ws_kb):
     """Fine-grained cache residency zone based on working set size.
@@ -101,17 +172,19 @@ def zone_label(ws_kb):
       0-80%   of level capacity  → comfortably resident
       80-100% of level capacity  → approaching capacity wall  ("end")
       100-120% of level capacity → just spilled from level    ("^" cliff)
+    Capacities are the team's: the cores' L1 and L2 and the CCDs' L3.
     """
-    if   ws_kb <= L1D_KB * 0.80: return "L1"
-    elif ws_kb <= L1D_KB:        return "L1end"
-    elif ws_kb <= L1D_KB * 1.20: return "L2^"
-    elif ws_kb <= L2_KB  * 0.80: return "L2"
-    elif ws_kb <= L2_KB:         return "L2end"
-    elif ws_kb <= L2_KB  * 1.20: return "L3^"
-    elif ws_kb <= L3_KB  * 0.80: return "L3"
-    elif ws_kb <= L3_KB:         return "L3end"
-    elif ws_kb <= L3_KB  * 1.20: return "DRAM^"
-    else:                        return "DRAM"
+    l1, l2, l3 = team_cache_kb("l1"), team_cache_kb("l2"), team_cache_kb("l3")
+    if   ws_kb <= l1 * 0.80: return "L1"
+    elif ws_kb <= l1:        return "L1end"
+    elif ws_kb <= l1 * 1.20: return "L2^"
+    elif ws_kb <= l2 * 0.80: return "L2"
+    elif ws_kb <= l2:        return "L2end"
+    elif ws_kb <= l2 * 1.20: return "L3^"
+    elif ws_kb <= l3 * 0.80: return "L3"
+    elif ws_kb <= l3:        return "L3end"
+    elif ws_kb <= l3 * 1.20: return "DRAM^"
+    else:                    return "DRAM"
 
 CACHE_MODES = ("hot", "warm", "cold")
 
@@ -121,35 +194,38 @@ def cache_roof_bw(r):
     nothing of it cached, so its bytes come from DRAM once (what the call
     reuses then comes from its caches)."""
     if r.get("cache") in ("warm", "cold"):
-        return DRAM_BW_GBS
+        return level_bw("dram")
     return roof_bw(r["ws_kb"])
 
 def roof_bw(ws_kb):
-    """Blended roofline BW ceiling (GB/s) based on working set size.
+    """Blended roofline BW ceiling (GB/s) of the team based on working set size.
 
     Uses a weighted-average model: fraction of WS that fits in the faster
     cache level is served at that speed; the rest from the next level.
     """
-    l2_bw = l2_peak_gbs()
+    l2_kb, l3_kb = team_cache_kb("l2"), team_cache_kb("l3")
+    l2_bw, l3_bw, dram_bw = level_bw("l2"), level_bw("l3"), level_bw("dram")
 
-    if ws_kb <= L2_KB:
+    if ws_kb <= l2_kb:
         return l2_bw
-    elif ws_kb <= L3_KB:
-        frac_l2 = min(L2_KB / ws_kb, 1.0)
-        return frac_l2 * l2_bw + (1.0 - frac_l2) * L3_BW_GBS
+    elif ws_kb <= l3_kb:
+        frac_l2 = min(l2_kb / ws_kb, 1.0)
+        return frac_l2 * l2_bw + (1.0 - frac_l2) * l3_bw
     else:
-        frac_l3 = min(L3_KB / ws_kb, 1.0)
-        return frac_l3 * L3_BW_GBS + (1.0 - frac_l3) * DRAM_BW_GBS
+        frac_l3 = min(l3_kb / ws_kb, 1.0)
+        return frac_l3 * l3_bw + (1.0 - frac_l3) * dram_bw
 
 CORES_PER_CCD = 8
 
 def _scaled_shared_bw(nt):
-    """Per-core share of L3 and DRAM BW under thread contention."""
-    return L3_BW_GBS / min(nt, CORES_PER_CCD), DRAM_BW_GBS / nt
+    """Per-core share of L3 and DRAM BW under thread contention, from the
+    same model as the roofline (level_bw)."""
+    nt = max(1, nt)
+    return level_bw("l3", nt) / nt, level_bw("dram", nt) / nt
 
 def blended_bw_l2(pf_l2_pct, pf_l3_pct, pf_dr_pct, nt=1):
     """Effective per-core BW through L2 port (from HW counters)."""
-    l2_bw = l2_peak_gbs()
+    l2_bw = level_bw("l2", nt) / max(1, nt)
     l3_bw, dram_bw = _scaled_shared_bw(nt)
     return (pf_l2_pct / 100.0 * l2_bw +
             pf_l3_pct / 100.0 * l3_bw +
@@ -165,8 +241,8 @@ def blended_bw_l3(pf_l3_pct, pf_dr_pct, nt=1):
 def enrich(rows):
     """Add derived metrics to parsed rows (shared across all modes)."""
     for r in rows:
-        pk       = peak_gops(r["cls"])
-        peak_l2  = l2_peak_gbs()
+        pk       = team_peak_gops(r["cls"])
+        peak_l2  = level_bw("l2")
         g        = gcd(r["k"], r["n"]) or 1
         wt_dt    = r["dt"].split(":")[1] if ":" in r["dt"] else r["dt"]
 
@@ -190,10 +266,68 @@ def enrich(rows):
 
 # ── Parsers ─────────────────────────────────────────────────────────────────
 
+def make_row(m, k, n, iters, dt, tot_ms, cache="hot", median=0.0, bs=1,
+             dyn=None, batched=False):
+    """A timing row with its work and working set. The median iteration,
+    when given, is the time: one an iteration preempted by other work does
+    not move."""
+    ws  = ws_bytes(m, k, n, dt, bs)
+    flp = 2.0 * bs * m * k * n
+    avg_ms = median if median > 0 else (tot_ms / iters if iters else 0.0)
+    return dict(
+        m=m, k=k, n=n, bs=bs, iters=iters, dt=dt, cls=classify(dt, dyn, batched),
+        tot_ms=tot_ms, avg_ms=avg_ms,
+        gflops=flp / (avg_ms / 1000) / 1e9 if avg_ms > 0 else 0.0,
+        ws=ws, ai=flp / ws if ws else 0.0,
+        bw=ws / (avg_ms / 1000) / 1e9 if avg_ms > 0 else 0.0, cache=cache)
+
+def parse_csv(lines):
+    """Parse the CSV BenchDNN writes (timings_*.csv) by its column names."""
+    def num(rec, *names, conv=float, default=None):
+        for name in names:
+            v = rec.get(name)
+            if v not in (None, ""):
+                return conv(v)
+        if default is None:
+            raise KeyError(names[0])
+        return default
+
+    rows = []
+    for rec in csv.DictReader([ln for ln in lines if ln.strip()],
+                              skipinitialspace=True):
+        rec = {(k or "").strip(): (v or "").strip() for k, v in rec.items()}
+        # A pipeline CSV repeats each configuration as a Summary row.
+        if rec.get("Layer Number", "").startswith("Summary"):
+            continue
+        try:
+            m, k, n = (num(rec, c, conv=int) for c in ("M", "K", "N"))
+            iters = num(rec, "Iterations", "Iters", conv=int)
+            tot_ms = num(rec, "Total time (ms) (all iters)",
+                         "Total_time(ms, all iters)")
+            median = num(rec, "Median time (ms)", "Median(ms)", default=0.0)
+            bs = num(rec, "BS", conv=int, default=1)
+        except (KeyError, ValueError):
+            continue
+        dt = rec.get("Data type") or rec.get("Data_type") or ""
+        dyn = (rec.get("Src Dynamic Quant") or rec.get("Src_Dynamic_Quant")
+               or "0").lower() in ("1", "true")
+        cache = (rec.get("Cache mode") or rec.get("Cache_mode") or "hot").lower()
+        # BenchDNN writes the BS column for a 3D (batched) source only.
+        rows.append(make_row(m, k, n, iters, dt, tot_ms,
+                             cache if cache in CACHE_MODES else "hot",
+                             median, bs, dyn, batched="BS" in rec))
+    return rows
+
 def parse(path):
-    """Parse benchdnn timing-only output."""
+    """Parse benchdnn timing output: its CSV file or its console table."""
     with open(path) as f:
         lines = f.readlines()
+
+    # The console table's header has a comma inside one column name, so a
+    # CSV is told by its comma-separated columns.
+    first = next((ln for ln in lines if ln.strip()), "")
+    if {"M", "K", "N", "GFLOPS"} <= {f.strip() for f in first.split(",")}:
+        return parse_csv(lines)
 
     hdr = None
     for i, ln in enumerate(lines):
@@ -201,6 +335,14 @@ def parse(path):
             hdr = i; break
     if hdr is None:
         return []
+
+    # The table can leave empty columns out, so the source quantization flag
+    # (field 19) comes from the comma-separated row printed per configuration.
+    dyn_of = {}
+    for ln in lines[:hdr]:
+        f = [x.strip() for x in ln.split(",")]
+        if len(f) >= 23 and f[0].isdigit() and f[-3] in CACHE_MODES:
+            dyn_of[(f[0], f[1], f[2], f[4], f[-3])] = f[19].lower() in ("1", "true")
 
     rows = []
     for ln in lines[hdr+1:]:
@@ -211,34 +353,21 @@ def parse(path):
         try:
             m, k, n = int(c[0]), int(c[1]), int(c[2])
             iters, dt = int(c[3]), c[4]
-            gflops, avg_ms, tot_ms = float(c[-1]), float(c[-2]), float(c[-3])
+            tot_ms = float(c[-3])
         except (ValueError, IndexError):
             continue
 
-        ws  = ws_bytes(m, k, n, dt)
-        flp = 2.0 * m * k * n
-        ai  = flp / ws if ws else 0
-        bw  = (ws * iters / (tot_ms / 1000)) / 1e9 if tot_ms else 0
-
         # Newer benchdnn prints the cache mode and the per-iteration median,
-        # minimum, p90 and stddev before the timing triple; the median is the
-        # time an iteration preempted by other work does not move.
-        cache = "hot"
+        # minimum, p90 and stddev before the timing triple.
+        cache, median = "hot", 0.0
         if len(c) >= 23 and c[-8] in CACHE_MODES:
             cache = c[-8]
             try:
                 median = float(c[-7])
             except ValueError:
                 median = 0.0
-            if median > 0:
-                avg_ms = median
-                gflops = flp / (median / 1000) / 1e9
-                bw = ws / (median / 1000) / 1e9
-
-        rows.append(dict(
-            m=m, k=k, n=n, iters=iters, dt=dt, cls=classify(dt),
-            tot_ms=tot_ms, avg_ms=avg_ms, gflops=gflops,
-            ws=ws, ai=ai, bw=bw, cache=cache))
+        dyn = dyn_of.get((str(m), str(k), str(n), dt, cache))
+        rows.append(make_row(m, k, n, iters, dt, tot_ms, cache, median, dyn=dyn))
     return rows
 
 def extract_algo(filename):
@@ -274,6 +403,7 @@ def parse_perf_raw(path):
 
         m = k = n = iters = 0
         dt = ""
+        dyn = None
         gflops = tot_ms = median = 0.0
         cache = "hot"
         counters = {}
@@ -287,6 +417,8 @@ def parse_perf_raw(path):
                     try:
                         m, k, n, iters = int(fields[0]), int(fields[1]), int(fields[2]), int(fields[3])
                         dt = fields[4]
+                        if len(fields) > 19:
+                            dyn = fields[19].lower() in ("1", "true")
                     except ValueError:
                         pass
                 continue
@@ -309,6 +441,8 @@ def parse_perf_raw(path):
                             iters_val = int(csv_fields[3])
                             m, k, n, iters = m_val, k_val, n_val, iters_val
                             dt = csv_fields[4]
+                            if len(csv_fields) > 19:
+                                dyn = csv_fields[19].lower() in ("1", "true")
                         tot_ms = tm
                         flops = 2.0 * m * k * n * iters
                         gflops = flops / (tot_ms * 1e6)
@@ -332,6 +466,11 @@ def parse_perf_raw(path):
                     akey = arch_m.group(1).lower()
                     if akey in ARCH_CONSTANTS:
                         set_arch(akey)
+                # The clock BenchDNN priced L2BW%m at.
+                freq_m = re.search(r'max_freq=([\d.]+)GHz', line)
+                if freq_m:
+                    set_freq(float(freq_m.group(1)))
+                apply_overrides()
                 continue
 
             ctr_match = re.match(r'([\d,]+)\s+(\S+)', line)
@@ -365,42 +504,52 @@ def parse_perf_raw(path):
         avg_ms = median if median > 0 else (tot_ms / iters if iters > 0 else 0)
         bw = ws / (avg_ms / 1000) / 1e9 if avg_ms > 0 else 0
         ai = (2.0 * m * k * n) / ws if ws > 0 else 0
-        cls = classify(dt)
+        cls = classify(dt, dyn)
         wt_dt = dt.split(":")[1] if ":" in dt else dt
         b_kb = k * n * esz(wt_dt) / 1024
 
-        l1_ld      = counters.get('l1_ld', 0)
-        l1_miss    = counters.get('l1_miss', 0)
-        l2pf_hit   = counters.get('l2pf_hit', 0)
-        l2pf_l3hit = counters.get('l2pf_l3hit', 0)
-        l2pf_dram  = counters.get('l2pf_dram', 0)
-        l2_hit     = counters.get('l2_hit', 0)
-        l2_miss    = counters.get('l2_miss', 0)
+        # A counter the run did not report (another profile, or perf's
+        # <not counted>) leaves the metrics built on it None, shown n/a.
+        c = counters.get
+        l1_ld, l2_hit, l2_miss = c('l1_ld'), c('l2_hit'), c('l2_miss')
+        pf_hit, pf_l3hit, pf_dram = c('l2pf_hit'), c('l2pf_l3hit'), c('l2pf_dram')
+        # The cache profile counts the L1 misses as the demand requests the
+        # L1 sends to the L2 (PMCx064 hits plus misses).
+        l1_miss = c('l1_miss')
+        if l1_miss is None and None not in (l2_hit, l2_miss):
+            l1_miss = l2_hit + l2_miss
+        has_pf = None not in (pf_hit, pf_l3hit, pf_dram)
 
-        l1m_pct = 100.0 * l1_miss / l1_ld if l1_ld > 0 else 0
-        l2_all_hit  = l2_hit + l2pf_hit
-        l2_all_miss = l2_miss + l2pf_l3hit + l2pf_dram
-        l2_all      = l2_all_hit + l2_all_miss
-        l2m_pct = 100.0 * l2_all_miss / l2_all if l2_all > 0 else 0
-        l3_accesses = l2_miss + l2pf_l3hit + l2pf_dram
-        l3_misses   = l2pf_dram
-        l3m_pct = 100.0 * l3_misses / l3_accesses if l3_accesses > 0 else 0
-        pf_total = l2pf_hit + l2pf_l3hit + l2pf_dram
-        pf_l2 = 100.0 * l2pf_hit    / pf_total if pf_total > 0 else 0
-        pf_l3 = 100.0 * l2pf_l3hit  / pf_total if pf_total > 0 else 0
-        pf_dr = 100.0 * l2pf_dram   / pf_total if pf_total > 0 else 0
+        def pct(num, den):
+            return 100.0 * num / den if den > 0 else 0.0
 
-        l2_bw_measured = (l1_miss * 64) / (tot_ms / 1000) / 1e9 if tot_ms > 0 else 0
-        l3_traffic = l2_miss + l2pf_l3hit + l2pf_dram
-        l3_bw_measured = (l3_traffic * 64) / (tot_ms / 1000) / 1e9 if tot_ms > 0 else 0
+        l1m_pct = (min(100.0, pct(l1_miss, max(l1_ld, l1_miss)))
+                   if None not in (l1_ld, l1_miss) else None)
+        l2m_pct = pf_l2 = pf_l3 = pf_dr = pf_l3m = l3_bw_measured = None
+        if has_pf and None not in (l2_hit, l2_miss):
+            l2_all_miss = l2_miss + pf_l3hit + pf_dram
+            l2m_pct = pct(l2_all_miss, l2_hit + pf_hit + l2_all_miss)
+            l3_bw_measured = ((l2_all_miss * 64) / (tot_ms / 1000) / 1e9
+                              if tot_ms > 0 else 0.0)
+        if has_pf:
+            pf_total = pf_hit + pf_l3hit + pf_dram
+            pf_l2 = pct(pf_hit, pf_total)
+            pf_l3 = pct(pf_l3hit, pf_total)
+            pf_dr = pct(pf_dram, pf_total)
+            # Of the L2 prefetches that missed L2, the share that missed L3.
+            pf_l3m = pct(pf_dram, pf_l3hit + pf_dram)
+        l2_bw_measured = (None if l1_miss is None else
+                          (l1_miss * 64) / (tot_ms / 1000) / 1e9 if tot_ms > 0 else 0.0)
+        cycles, ret_insn = c('cycles'), c('ret_insn')
+        ipc = ret_insn / cycles if None not in (cycles, ret_insn) and cycles else None
 
         rows.append(dict(
             m=m, k=k, n=n, iters=iters, dt=dt, cls=cls,
             tot_ms=tot_ms, avg_ms=avg_ms, gflops=gflops, cache=cache,
             ws=ws, ai=ai, bw=bw, b_kb=b_kb,
             l2_bw_meas=l2_bw_measured, l3_bw_meas=l3_bw_measured,
-            l1m_pct=l1m_pct, l2m_pct=l2m_pct, l3m_pct=l3m_pct,
-            pf_l2=pf_l2, pf_l3=pf_l3, pf_dr=pf_dr))
+            l1m_pct=l1m_pct, l2m_pct=l2m_pct, l3m_pct=pf_l3m,
+            pf_l2=pf_l2, pf_l3=pf_l3, pf_dr=pf_dr, ipc=ipc))
     return rows
 
 # ── Output: shared ──────────────────────────────────────────────────────────
@@ -417,6 +566,30 @@ def print_arch_header(mode_label="Single Core Analysis"):
     for label, key in [("FP32","fp32"), ("BF16","bf16"), ("INT8 VNNI","int8")]:
         print(f"    {label:>10}: {peak_gops(key):>8.2f} GOPS  ({COMPUTE[key]} OPS/cycle)")
     print(f"  L2 BW/core    : {peak_l2:.2f} GB/s  ({L2_BW_B_PER_CYCLE} B/cycle)")
+    src = (f"measured ({CEIL.source})" if CEIL is not None
+           else "constants (L2, L3 per core; DRAM per CCD)")
+    print(f"  Team ({THREADS} thread{'s' if THREADS != 1 else ''}), roofs from {src}:")
+    print(f"    Peak GOPS   : FP32 {team_peak_gops('fp32'):.0f} | BF16 {team_peak_gops('bf16'):.0f}"
+          f" | INT8 {team_peak_gops('int8'):.0f}")
+    print(f"    BW GB/s     : L2 {level_bw('l2'):.0f} | L3 {level_bw('l3'):.0f}"
+          f" | DRAM {level_bw('dram'):.0f}")
+    print(f"    Capacity    : L2 {team_cache_kb('l2'):.0f} KB | L3 {team_cache_kb('l3'):.0f} KB")
+
+def load_ceilings(path):
+    """The op perf utility's measured ceilings; its Ceilings class prices
+    any thread count from the measured points."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "..", "tools"))
+    from op_perf_utility.common.ceilings import Ceilings, CeilingsError
+    try:
+        return Ceilings.load(path)
+    except (OSError, ValueError, CeilingsError) as e:
+        sys.exit(f"--ceilings {path}: {e}")
+
+def threads_from_name(path):
+    """The team size the sweep runner puts in its file names (_<N>c)."""
+    m = re.search(r'_(\d+)c(?:_|\.|$)', os.path.basename(path))
+    return int(m.group(1)) if m else None
 
 def print_formulas():
     peak_l2 = l2_peak_gbs()
@@ -578,17 +751,22 @@ def print_column_guide(show_perf=False):
   ── Cache Miss Rates ────────────────────────────────────────────────────────────
 
     L1miss  = L1 Data Cache Miss Rate
-              = L1_misses / L1_loads × 100
-              Source: L1-dcache-loads, L1-dcache-load-misses
+              = L1_misses / max(L1_loads, L1_misses) × 100
+              Source: L1-dcache-loads; L1_misses = DC_hit + DC_miss (PMCx064,
+              the demand requests the L1 sends to the L2), or
+              L1-dcache-load-misses where the profile counts it (tlb)
 
     L2miss  = L2 Total Miss Rate (demand + prefetch combined)
               = (DC_miss + PF_miss_L2_hit_L3 + PF_miss_L2_L3)
                 / (DC_hit + DC_miss + PF_hit_L2 + PF_miss_L2_hit_L3 + PF_miss_L2_L3) × 100
               Source: PMCx064 (demand), PMCx070-072 (prefetcher)
 
-    L3miss  = L3 Miss Rate (of accesses that reached L3)
-              = PF_miss_L2_L3 / (DC_miss + PF_miss_L2_hit_L3 + PF_miss_L2_L3) × 100
-              Approximation using prefetcher DRAM misses as numerator.
+    PFL3m   = L2 prefetches that missed L3 too (of those that missed L2)
+              = PF_miss_L2_L3 / (PF_miss_L2_hit_L3 + PF_miss_L2_L3) × 100
+              Demand misses are left out: the profile does not count where
+              they were served.
+
+    n/a     = the run did not count a counter the metric needs
 
   ── L2 Prefetcher Source Breakdown (PF→L2 + PF→L3 + PF→DR ≈ 100%) ─────────────
 
@@ -598,7 +776,7 @@ def print_column_guide(show_perf=False):
 
   ── L2 BW% (HW counter-based) ────────────────────────────────────────────────
 
-    L2 BW (GB/s) = L1_dcache_load_misses × 64 bytes / total_time / num_threads
+    L2 BW (GB/s) = L1_misses × 64 bytes / total_time / num_threads
     L2 BW%m      = L2 BW / L2_peak_per_core × 100
 
     L2 peak = {peak_l2:.0f} GB/s ({L2_BW_B_PER_CYCLE} B/cycle × {CPU_FREQ_GHZ} GHz)
@@ -612,7 +790,7 @@ def print_column_guide(show_perf=False):
   ── Interpreting by B-matrix size ──────────────────────────────────────────────
 
     ┌────────────┬────────┬────────┬────────┬────────┬────────┬──────────────────┐
-    │  B size    │ L1miss │ L2miss │ L3miss │ PF→L2  │ PF→L3  │ Performance      │
+    │  B size    │ L1miss │ L2miss │ PFL3m  │ PF→L2  │ PF→L3  │ Performance      │
     ├────────────┼────────┼────────┼────────┼────────┼────────┼──────────────────┤
     │ < {L1D_KB} KB    │ Low    │ Low    │ Low    │ Med    │ Low    │ Overhead-limited │
     │ {L1D_KB}KB–{L2_KB//1024}MB   │ Rising │ LOW    │ Low    │ HIGH   │ Low    │ ★ PEAK BW/GOPS  │
@@ -637,9 +815,9 @@ def print_section(title, rows):
     print(h)
     print("-" * len(h))
 
-    peak_l2 = l2_peak_gbs()
     for r in rows:
-        l2_bw_pct = r["bw"] / peak_l2 * 100 if peak_l2 else 0
+        l2_bw_pct = r["l2_bw_pct"]
+        dt_label = r["dt"] if r.get("bs", 1) == 1 else f"bs{r['bs']}:{r['dt']}"
 
         if r["is_overhead"]:
             roof_str = f"{'ovhd':>7}"
@@ -649,7 +827,7 @@ def print_section(title, rows):
             eff_str  = f"{min(r['bw_eff_pct'], 999):>5.0f}%"
 
         print(f"{r['m']:>5} {r['k']:>6} {r['n']:>6} {r['kn_ratio']:>6}"
-              f"  {r['dt']:>16}"
+              f"  {dt_label:>16}"
               f"  {r['ws_kb']:>8.1f} {r['zone']:>5} {r['cache']:>5}  {r['tot_ms']:>10.2f}"
               f"  {r['gflops']:>10.2f}  {r['comp_pct']:>6.2f}%"
               f"  {r['bw']:>9.2f}  {l2_bw_pct:>6.1f}%  {roof_str}  {eff_str}"
@@ -665,7 +843,8 @@ def single_file_analysis(path):
     int8_gemv = [r for r in rows if r["cls"] == "int8" and r["m"] == 1]
     bf16_gemv = [r for r in rows if r["cls"] == "bf16" and r["m"] == 1]
 
-    print_arch_header("Single Core Analysis")
+    print_arch_header("Single Core Analysis" if THREADS == 1
+                      else f"{THREADS}-Thread Team Analysis")
     print_formulas()
 
     if int8_gemm: print_section("INT8 GEMM  (u8:s8:f32)", int8_gemm)
@@ -691,6 +870,8 @@ def compare_algos(files):
         for r in rows:
             # A cache sweep's rows of one shape differ only by mode.
             dt = r["dt"] if r.get("cache", "hot") == "hot" else f"{r['dt']}@{r['cache']}"
+            if r.get("bs", 1) > 1:
+                dt = f"{dt}#bs{r['bs']}"
             key = (r["m"], r["k"], r["n"], dt)
             algo_data[algo_id][key] = r
 
@@ -864,8 +1045,8 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
     if not rows:
         sys.exit("No data parsed from perf raw file.")
 
-    peak_l2 = l2_peak_gbs()
     nt = num_threads
+    peak_l2 = level_bw("l2") / max(1, nt)
     mode = "Single Core" if nt == 1 else f"{nt}-Thread (per-core normalized)"
 
     print_arch_header(f"{mode} Analysis + HW Counters")
@@ -895,14 +1076,14 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
                  f" {'Tot(ms)':>9} {'GOPS':>8} {'Comp%':>7}"
                  f" {'BW GB/s':>8} {'L2 BW%':>7} {'RoofBW':>7} {'BWEff%':>7}"
                  f" {'AI':>5} {'B(KB)':>8}"
-                 f"  {S} {'L1miss':>7} {'L2miss':>7} {'L3miss':>7}"
+                 f"  {S} {'L1miss':>7} {'L2miss':>7} {'PFL3m':>7}"
                  f" {'PF_L2':>7} {'PF_L3':>7} {'PF_DR':>7}"
                  f" {'L2BW%m':>7}")
         else:
             h = (f"  {'M':>5} {'K':>6} {'N':>6} {'DType':>14}"
                  f" {'WS(KB)':>8} {'Zone':>5}"
                  f" {'GOPS':>8} {'Comp%':>7} {'RoofBW':>7} {'BWEff%':>7}"
-                 f"  {S} {'L1miss':>7} {'L2miss':>7} {'L3miss':>7}"
+                 f"  {S} {'L1miss':>7} {'L2miss':>7} {'PFL3m':>7}"
                  f" {'PF_L2':>7} {'PF_L3':>7} {'PF_DR':>7}"
                  f" {'L2BW%m':>7}")
         if CL:
@@ -916,15 +1097,25 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
         print("  " + "─" * (len(h) - 2))
 
         for r in subset:
-            pk = r["peak_gops_val"]
+            # Per-core view: the team's peak and roof over its threads.
+            pk = r["peak_gops_val"] / nt
             roofline_knee = pk / peak_l2 if peak_l2 > 0 else 1.0
+
+            def v(key):
+                return r[key] if r.get(key) is not None else 0.0
+
+            def pc(key, w=6, prec=1):
+                val = r.get(key)
+                return f"{'n/a':>{w + 1}}" if val is None else f"{val:>{w}.{prec}f}%"
 
             gops_pc   = r["gflops"] / nt
             bw_pc     = r["bw"] / nt
-            l2bw_m_pc = r["l2_bw_meas"] / nt
+            has_l2m   = r.get("l2_bw_meas") is not None
+            l2bw_m_pc = v("l2_bw_meas") / nt
 
             eff       = gops_pc / pk * 100 if pk else 0
             l2bw_m_pct = l2bw_m_pc / peak_l2 * 100 if peak_l2 else 0
+            l2bw_m_str = f"{l2bw_m_pct:>6.1f}%" if has_l2m else f"{'n/a':>7}"
 
             l2_bw_pct = bw_pc / peak_l2 * 100 if peak_l2 else 0
 
@@ -932,40 +1123,48 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
                 roof_str = f"{'ovhd':>7}"
                 eff_roof_str = f"{'':>7}"
             else:
-                roof_str = f"{r['roof_bw_val']:>6.0f}"
-                eff_roof = min(bw_pc / r['roof_bw_val'] * 100, 999) if r['roof_bw_val'] > 0 else 0
+                roof_str = f"{r['roof_bw_val'] / nt:>6.0f}"
+                eff_roof = min(r["bw"] / r['roof_bw_val'] * 100, 999) if r['roof_bw_val'] > 0 else 0
                 eff_roof_str = f"{eff_roof:>5.0f}%"
 
             b_kb = r["b_kb"]
+            pf_l2, pf_l3, pf_dr, l2m = v("pf_l2"), v("pf_l3"), v("pf_dr"), v("l2m_pct")
+            has_cache = has_l2m and all(r.get(key) is not None
+                                        for key in ("pf_l2", "pf_l3", "pf_dr", "l2m_pct"))
 
             # Bottleneck commentary
             if bottleneck:
                 if b_kb < L1D_KB:
                     comment = (f"Overhead-dominated: B={b_kb:.0f}KB in L1d ({L1D_KB}KB), "
                                f"dispatch/timing overhead > compute.")
-                elif b_kb <= 512 and r["pf_l2"] >= 80:
+                elif not has_cache:
+                    comment = (f"Compute-bound: AI={r['ai']:.1f} > knee ({roofline_knee:.1f})."
+                               if r["ai"] >= roofline_knee else
+                               "No cache diagnosis: this run did not count the cache "
+                               "profile's L2 and prefetch counters.")
+                elif b_kb <= 512 and pf_l2 >= 80:
                     if l2bw_m_pct >= 65:
                         comment = (f"L2 BW-bound (near-optimal): B={b_kb:.0f}KB in L2, "
-                                   f"PF→L2={r['pf_l2']:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
+                                   f"PF→L2={pf_l2:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
                     else:
                         comment = (f"L2 BW-bound (scaling): B={b_kb:.0f}KB, "
-                                   f"PF→L2={r['pf_l2']:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
-                elif b_kb <= L2_KB and r["l2m_pct"] <= 25:
+                                   f"PF→L2={pf_l2:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
+                elif b_kb <= L2_KB and l2m <= 25:
                     comment = (f"L2-L3 transition: B={b_kb:.0f}KB at L2 edge, "
-                               f"PF→L2 dropping to {r['pf_l2']:.0f}%.")
-                elif r["pf_l3"] >= 40 and r["l2m_pct"] >= 30:
+                               f"PF→L2 dropping to {pf_l2:.0f}%.")
+                elif pf_l3 >= 40 and l2m >= 30:
                     if l2bw_m_pct >= 50:
                         comment = (f"L3 BW-bound (PF effective): B={b_kb:.0f}KB in L3, "
-                                   f"PF→L3={r['pf_l3']:.0f}%.")
+                                   f"PF→L3={pf_l3:.0f}%.")
                     elif l2bw_m_pct >= 38:
                         comment = (f"L3 latency-bound: B={b_kb:.0f}KB, "
-                                   f"PF→L3={r['pf_l3']:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
+                                   f"PF→L3={pf_l3:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
                     else:
                         comment = (f"L3 BW-limited: B={b_kb:.0f}KB, "
-                                   f"PF→L3={r['pf_l3']:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
-                elif r["pf_dr"] >= 10:
+                                   f"PF→L3={pf_l3:.0f}%, L2 port at {l2bw_m_pct:.0f}%.")
+                elif pf_dr >= 10:
                     comment = (f"DRAM BW-bound: B={b_kb:.0f}KB > L3, "
-                               f"PF→DRAM={r['pf_dr']:.0f}%.")
+                               f"PF→DRAM={pf_dr:.0f}%.")
                 elif r["ai"] >= roofline_knee:
                     comment = (f"Compute-bound: AI={r['ai']:.1f} > knee ({roofline_knee:.1f}).")
                 else:
@@ -975,46 +1174,47 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
             # Per-shape counter-based BW roofline (only with -c)
             roof_suffix = ""
             if CL:
-                l1_resident = b_kb < L1D_KB and r["l1m_pct"] < 5.0
-                l2_resident = b_kb < L2_KB and r["l2m_pct"] < 5.0
+                l1_resident = b_kb < L1D_KB and r.get("l1m_pct") is not None and r["l1m_pct"] < 5.0
+                l2_resident = b_kb < L2_KB and r.get("l2m_pct") is not None and l2m < 5.0
 
                 if CL == "L3":
                     if l1_resident:
                         roof_suffix = f"  {S} {'':>12} {'L1':>12} {'bound':>7}"
                     elif l2_resident:
                         roof_suffix = f"  {S} {'':>12} {'L2':>12} {'bound':>7}"
+                    elif r.get("l3_bw_meas") is None:
+                        roof_suffix = f"  {S} {'n/a':>12} {'n/a':>12} {'n/a':>7}"
                     else:
-                        eff_bw = blended_bw_l3(r["pf_l3"], r["pf_dr"], nt)
+                        eff_bw = blended_bw_l3(pf_l3, pf_dr, nt)
                         meas_bw = r["l3_bw_meas"] / nt
                         pct_eff = meas_bw / eff_bw * 100 if eff_bw > 0 else 0
                         roof_suffix = f"  {S} {eff_bw:>12.1f} {meas_bw:>12.1f} {pct_eff:>6.1f}%"
                 else:
                     if l1_resident:
                         roof_suffix = f"  {S} {'':>12} {'L1':>12} {'bound':>7}"
+                    elif not has_l2m or r.get("pf_l2") is None:
+                        roof_suffix = f"  {S} {'n/a':>12} {'n/a':>12} {'n/a':>7}"
                     else:
-                        eff_bw = blended_bw_l2(r["pf_l2"], r["pf_l3"], r["pf_dr"], nt)
+                        eff_bw = blended_bw_l2(pf_l2, pf_l3, pf_dr, nt)
                         meas_bw = l2bw_m_pc
                         pct_eff = meas_bw / eff_bw * 100 if eff_bw > 0 else 0
                         roof_suffix = f"  {S} {eff_bw:>12.1f} {meas_bw:>12.1f} {pct_eff:>6.1f}%"
 
+            counters = (f"  {S} {pc('l1m_pct')} {pc('l2m_pct')} {pc('l3m_pct')}"
+                        f" {pc('pf_l2')} {pc('pf_l3')} {pc('pf_dr')}"
+                        f" {l2bw_m_str}")
             if verbose:
                 row = (f"  {r['m']:>5} {r['k']:>6} {r['n']:>6} {r['kn_ratio']:>6} {r['dt']:>14}"
                        f" {r['ws_kb']:>8.1f} {r['zone']:>5}"
                        f" {r['tot_ms']:>9.2f} {gops_pc:>8.2f} {eff:>6.2f}%"
                        f" {bw_pc:>8.2f} {l2_bw_pct:>6.1f}% {roof_str} {eff_roof_str}"
                        f" {r['ai']:>5.1f} {r['b_kb']:>8.1f}"
-                       f"  {S} {r['l1m_pct']:>6.1f}% {r['l2m_pct']:>6.1f}% {r['l3m_pct']:>6.1f}%"
-                       f" {r['pf_l2']:>6.1f}% {r['pf_l3']:>6.1f}% {r['pf_dr']:>6.1f}%"
-                       f" {l2bw_m_pct:>6.1f}%"
-                       f"{roof_suffix}")
+                       f"{counters}{roof_suffix}")
             else:
                 row = (f"  {r['m']:>5} {r['k']:>6} {r['n']:>6} {r['dt']:>14}"
                        f" {r['ws_kb']:>8.1f} {r['zone']:>5}"
                        f" {gops_pc:>8.2f} {eff:>6.2f}% {roof_str} {eff_roof_str}"
-                       f"  {S} {r['l1m_pct']:>6.1f}% {r['l2m_pct']:>6.1f}% {r['l3m_pct']:>6.1f}%"
-                       f" {r['pf_l2']:>6.1f}% {r['pf_l3']:>6.1f}% {r['pf_dr']:>6.1f}%"
-                       f" {l2bw_m_pct:>6.1f}%"
-                       f"{roof_suffix}")
+                       f"{counters}{roof_suffix}")
             if bottleneck:
                 row += f"  {S} {comment}"
             print(row)
@@ -1040,6 +1240,13 @@ examples:
   {prog} --compare build/benchmark_algo1_1c.txt build/benchmark_algo3_1c.txt
   {prog} --perf -v -b build/benchmark_perf_raw.txt
   {prog} --perf -t 64 -c L2 build/benchmark_64c_perf_raw.txt
+  {prog} --ceilings ceilings.json -t 64 timings_<stamp>.csv
+
+inputs:
+  The console output (its M ... GFLOPS table) or the timings_*.csv BenchDNN
+  writes. Peaks, roofs and cache capacities are the team's: -t threads, read
+  from the sweep runner's _<N>c file name when not given. --ceilings takes
+  them from the op perf utility's measured ceilings.json.
 
 labels:
   A file's label is the ZENDNNL_MATMUL_ALGO number after "algo" in its name,
@@ -1074,7 +1281,15 @@ labels:
     hw.add_argument("--l3-bw", type=float, default=None, metavar="GB/S",
                     help="L3 BW per core in GB/s (Zen5=120, Zen4=80)")
     hw.add_argument("--dram-bw", type=float, default=None, metavar="GB/S",
-                    help="DRAM BW per core in GB/s (Zen5=50, Zen4=40)")
+                    help="DRAM BW per CCD in GB/s (Zen5=50, Zen4=40)")
+    parser.add_argument("-t", "--threads", type=int, default=None, metavar="N",
+                        help="OMP threads the files ran with (default: the _<N>c of "
+                             "the sweep runner's file name, else 1); peaks, roofs and "
+                             "cache capacities are the team's")
+    parser.add_argument("--ceilings", default=None, metavar="JSON",
+                        help="Measured machine ceilings (op perf utility probe): "
+                             "compute peaks, L2/L3/DRAM bandwidth and cache sizes "
+                             "for the team, in place of the constants")
 
     # perf-specific options
     perf_opts = parser.add_argument_group("perf options (only with --perf)")
@@ -1082,8 +1297,6 @@ labels:
                            help="Show all columns (Tot(ms), K:N, AI, B(KB), BW GB/s)")
     perf_opts.add_argument("-b", "--bottleneck", action="store_true",
                            help="Append per-shape bottleneck commentary")
-    perf_opts.add_argument("-t", "--threads", type=int, default=1, metavar="N",
-                           help="OMP threads used during benchmark (default: 1)")
     perf_opts.add_argument("-c", "--cache-level", choices=["L2", "L3"], default=None,
                            metavar="LEVEL",
                            help="Cache-level BW roofline: L2 or L3 (adds Eff/Meas/%%Eff columns)")
@@ -1101,16 +1314,25 @@ def main():
     if args.arch:
         set_arch(args.arch)
 
-    # Apply hardware overrides (after --arch sets defaults)
-    global CPU_FREQ_GHZ, L2_BW_B_PER_CYCLE, L1D_KB, L2_KB, L3_KB
-    global L3_BW_GBS, DRAM_BW_GBS
-    if args.freq is not None:     CPU_FREQ_GHZ = args.freq; _compute_ops_per_cycle()
-    if args.l2_bw is not None:    L2_BW_B_PER_CYCLE = args.l2_bw
-    if args.l1d is not None:      L1D_KB = args.l1d
-    if args.l2 is not None:       L2_KB = args.l2
-    if args.l3 is not None:       L3_KB = args.l3 * 1024
-    if args.l3_bw is not None:    L3_BW_GBS = args.l3_bw
-    if args.dram_bw is not None:  DRAM_BW_GBS = args.dram_bw
+    # Hardware overrides win over --arch and over the [ARCH] line of a file.
+    HW_OVERRIDES.update({k: v for k, v in dict(
+        freq=args.freq, l2_bw=args.l2_bw, l1d=args.l1d, l2=args.l2,
+        l3=args.l3, l3_bw=args.l3_bw, dram_bw=args.dram_bw).items()
+        if v is not None})
+    apply_overrides()
+
+    global THREADS, CEIL
+    named = sorted({t for t in map(threads_from_name, args.files) if t})
+    if args.threads is not None:
+        THREADS = args.threads
+    elif named:
+        THREADS = named[0]
+        if len(named) > 1:
+            print(f"WARNING: files ran with {named} threads; analyzing as {THREADS} "
+                  f"(pass -t)", file=sys.stderr)
+    THREADS = max(1, THREADS)
+    if args.ceilings:
+        CEIL = load_ceilings(args.ceilings)
 
     if args.compare:
         if len(args.files) < 2:
@@ -1122,7 +1344,7 @@ def main():
         perf_analysis(args.files[0],
                       verbose=args.verbose,
                       bottleneck=args.bottleneck,
-                      num_threads=args.threads,
+                      num_threads=THREADS,
                       clevel=args.cache_level)
     else:
         if len(args.files) != 1:

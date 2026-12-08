@@ -71,7 +71,10 @@ struct global_options {
     int warmup_iters; /**< Number of warmup iterations to run before actual benchmarking. */
     bool perf_counters; /**< Enable per-shape HW perf counter collection (AMD Zen 4/5 PMU). */
     std::string perf_profile_str; /**< Perf counter profile:
-                                "cache" (default), "tlb", "stalls". */
+                                "cache" (default), "tlb", "stalls", "mem",
+                                "core". */
+    std::string perf_csv; /**< Matmul: append one row of counters per
+                           configuration to this CSV file; empty skips it. */
     /**< Cache: cold, warm, or hot. Warm is matmul-only; main rejects warm for other --op. */
     CacheMode cache_mode;
     int num_weight_buffers; /**< Number of weight buffers to use. */

@@ -24,18 +24,19 @@ cache sizes) are selected accordingly to ensure uniform, comparable metrics.
 
 ## Counter Profiles
 
-Four profiles are available, each optimized for a different analysis scenario.
-The `tlb`, `stalls` and `mem` profiles use 6 events, fitting within the AMD
-6-PMC hardware limit. The `cache` profile uses 7 events (2 HW_CACHE + 5 raw),
-and a watchdog may hold a counter too; the kernel then time-shares the
-counters, and each count is scaled by its event's enabled / running time.
+Five profiles are available, each optimized for a different analysis scenario.
+The `cache`, `tlb`, `stalls` and `mem` profiles use 6 events and `core` uses 2,
+all within the AMD 6-PMC hardware limit. A watchdog may hold a counter too;
+the kernel then time-shares the counters, and each count is scaled by its
+event's enabled / running time.
 
 | Profile | Events | Primary Use Case |
 |:--------|:-------|:-----------------|
-| **cache** (default) | L1 loads/misses, L2 demand hit/miss, L2 PF→L2/L3/DRAM | Cache hierarchy analysis, L2 BW utilization |
+| **cache** (default) | L1 loads, L2 demand hit/miss (together the L1 misses), L2 PF→L2/L3/DRAM | Cache hierarchy analysis, L2 BW utilization |
 | **tlb** | L1 loads/misses, DTLB L2 hit/miss, retired insn, cycles | TLB pressure, IPC, page walk rate |
 | **stalls** | Retired insn, cycles, FP reg/sched stalls, LQ stall, retire stall | Backend bottleneck identification |
 | **mem** | L1 fills from L2; L2 fills from own L3, another CCD, the other socket, DRAM | Where the data came from: checks what a cache mode left cached |
+| **core** | Cycles of each CPU, retired insn | Clock under load, IPC, FLOPs/cycle against the SIMD peak, work spread across the team |
 
 ## Execution Flow
 
@@ -99,7 +100,7 @@ What is not counted:
 - kernel time (`exclude_kernel=1`), such as page faults.
 
 Ratios and absolute counts are therefore team-wide. `T` CPUs (or threads)
-open `T` × 6 or 7 fds; `open()` raises the soft open-file limit toward the
+open up to `T` × 6 fds; `open()` raises the soft open-file limit toward the
 hard limit when the default (1024) is too small.
 
 ## Architecture Support
@@ -145,17 +146,25 @@ socket.
 
 ## Derived Metrics
 
+A metric whose counters were not counted (the event never got a counter)
+prints `n/a`, and the raw counter line reads `<not counted>`, as `perf stat`
+marks it; a count of 0 is a real zero.
+
 ### Cache Profile
+
+`L1_misses` = `DC_hit + DC_miss` (PMCx064): the demand requests the L1 sends
+to the L2. Counting them instead of the HW_CACHE L1 miss event keeps the
+profile on six counters, so no event is time-shared.
 
 | Metric | Formula | Description |
 |:-------|:--------|:------------|
 | **L1miss%** | `min(100, L1_misses / max(L1_loads, L1_misses) × 100)` | L1 data cache miss rate (clamped; AMD HW_CACHE may undercount loads) |
 | **L2miss%** | `(DC_miss + PF→L3 + PF→DRAM) / (DC_hit + DC_miss + PF→L2 + PF→L3 + PF→DRAM) × 100` | Total L2 miss rate |
-| **L3miss%** | `PF→DRAM / (DC_miss + PF→L3 + PF→DRAM) × 100` | L3 miss rate (prefetch proxy) |
+| **PF_L3miss%** | `PF→DRAM / (PF→L3 + PF→DRAM) × 100` | L2 prefetches that missed L3 too, of those that missed L2 |
 | **PF→L2%** | `rFF70 / (rFF70+rFF71+rFF72) × 100` | Prefetcher found data in L2 |
 | **PF→L3%** | `rFF71 / (rFF70+rFF71+rFF72) × 100` | Prefetcher fetched from L3 |
 | **PF→DRAM%** | `rFF72 / (rFF70+rFF71+rFF72) × 100` | Prefetcher fetched from DRAM |
-| **L2BW%m** | `(L1_misses/threads × 64B) / elapsed / L2_peak × 100` | Measured L2 BW utilization (arch-specific peak) |
+| **L2BW%m** | `(L1_misses/threads × 64B) / elapsed / L2_peak × 100` | Measured L2 BW utilization; `L2_peak` = fill B/cycle × `cpuinfo_max_freq` (the arch constant without cpufreq) |
 
 ### TLB Profile
 
@@ -191,6 +200,28 @@ call), lines × 64 B.
 | **L2<-DRAM_GB** | `(PMCx165.dram_io_near + dram_io_far) × 64 / 1e9` | L2 fills from DRAM |
 | **DRAM_GB/s** | `L2<-DRAM_GB / elapsed` | DRAM fill bandwidth over the timed calls |
 
+### Core Profile
+
+The cycles of each CPU (or thread) are read separately, with the time its
+event was enabled (`window`); the busiest one sets the clock and the scale of
+the other metrics. The window also spans the loop and the counter toggles
+between the timed calls, so the calls' cycles are `max_cpu(cycles) ×
+elapsed / window`.
+
+| Metric | Formula | Description |
+|:-------|:--------|:------------|
+| **GHz** | `max_cpu(cycles) / window / 1e9` | Clock of the busiest thread while counted |
+| **IPC** | `retired_insn / cycles` | Instructions per cycle over the team |
+| **FLOP/cyc** | `FLOPs / threads / (max_cpu(cycles) × elapsed / window)` | Work per cycle of the timed calls per thread (matmul: `2·BS·M·K·N` per layer and iteration) |
+| **Peak%** | `FLOP/cyc / ((512 / op_bits) × 2 × 2) × 100` | Share of two 512-bit multiply-add pipes (half on Zen 4); op_bits 32 f32 and f16 (no AVX512-FP16: the f16 kernels widen to f32), 16 bf16 and 4-bit weight-only (also a dynamic 4-bit weight with a 3D bf16 source, which runs weight-only), 8 int8 and dynamically quantized 2D single-layer sources; n/a where the layers mix widths (a dynamically quantized pipeline) or the width is not known |
+| **Imbal%** | `100 × (1 − mean_team(cycles) / max_cpu(cycles))` | Spread of work across the team |
+
+Peak% uses the measured clock, so it separates a kernel short of its
+instruction rate from a lower clock (which the timing-based Comp% of
+`analyze_benchmark.py` folds together). A thread spinning at a barrier
+counts cycles, so Imbal% understates waiting under a spin-wait policy.
+grp_matmul prints GHz, IPC and Imbal% and leaves FLOP/cyc n/a.
+
 Checking a cache mode: per call, `L2<-DRAM_GB` should be close to zero in
 `hot` for weights that fit in the caches, close to source + weights +
 output in `warm`, and somewhat less in `cold` (the L3 keeps part of the
@@ -219,6 +250,11 @@ for mode in hot warm cold; do
       --m=1 --k=4096 --n=14336 --sdt=bf16 --wdt=bf16 --ddt=bf16 --iters=200
 done
 
+# matmul — core profile: clock, IPC, share of the SIMD peak; one CSV row per
+# configuration (--perf-csv turns the counters on)
+sudo benchdnn --op=matmul --lowoha=true --perf-counters=core --perf-csv=core.csv \
+    --input_file=benchdnn/input/matmul/benchmark_gemv_sweep_bf16.txt
+
 # grp_matmul (group GEMM / MoE) — same profiles
 sudo benchdnn --op=grp_matmul --perf-counters \
     --input_file=benchdnn/input/grp_matmul/grp_matmul_prompt.txt
@@ -231,16 +267,21 @@ sudo benchdnn --op=grp_matmul --perf-counters=stalls \
 sudo bash scripts/run_matmul_benchmark_sweep.sh -a 1 -t 1 -P -i bf16          # cache (default)
 sudo bash scripts/run_matmul_benchmark_sweep.sh -a 1 -t 1 -P tlb -i bf16      # TLB + IPC
 sudo bash scripts/run_matmul_benchmark_sweep.sh -a 1 -t 128 -P stalls -i bf16  # dispatch stalls
+sudo bash scripts/run_matmul_benchmark_sweep.sh -a 3 -t 128 -P core -i bf16    # clock, IPC, peak
 ```
+
+`--perf-csv=FILE` (matmul) appends one row per configuration: shape, data
+type, kernel, cache mode, threads, profile and elapsed seconds, then the
+profile's derived metrics and raw counts (`n/a` where not counted). The
+header is written when the file is new or empty.
 
 **Output per shape (cache profile):**
 ```
 1, 512, 512, 100, bf16:bf16:bf16, ..., 0.231933
-  [PERF]  L1miss%  L2miss%  L3miss%  PF_L2%  PF_L3%  PF_DR%  L2BW%m
-  [PERF]   36.5%    4.0%    0.0%  100.0%    0.0%    0.0%   43.5%
+  [PERF]  L1miss%  L2miss%  PF_L3miss%  PF_L2%  PF_L3%  PF_DR%  L2BW%m
+  [PERF]    1.2%    1.3%    1.5%   99.8%    0.2%    0.0%   66.7%
   [ARCH] Zen5 (Family 0x1A) profile=cache
           57327491      L1-dcache-loads
-            454808      L1-dcache-load-misses
             685744      rF064
              11599      r0864
             214062      rFF70
@@ -262,7 +303,7 @@ sudo bash scripts/run_matmul_benchmark_sweep.sh -a 1 -t 128 -P stalls -i bf16  #
          426739130      r0076
 ```
 
-### External perf stat (alternative, cache events only)
+### External perf stat (alternative: cache, tlb, stalls or core events)
 
 ```bash
 sudo bash scripts/run_matmul_benchmark_sweep.sh -t 1 -p -i bf16 1
@@ -274,13 +315,19 @@ sudo bash scripts/run_matmul_benchmark_sweep.sh -t 1 -p -i bf16 1
 python3 scripts/analyze_benchmark.py --perf output_file.txt
 python3 scripts/analyze_benchmark.py --perf -v -b output_file.txt
 python3 scripts/analyze_benchmark.py --perf -t 64 -b output_file.txt
+python3 scripts/analyze_benchmark.py --perf --ceilings ceilings.json output_64c.txt
 ```
 
 The analyze script auto-detects the architecture from the `[ARCH]` line and
-uses the corresponding constants (L2 BW, cache sizes). The current analysis
-logic computes cache-profile metrics regardless of profile; tlb and stalls
-counter names are parsed but profile-specific derived output is not yet
-implemented in the analysis script.
+uses the corresponding constants (L2 BW, cache sizes), with the clock the
+`[ARCH]` line's `max_freq` reports (the same one BenchDNN priced `L2BW%m`
+at) unless `--freq` is given. It computes the
+cache-profile metrics; a metric whose counters another profile did not
+collect shows `n/a`. `-t` (default: the `_<N>c` of the sweep runner's file
+name) sets the team the roofs and peaks are scaled to: compute, L2 and L3
+per core, DRAM per CCD spanned (a CCD's cores share its link to memory).
+`--ceilings` takes them from the op perf utility's measured `ceilings.json`
+instead of the constants.
 
 ## Implementation Details
 
@@ -292,7 +339,7 @@ implemented in the analysis script.
 | `benchdnn/utils/perf_counters.cpp` | CPUID detection, event tables, `perf_event_open()`, derive, print |
 | `benchdnn/matmul/matmul_lowoha.cpp` | Integration into matmul measurement loop |
 | `benchdnn/grp_matmul/grp_matmul_benchdnn.cpp` | Integration into grp_matmul (group GEMM / MoE) measurement loop |
-| `benchdnn/benchdnn.cpp` | `--perf-counters[=profile]` CLI flag |
+| `benchdnn/benchdnn.cpp` | `--perf-counters[=profile]` and `--perf-csv=FILE` CLI flags |
 | `scripts/analyze_benchmark.py` | Offline analysis with `--perf` mode |
 | `scripts/run_matmul_benchmark_sweep.sh` | `-P [profile]` flag for internal perf |
 
@@ -336,19 +383,20 @@ outside these profiles; it also counts the flush and setup.
    it, are not counted.
 2. **AMD Zen 4/5 only**: Other CPU families show `[ARCH] Unknown` and use
    conservative defaults (32 B/cycle L2 BW). Events may not work on non-AMD CPUs.
-3. **L3miss% is approximate**: Uses prefetcher DRAM misses as proxy; the
-   `mem` profile counts L2 fills by source, demand and prefetch together.
+3. **PF_L3miss% covers prefetches only**: the cache profile does not count
+   where demand misses were served; the `mem` profile counts L2 fills by
+   source, demand and prefetch together.
 4. **Requires elevated privileges**: `sudo` or `perf_event_paranoid <= 1`.
 5. **Linux only**: Guarded by `#ifdef __linux__`; non-Linux builds compile but
    counters are disabled.
-6. **CPU frequency**: Zen 4 uses 3.7 GHz (generic); Zen 5 uses 4.121 GHz
-   (EPYC 9B45 specific). L2BW%m accuracy depends on matching the actual
-   boost frequency of the deployed SKU.
-7. **6 PMC limit**: Hardware exposes 6 programmable counters. The `tlb`,
-   `stalls` and `mem` profiles fit within this limit. The `cache` profile
-   uses 7 events, so the kernel time-shares the counters; each count is
-   scaled to the full window, which estimates it from a sample. Run
-   multiple profiles sequentially for comprehensive analysis.
+6. **CPU frequency**: L2BW%m prices the L2 at `cpuinfo_max_freq`; without
+   cpufreq it falls back to 3.7 GHz (Zen 4) or 4.121 GHz (Zen 5). The
+   `core` profile measures the clock the timed calls actually ran at.
+7. **6 PMC limit**: Hardware exposes 6 programmable counters and every
+   profile fits within it. A counter held elsewhere (a watchdog) makes the
+   kernel time-share them; each count is then scaled to the full window,
+   which estimates it from a sample. Run multiple profiles sequentially for
+   comprehensive analysis.
 
 ### Interpreting Results for Matmul Optimization
 

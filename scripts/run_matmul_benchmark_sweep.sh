@@ -45,13 +45,16 @@ set -euo pipefail
 #                                 constant weights into BenchDNN-owned buffers (benchdnn
 #                                 default true), or pass raw weights
 #   -p, --perf [profile]          External perf stat (matmul/bmm only);
-#                                 profile: cache (default), tlb, stalls
+#                                 profile: cache (default), tlb, stalls, core
 #   -P, --perf-internal [profile] Internal perf counters (matmul/bmm only);
-#                                 profile: cache (default), tlb, stalls, mem
+#                                 profile: cache (default), tlb, stalls, mem, core
 #   -h, --help                    Show this help
 #
 # CPUs: the first N CPUs this process may run on (its affinity mask, so a
 # container's or pod's cpuset is honored), bound with numactl or taskset.
+# numactl also allocates memory on the NUMA node of the CPU that touches it
+# (--localalloc), so a run does not read its operands across sockets, where
+# the memory policy is allowed (not in a container that denies it).
 # libgomp threads are pinned with OMP_PROC_BIND=close OMP_PLACES=cores unless
 # libiomp5 is preloaded (KMP_AFFINITY) or the caller set them. The run
 # environment is written to <outdir>/run_env_<time>_<N>c.txt per core count.
@@ -156,14 +159,14 @@ while [[ $# -gt 0 ]]; do
             PERF_MODE=1
             if [[ "${2:-}" == "mem" ]]; then
                 echo "ERROR: the mem profile is counted in process only: use -P mem" >&2; exit 1
-            elif [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls)$ ]]; then
+            elif [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls|core)$ ]]; then
                 PERF_PROFILE="$2"; shift 2
             else
                 PERF_PROFILE="cache"; shift
             fi ;;
         -P|--perf-internal)
             PERF_MODE=2
-            if [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls|mem)$ ]]; then
+            if [[ -n "${2:-}" && "$2" =~ ^(cache|tlb|stalls|mem|core)$ ]]; then
                 PERF_PROFILE="$2"; shift 2
             else
                 PERF_PROFILE="cache"; shift
@@ -394,8 +397,14 @@ expand_cpu_list() {  # "0-3,8,10-11" -> one CPU per line
 ALLOWED_CPUS_LIST="$(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)"
 mapfile -t ALLOWED_CPUS < <(expand_cpu_list "$ALLOWED_CPUS_LIST")
 if command -v numactl >/dev/null 2>&1; then BIND_TOOL=numactl; else BIND_TOOL=taskset; fi
+# A container without CAP_SYS_NICE may deny memory policy calls (Docker's
+# default seccomp profile), and numactl then fails instead of running.
+NUMA_MEM=""
+if [[ "$BIND_TOOL" == numactl ]] && numactl --localalloc true >/dev/null 2>&1; then
+    NUMA_MEM=" --localalloc"
+fi
 bind_cmd() {  # bind_cmd <cpu list> -> the binding command prefix
-    if [[ "$BIND_TOOL" == numactl ]]; then echo "numactl --physcpubind=$1"; else echo "taskset -c $1"; fi
+    if [[ "$BIND_TOOL" == numactl ]]; then echo "numactl --physcpubind=$1$NUMA_MEM"; else echo "taskset -c $1"; fi
 }
 busy_cpus() {  # CPUs of the list busier than 20% over one second
     local list=",$1,"
@@ -412,10 +421,15 @@ RUN_STAMP="$(date +%Y%m%d_%H%M%S)"
 
 # --- Perf events ---
 case "$PERF_PROFILE" in
-    cache)  PERF_EVENTS="L1-dcache-loads,L1-dcache-load-misses,rFF70,rFF71,rFF72,rF064,r0864" ;;
+    cache)  PERF_EVENTS="L1-dcache-loads,rFF70,rFF71,rFF72,rF064,r0864" ;;
     tlb)    PERF_EVENTS="L1-dcache-loads,L1-dcache-load-misses,r0F45,rF045,r00C0,r0076" ;;
     stalls) PERF_EVENTS="r00C0,r0076,r20AE,r40AE,r02AE,r20AF" ;;
+    core)   PERF_EVENTS="r0076,r00C0" ;;
 esac
+
+# One input row per perf stat run; private so concurrent sweeps do not race.
+SINGLE_INPUT="$(mktemp --suffix=.txt "${TMPDIR:-/tmp}/benchdnn_single.XXXXXX")"
+trap 'rm -f "$SINGLE_INPUT"' EXIT
 
 mkdir -p "$OUTDIR"
 OUTDIR="$(cd "$OUTDIR" && pwd)"
@@ -475,7 +489,7 @@ fi
     echo "zendnn_source_head: $(benchdnn_source_head)"
     echo "benchdnn: $BENCHDNN_BIN ($(md5sum "$BENCHDNN_BIN" | cut -c1-12))"
     echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
-    echo "allowed_cpus: $ALLOWED_CPUS_LIST"; echo "bound_cpus: $CPU_BIND ($BIND_TOOL)"
+    echo "allowed_cpus: $ALLOWED_CPUS_LIST"; echo "bound_cpus: $CPU_BIND"; echo "bind: $BIND"
     echo "busy_cpus: ${BUSY:-none}"
     echo "OMP_NUM_THREADS=$OMP_NUM_THREADS OMP_PROC_BIND=${OMP_PROC_BIND:-} OMP_PLACES=${OMP_PLACES:-}"
     echo "LD_PRELOAD=${LD_PRELOAD:-}"; echo "MALLOC_CONF=$MALLOC_CONF"
@@ -529,7 +543,7 @@ elif [[ "$OP" == "bmm" ]]; then
             while IFS= read -r line || [[ -n "$line" ]]; do
                 [[ -z "${line// /}" ]] && continue
                 idx=$((idx + 1))
-                echo "$line" > /tmp/_benchdnn_single.txt
+                echo "$line" > "$SINGLE_INPUT"
                 echo "=== SHAPE $idx/$total ===" >> "$PERF_RAW"
                 echo "INPUT: $line" >> "$PERF_RAW"
                 perf stat -e "$PERF_EVENTS" -- \
@@ -537,7 +551,7 @@ elif [[ "$OP" == "bmm" ]]; then
                     $BIND \
                     "$BENCHDNN_BIN" --op=matmul --ndims=3 \
                     $CACHE_ARG $SWEEP_ARGS \
-                    "${INPUT_FLAG%%=*}=/tmp/_benchdnn_single.txt" \
+                    "${INPUT_FLAG%%=*}=$SINGLE_INPUT" \
                     >> "$PERF_RAW" 2>&1
                 echo "" >> "$PERF_RAW"
                 if (( idx % 10 == 0 )) || (( idx == 1 )); then
@@ -580,7 +594,7 @@ else
             while IFS= read -r line || [[ -n "$line" ]]; do
                 [[ -z "${line// /}" ]] && continue
                 idx=$((idx + 1))
-                echo "$line" > /tmp/_benchdnn_single.txt
+                echo "$line" > "$SINGLE_INPUT"
                 echo "=== SHAPE $idx/$total ===" >> "$PERF_RAW"
                 echo "INPUT: $line" >> "$PERF_RAW"
                 perf stat -e "$PERF_EVENTS" -- \
@@ -588,7 +602,7 @@ else
                     $BIND \
                     "$BENCHDNN_BIN" --op=matmul --lowoha=true \
                     $CACHE_ARG $SWEEP_ARGS \
-                    "${INPUT_FLAG%%=*}=/tmp/_benchdnn_single.txt" \
+                    "${INPUT_FLAG%%=*}=$SINGLE_INPUT" \
                     >> "$PERF_RAW" 2>&1
                 echo "" >> "$PERF_RAW"
                 if (( idx % 10 == 0 )) || (( idx == 1 )); then

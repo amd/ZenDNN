@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════════════
 # validate_perf_counters.sh — Production readiness test for benchdnn perf
-# counter support (Zen4/Zen5, cache/tlb/stalls/mem profiles).
+# counter support (Zen4/Zen5, cache/tlb/stalls/mem/core profiles).
 #
-# Tests (T1-T10: Core, A-E: Advanced):
+# Tests (T1-T11: Core, A-E: Advanced):
 #
 #   T1. Architecture detection (CPUID → Zen4 or Zen5)
 #   T2. All 3 profiles collect non-zero counters
@@ -16,6 +16,7 @@
 #   T9. Formula verification: L2BW%m = L1miss*64/t/peak matches output
 #   T10. mem profile: hot reads an L3-resident weight from the L3, warm
 #        reads it from DRAM on every call
+#   T11. core profile: clock, IPC, FLOPs/cycle and imbalance in range
 #
 #   A.  Cache-deterministic shapes (pure L1/L2/L3/DRAM + INT8/FP32 dtypes)
 #   B.  Ratio invariants (PF conservation, L2 request balance, data volume)
@@ -24,14 +25,15 @@
 #   E.  Stall attribution, TLB analysis, profile independence, GEMM M>1
 #
 # Usage:  sudo bash scripts/validate_perf_counters.sh
-# Requires: sudo (perf_event_paranoid), built benchdnn in build/
+# Requires: sudo (perf_event_paranoid), built benchdnn in build/ (or set
+# BENCHDNN_BIN)
 # ═══════════════════════════════════════════════════════════════════════════
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BENCHDNN="$REPO_ROOT/build/benchdnn/benchdnn"
+BENCHDNN="${BENCHDNN_BIN:-$REPO_ROOT/build/benchdnn/benchdnn}"
 TMPDIR=$(mktemp -d /tmp/perf_validate.XXXXXX)
 PASS=0
 FAIL=0
@@ -72,6 +74,13 @@ run_perf() {
 get_raw() {
     local file=$1 event=$2
     grep -oP "(\d+)\s+$event" "$file" | tail -1 | awk '{print $1}' || echo "0"
+}
+
+# Helper: L1 data misses of the cache profile, the demand requests the L1
+# sends to the L2 (its hits plus its misses)
+get_l1_miss() {
+    local file=$1
+    echo $(( $(get_raw "$file" "rF064") + $(get_raw "$file" "r0864") ))
 }
 
 # Helper: extract [PERF] derived value by position
@@ -199,7 +208,7 @@ ok = True
 for i, (l1m, l2m, l3m, pfl2, pfl3, pfdr, l2bw) in enumerate(perf_lines):
     l1m, l2m, l3m = float(l1m), float(l2m), float(l3m)
     pfl2, pfl3, pfdr = float(pfl2), float(pfl3), float(pfdr)
-    vals = {'L1miss%': l1m, 'L2miss%': l2m, 'L3miss%': l3m,
+    vals = {'L1miss%': l1m, 'L2miss%': l2m, 'PF_L3miss%': l3m,
             'PF_L2%': pfl2, 'PF_L3%': pfl3, 'PF_DR%': pfdr}
     for name, v in vals.items():
         if v < 0 or v > 100.01:
@@ -290,7 +299,7 @@ INT_L2MISS=$(get_raw "$TMPDIR/t6_int.txt" "r0864")
 # External
 BENCH_SINGLE="$TMPDIR/bench_single.txt"
 cp "$TMPDIR/t6_shape.txt" "$BENCH_SINGLE"
-PERF_EVENTS="L1-dcache-loads,L1-dcache-load-misses,rFF70,rFF71,rFF72,rF064,r0864"
+PERF_EVENTS="L1-dcache-loads,rFF70,rFF71,rFF72,rF064,r0864"
 perf stat -e "$PERF_EVENTS" -- \
     env OMP_NUM_THREADS=1 ZENDNNL_MATMUL_ALGO=1 numactl --physcpubind=0 \
     "$BENCHDNN" --op=matmul --lowoha=true --input_file="$BENCH_SINGLE" \
@@ -334,8 +343,8 @@ EOF
 run_perf 1 1 cache "$TMPDIR/t7_shape.txt" "$TMPDIR/t7_1t.txt"
 run_perf 1 4 cache "$TMPDIR/t7_shape.txt" "$TMPDIR/t7_4t.txt"
 
-ST_L1MISS=$(get_raw "$TMPDIR/t7_1t.txt" "L1-dcache-load-misses")
-MT_L1MISS=$(get_raw "$TMPDIR/t7_4t.txt" "L1-dcache-load-misses")
+ST_L1MISS=$(get_l1_miss "$TMPDIR/t7_1t.txt")
+MT_L1MISS=$(get_l1_miss "$TMPDIR/t7_4t.txt")
 
 echo "  1-thread L1_misses: $ST_L1MISS"
 echo "  4-thread L1_misses: $MT_L1MISS"
@@ -385,58 +394,53 @@ py_check "
 import re
 data = open('$TMPDIR/t2_cache.txt').read()
 
-# Get the L1 misses and timing for shape 2 (256x256)
-raw_blocks = data.split('[ARCH]')
-# Find shape 2 block
+# Shape 2 (256x256): its timing row, then [PERF] values and raw counters.
 lines = data.split('\n')
-shape_idx = 0
+khz = 0.0
+try:
+    khz = float(open('/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq').read())
+except (OSError, ValueError):
+    pass
+bw_per_cycle = 64
+for dl in lines:
+    bw_m = re.search(r'L2 fill BW=(\d+) B/cycle', dl)
+    if bw_m:
+        bw_per_cycle = int(bw_m.group(1))
+        freq = 3.7 if ('Zen4' in dl or '0x19' in dl) else 4.121
+        break
+else:
+    freq = 4.121
+if khz > 0:
+    freq = khz / 1e6
+peak = bw_per_cycle * freq
 for i, line in enumerate(lines):
-    if line.startswith('1, 256, 256,'):
-        # Next line or nearby has timing
-        parts = [x.strip() for x in line.split(',')]
-        tot_ms = float(parts[-1])
-        # Find the raw counters after this shape
-        for j in range(i+1, min(i+20, len(lines))):
-            m = re.match(r'\s+(\d+)\s+L1-dcache-load-misses', lines[j])
-            if m:
-                l1_miss = int(m.group(1))
-                # Find reported L2BW%m from [PERF] line
-                for k in range(i+1, min(i+20, len(lines))):
-                    pm = re.findall(r'([\d.]+)%', lines[k])
-                    if len(pm) >= 7:
-                        reported_l2bw = float(pm[6])
-                        # Compute expected: L1miss * 64 / (tot_ms/1000) / 1e9 / peak * 100
-                        elapsed_s = tot_ms / 1000.0
-                        # Parse L2 fill BW from [PERF] Detected line
-                        peak = None
-                        for dl in lines:
-                            bw_m = re.search(r'L2 fill BW=(\d+) B/cycle', dl)
-                            freq_m = re.search(r'Detected\s+\w+\s+\(Family', dl)
-                            if bw_m:
-                                bw_per_cycle = int(bw_m.group(1))
-                                # Also find frequency from ARCH constants
-                                if 'Zen5' in dl or '0x1A' in dl:
-                                    freq = 4.121
-                                elif 'Zen4' in dl or '0x19' in dl:
-                                    freq = 3.7
-                                else:
-                                    freq = 4.121
-                                peak = bw_per_cycle * freq
-                                break
-                        if peak is None:
-                            peak = 64 * 4.121  # fallback
-                        computed_gbs = (l1_miss * 64.0) / elapsed_s / 1e9
-                        computed_pct = computed_gbs / peak * 100.0
-                        diff = abs(reported_l2bw - computed_pct)
-                        print(f'  Shape 256x256: L1miss={l1_miss}, time={tot_ms:.3f}ms')
-                        print(f'  Computed L2BW%m = {computed_pct:.1f}%')
-                        print(f'  Reported L2BW%m = {reported_l2bw:.1f}%')
-                        if diff < 5.0:
-                            print(f'  ✓ PASS: Formula matches within 5% (diff={diff:.1f})')
-                            exit(0)
-                        else:
-                            print(f'  ✗ FAIL: Formula mismatch (diff={diff:.1f}%)')
-                            exit(1)
+    if not line.startswith('1, 256, 256,'):
+        continue
+    tot_ms = float(line.split(',')[-1])
+    raw, reported_l2bw = {}, None
+    for j in range(i + 1, min(i + 20, len(lines))):
+        if re.match(r'\d+, ', lines[j]):
+            break
+        rm = re.match(r'\s+(\d+)\s+(\S+)$', lines[j])
+        if rm:
+            raw[rm.group(2)] = int(rm.group(1))
+        pm = re.findall(r'([\d.]+)%', lines[j])
+        if len(pm) >= 7 and reported_l2bw is None:
+            reported_l2bw = float(pm[6])
+    if reported_l2bw is None or 'rF064' not in raw or 'r0864' not in raw:
+        break
+    l1_miss = raw['rF064'] + raw['r0864']
+    computed_gbs = (l1_miss * 64.0) / (tot_ms / 1000.0) / 1e9
+    computed_pct = computed_gbs / peak * 100.0
+    diff = abs(reported_l2bw - computed_pct)
+    print(f'  Shape 256x256: L1miss={l1_miss}, time={tot_ms:.3f}ms')
+    print(f'  Computed L2BW%m = {computed_pct:.1f}%')
+    print(f'  Reported L2BW%m = {reported_l2bw:.1f}%')
+    if diff < 5.0:
+        print(f'  ✓ PASS: Formula matches within 5% (diff={diff:.1f})')
+        exit(0)
+    print(f'  ✗ FAIL: Formula mismatch (diff={diff:.1f}%)')
+    exit(1)
 print('  ⚠ Could not extract data for formula check')
 exit(1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
@@ -495,7 +499,7 @@ else: exit(1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 
 # Also test INT8 and FP32 data types
-for dt_tag in "u8:s8:f32" "f32:f32:f32"; do
+for dt_tag in "s8:s8:f32" "f32:f32:f32"; do
     echo "1, 512, 512, 100, $dt_tag, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 500" > "$TMPDIR/a_dtype.txt"
     run_perf 1 1 cache "$TMPDIR/a_dtype.txt" "$TMPDIR/a_dtype_out.txt"
     CTR=$(grep -cP '^\s+[1-9]\d*\s+[a-zA-Z]' "$TMPDIR/a_dtype_out.txt" || true)
@@ -538,9 +542,9 @@ else:
     exit(0)
 
 l1_ld = counters.get('L1-dcache-loads', 0)
-l1_miss = counters.get('L1-dcache-load-misses', 0)
 l2_hit = counters.get('rF064', 0)
 l2_miss = counters.get('r0864', 0)
+l1_miss = l2_hit + l2_miss
 pf_l2 = counters.get('rFF70', 0)
 pf_l3 = counters.get('rFF71', 0)
 pf_dr = counters.get('rFF72', 0)
@@ -612,7 +616,11 @@ c200 = get_counters('$TMPDIR/c_200_out.txt')
 # Only test reliable demand counters:
 # - L1-dcache-loads excluded: AMD HW_CACHE generic event undercounts on Zen
 # - rFF70/71/72 excluded: prefetcher counters are speculative, don't scale linearly
-events = ['L1-dcache-load-misses', 'rF064']
+# The L1 misses sum both PMCx064 outcomes; the miss half alone is too small
+# on this L2-resident shape to scale cleanly.
+for c in (c100, c200):
+    c['L1 misses'] = c.get('rF064', 0) + c.get('r0864', 0)
+events = ['rF064', 'L1 misses']
 ok = True
 for ev in events:
     v100 = c100.get(ev, 0)
@@ -732,7 +740,8 @@ exit(0)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # APPROACH E2: Profile Independence
-# L1 counters collected in both cache and tlb profiles should match.
+# The cache profile's L1 misses (PMCx064 hits + misses) and the tlb profile's
+# HW_CACHE L1 misses count the same lines.
 # ═══════════════════════════════════════════════════════════════════════════
 
 echo ""
@@ -742,10 +751,10 @@ echo "1, 512, 512, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, fal
 run_perf 1 1 cache "$TMPDIR/e2_shape.txt" "$TMPDIR/e2_cache.txt"
 run_perf 1 1 tlb "$TMPDIR/e2_shape.txt" "$TMPDIR/e2_tlb.txt"
 
-CACHE_L1=$(get_raw "$TMPDIR/e2_cache.txt" "L1-dcache-load-misses")
+CACHE_L1=$(get_l1_miss "$TMPDIR/e2_cache.txt")
 TLB_L1=$(get_raw "$TMPDIR/e2_tlb.txt" "L1-dcache-load-misses")
-echo "  L1 misses (cache profile): $CACHE_L1"
-echo "  L1 misses (tlb profile):   $TLB_L1"
+echo "  L1 misses (cache profile, PMCx064 hits + misses): $CACHE_L1"
+echo "  L1 misses (tlb profile, HW_CACHE):                $TLB_L1"
 
 py_check "
 c, t = int('$CACHE_L1'), int('$TLB_L1')
@@ -823,6 +832,35 @@ exit(0 if ok else 1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
 
 
+echo ""
+echo "══════════ T11: core Profile ══════════"
+
+# A compute-bound BF16 GEMM: the busiest thread runs near the clock, the
+# kernel reaches a real share of the SIMD peak, and the CSV gets one row.
+cat > "$TMPDIR/t11_shape.txt" <<'EOF'
+512, 2048, 2048, 50, bf16:bf16:bf16, false, , , , native_brgemm_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 10
+EOF
+OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores \
+    numactl --physcpubind=0-7 "$BENCHDNN" --op=matmul --lowoha=true \
+    --perf-counters=core --perf-csv="$TMPDIR/t11.csv" \
+    --input_file="$TMPDIR/t11_shape.txt" > "$TMPDIR/t11.txt" 2>&1 || true
+T11_GHZ=$(get_derived "$TMPDIR/t11.txt" 2)
+T11_IPC=$(get_derived "$TMPDIR/t11.txt" 3)
+T11_PEAK=$(get_derived "$TMPDIR/t11.txt" 5)
+T11_IMB=$(get_derived "$TMPDIR/t11.txt" 6)
+T11_ROWS=$(( $(wc -l < "$TMPDIR/t11.csv" 2>/dev/null || echo 0) ))
+echo "  GHz ${T11_GHZ:-?}  IPC ${T11_IPC:-?}  Peak% ${T11_PEAK:-?}  Imbal% ${T11_IMB:-?}  CSV lines $T11_ROWS"
+py_check "
+def num(s):
+    try: return float(s)
+    except ValueError: return -1.0
+ghz, ipc, peak, imb = num('${T11_GHZ:-n/a}'), num('${T11_IPC:-n/a}'), num('${T11_PEAK:-n/a}'), num('${T11_IMB:-n/a}')
+ok = 1.0 <= ghz <= 6.0 and 0.05 <= ipc <= 12 and 5.0 <= peak <= 100.0 and 0.0 <= imb <= 100.0 and $T11_ROWS == 2
+print(('  ✓ PASS' if ok else '  ✗ FAIL') + ': clock, IPC, share of peak and imbalance in range, one CSV row')
+exit(0 if ok else 1)
+" && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # SUMMARY
 # ═══════════════════════════════════════════════════════════════════════════
@@ -832,7 +870,7 @@ echo "════════════════════════�
 echo "  RESULTS: $PASS passed, $FAIL failed, $WARN warnings"
 echo ""
 echo "  Test Categories:"
-echo "    T1-T10: Core validation (arch, profiles, bounds, formulas, mem)"
+echo "    T1-T11: Core validation (arch, profiles, bounds, formulas, mem, core)"
 echo "    A:      Cache-deterministic shapes (L1/L2/L3/DRAM + INT8/FP32)"
 echo "    B:      Ratio invariants (PF conservation, L2 request balance)"
 echo "    C:      Scaling laws (counter linearity with iterations)"

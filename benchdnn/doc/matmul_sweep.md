@@ -202,11 +202,11 @@ The runner adds process-level sweeps and forwards in-binary sweep flags:
 | `--weights-prepack true\|false` | Forwarded as `--weights_prepack=...`: prepacked weights in BenchDNN-owned buffers (benchdnn default) or raw weights; recorded in the run record |
 | `-a, --algo N[,N,...]` | `ZENDNNL_MATMUL_ALGO` / `ZENDNNL_BMM_ALGO` |
 | `-i, --input shortcut\|path` | Input file: `llm`, `non_llm`, `vision` (the shape files above), `hf`, `timm`, `torchbench` (PyTorch model files), and the legacy eval shortcuts in the script header |
-| `-P, --perf-internal [profile]` | `--perf-counters=<profile>`: `cache`, `tlb`, `stalls` or `mem` |
+| `-P, --perf-internal [profile]` | `--perf-counters=<profile>`: `cache`, `tlb`, `stalls`, `mem` or `core` |
 
 **How it runs:**
 
-- **CPUs:** the first `N` CPUs of the process's affinity mask, so a container's or pod's cpuset is honored. They're bound with `numactl` or, without it, `taskset`. libgomp threads are pinned with `OMP_PROC_BIND=close OMP_PLACES=cores` unless libiomp5 is preloaded (`KMP_AFFINITY`). A warning names any bound CPU more than 20% busy with other work.
+- **CPUs:** the first `N` CPUs of the process's affinity mask, so a container's or pod's cpuset is honored. They're bound with `numactl`, adding `--localalloc` (memory on the NUMA node of the CPU that touches it) where the memory policy is allowed (a container without `CAP_SYS_NICE` may deny it), or, without numactl, `taskset`; the run record keeps the bind command. libgomp threads are pinned with `OMP_PROC_BIND=close OMP_PLACES=cores` unless libiomp5 is preloaded (`KMP_AFFINITY`). A warning names any bound CPU more than 20% busy with other work.
 - **Model files:** files whose rows start with a model name (`Model,M,K,N`) run with `--input_model_file`.
 - **Binary and allocator:** `BENCHDNN_BIN` selects the binary. `JEMALLOC_LIB` and `IOMP_LIB` are preloaded when present, and set empty to skip; the run prints what was preloaded.
 - **Run record:** each core count writes `<outdir>/run_env_<time>_<N>c.txt`, recording the current HEAD of the source tree the binary was built from (found through its build directory's CMake cache; the binary carries no commit, so the record says when HEAD moved after the build or the tree has uncommitted changes), the binary checksum, CPUs, OpenMP and allocator settings, THP and `ZENDNNL_*` variables.

@@ -21,7 +21,10 @@
 #include "utils/perf_counters.hpp"
 
 #include <cstring>
+#include <fstream>
 #include <new>
+#include <sstream>
+#include <string>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -312,6 +315,70 @@ void set_lowoha_matmul_params(matmul_params &params, int &lda, int &ldb,
         }
         params.postop_.push_back(postop_item);
     }
+}
+
+// Width of the elements the kernel multiplies: a dynamically quantized
+// source is multiplied as s8, a 4-bit weight with a bf16 source as bf16.
+// Zen 4/5 have no AVX512-FP16, so the f16 kernels widen f16 to f32.
+// 0 when it is not one known width.
+static int compute_op_bits(const MatmulConfig &cfg, int ndims) {
+    const data_type_t src = cfg.dt[0], wei = cfg.dt[1];
+    if (src == data_type_t::s8 || src == data_type_t::u8) return 8;
+    if (cfg.src_dynamic_quant
+            && (wei == data_type_t::s8 || wei == data_type_t::s4)) {
+        // Dynamic quantization takes a 2D source with its scales (see
+        // set_lowoha_matmul_params): a 3D source runs without it, a 4-bit
+        // weight then as bf16 weight-only, and later pipeline layers have
+        // no source scales, so a pipeline mixes widths.
+        if (ndims > 2)
+            return wei == data_type_t::s4 && src == data_type_t::bf16 ? 16 : 0;
+        return cfg.n_values.size() > 1 ? 0 : 8;
+    }
+    if (src == data_type_t::bf16) return 16;
+    return 32;
+}
+
+static double counted_flops(const MatmulConfig &cfg) {
+    double flops = 0.0;
+    for (size_t i = 0; i < cfg.n_values.size(); ++i) {
+        const size_t k = i == 0 ? cfg.k : cfg.n_values[i - 1];
+        flops += 2.0 * cfg.bs * cfg.m * k * cfg.n_values[i];
+    }
+    return flops * cfg.iters;
+}
+
+static void append_perf_csv(const std::string &path, const MatmulConfig &cfg,
+        const PerfCounterGroup &ctrs, const PerfCounterDerived &d,
+        double elapsed_sec, int nt) {
+    std::ostringstream header;
+    header << "BS,M,K,N,Data_type,Kernel_name,Cache_mode,Threads,Profile,"
+              "Elapsed_s";
+    ctrs.csv_header(header);
+    std::string existing;
+    std::ifstream probe(path);
+    const bool fresh = !std::getline(probe, existing) || existing.empty();
+    probe.close();
+    if (!fresh && existing != header.str()) {
+        commonlog_warning("--perf-csv ", path,
+                " has other columns (another profile?); row not written");
+        return;
+    }
+    std::ofstream out(path, std::ios::app);
+    if (!out) {
+        commonlog_warning("Cannot open --perf-csv file ", path);
+        return;
+    }
+    if (fresh) out << header.str() << "\n";
+    std::string n_list;
+    for (size_t i = 0; i < cfg.n_values.size(); ++i)
+        n_list += (i ? ":" : "") + std::to_string(cfg.n_values[i]);
+    out << cfg.bs << "," << cfg.m << "," << cfg.k << "," << n_list << ","
+        << datatypeToStr(cfg.dt[0]) << ":" << datatypeToStr(cfg.dt[1]) << ":"
+        << datatypeToStr(cfg.dt[2]) << "," << cfg.kernel_name << ","
+        << cache_mode_to_str(cfg.cache_mode) << "," << nt << ","
+        << perf_profile_name(ctrs.profile()) << "," << elapsed_sec;
+    ctrs.csv_values(out, d);
+    out << "\n";
 }
 
 int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
@@ -849,13 +916,19 @@ int matmul_lowoha_benchdnn(std::vector<MatmulConfig> configs,
                 nt = omp_get_max_threads();
 #endif
                 if (nt < 1) { nt = 1; }
-                auto derived = perf_ctrs.derive(elapsed_sec, nt);
+                auto derived
+                        = perf_ctrs.derive(elapsed_sec, nt, counted_flops(cfg),
+                                compute_op_bits(cfg, options.ndims));
                 printf("  [PERF]");
                 perf_ctrs.print_header(false);
                 printf("\n  [PERF]");
                 perf_ctrs.print_values(derived, false);
                 printf("\n");
                 perf_ctrs.print_raw_counters();
+                if (!options.perf_csv.empty()) {
+                    append_perf_csv(options.perf_csv, result_cfg, perf_ctrs,
+                            derived, elapsed_sec, nt);
+                }
             }
             matmul_results.emplace_back(result_cfg, time_stats_layer);
         } catch (const exception_t &ex) {

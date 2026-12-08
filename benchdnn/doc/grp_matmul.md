@@ -202,6 +202,7 @@ so both the counters and `sum_iter_ms` reflect the timed calls only.
 sudo benchdnn --op=grp_matmul --input_file=<file> --perf-counters             # cache (default)
 sudo benchdnn --op=grp_matmul --input_file=<file> --perf-counters=tlb         # DTLB + IPC
 sudo benchdnn --op=grp_matmul --input_file=<file> --perf-counters=stalls      # dispatch stalls + IPC
+sudo benchdnn --op=grp_matmul --input_file=<file> --perf-counters=core        # clock, IPC, imbalance
 ```
 
 Requires `sudo` or `sysctl kernel.perf_event_paranoid <= 1`.  When unavailable,
@@ -215,7 +216,6 @@ Per-config output, printed immediately after the existing console row:
   [PERF]   18.2%    3.1%    0.0%   85.3%   12.4%    2.3%   34.7%
   [ARCH] Zen5 (Family 0x1A) profile=cache
         1234567890      L1-dcache-loads
-          45678901      L1-dcache-load-misses
           ...
 ```
 

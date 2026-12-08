@@ -73,6 +73,9 @@ int main(int argc, char **argv) {
             if (arg.find("--perf-counters=") == 0) {
                 options.perf_profile_str = arg.substr(16);
             }
+        } else if (arg.find("--perf-csv=") == 0) {
+            options.perf_counters = true;
+            options.perf_csv = arg.substr(11);
         } else if (arg.find("--lowoha=") == 0) {
             std::string value = arg.substr(9);
             std::transform(
@@ -122,6 +125,12 @@ int main(int argc, char **argv) {
                 "--cache_mode=warm is only implemented for --op=matmul. Use "
                 "--cache_mode=hot or --cache_mode=cold instead.");
         return NOT_OK;
+    }
+
+    if (!options.perf_csv.empty() && (op != "matmul" || !isLOWOHA)) {
+        commonlog_warning(
+                "--perf-csv is written only by --op=matmul --lowoha=true; "
+                "this run writes no CSV.");
     }
 
     if ((inputMode == benchdnn::InputMode::MODEL

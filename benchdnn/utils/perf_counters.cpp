@@ -36,8 +36,12 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <limits>
+#include <initializer_list>
 
 namespace zendnnl {
 namespace benchdnn {
@@ -117,6 +121,7 @@ PerfProfile parse_perf_profile(const char *str) {
     if (std::strcmp(str, "tlb") == 0) return PerfProfile::TLB;
     if (std::strcmp(str, "stalls") == 0) return PerfProfile::STALLS;
     if (std::strcmp(str, "mem") == 0) return PerfProfile::MEM;
+    if (std::strcmp(str, "core") == 0) return PerfProfile::CORE;
     static bool warned = false;
     if (!warned) {
         fprintf(stderr, "[PERF] Unknown profile '%s', using 'cache'\n", str);
@@ -131,6 +136,7 @@ const char *perf_profile_name(PerfProfile p) {
         case PerfProfile::TLB: return "tlb";
         case PerfProfile::STALLS: return "stalls";
         case PerfProfile::MEM: return "mem";
+        case PerfProfile::CORE: return "core";
     }
     return "cache";
 }
@@ -152,16 +158,15 @@ struct EventDef {
     uint64_t config;
 };
 
-// ── CACHE profile (7 events) ────────────────────────────────────────────────
-// PMCx064 L2CacheReqStat — demand requests from L1 to L2 (excludes PF)
+// ── CACHE profile (6 events) ────────────────────────────────────────────────
+// PMCx064 L2CacheReqStat — demand requests from L1 to L2 (excludes PF); its
+// hits plus misses are the L1 data misses, which keeps the profile within
+// the six counters so no event is time-shared and scaled.
 // PMCx070-072 — L2 prefetcher outcome counters
 static const EventDef EVENTS_CACHE[] = {
         {"L1_loads", "L1-dcache-loads", PERF_TYPE_HW_CACHE,
                 (PERF_COUNT_HW_CACHE_L1D) | (PERF_COUNT_HW_CACHE_OP_READ << 8)
                         | (PERF_COUNT_HW_CACHE_RESULT_ACCESS << 16)},
-        {"L1_misses", "L1-dcache-load-misses", PERF_TYPE_HW_CACHE,
-                (PERF_COUNT_HW_CACHE_L1D) | (PERF_COUNT_HW_CACHE_OP_READ << 8)
-                        | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16)},
         {"L2_DC_hit", "rF064", PERF_TYPE_RAW, 0xF064}, // PMCx064 umask=0xF0
         {"L2_DC_miss", "r0864", PERF_TYPE_RAW, 0x0864}, // PMCx064 umask=0x08
         {"L2PF_hit_L2", "rFF70", PERF_TYPE_RAW, 0xFF70}, // PMCx070
@@ -235,8 +240,19 @@ static const EventDef EVENTS_MEM[] = {
 static constexpr int NUM_EVENTS_MEM
         = sizeof(EVENTS_MEM) / sizeof(EVENTS_MEM[0]);
 
+// ── CORE profile (2 events) ────────────────────────────────────────────────
+// PMCx076 unhalted cycles per CPU give the clock and the spread of work
+// across the team; PMCx0C0 retired instructions give IPC.
+static const EventDef EVENTS_CORE[] = {
+        {"cycles", "r0076", PERF_TYPE_RAW, 0x0076},
+        {"ret_insn", "r00C0", PERF_TYPE_RAW, 0x00C0},
+};
+static constexpr int NUM_EVENTS_CORE
+        = sizeof(EVENTS_CORE) / sizeof(EVENTS_CORE[0]);
+
 static const EventDef *get_events(PerfProfile p, int &count) {
     switch (p) {
+        case PerfProfile::CORE: count = NUM_EVENTS_CORE; return EVENTS_CORE;
         case PerfProfile::CACHE: count = NUM_EVENTS_CACHE; return EVENTS_CACHE;
         case PerfProfile::TLB: count = NUM_EVENTS_TLB; return EVENTS_TLB;
         case PerfProfile::STALLS:
@@ -488,10 +504,17 @@ void PerfCounterGroup::disable() {
 bool PerfCounterGroup::read() {
 #ifdef __linux__
     if (!opened_) return false;
+    unit_cycles_.clear();
+    unit_enabled_sec_.clear();
     for (size_t i = 0; i < counters_.size(); ++i) {
         // Sum over the CPUs (or threads), each count scaled up for the share
         // of the window its event was not on a counter. An event enabled but
         // never on a counter has no count at all.
+        const bool is_cycles = counters_[i].name == "cycles";
+        if (is_cycles) {
+            unit_cycles_.assign(fds_.size(), -1);
+            unit_enabled_sec_.assign(fds_.size(), 0.0);
+        }
         double total = 0.0;
         bool valid = true;
         for (size_t t = 0; t < fds_.size(); ++t) {
@@ -507,15 +530,26 @@ bool PerfCounterGroup::read() {
                 value[2] -= std::min(value[2], time_base_[t][i][1]);
             }
             if (value[2] > 0) {
-                total += static_cast<double>(value[0])
+                const double scaled = static_cast<double>(value[0])
                         * (static_cast<double>(value[1]) / value[2]);
+                total += scaled;
+                if (is_cycles) {
+                    unit_cycles_[t] = static_cast<int64_t>(scaled + 0.5);
+                    unit_enabled_sec_[t] = value[1] / 1e9;
+                }
             } else if (value[1] > 0) {
                 valid = false;
                 break;
+            } else if (is_cycles) {
+                unit_cycles_[t] = 0;
             }
         }
         results_[i] = {counters_[i].name, counters_[i].config,
                 valid ? static_cast<int64_t>(total + 0.5) : -1};
+        if (is_cycles && !valid) {
+            unit_cycles_.clear();
+            unit_enabled_sec_.clear();
+        }
     }
     return true;
 #else
@@ -527,118 +561,172 @@ bool PerfCounterGroup::read() {
 // Derived metrics — uniform output regardless of Zen4 or Zen5
 // ════════════════════════════════════════════════════════════════════════════
 
+// -1 when the event is not in the profile or was never on a counter.
 static int64_t find_val(
         const std::vector<PerfCounterResult> &r, const char *name) {
     for (auto &e : r)
-        if (e.name == name) return (e.value >= 0) ? e.value : 0;
-    return 0;
+        if (e.name == name) return e.value;
+    return -1;
+}
+
+static bool counted(std::initializer_list<int64_t> values) {
+    for (int64_t v : values)
+        if (v < 0) return false;
+    return true;
+}
+
+// The highest clock the cores may reach, or the arch constant without cpufreq.
+static double max_freq_ghz(const ArchConstants &ac) {
+    std::ifstream f("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
+    double khz = 0.0;
+    if (f >> khz && khz > 0.0) return khz / 1e6;
+    return ac.cpu_freq_ghz;
+}
+
+// Two 512-bit multiply-add pipes per core, two operations per multiply-add;
+// Zen 4 issues a 512-bit operation over two cycles.
+static double peak_ops_per_cycle(const ArchConstants &ac, int op_bits) {
+    if (op_bits <= 0) return 0.0;
+    const double ops = (512.0 / op_bits) * 2 * 2;
+    return ac.arch == ZenArch::ZEN4 ? ops / 2 : ops;
 }
 
 PerfCounterDerived PerfCounterGroup::derive(
-        double elapsed_sec, int num_threads) const {
+        double elapsed_sec, int num_threads, double flops, int op_bits) const {
     PerfCounterDerived d = {};
     d.profile = profile_;
     if (results_.empty()) return d;
 
     const auto &ac = get_arch_constants(arch_);
-    const double l2_peak_gbs = ac.l2_bw_bytes_per_cycle * ac.cpu_freq_ghz;
-    int nt = std::max(num_threads, 1);
+    const double l2_peak_gbs = ac.l2_bw_bytes_per_cycle * max_freq_ghz(ac);
+    const int nt = std::max(num_threads, 1);
+
+    // Lines the L1 missed, per thread, over the counted time.
+    const auto l2_bandwidth = [&](int64_t l1_miss) {
+        if (elapsed_sec <= 0) return;
+        d.l2_bw_meas_gbs = (static_cast<double>(l1_miss) / nt * 64.0)
+                / elapsed_sec / 1e9;
+        d.l2_bw_meas_pct = d.l2_bw_meas_gbs / l2_peak_gbs * 100.0;
+    };
+    // HW_CACHE L1 loads can undercount on AMD Zen (streaming stores are not
+    // tracked), so the larger of the two is the denominator.
+    const auto l1_miss_rate = [&](int64_t l1_ld, int64_t l1_miss) {
+        const int64_t denom = std::max(l1_ld, l1_miss);
+        d.l1_miss_pct
+                = denom > 0 ? std::min(100.0, 100.0 * l1_miss / denom) : 0.0;
+    };
 
     switch (profile_) {
         case PerfProfile::CACHE: {
-            int64_t l1_ld = find_val(results_, "L1_loads");
-            int64_t l1_miss = find_val(results_, "L1_misses");
-            // HW_CACHE L1 events can undercount on AMD Zen (streaming stores
-            // not tracked). Use max(ld, miss) as denominator to avoid > 100%.
-            int64_t l1_denom = std::max(l1_ld, l1_miss);
-            int64_t l2_hit = find_val(results_, "L2_DC_hit");
-            int64_t l2_miss = find_val(results_, "L2_DC_miss");
-            int64_t pf_l2 = find_val(results_, "L2PF_hit_L2");
-            int64_t pf_l3 = find_val(results_, "L2PF_miss_L2_L3");
-            int64_t pf_dram = find_val(results_, "L2PF_miss_all");
+            const int64_t l1_ld = find_val(results_, "L1_loads");
+            const int64_t l2_hit = find_val(results_, "L2_DC_hit");
+            const int64_t l2_miss = find_val(results_, "L2_DC_miss");
+            const int64_t pf_l2 = find_val(results_, "L2PF_hit_L2");
+            const int64_t pf_l3 = find_val(results_, "L2PF_miss_L2_L3");
+            const int64_t pf_dram = find_val(results_, "L2PF_miss_all");
 
-            if (l1_denom > 0)
-                d.l1_miss_pct = std::min(100.0, 100.0 * l1_miss / l1_denom);
-
-            int64_t l2_all_hit = l2_hit + pf_l2;
-            int64_t l2_all_miss = l2_miss + pf_l3 + pf_dram;
-            int64_t l2_total = l2_all_hit + l2_all_miss;
-            if (l2_total > 0) d.l2_miss_pct = 100.0 * l2_all_miss / l2_total;
-
-            int64_t l3_access = l2_miss + pf_l3 + pf_dram;
-            if (l3_access > 0) d.l3_miss_pct = 100.0 * pf_dram / l3_access;
-
-            int64_t pf_total = pf_l2 + pf_l3 + pf_dram;
-            if (pf_total > 0) {
-                d.pf_l2_pct = 100.0 * pf_l2 / pf_total;
-                d.pf_l3_pct = 100.0 * pf_l3 / pf_total;
-                d.pf_dram_pct = 100.0 * pf_dram / pf_total;
+            if (counted({l2_hit, l2_miss})) {
+                const int64_t l1_miss = l2_hit + l2_miss;
+                if (counted({l1_ld})) l1_miss_rate(l1_ld, l1_miss);
+                l2_bandwidth(l1_miss);
             }
-
-            if (elapsed_sec > 0 && l1_miss > 0) {
-                d.l2_bw_meas_gbs = (static_cast<double>(l1_miss) / nt * 64.0)
-                        / elapsed_sec / 1e9;
-                d.l2_bw_meas_pct = d.l2_bw_meas_gbs / l2_peak_gbs * 100.0;
+            if (counted({l2_hit, l2_miss, pf_l2, pf_l3, pf_dram})) {
+                const int64_t l2_all_miss = l2_miss + pf_l3 + pf_dram;
+                const int64_t l2_total = l2_hit + pf_l2 + l2_all_miss;
+                d.l2_miss_pct
+                        = l2_total > 0 ? 100.0 * l2_all_miss / l2_total : 0.0;
+            }
+            if (counted({pf_l2, pf_l3, pf_dram})) {
+                const int64_t pf_total = pf_l2 + pf_l3 + pf_dram;
+                d.pf_l2_pct = pf_total > 0 ? 100.0 * pf_l2 / pf_total : 0.0;
+                d.pf_l3_pct = pf_total > 0 ? 100.0 * pf_l3 / pf_total : 0.0;
+                d.pf_dram_pct = pf_total > 0 ? 100.0 * pf_dram / pf_total : 0.0;
+                const int64_t pf_l2_miss = pf_l3 + pf_dram;
+                d.pf_l3_miss_pct
+                        = pf_l2_miss > 0 ? 100.0 * pf_dram / pf_l2_miss : 0.0;
             }
             break;
         }
         case PerfProfile::TLB: {
-            int64_t l1_ld = find_val(results_, "L1_loads");
-            int64_t l1_miss = find_val(results_, "L1_misses");
-            int64_t l1_denom = std::max(l1_ld, l1_miss);
-            int64_t dtlb_hit = find_val(results_, "DTLB_L2_hit");
-            int64_t dtlb_miss = find_val(results_, "DTLB_L2_miss");
-            int64_t ret_insn = find_val(results_, "ret_insn");
-            int64_t cycles = find_val(results_, "cycles");
+            const int64_t l1_ld = find_val(results_, "L1_loads");
+            const int64_t l1_miss = find_val(results_, "L1_misses");
+            const int64_t dtlb_hit = find_val(results_, "DTLB_L2_hit");
+            const int64_t dtlb_miss = find_val(results_, "DTLB_L2_miss");
+            const int64_t ret_insn = find_val(results_, "ret_insn");
+            const int64_t cycles = find_val(results_, "cycles");
 
-            if (l1_denom > 0)
-                d.l1_miss_pct = std::min(100.0, 100.0 * l1_miss / l1_denom);
-
-            if (l1_ld > 0) {
+            if (counted({l1_ld, l1_miss})) l1_miss_rate(l1_ld, l1_miss);
+            if (counted({l1_miss})) l2_bandwidth(l1_miss);
+            if (counted({l1_ld, dtlb_hit, dtlb_miss}) && l1_ld > 0) {
                 d.dtlb_l2_hit_pct = 100.0 * dtlb_hit / l1_ld;
                 d.dtlb_l2_miss_pct = 100.0 * dtlb_miss / l1_ld;
             }
-
-            if (cycles > 0) d.ipc = static_cast<double>(ret_insn) / cycles;
-
-            if (elapsed_sec > 0 && l1_miss > 0) {
-                d.l2_bw_meas_gbs = (static_cast<double>(l1_miss) / nt * 64.0)
-                        / elapsed_sec / 1e9;
-                d.l2_bw_meas_pct = d.l2_bw_meas_gbs / l2_peak_gbs * 100.0;
-            }
+            if (counted({ret_insn, cycles}) && cycles > 0)
+                d.ipc = static_cast<double>(ret_insn) / cycles;
             break;
         }
         case PerfProfile::STALLS: {
-            int64_t ret_insn = find_val(results_, "ret_insn");
-            int64_t cycles = find_val(results_, "cycles");
-            int64_t fp_reg = find_val(results_, "fp_reg_stall");
-            int64_t fp_sched = find_val(results_, "fp_sched_stall");
-            int64_t lq = find_val(results_, "lq_stall");
-            int64_t retire = find_val(results_, "retire_stall");
-
-            if (cycles > 0) {
+            const int64_t ret_insn = find_val(results_, "ret_insn");
+            const int64_t cycles = find_val(results_, "cycles");
+            if (!counted({cycles}) || cycles <= 0) break;
+            const auto share = [&](const char *name) {
+                const int64_t v = find_val(results_, name);
+                return v >= 0 ? 100.0 * v / cycles : kNotCounted;
+            };
+            if (counted({ret_insn}))
                 d.ipc = static_cast<double>(ret_insn) / cycles;
-                d.fp_reg_stall_pct = 100.0 * fp_reg / cycles;
-                d.fp_sched_stall_pct = 100.0 * fp_sched / cycles;
-                d.lq_stall_pct = 100.0 * lq / cycles;
-                d.retire_stall_pct = 100.0 * retire / cycles;
-            }
+            d.fp_reg_stall_pct = share("fp_reg_stall");
+            d.fp_sched_stall_pct = share("fp_sched_stall");
+            d.lq_stall_pct = share("lq_stall");
+            d.retire_stall_pct = share("retire_stall");
             break;
         }
         case PerfProfile::MEM: {
             const double line_gb = 64.0 / 1e9;
-            d.l1_from_l2_gb = find_val(results_, "L1_fill_L2") * line_gb;
-            d.l2_from_l3_gb = find_val(results_, "L2_fill_L3") * line_gb;
-            d.l2_from_ccd_gb
-                    = find_val(results_, "L2_fill_near_cache") * line_gb;
-            d.l2_from_socket_gb
-                    = find_val(results_, "L2_fill_far_cache") * line_gb;
+            const auto gb = [&](const char *name) {
+                const int64_t v = find_val(results_, name);
+                return v >= 0 ? v * line_gb : kNotCounted;
+            };
+            d.l1_from_l2_gb = gb("L1_fill_L2");
+            d.l2_from_l3_gb = gb("L2_fill_L3");
+            d.l2_from_ccd_gb = gb("L2_fill_near_cache");
+            d.l2_from_socket_gb = gb("L2_fill_far_cache");
             d.l2_from_dram_gb
-                    = (find_val(results_, "L2_fill_dram_near")
-                              + find_val(results_, "L2_fill_dram_far"))
-                    * line_gb;
-            if (elapsed_sec > 0) {
-                d.dram_gbs = d.l2_from_dram_gb / elapsed_sec;
+                    = gb("L2_fill_dram_near") + gb("L2_fill_dram_far");
+            if (elapsed_sec > 0) d.dram_gbs = d.l2_from_dram_gb / elapsed_sec;
+            break;
+        }
+        case PerfProfile::CORE: {
+            const int64_t cycles = find_val(results_, "cycles");
+            const int64_t ret_insn = find_val(results_, "ret_insn");
+            if (counted({cycles, ret_insn}) && cycles > 0)
+                d.ipc = static_cast<double>(ret_insn) / cycles;
+            if (!counted({cycles}) || unit_cycles_.empty() || elapsed_sec <= 0)
+                break;
+            const auto top = std::max_element(
+                    unit_cycles_.begin(), unit_cycles_.end());
+            const int64_t busiest = *top;
+            if (busiest <= 0) break;
+            // The counting window also spans the loop and the counter
+            // toggles between the timed calls: the clock is the cycles over
+            // that window, and the calls' share of it is elapsed / window.
+            const size_t u = top - unit_cycles_.begin();
+            const double window
+                    = u < unit_enabled_sec_.size() && unit_enabled_sec_[u] > 0
+                    ? unit_enabled_sec_[u]
+                    : elapsed_sec;
+            d.ghz = busiest / window / 1e9;
+            const double call_cycles
+                    = busiest * std::min(1.0, elapsed_sec / window);
+            // The mean is over the team, not the CPUs counted: CPUs of the
+            // affinity mask no thread ran on count no cycles.
+            const double mean = static_cast<double>(cycles) / nt;
+            d.imbalance_pct
+                    = std::clamp(100.0 * (1.0 - mean / busiest), 0.0, 100.0);
+            const double peak = peak_ops_per_cycle(ac, op_bits);
+            if (flops > 0 && peak > 0) {
+                d.flops_per_cycle = flops / nt / call_cycles;
+                d.flops_peak_pct = 100.0 * d.flops_per_cycle / peak;
             }
             break;
         }
@@ -650,57 +738,87 @@ PerfCounterDerived PerfCounterGroup::derive(
 // Printing — uniform format across architectures
 // ════════════════════════════════════════════════════════════════════════════
 
+namespace {
+
+struct Metric {
+    const char *header; // console column
+    const char *csv; // CSV column
+    double PerfCounterDerived::*field;
+    const char *fmt; // console value format
+    int width; // console width of n/a
+};
+
+const std::vector<Metric> &metrics_of(PerfProfile p) {
+    using D = PerfCounterDerived;
+    static const std::vector<Metric> cache = {
+            {"L1miss%", "l1_miss_pct", &D::l1_miss_pct, "%5.1f%%", 6},
+            {"L2miss%", "l2_miss_pct", &D::l2_miss_pct, "%5.1f%%", 6},
+            {"PF_L3miss%", "pf_l3_miss_pct", &D::pf_l3_miss_pct, "%5.1f%%", 6},
+            {"PF_L2%", "pf_l2_pct", &D::pf_l2_pct, "%5.1f%%", 6},
+            {"PF_L3%", "pf_l3_pct", &D::pf_l3_pct, "%5.1f%%", 6},
+            {"PF_DR%", "pf_dram_pct", &D::pf_dram_pct, "%5.1f%%", 6},
+            {"L2BW%m", "l2_bw_meas_pct", &D::l2_bw_meas_pct, "%5.1f%%", 6},
+    };
+    static const std::vector<Metric> tlb = {
+            {"L1miss%", "l1_miss_pct", &D::l1_miss_pct, "%5.1f%%", 6},
+            {"DTLB_hit%", "dtlb_l2_hit_pct", &D::dtlb_l2_hit_pct, "%5.2f%%", 6},
+            {"DTLB_walk%", "dtlb_l2_miss_pct", &D::dtlb_l2_miss_pct, "%5.3f%%",
+                    6},
+            {"IPC", "ipc", &D::ipc, "%5.2f", 5},
+            {"L2BW%m", "l2_bw_meas_pct", &D::l2_bw_meas_pct, "%5.1f%%", 6},
+    };
+    static const std::vector<Metric> stalls = {
+            {"IPC", "ipc", &D::ipc, "%5.2f", 5},
+            {"FP_reg%", "fp_reg_stall_pct", &D::fp_reg_stall_pct, "%5.1f%%", 6},
+            {"FP_sch%", "fp_sched_stall_pct", &D::fp_sched_stall_pct, "%5.1f%%",
+                    6},
+            {"LQ%", "lq_stall_pct", &D::lq_stall_pct, "%5.1f%%", 6},
+            {"Retire%", "retire_stall_pct", &D::retire_stall_pct, "%5.1f%%", 6},
+    };
+    static const std::vector<Metric> mem = {
+            {"L1<-L2_GB", "l1_from_l2_gb", &D::l1_from_l2_gb, "%.4f", 0},
+            {"L2<-L3_GB", "l2_from_l3_gb", &D::l2_from_l3_gb, "%.4f", 0},
+            {"L2<-CCD_GB", "l2_from_ccd_gb", &D::l2_from_ccd_gb, "%.4f", 0},
+            {"L2<-socket_GB", "l2_from_socket_gb", &D::l2_from_socket_gb,
+                    "%.4f", 0},
+            {"L2<-DRAM_GB", "l2_from_dram_gb", &D::l2_from_dram_gb, "%.4f", 0},
+            {"DRAM_GB/s", "dram_gbs", &D::dram_gbs, "%.1f", 0},
+    };
+    static const std::vector<Metric> core = {
+            {"GHz", "ghz", &D::ghz, "%5.2f", 5},
+            {"IPC", "ipc", &D::ipc, "%5.2f", 5},
+            {"FLOP/cyc", "flops_per_cycle", &D::flops_per_cycle, "%7.1f", 7},
+            {"Peak%", "flops_peak_pct", &D::flops_peak_pct, "%5.1f%%", 6},
+            {"Imbal%", "imbalance_pct", &D::imbalance_pct, "%5.1f%%", 6},
+    };
+    switch (p) {
+        case PerfProfile::CACHE: return cache;
+        case PerfProfile::TLB: return tlb;
+        case PerfProfile::STALLS: return stalls;
+        case PerfProfile::MEM: return mem;
+        case PerfProfile::CORE: return core;
+    }
+    return cache;
+}
+
+} // namespace
+
 void PerfCounterGroup::print_header(bool tab) const {
     const char *sep = tab ? "\t" : "  ";
-    switch (profile_) {
-        case PerfProfile::CACHE:
-            printf("%sL1miss%%%sL2miss%%%sL3miss%%%sPF_L2%%%sPF_L3%%%sPF_DR%%%"
-                   "sL2BW%%m",
-                    sep, sep, sep, sep, sep, sep, sep);
-            break;
-        case PerfProfile::TLB:
-            printf("%sL1miss%%%sDTLB_hit%%%sDTLB_walk%%%sIPC%sL2BW%%m", sep,
-                    sep, sep, sep, sep);
-            break;
-        case PerfProfile::STALLS:
-            printf("%sIPC%sFP_reg%%%sFP_sch%%%sLQ%%%sRetire%%", sep, sep, sep,
-                    sep, sep);
-            break;
-        case PerfProfile::MEM:
-            printf("%sL1<-L2_GB%sL2<-L3_GB%sL2<-CCD_GB%sL2<-socket_GB%sL2<-"
-                   "DRAM_GB%sDRAM_GB/s",
-                    sep, sep, sep, sep, sep, sep);
-            break;
-    }
+    for (const Metric &m : metrics_of(profile_))
+        printf("%s%s", sep, m.header);
 }
 
 void PerfCounterGroup::print_values(
         const PerfCounterDerived &d, bool tab) const {
     const char *sep = tab ? "\t" : "  ";
-    switch (profile_) {
-        case PerfProfile::CACHE:
-            printf("%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5."
-                   "1f%%",
-                    sep, d.l1_miss_pct, sep, d.l2_miss_pct, sep, d.l3_miss_pct,
-                    sep, d.pf_l2_pct, sep, d.pf_l3_pct, sep, d.pf_dram_pct, sep,
-                    d.l2_bw_meas_pct);
-            break;
-        case PerfProfile::TLB:
-            printf("%s%5.1f%%%s%5.2f%%%s%5.3f%%%s%5.2f%s%5.1f%%", sep,
-                    d.l1_miss_pct, sep, d.dtlb_l2_hit_pct, sep,
-                    d.dtlb_l2_miss_pct, sep, d.ipc, sep, d.l2_bw_meas_pct);
-            break;
-        case PerfProfile::STALLS:
-            printf("%s%5.2f%s%5.1f%%%s%5.1f%%%s%5.1f%%%s%5.1f%%", sep, d.ipc,
-                    sep, d.fp_reg_stall_pct, sep, d.fp_sched_stall_pct, sep,
-                    d.lq_stall_pct, sep, d.retire_stall_pct);
-            break;
-        case PerfProfile::MEM:
-            printf("%s%.4f%s%.4f%s%.4f%s%.4f%s%.4f%s%.1f", sep, d.l1_from_l2_gb,
-                    sep, d.l2_from_l3_gb, sep, d.l2_from_ccd_gb, sep,
-                    d.l2_from_socket_gb, sep, d.l2_from_dram_gb, sep,
-                    d.dram_gbs);
-            break;
+    for (const Metric &m : metrics_of(profile_)) {
+        const double v = d.*m.field;
+        printf("%s", sep);
+        if (std::isnan(v))
+            printf("%*s", m.width, "n/a");
+        else
+            printf(m.fmt, v);
     }
 }
 
@@ -711,12 +829,51 @@ void PerfCounterGroup::print_raw_counters() const {
     if (static_cast<int>(results_.size()) < num_events) return;
 
     const auto &ac = get_arch_constants(arch_);
-    printf("  [ARCH] %s (Family 0x%02X) profile=%s\n", ac.name, ac.family,
-            perf_profile_name(profile_));
+    printf("  [ARCH] %s (Family 0x%02X) profile=%s max_freq=%.3fGHz\n", ac.name,
+            ac.family, perf_profile_name(profile_), max_freq_ghz(ac));
 
+    // perf stat marks an event it could not count the same way.
     for (int i = 0; i < num_events; ++i) {
-        printf("  %16lld      %s\n", static_cast<long long>(results_[i].value),
-                events[i].perf_name);
+        if (results_[i].value < 0)
+            printf("  %16s      %s\n", "<not counted>", events[i].perf_name);
+        else
+            printf("  %16lld      %s\n",
+                    static_cast<long long>(results_[i].value),
+                    events[i].perf_name);
+    }
+#endif
+}
+
+void PerfCounterGroup::csv_header(std::ostream &os) const {
+    for (const Metric &m : metrics_of(profile_))
+        os << "," << m.csv;
+#ifdef __linux__
+    int num_events = 0;
+    const EventDef *events = get_events(profile_, num_events);
+    for (int i = 0; i < num_events; ++i)
+        os << "," << events[i].name;
+#endif
+}
+
+void PerfCounterGroup::csv_values(
+        std::ostream &os, const PerfCounterDerived &d) const {
+    for (const Metric &m : metrics_of(profile_)) {
+        const double v = d.*m.field;
+        os << ",";
+        if (std::isnan(v))
+            os << "n/a";
+        else
+            os << v;
+    }
+#ifdef __linux__
+    int num_events = 0;
+    get_events(profile_, num_events);
+    for (int i = 0; i < num_events; ++i) {
+        os << ",";
+        if (i < static_cast<int>(results_.size()) && results_[i].value >= 0)
+            os << results_[i].value;
+        else
+            os << "n/a";
     }
 #endif
 }
