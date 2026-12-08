@@ -64,6 +64,68 @@ class TestBf16Rules(unittest.TestCase):
     def plan(self, text, m, n, k, dtype="bf16", uarch=SMALL, threads=32):
         return plan_of(text, Problem(dtype, m, n, k, threads=threads), uarch, SCHEMA)
 
+    def test_one_domain_vocabulary_walk(self):
+        # As NativeCostModel.OneDomainVocabularyWalkCases states them: a BF16 slice of a padded N from 8192 rows
+        # whose output rows are not whole cache lines walks the columns of each row block on 31 and 32 threads
+        # of a 32-core domain (N 30522 at K 128 and 768, the bf16 rows of half lines of N 30512, K 8192 on the
+        # slice schedule); 33 threads (two domains: the blocks schedule), M 8191, the f32 rows of whole lines
+        # of N 30512, K 8224, the switch off, a team of one 8-core or 16-core domain, one thread and no L3 keep
+        # m_inner.
+        def uarch(l3_mib, cores):
+            return Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=l3_mib << 20, family_l3_cores=1,
+                         l3_domain_cores=cores)
+
+        cases = (
+            ("vocabulary head at 32 threads", 16384, 30522, 128, 32, "", "bf16", LARGE, "slice", "n_inner"),
+            ("31 threads", 16384, 30522, 768, 31, "", "bf16", LARGE, "slice", "n_inner"),
+            ("8192 rows", 8192, 30522, 128, 31, "", "bf16", LARGE, "slice", "n_inner"),
+            ("bf16 rows of half lines", 16384, 30512, 128, 32, "", "bf16", LARGE, "slice", "n_inner"),
+            ("K 8192", 16384, 30522, 8192, 32, "schedule=slice", "bf16", LARGE, "slice", "n_inner"),
+            ("33 threads", 16384, 30522, 128, 33, "", "bf16", LARGE, "blocks", "m_inner"),
+            ("rows just below 8192", 8191, 30522, 128, 32, "", "bf16", LARGE, "slice", "m_inner"),
+            ("f32 rows of whole lines", 16384, 30512, 128, 32, "", "f32", LARGE, "slice", "m_inner"),
+            ("K above 8192", 16384, 30522, 8224, 32, "schedule=slice", "bf16", LARGE, "slice", "m_inner"),
+            ("switch off", 16384, 30522, 128, 32, "bf16_traversal=0", "bf16", LARGE, "slice", "m_inner"),
+            ("an 8-core domain", 16384, 30522, 128, 8, "", "bf16", SMALL, "slice", "m_inner"),
+            ("a 16-core domain", 16384, 30522, 128, 16, "", "bf16", uarch(32, 16), "slice", "m_inner"),
+            ("one thread", 16384, 30522, 128, 1, "", "bf16", LARGE, "slice", "m_inner"),
+            ("no L3", 16384, 30522, 128, 32, "", "bf16", uarch(0, 32), "slice", "m_inner"),
+        )
+        for what, m, n, k, threads, pin, dst, u, schedule, want in cases:
+            q = plan_of(pin, Problem("bf16", m, n, k, threads=threads, dst=dst), u, SCHEMA)
+            got = "blocks" if q.unit_tiles > 0 else "row_groups" if q.col_groups > 0 else "slice"
+            self.assertEqual((got, q.traversal), (schedule, want), what)
+
+    def test_l2_panel_rule(self):
+        # As NativeCostModel.PanelRuleCases states them: a BF16 slice that walks the columns of each row block on
+        # a 32-core domain takes row blocks of the most whole calls whose source rows fit 75 percent of L2 over the
+        # threads of one L2 (M 8192, N 1024 at 32 threads: 128 rows at K 3072, 96 at K 4096; M 4096, N 768,
+        # K 3072 at 31 threads: 128; 48 at K 4096 with 16 physical cores, 64 at K 3072 on 64 threads of 32
+        # physical cores); the 8- and 16-core domains, a pinned mb, K passes, the switch off, and the row groups
+        # and blocks schedule of a pinned n_inner keep 192.
+        smt16, smt32 = LARGE.with_overrides("physical_cores=16"), LARGE.with_overrides("physical_cores=32")
+        mid = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1, l3_domain_cores=16)
+        cases = (("K 3072", 8192, 1024, 3072, 32, "", LARGE, 128),
+                 ("K 4096", 8192, 1024, 4096, 32, "", LARGE, 96),
+                 ("31 threads", 4096, 768, 3072, 31, "", LARGE, 128),
+                 ("16 cores for 32 threads", 8192, 1024, 4096, 32, "", smt16, 48),
+                 ("32 cores for 64 threads", 8192, 1024, 3072, 64, "", smt32, 64),
+                 ("64 cores for 64 threads", 8192, 1024, 3072, 64, "", LARGE.with_overrides("physical_cores=64"), 128),
+                 ("8-core domains", 8192, 1024, 4096, 32, "schedule=slice", SMALL, 192),
+                 ("a 16-core domain", 8192, 1024, 4096, 16, "", mid, 192),
+                 ("16-core domains", 8192, 1024, 4096, 32, "schedule=slice", mid, 192),
+                 ("mb pinned", 8192, 1024, 4096, 32, "mb=192", LARGE, 192),
+                 ("K passes", 8192, 1024, 4096, 32, "kc=2048", LARGE, 192),
+                 ("switch off", 8192, 1024, 4096, 32, "bf16_traversal=0", LARGE, 192),
+                 ("blocks of a pinned n_inner", 8192, 1024, 4096, 32, "traversal=n_inner,schedule=blocks", LARGE, 192),
+                 ("row groups of a pinned n_inner", 8192, 1024, 4096, 32, "traversal=n_inner,col_groups=16", LARGE,
+                  192))
+        for what, m, n, k, threads, pin, u, mb in cases:
+            p = Problem("bf16", m, n, k, threads=threads)
+            q = plan_of(pin, p, u, SCHEMA)
+            self.assertEqual((q.traversal, q.mb), ("m_inner" if "bf16_traversal=0" in pin else "n_inner", mb), what)
+            self.assertIsNone(PL.validate_plan(q, p, SCHEMA), what)
+
     def test_traversal_rule(self):
         # As NativeCostModel.TraversalRuleCases states them: each trigger at its bound and just
         # past it, on a slice (31 threads where no rule takes row groups, the
@@ -75,8 +137,8 @@ class TestBf16Rules(unittest.TestCase):
         iso = "makespan=0,traffic_groups=0,blocks=0"
         no_l3 = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=0, family_l3_cores=1, l3_domain_cores=8)
         cases = (
-            ("K up to 1024, 4 sources fill a domain", 4096, 4096, 1024, 31, "", SMALL, "slice", "n_inner"),
-            ("4 sources just short of a domain", 4096, 4096, 1022, 31, "", SMALL, "slice", "m_inner"),
+            ("K up to 1024, 4 sources fill a domain", 4096, 4096, 1024, 31, "blocks=0", SMALL, "slice", "n_inner"),
+            ("4 sources just short of a domain", 4096, 4096, 1022, 31, "blocks=0", SMALL, "slice", "m_inner"),
             ("source of 2 domains", 16384, 4096, 2048, 32, iso, SMALL, "slice", "n_inner"),
             ("source just short of 2 domains", 16368, 4096, 2048, 32, iso, SMALL, "slice", "m_inner"),
             ("N 2048 from 4096 rows", 4096, 2048, 2048, 32, iso, SMALL, "slice", "n_inner"),
@@ -92,11 +154,12 @@ class TestBf16Rules(unittest.TestCase):
             ("row groups of the traffic rule", 8192, 768, 3072, 31, "", SMALL, "row_groups", "m_inner"),
             ("blocks schedule", 2048, 768, 3072, 31, "", SMALL, "blocks", "m_inner"),
             ("narrow-N blocks schedule", 4096, 96, 1536, 16, "unit_tiles=1", SMALL, "blocks", "m_inner"),
+            ("wide blocks schedule", 4096, 4096, 1024, 31, "", SMALL, "blocks", "m_inner"),
             ("no L3", 4096, 4096, 1024, 31, "", no_l3, "slice", "m_inner"),
-            ("switch off", 4096, 4096, 1024, 31, "bf16_traversal=0", SMALL, "slice", "m_inner"),
-            ("m_inner pinned", 4096, 4096, 1024, 31, "traversal=m_inner", SMALL, "slice", "n_inner"),
-            ("n_inner pinned, switch off", 4096, 4096, 1024, 31, "bf16_traversal=0,traversal=n_inner", SMALL,
-             "slice", "n_inner"),
+            ("switch off", 4096, 4096, 1024, 31, "blocks=0,bf16_traversal=0", SMALL, "slice", "m_inner"),
+            ("m_inner pinned", 4096, 4096, 1024, 31, "blocks=0,traversal=m_inner", SMALL, "slice", "n_inner"),
+            ("n_inner pinned, switch off", 4096, 4096, 1024, 31, "blocks=0,bf16_traversal=0,traversal=n_inner",
+             SMALL, "slice", "n_inner"),
         )
         for what, m, n, k, threads, pin, uarch, schedule, want in cases:
             q = self.plan(pin, m, n, k, uarch=uarch, threads=threads)
@@ -290,7 +353,8 @@ class TestBf16Rules(unittest.TestCase):
     def test_each_rule_changes_only_its_fields(self):
         rules = ((only("bf16_alias"), set(GRID + PASS + ("scratch_floats",))),
                  (only("bf16_narrow_n"), set(GRID + PASS + ("col_groups", "scratch_floats"))),
-                 (only("bf16_traversal"), {"traversal"}), (only("bf16_superblock"), {"sb_blocks"}))
+                 (only("bf16_traversal"), {"traversal"}),
+                 (only("bf16_superblock"), {"sb_blocks"}))
         changed = {r: 0 for r, _ in rules}
         for uarch in (SMALL, LARGE):
             for threads in (8, 32, 64):
@@ -300,6 +364,9 @@ class TestBf16Rules(unittest.TestCase):
                             p = Problem(dtype, m, n, k, threads=threads)
                             base = plan_of(RULES_OFF, p, uarch, SCHEMA)
                             for text, fields in rules:
+                                # The column walk also sizes its row blocks to L2 on a large L3 domain.
+                                if text == only("bf16_traversal") and uarch is LARGE:
+                                    fields = fields | set(GRID + ("scratch_floats",))
                                 diff = changed_fields(plan_of(text, p, uarch, SCHEMA), base)
                                 self.assertLessEqual(diff, fields, (text, p))
                                 changed[text] += bool(diff)
@@ -307,6 +374,33 @@ class TestBf16Rules(unittest.TestCase):
                             self.assertEqual(q, plan_of(EVERY_RULE, p, uarch, SCHEMA), p)
                             self.assertIsNone(PL.validate_plan(q, p, SCHEMA), p)
         self.assertTrue(all(changed.values()), changed)
+
+    def test_wide_rule(self):
+        # As NativeCostModel.WideBf16TakesBlocksOfTwoTiles states it: a BF16 slice of 4096 to 16383 rows,
+        # N above 3072 up to 4096 in whole blocks and K of 512 to 1024 takes the blocks schedule in units of two
+        # column tiles on teams of two to four 8-core domains (12, 31 and 32 threads; M 16383 at K 512, where
+        # K 1024 takes the traffic rule's row groups); not past each bound, at a padded N, over a domain's share
+        # of the source above its L3 share (M 16383 at 32 threads: l3_pct 12, where 13 takes them), on one
+        # domain, on 33 and 64 threads of 8-core domains, on 16-core and 32-core domains or with the blocks rule
+        # off.  N 3072 takes the slice blocks rule's units of one tile.
+        for m, n, k, threads in ((4096, 4096, 1024, 31), (4096, 4096, 1024, 32), (8192, 4096, 1024, 31),
+                                 (8192, 3104, 1024, 32), (8192, 4096, 512, 31), (16383, 4096, 512, 31),
+                                 (16383, 4096, 512, 32), (4096, 4096, 1024, 12)):
+            q = self.plan("", m, n, k, threads=threads)
+            self.assertEqual((q.unit_tiles, q.col_groups), (2, 0), (m, n, k, threads))
+            self.assertIsNone(PL.validate_plan(q, Problem("bf16", m, n, k, threads=threads), SCHEMA))
+            self.assertEqual(self.plan("blocks=0", m, n, k, threads=threads).unit_tiles, 0, (m, n, k, threads))
+        for m, n, k, threads in ((4095, 4096, 1024, 31), (16384, 4096, 1024, 31), (4096, 4128, 1024, 31),
+                                 (4096, 4096, 1026, 31), (8192, 4096, 510, 31), (4096, 4090, 1024, 31),
+                                 (4096, 4096, 1024, 8), (16384, 4096, 512, 31), (4096, 4096, 1024, 33),
+                                 (4096, 4096, 1024, 64)):
+            self.assertEqual(self.plan("", m, n, k, threads=threads).unit_tiles, 0, (m, n, k, threads))
+        self.assertEqual(self.plan("", 4096, 3072, 1024, threads=31).unit_tiles, 1)
+        self.assertEqual(self.plan("", 4096, 4096, 1024, uarch=LARGE, threads=63).unit_tiles, 0)
+        self.assertEqual([self.plan("l3_pct=%d" % pct, 16383, 4096, 512).unit_tiles for pct in (12, 13)], [0, 2])
+        mid = Uarch(l1d_bytes=48 << 10, l2_bytes=1 << 20, l3_bytes=32 << 20, family_l3_cores=1, l3_domain_cores=16)
+        for threads in (32, 64):
+            self.assertEqual(self.plan("", 4096, 4096, 1024, uarch=mid, threads=threads).unit_tiles, 0, threads)
 
 
 class TestEarlierBuilds(unittest.TestCase):
@@ -335,16 +429,32 @@ class TestEarlierBuilds(unittest.TestCase):
         self.assertGreater(self.plan(BEFORE_ANY_TEAM, "", 2048, 576, 2048, uarch=LARGE, threads=63).unit_tiles, 0)
 
     def test_none_of_the_later_rules(self):
-        # The row groups of a team that is not a multiple of the domain, the blocks of a padded N and the
-        # slice of a small weight are the build's with the key; before, the slice, the slice and the traffic
-        # rule's row groups.
-        for shape, threads, field, now, before in (((4096, 8192, 1024), 31, "col_groups", 8, 0),
-                                                   ((16384, 30522, 128), 31, "unit_tiles", True, False),
-                                                   ((100352, 128, 1024), 32, "col_groups", 0, 4)):
-            got = [getattr(self.plan(s, "", *shape, threads=threads), field) for s in (SCHEMA, BEFORE_ANY_TEAM)]
+        # The row groups of a team that is not a multiple of the domain, the blocks of a padded N, the slice of
+        # a small weight, the one-domain column walk of a padded N, the 8-row calls of few column tiles and the
+        # L2 panel of a column walk on a 32-core domain are the build's with the key; before, the slice, the
+        # slice, the traffic rule's row groups, m_inner, 12-row calls and 192-row blocks.
+        for shape, threads, uarch, field, now, before in (
+                ((4096, 8192, 1024), 31, SMALL, "col_groups", 8, 0),
+                ((16384, 30522, 128), 31, SMALL, "unit_tiles", True, False),
+                ((100352, 128, 1024), 32, SMALL, "col_groups", 0, 4),
+                ((16384, 30522, 128), 32, LARGE, "traversal", "n_inner", "m_inner"),
+                ((4096, 768, 768), 32, LARGE, "mr", 8, 12),
+                ((8192, 1024, 4096), 32, LARGE, "mb", 96, 192)):
+            got = [getattr(self.plan(s, "", *shape, uarch=uarch, threads=threads), field)
+                   for s in (SCHEMA, BEFORE_ANY_TEAM)]
             if field == "unit_tiles":
                 got = [g > 0 for g in got]
-            self.assertEqual(got, [now, before], shape)
+            self.assertEqual(got, [now, before], (shape, field))
+
+    def test_wide_slice_blocks_of_two_tiles(self):
+        # M 4096 and 8192, N 4096, K 1024 at 31 and 32 threads on 8-core domains: the blocks of two column
+        # tiles of the build with the key, whose native_planner.cpp takes the rule without a schema; the
+        # slice of the build before.
+        for m in (4096, 8192):
+            for threads in (31, 32):
+                self.assertEqual(self.plan(SCHEMA, "", m, 4096, 1024, threads=threads).unit_tiles, 2, (m, threads))
+                self.assertEqual(self.plan(BEFORE_ANY_TEAM, "", m, 4096, 1024, threads=threads).unit_tiles, 0,
+                                 (m, threads))
 
     def test_dump_line_without_sb_blocks(self):
         p = Problem("bf16", 4096, 4096, 1024, threads=31)
@@ -356,6 +466,35 @@ class TestEarlierBuilds(unittest.TestCase):
 
 
 class TestBf16Choices(unittest.TestCase):
+    def test_short_rows_of_few_column_tiles(self):
+        # As NativeCostModel.ShortRowsOfFewColumnTiles states it: a BF16 plan of fewer column tiles than threads
+        # above decode rows takes 8 rows per call on the 32-core domains (M 4096, N 768, K 768 at 32 threads,
+        # 24 column tiles), whatever cm_short_rows, cm_tall_pct and domain_threads set; it keeps the rules'
+        # rows at K 128, over the K passes of the rules' plan (M 256, N 512, K 197951 at 31 threads; K 8194
+        # where K 8190 takes one pass), where the busiest worker would take more work (M 2048, N 512 at 31
+        # threads), at decode rows (M 128), on the 8- and 16-core domains whatever cm_tall_pct and
+        # domain_threads set, with mr pinned and without the cost model.
+        def rows(u, m, n, k, threads=32, text=""):
+            return plan(u, bf16(m, n, k, threads), text).mr
+
+        self.assertEqual(rows(DOMAINS32, 4096, 768, 768, text="cost_model=0"), 12)
+        for text in ("", "cm_short_rows=1", "cm_short_rows=12", "cm_tall_pct=0", "cm_tall_pct=1,cm_gain_pct=100",
+                     "domain_threads=8"):
+            self.assertEqual(rows(DOMAINS32, 4096, 768, 768, text=text), 8, text)
+        for m, n, k, threads, want in ((4096, 768, 128, 32, 12), (4096, 768, 160, 32, 8),
+                                       (256, 512, 197951, 31, 12), (4096, 768, 8194, 32, 12),
+                                       (4096, 768, 8190, 32, 8), (2048, 512, 768, 31, 12), (2048, 512, 768, 32, 8),
+                                       (128, 512, 768, 32, 12), (256, 512, 768, 32, 8)):
+            p = bf16(m, n, k, threads)
+            self.assertEqual(plan(DOMAINS32, p).mr, want, (m, n, k, threads))
+            if want == 12:
+                self.assertEqual(plan(DOMAINS32, p), plan(DOMAINS32, p, "cost_model=0"), (m, n, k, threads))
+        for u, threads in ((DOMAINS8, 32), (DOMAINS16, 32), (DOMAINS16, 16)):
+            n = 768 if threads == 32 else 384
+            for text in ("", "cm_tall_pct=25", "domain_threads=32"):
+                self.assertEqual(rows(u, 4096, n, 768, threads, text), 12, (u.l3_domain_cores, threads, text))
+        self.assertEqual(rows(DOMAINS32, 4096, 768, 768, text="mr=12"), 12)
+
     def test_memory_rate_follows_the_l3_domain(self):
         self.assertEqual(plan(DOMAINS8, bf16(16, 151936, 2048)).mr, 12)
         self.assertEqual(plan(DOMAINS32, bf16(16, 151936, 2048)).mr, 8)

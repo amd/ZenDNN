@@ -229,7 +229,14 @@ TEST(NativeTuningRules, EachRuleChangesOnlyItsFields) {
                                             p, u, params(rules[r].setting)),
                                     base);
                             changed[r] += diff != 0;
-                            report.check((diff & ~rules[r].fields) == 0, [&] {
+                            // The column walk also sizes its row blocks to L2
+                            // on a large L3 domain.
+                            const bool panel
+                                    = rules[r].setting == only("bf16_traversal")
+                                    && u.l3_domain_cores > 16;
+                            const unsigned fields = rules[r].fields
+                                    | (panel ? kGrid | kScratch : 0u);
+                            report.check((diff & ~fields) == 0, [&] {
                                 return rules[r].setting + " " + describe(p)
                                         + " changes a field of another rule";
                             });

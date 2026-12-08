@@ -35,10 +35,18 @@
 // --gated silu_and_mul (the plugin's gated linear, bf16, s8 or s4 weights):
 // the same call over a [gate | up] weight of N = 2I rows with the gated
 // activation, writing act(gate) * up into an M x I output (ldc = N / 2).
+// --post relu|gelu_erf|gelu_tanh|binary_add[+..] (float calls): the post-ops
+// of a linear the framework fuses, in order; binary_add adds an M x N
+// addend of the dst type (rows N apart), one buffer per shape like the source.
+// --beta b (float calls without --gated): dst = A x W^T + b * dst, the call of
+// a linear whose bias the framework copied into dst first (beta 1, --bias
+// none).
 // --check 1: after the timed passes of an M, one more call per shape (layer 0)
 // and a 64-bit FNV-1a hash of its M x N output buffer (CHECK line; a gated
 // call's M x I output and the zeros after it), to compare builds or plans bit
-// for bit.
+// for bit.  The checked call's dst starts from zeros, or with a nonzero
+// --beta from values drawn from the shape's seed (small integers k / 32), the
+// same in every run, so that the hash covers the dst the call reads.
 // Weights and activations are drawn in parallel 1 Mi blocks, each from its own
 // seeded generator (float weights k / 1280 and activations k / 64 for
 // small integers k, s8 weights in [-127, 127], s4 weights in [-8, 7], u8
@@ -55,13 +63,15 @@
 //               [--iters 30] [--warmup 2] [--scale-dt bf16|f32|f16]
 //               [--bias none|bf16|f32] [--budget-ms 1500] [--src bf16|u8|s8]
 //               [--wei s8|bf16|s4|f16|f32] [--group gs] [--dst bf16|f16|f32]
-//               [--gated none|silu_and_mul] [--check 0|1]
+//               [--gated none|silu_and_mul] [--post none|relu|..]
+//               [--beta b] [--check 0|1]
 // Prints one RESULT line per shape and M (per-call median / mean / min / p90
 // in ms) and a TOTAL per M.
 #include <omp.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -220,6 +230,15 @@ int main(int argc, char **argv) {
     const data_type_t out_dt = dt_of(arg(argc, argv, "--dst", dst_default));
     const int group = std::atoi(arg(argc, argv, "--group", "128"));
     const bool check = std::atoi(arg(argc, argv, "--check", "0")) != 0;
+    // --beta b (float calls): dst = A x W^T + b * dst, as a linear whose bias
+    // the framework copied into dst first (beta 1, no bias).
+    const char *beta_text = arg(argc, argv, "--beta", "0");
+    char *beta_end = nullptr;
+    const float beta = static_cast<float>(std::strtod(beta_text, &beta_end));
+    if (beta_end == beta_text || *beta_end != '\0' || !std::isfinite(beta)) {
+        std::fprintf(stderr, "bad --beta %s (a finite number)\n", beta_text);
+        return 2;
+    }
     const std::string gated_mode = arg(argc, argv, "--gated", "none");
     mm::matmul_gated_act_params gated;
     if (gated_mode == "silu_and_mul") {
@@ -229,6 +248,40 @@ int main(int argc, char **argv) {
         return 2;
     }
     const bool is_gated = gated.act != mm::matmul_gated_act_t::none;
+    // --post: the post-ops of a float call, in order: relu, gelu_erf,
+    // gelu_tanh, binary_add (an M x N addend of the dst type, rows N apart).
+    const std::string post_mode = arg(argc, argv, "--post", "none");
+    std::vector<zendnnl::common::post_op_type_t> posts;
+    for (const auto &t : split(post_mode, '+')) {
+        using zendnnl::common::post_op_type_t;
+        if (t == "none") continue;
+        if (t == "relu")
+            posts.push_back(post_op_type_t::relu);
+        else if (t == "gelu_erf")
+            posts.push_back(post_op_type_t::gelu_erf);
+        else if (t == "gelu_tanh")
+            posts.push_back(post_op_type_t::gelu_tanh);
+        else if (t == "binary_add")
+            posts.push_back(post_op_type_t::binary_add);
+        else {
+            std::fprintf(stderr,
+                    "--post takes none or relu, gelu_erf, gelu_tanh, "
+                    "binary_add joined by +\n");
+            return 2;
+        }
+    }
+    const bool post_add = std::find(posts.begin(), posts.end(),
+                                  zendnnl::common::post_op_type_t::binary_add)
+            != posts.end();
+    if (!posts.empty() && (!wei_float || is_gated)) {
+        std::fprintf(stderr, "--post takes a float call without --gated\n");
+        return 2;
+    }
+    // Only the float calls without a gated activation pass beta.
+    if (beta != 0.0f && (!wei_float || is_gated)) {
+        std::fprintf(stderr, "--beta takes a float call without --gated\n");
+        return 2;
+    }
     const int m_max = *std::max_element(ms.begin(), ms.end());
     const char *algo = std::getenv("ZENDNNL_MATMUL_ALGO");
     if (out_dt == data_type_t::none || scale_dt == data_type_t::none) {
@@ -237,12 +290,14 @@ int main(int argc, char **argv) {
     }
     std::printf(
             "CONFIG algo=%s threads=%d layers=%d iters_max=%d warmup=%d "
-            "scale_dt=%s bias=%s src=%s wei=%s group=%d dst=%s gated=%s\n",
+            "scale_dt=%s bias=%s src=%s wei=%s group=%d dst=%s gated=%s "
+            "post=%s beta=%g\n",
             algo ? algo : "unset", omp_get_max_threads(), layers, iters_max,
             warmup, arg(argc, argv, "--scale-dt", "bf16"),
             arg(argc, argv, "--bias", "none"), src_mode.c_str(),
             wei_mode.c_str(), wei_s4 ? group : 0,
-            arg(argc, argv, "--dst", dst_default), gated_mode.c_str());
+            arg(argc, argv, "--dst", dst_default), gated_mode.c_str(),
+            post_mode.c_str(), beta);
     // --group -1: one group over K ({1, N} weight scales).
     for (const auto &sh : shapes) {
         if (wei_s4
@@ -274,6 +329,7 @@ int main(int argc, char **argv) {
     struct buffers_t {
         std::vector<void *> w, scale, bias;
         void *a = nullptr, *c = nullptr;
+        void *add = nullptr; ///< the binary_add addend, M x N of out_dt
     };
     std::vector<buffers_t> buf(shapes.size());
     for (size_t s = 0; s < shapes.size(); ++s) {
@@ -349,6 +405,20 @@ int main(int argc, char **argv) {
         }
         buf[s].a = a;
         std::memset(buf[s].c, 0, static_cast<size_t>(m_max) * N * o_es);
+        if (post_add) {
+            void *add = alloc64(static_cast<size_t>(m_max) * N * o_es);
+            if (!add) {
+                std::fprintf(stderr, "out of memory\n");
+                return 1;
+            }
+            par_fill(static_cast<size_t>(m_max) * N, shape_seed(N, K, 64),
+                    [add, out_dt](size_t i, std::mt19937 &g) {
+                store(add, out_dt, i,
+                        static_cast<float>(static_cast<int>(g() % 257) - 128)
+                                / 32.0f);
+            });
+            buf[s].add = add;
+        }
     }
 
     auto call = [&](size_t s, int l, int M) {
@@ -368,8 +438,19 @@ int main(int argc, char **argv) {
             p.dtypes.wei = float_dt;
             p.dtypes.compute = data_type_t::none;
             p.plugin_op = kLinearOp;
+            for (const auto t : posts) {
+                mm::matmul_post_op po;
+                po.po_type = t;
+                if (t == zendnnl::common::post_op_type_t::binary_add) {
+                    po.buff = buf[s].add;
+                    po.dtype = out_dt;
+                    po.dims = {M, N};
+                    po.leading_dim = N;
+                }
+                p.postop_.push_back(po);
+            }
             return mm::matmul_direct('r', false, true, M, N, K, 1.0f, buf[s].a,
-                    K, buf[s].w[l], K, buf[s].bias[l], 0.0f, buf[s].c, ldc,
+                    K, buf[s].w[l], K, buf[s].bias[l], beta, buf[s].c, ldc,
                     true, bp, p, gated_act);
         }
         if (src_dt == data_type_t::bf16) {
@@ -452,9 +533,20 @@ int main(int argc, char **argv) {
         std::printf("TOTAL M=%d sum_median_ms=%.4f\n", M, total);
         if (check) {
             for (size_t s = 0; s < shapes.size(); ++s) {
-                const size_t bytes
-                        = static_cast<size_t>(M) * shapes[s].N * o_es;
-                std::memset(buf[s].c, 0, bytes);
+                const size_t elems = static_cast<size_t>(M) * shapes[s].N;
+                const size_t bytes = elems * o_es;
+                void *c0 = buf[s].c;
+                if (beta != 0.0f) {
+                    par_fill(elems, shape_seed(shapes[s].N, shapes[s].K, 65),
+                            [c0, out_dt](size_t i, std::mt19937 &g) {
+                        store(c0, out_dt, i,
+                                static_cast<float>(
+                                        static_cast<int>(g() % 257) - 128)
+                                        / 32.0f);
+                    });
+                } else {
+                    std::memset(c0, 0, bytes);
+                }
                 const status_t st = call(s, 0, M);
                 if (st != status_t::success) {
                     std::fprintf(stderr,

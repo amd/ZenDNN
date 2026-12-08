@@ -16,8 +16,6 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_partition.hpp"
 
-#include <memory>
-
 #include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
@@ -55,9 +53,13 @@ native_partition_kind_t native_partition_t::kind(int workers) const noexcept {
             : native_partition_kind_t::slice;
 }
 
+int native_partition_t::deal_unit() const noexcept {
+    return mb_ >= row_unit_ ? std::max(1, row_unit_) : 1;
+}
+
 int64_t native_partition_t::units() const noexcept {
     if (unit_tiles_ > 0)
-        return static_cast<int64_t>(m_blocks_)
+        return static_cast<int64_t>(ceil_div(M_, deal_unit()))
                 * ceil_div(c1_ - c0_, unit_tiles_);
     return static_cast<int64_t>(m_blocks_) * (c1_ - c0_);
 }
@@ -68,18 +70,52 @@ void native_partition_t::deal(
     deal.domain_threads = std::max(
             domain_threads_, ceil_div(workers, kNativeMaxUnitCursors));
     deal.count = ceil_div(workers, deal.domain_threads);
-    const int groups = ceil_div(c1_ - c0_, unit_tiles_);
-    // Each domain's row blocks in proportion to its workers.
+    deal.workers = workers;
+    const int64_t groups = ceil_div(c1_ - c0_, unit_tiles_);
+    // Blocks of whole row units of at most mb rows; units of one row where
+    // mb is below the row unit.
+    const int unit = deal_unit();
+    const int64_t cap = std::max(1, mb_ / unit);
+    const int64_t row_units = ceil_div(M_, unit);
     for (int d = 0; d < deal.count; ++d) {
         const int64_t w0 = static_cast<int64_t>(d) * deal.domain_threads;
         const int64_t w1 = std::min<int64_t>(workers, w0 + deal.domain_threads);
-        const int r0 = static_cast<int>(m_blocks_ * w0 / workers);
-        const int r1 = static_cast<int>(m_blocks_ * w1 / workers);
+        const int64_t dw = w1 - w0;
+        const int r0 = static_cast<int>(
+                std::min<int64_t>(M_, row_units * w0 / workers * unit));
+        const int r1 = static_cast<int>(
+                std::min<int64_t>(M_, row_units * w1 / workers * unit));
+        const int64_t units = ceil_div(r1 - r0, unit);
+        // The fewest blocks of at most cap row units.  Where they give the
+        // domain's workers fewer than kFewUnits units each, a unit is a large
+        // share of a worker's work: up to dw more blocks where the busiest
+        // worker then takes kGainPct percent fewer rows of units.  More
+        // blocks read each column group's weight again.
+        constexpr int64_t kFewUnits = 64, kGainPct = 3;
+        const int64_t fewest = ceil_div(units, cap);
+        int64_t blocks = fewest;
+        if (fewest > 0 && fewest * groups < kFewUnits * dw) {
+            const int64_t first
+                    = ceil_div(fewest * groups, dw) * ceil_div(units, fewest);
+            int64_t busiest = first;
+            for (int64_t b = fewest + 1; b <= std::min(units, fewest + dw);
+                    ++b) {
+                const int64_t load
+                        = ceil_div(b * groups, dw) * ceil_div(units, b);
+                if (load < busiest && load * 100 <= first * (100 - kGainPct)) {
+                    busiest = load;
+                    blocks = b;
+                }
+            }
+        }
         native_unit_cursor_t &c = deal.cursor[d];
         c.next.store(0, std::memory_order_relaxed);
         c.r0 = r0;
-        c.rows = r1 - r0;
-        c.end = static_cast<int64_t>(c.rows) * groups;
+        c.r1 = r1;
+        c.blocks = static_cast<int>(blocks);
+        c.units = static_cast<int>(units);
+        c.unit = unit;
+        c.end = blocks * groups;
     }
 }
 
@@ -93,15 +129,46 @@ void native_partition_t::row_range(
             std::min<int64_t>(M_, row_units * w1 / workers * row_unit_));
 }
 
+namespace {
+
+/// The calling thread's scratch (native_thread_scratch).  Trivially
+/// destructible: a call from an exit hook may reach it after the thread's
+/// other thread-local objects are destroyed.
+struct thread_scratch_t {
+    float *p = nullptr;
+    size_t floats = 0;
+};
+
+thread_local thread_scratch_t t_scratch;
+
+void free_thread_scratch() {
+    if (t_scratch.p != nullptr) zendnnl_aligned_free(t_scratch.p);
+    t_scratch.p = nullptr;
+    t_scratch.floats = 0;
+}
+
+/// Frees the thread's scratch at its exit.
+struct scratch_owner_t {
+    ~scratch_owner_t() { free_thread_scratch(); }
+};
+
+} // namespace
+
 float *native_thread_scratch(size_t floats) {
-    static thread_local std::unique_ptr<float, native_aligned_free_t> buf;
-    static thread_local size_t cap = 0;
-    if (cap < floats) {
-        buf.reset(static_cast<float *>(zendnnl_aligned_alloc(
-                64, (floats * sizeof(float) + 63) & ~size_t {63})));
-        cap = buf ? floats : 0;
+    static thread_local scratch_owner_t owner;
+    (void)owner;
+    thread_scratch_t &t = t_scratch;
+    if (t.floats < floats) {
+        free_thread_scratch();
+        t.p = static_cast<float *>(zendnnl_aligned_alloc(
+                64, (floats * sizeof(float) + 63) & ~size_t {63}));
+        t.floats = t.p != nullptr ? floats : 0;
     }
-    return buf.get();
+    return t.p;
+}
+
+size_t native_thread_scratch_floats() {
+    return t_scratch.floats;
 }
 
 } // namespace native

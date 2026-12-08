@@ -60,6 +60,20 @@ int superblock_blocks(const native_plan_t &q, int M, int N, int K, int elem,
             : 0;
 }
 
+/// The rows from which a BF16 call of a padded N whose output rows are not
+/// whole cache lines apart takes the blocks schedule over several L3
+/// domains, or walks the columns of each row block on one.
+constexpr int kVocabMinM = 8192;
+
+/// Whether p's output rows are not whole cache lines apart: an N not a
+/// multiple of the layout's blocks (valid_n) whose row of dst elements is not
+/// a multiple of 64 bytes.
+bool out_rows_not_whole_lines(const native_problem_t &p) {
+    return p.valid_n > 0
+            && static_cast<int64_t>(p.valid_n) * native_dst_elem_bytes(p) % 64
+            != 0;
+}
+
 } // namespace
 
 void native_bf16_k_passes(const native_plan_ctx_t &c, native_plan_t &q) {
@@ -110,6 +124,30 @@ bool native_bf16_schedule(const native_plan_ctx_t &c, native_plan_t &q,
             && M <= kSliceBlocksMaxM && N >= slice_blocks_min_n
             && N <= kSliceBlocksMaxN && s.share_bytes <= s.l3_share)
         native_take_blocks(c, q);
+    // A BF16 slice of 4096 to 16383 rows, N above kSliceBlocksMaxN up to 4096
+    // in whole blocks and K of 512 to 1024 (the FFN up projections of the
+    // 1024-wide HF models), on a team of several and at most
+    // kWideBlocksDomains L3 domains of at most kWideBlocksDomainCores cores:
+    // each worker of the slice sweeps every column tile of its row block.
+    // Under the same L3 bound it takes the blocks schedule, in units of two
+    // column tiles, whose row block a unit's second tile reads from L2; that
+    // ran 2 to 3 percent faster at 31 threads and 5 to 6 percent at 32 (M 4096
+    // and 8192, N 4096, K 1024, four 8-core domains) than the slice, and units
+    // of one or four tiles in between.  Larger domains and teams were not
+    // measured.
+    constexpr int kWideBlocksMinM = 4096, kWideBlocksMaxM = 16383,
+                  kWideBlocksMaxN = 4096, kWideBlocksMinK = 512,
+                  kWideBlocksMaxK = 1024, kWideBlocksTiles = 2,
+                  kWideBlocksDomainCores = 8, kWideBlocksDomains = 4;
+    const int domain_cores = native_plan_domain_cores(uarch);
+    if (c.on.blocks && s.domains > 1 && domain_cores <= kWideBlocksDomainCores
+            && q.threads <= kWideBlocksDomains * domain_cores
+            && q.unit_tiles == 0 && q.col_groups == 0 && p.valid_n == 0
+            && M >= std::max(kWideBlocksMinM, hp.bf16_blocks_min_m)
+            && M <= kWideBlocksMaxM && N > kSliceBlocksMaxN
+            && N <= kWideBlocksMaxN && K >= kWideBlocksMinK
+            && K <= kWideBlocksMaxK && s.share_bytes <= s.l3_share)
+        native_take_blocks(c, q, kWideBlocksTiles);
     const bool narrow_blocks = native_narrow_blocks(c, q, s);
     // A team over several domains that is not a multiple of the domain
     // starts the slices of each domain at different row blocks, so a source
@@ -135,10 +173,9 @@ bool native_bf16_schedule(const native_plan_ctx_t &c, native_plan_t &q,
     // takes the blocks schedule, and fewer rows keep the slice.  One column
     // tile shares no line and keeps the slice; a small weight keeps it, as
     // above.
-    constexpr int kVocabMinM = 8192;
     const int64_t out_row
             = static_cast<int64_t>(p.valid_n) * native_dst_elem_bytes(p);
-    if (c.on.blocks && s.domains > 1 && p.valid_n > 0 && out_row % 64 != 0
+    if (c.on.blocks && s.domains > 1 && out_rows_not_whole_lines(p)
             && !s.terms.small_weight && M >= kVocabMinM && q.n_tiles > 1
             && q.col_groups == 0 && q.unit_tiles == 0
             && static_cast<double>(M) * out_row
@@ -172,6 +209,51 @@ void native_bf16_shape(
                     || source_bytes >= 2 * domain_bytes
                     || (N <= 2048 && M >= 4096)))
         q.traversal = native_traversal_t::n_inner;
+    // A BF16 slice from kVocabMinM rows whose output rows are not whole cache
+    // lines apart (a padded N), on a team of several threads inside one large
+    // L3 domain, which the blocks schedule of the vocabulary projections over
+    // several domains does not take: walking the columns of each row block
+    // writes the line two column tiles share from one worker within one row
+    // block, where walking the rows of each column tile writes its two halves
+    // a whole sweep apart.  It ran 1 to 2 percent faster at K 512 to 1024 and
+    // 4 to 5 percent at K 128 (the vocabulary projections of the HF corpora,
+    // 31 and 32 threads of a 32-core domain), and below kVocabMinM rows up to
+    // 17 percent slower.
+    if (hp.bf16.traversal != 0 && hp.traversal == native_traversal_t::m_inner
+            && M >= kVocabMinM && out_rows_not_whole_lines(p)
+            && q.col_groups == 0 && q.unit_tiles == 0 && !narrow_blocks
+            && q.m_blocks > 1 && q.n_tiles > 1 && K <= kTraversalMaxK
+            && c.machine.wide_domain && domain_bytes > 0 && q.threads > 1
+            && ceil_div(q.threads, std::max(1, c.dt)) == 1)
+        q.traversal = native_traversal_t::n_inner;
+    // A BF16 slice that walks the columns of each row block reads the block's
+    // source rows again for every column tile: where an L3 domain holds more
+    // than kNativeWideDomainCores cores, a one-pass block whose source rows
+    // exceed the panel, kPanelL2Pct percent of L2 over the threads that share
+    // one L2 (native_plan_l2_caches), takes the most rows of whole calls that
+    // fit it.  Row groups and the blocks schedule do not walk by the traversal
+    // and keep their rows.  The BERT-family FFN-down projections (M 4096 to
+    // 16384, K 3072 and 4096) ran 1.5 to 3 percent faster at 32 threads of a
+    // 32-core domain with blocks of 96 to 144 rows than of 192.
+    constexpr int kPanelL2Pct = 75;
+    const int64_t panel = static_cast<int64_t>(c.uarch.l2_bytes) * kPanelL2Pct
+            / 100 * native_plan_l2_caches(q, c.machine, c.p.threads, c.hp)
+            / std::max(1, q.threads);
+    if (hp.bf16.traversal != 0 && q.traversal == native_traversal_t::n_inner
+            && c.machine.wide_domain && q.col_groups == 0 && q.unit_tiles == 0
+            && !narrow_blocks && hp.mb == 0 && q.kc >= K && q.mr > 0
+            && static_cast<int64_t>(q.mb) * K * c.esz > panel) {
+        const int rows
+                = static_cast<int>(panel / (static_cast<int64_t>(K) * c.esz))
+                / q.mr * q.mr;
+        if (rows >= q.mr) {
+            q.mb = rows;
+            q.m_blocks = ceil_div(M, q.mb);
+            q.threads = std::max(1,
+                    std::min(c.threads,
+                            q.tiles() / std::max(1, hp.min_tiles_per_thread)));
+        }
+    }
     // A BF16 slice above decode rows that walks the rows of each column tile
     // takes its row blocks in superblocks (superblock_blocks), which
     // native_partition_t walks.
@@ -224,6 +306,40 @@ bool native_bf16_refine(const native_plan_ctx_t &c, native_plan_t &q) {
 
 native_plan_t native_bf16_model_plan(
         const native_plan_ctx_t &ctx, const native_plan_t &q) {
+    const native_problem_t &p = ctx.p;
+    const heuristic_params_t &hp = ctx.hp;
+    // Fewer column tiles than threads, which the model leaves to the rules:
+    // above decode rows, where an L3 domain holds more than
+    // kNativeWideDomainCores cores, a BF16 plan takes kShortRowsCallRows rows
+    // per call unless the busiest worker of its grid has more work than that
+    // of the rules' plan.  The rule does not read the model's inputs
+    // (cm_short_rows, cm_tall_pct).  The HF corpora's such calls ran 1.4 to
+    // 2.6 percent faster (time-weighted) on 32 threads of a 32-core L3
+    // domain; a grid of more work for its busiest worker (M 2048, N 512 at 31
+    // threads) ran up to 6 percent slower.  A plan of K passes keeps its rows:
+    // each row call reads the pass's slab again from L2, and more calls of
+    // fewer rows ran 6 percent slower (M 256, N 512, K 197951).  So does a K
+    // of at most kShortRowsMaxK, whose calls are too short for the price of
+    // more of them (up to 12 percent slower at K 64).
+    constexpr int kShortRowsCallRows = 8;
+    constexpr int kShortRowsMaxK = 128;
+    if (ctx.rd.cls == native_route_class_t::rows && ctx.rd.priced
+            && q.nr >= kNativeMaxCallCols && q.mr >= 1
+            && q.n_tiles < q.threads) {
+        if (hp.mr == 0 && kShortRowsCallRows < hp.tall_rows
+                && q.mr > kShortRowsCallRows && p.M > hp.decode_m
+                && p.K > kShortRowsMaxK && q.kc >= p.K
+                && ctx.machine.wide_domain) {
+            heuristic_params_t rows = hp;
+            rows.tall_rows = kShortRowsCallRows;
+            const native_plan_t s = native_rules_plan(p, ctx.uarch, rows);
+            if (validate_native_plan(s, p) == nullptr
+                    && native_busiest_work(s, p.M, 0)
+                            <= native_busiest_work(q, p.M, 0))
+                return s;
+        }
+        return q;
+    }
     native_rows_model_t m;
     m.block_k_bound = true;
     return native_rows_model_plan(ctx, q, m);

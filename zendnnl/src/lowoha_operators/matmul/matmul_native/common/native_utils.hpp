@@ -47,6 +47,9 @@ inline zendnnl::error_handling::status_t turned_away(
 inline int ceil_div(int a, int b) {
     return a / b + (a % b != 0);
 }
+inline int64_t ceil_div(int64_t a, int64_t b) {
+    return a / b + (a % b != 0);
+}
 
 /// range(fn, i0, i1) on each thread of a region of threads threads, over the
 /// iterations i0 .. i1 of 0 .. n that schedule(static) gives the thread.

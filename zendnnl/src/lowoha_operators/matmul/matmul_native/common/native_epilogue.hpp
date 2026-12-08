@@ -17,7 +17,9 @@
 #ifndef MATMUL_NATIVE_COMMON_NATIVE_EPILOGUE_HPP
 #define MATMUL_NATIVE_COMMON_NATIVE_EPILOGUE_HPP
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -59,6 +61,47 @@ struct native_postop_t {
     float alpha = 0.0f;
     float beta = 0.0f;
     native_operand_t operand; ///< of a binary post-op (add, mul, sub, div)
+};
+
+/// The post-ops of an epilogue, in order: up to four held in the list
+/// itself, so that preparing a call of that many allocates nothing; a
+/// longer chain is held on the heap.
+class native_postop_list_t {
+public:
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const native_postop_t &operator[](size_t i) const { return data()[i]; }
+    native_postop_t &operator[](size_t i) { return data()[i]; }
+    const native_postop_t *begin() const { return data(); }
+    const native_postop_t *end() const { return data() + size_; }
+    void clear() {
+        size_ = 0;
+        heap_.clear();
+    }
+    void reserve(size_t n) {
+        if (n > kInline) heap_.reserve(n);
+    }
+    void push_back(const native_postop_t &op) {
+        if (size_ < kInline) {
+            local_[size_++] = op;
+            return;
+        }
+        if (size_ == kInline) heap_.assign(local_.begin(), local_.end());
+        heap_.push_back(op);
+        ++size_;
+    }
+
+private:
+    static constexpr size_t kInline = 4;
+    const native_postop_t *data() const {
+        return size_ <= kInline ? local_.data() : heap_.data();
+    }
+    native_postop_t *data() {
+        return size_ <= kInline ? local_.data() : heap_.data();
+    }
+    std::array<native_postop_t, kInline> local_ {};
+    std::vector<native_postop_t> heap_;
+    size_t size_ = 0;
 };
 
 /// Whether a gated activation takes its gate and up columns as the [gate |
@@ -118,7 +161,11 @@ struct native_epilogue_t {
     /// activation, requantization or softmax; direct_op is that post-op.
     bool direct = false;
     fused_postop_t direct_op {};
-    std::vector<native_postop_t> ops;
+    native_postop_list_t ops;
+    /// ops[0] is the add of dst itself that takes the place of beta 1
+    /// (prepare_epilogue): a caller that points the epilogue at another dst
+    /// points that operand there too.
+    bool adds_dst = false;
 
     /// INT8 calls with a dst scale store v * dst_scale + dst_zp.
     bool requant = false;

@@ -246,10 +246,12 @@ native_plan_t native_rules_plan(const native_problem_t &p,
 int native_widest_tile(const native_plan_ctx_t &c);
 
 /// The blocks schedule of the plan: units of unit_tiles column tiles (nb,
-/// unit_tiles, at most the tiles whose accumulators fit the bf16_l2_pct
+/// the config's unit_tiles, else a rule's unit_tiles above 0, else
+/// kBlocksTiles; at most the tiles whose accumulators fit the bf16_l2_pct
 /// share of L2 under the K passes of a plan of rows calls), the domain's
 /// threads taking them from one counter.
-void native_take_blocks(const native_plan_ctx_t &c, native_plan_t &q);
+void native_take_blocks(
+        const native_plan_ctx_t &c, native_plan_t &q, int unit_tiles = 0);
 
 /// The terms of the automatic schedule of a plan of rows calls: no small
 /// weight, the blocks rule from bf16_blocks_min_m rows for a B slab over the

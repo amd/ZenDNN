@@ -293,6 +293,20 @@ static inline __m256i avx512_f32_to_bf16_rne(__m512 v) {
             _mm512_srli_epi32(bits, 16), _mm512_set1_epi32(0x40)));
 }
 
+/// avx512_f32_to_bf16_rne(v) by the conversion instruction, which rounds to
+/// nearest even and quiets a NaN as the integer form does, but takes a
+/// subnormal for zero: the lanes of keep that hold a subnormal join
+/// subnormal, and a caller that finds any converts v again by
+/// avx512_f32_to_bf16_rne.
+ZENDNNL_TARGET("avx512f,avx512dq,avx512bf16")
+static inline __m256i avx512_f32_to_bf16_cvt(
+        __m512 v, __mmask16 keep, __mmask16 &subnormal) {
+    constexpr int kSubnormal = 0x20;
+    subnormal = _kor_mask16(
+            subnormal, _mm512_mask_fpclass_ps_mask(keep, v, kSubnormal));
+    return (__m256i)_mm512_cvtneps_pbh(v);
+}
+
 /// n bf16 values at src widened to f32 at dst, exactly (a bf16 is the high
 /// half of its f32).
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")

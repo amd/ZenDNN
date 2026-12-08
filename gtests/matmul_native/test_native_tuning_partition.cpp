@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -456,21 +457,27 @@ TEST(NativeTuningPartition, EveryTileOnceAtTeamsOfAnySize) {
     EXPECT_EQ(exercised.count("row groups, uneven"), 1u);
 }
 
-/// The units a worker alone takes from deal: those of its domain's counter,
-/// column group by column group over the domain's row blocks, then those of
-/// the other domains' counters in turn.
-std::vector<unit_t> reference_blocks(const nat::native_plan_t &p, int M, int c0,
-        int c1, int w, const nat::native_unit_deal_t &deal) {
+/// The units a worker takes from deal: those of its domain's counter, column
+/// group by column group over the domain's row blocks, then, with others,
+/// those of the other domains' counters in turn.
+std::vector<unit_t> reference_blocks(const nat::native_plan_t &p, int c0,
+        int c1, int w, const nat::native_unit_deal_t &deal, bool others) {
     std::vector<unit_t> v;
     const int first = std::min(w / deal.domain_threads, deal.count - 1);
-    for (int k = 0; k < deal.count; ++k) {
+    for (int k = 0; k < (others ? deal.count : 1); ++k) {
         const nat::native_unit_cursor_t &c
                 = deal.cursor[(first + k) % deal.count];
         for (int64_t i = 0; i < c.end; ++i) {
-            const int t0 = static_cast<int>(i / c.rows) * p.unit_tiles;
+            const int t0 = static_cast<int>(i / c.blocks) * p.unit_tiles;
+            const int64_t b = i % c.blocks;
             unit_t u;
-            u.m0 = (c.r0 + static_cast<int>(i % c.rows)) * p.mb;
-            u.rows = std::min(p.mb, M - u.m0);
+            u.m0 = c.r0 + static_cast<int>(b * c.units / c.blocks) * c.unit;
+            u.rows = std::min(c.r1,
+                             c.r0
+                                     + static_cast<int>(
+                                               (b + 1) * c.units / c.blocks)
+                                             * c.unit)
+                    - u.m0;
             u.n0 = (c0 + t0) * p.nr;
             u.tiles = std::min(p.unit_tiles, c1 - c0 - t0);
             v.push_back(u);
@@ -481,9 +488,12 @@ std::vector<unit_t> reference_blocks(const nat::native_plan_t &p, int M, int c0,
 
 // The blocks schedule, for every column range and team size: each domain of
 // domain_threads adjacent workers gets one counter over a contiguous share
-// of the row blocks, in proportion to its workers, and counts the share
-// column group by column group; a worker alone takes every unit, its own
-// domain's first; every tile goes to one unit.
+// of the rows, in proportion to its workers in whole row units (one row
+// where mb is below the row unit), in blocks of at most mb rows, and counts
+// the share column group by column group; the workers of a run of the
+// team each take their own domain's units (the workers of a domain dealt
+// none, the others' in turn), and together every tile once; a worker of a
+// run of another team size takes every unit, its own domain's first.
 TEST(NativeTuningPartition, BlocksDealsEveryTileOnce) {
     constexpr int kK = 64;
     const int shapes[][2] = {{1, 32}, {7, 96}, {12, 512}, {25, 1024},
@@ -503,8 +513,9 @@ TEST(NativeTuningPartition, BlocksDealsEveryTileOnce) {
                     const int c0 = range.first, c1 = range.second;
                     const nat::native_partition_t part(p, s[0], c0, c1);
                     const int groups = ceil_div(c1 - c0, p.unit_tiles);
-                    const int64_t units
-                            = static_cast<int64_t>(p.m_blocks) * groups;
+                    const int unit = p.mb >= p.row_unit ? p.row_unit : 1;
+                    const int64_t row_units = (s[0] + unit - 1) / unit;
+                    const int64_t units = row_units * groups;
                     for (int team : team_sizes(p.threads, units)) {
                         std::ostringstream os;
                         os << "'" << settings << "' M " << s[0] << " N " << s[1]
@@ -524,26 +535,49 @@ TEST(NativeTuningPartition, BlocksDealsEveryTileOnce) {
                         bool shares = deal.count == ceil_div(team, dt)
                                 && deal.domain_threads == dt;
                         int next = 0;
+                        int64_t dealt = 0;
                         for (int d = 0; shares && d < deal.count; ++d) {
                             const nat::native_unit_cursor_t &c = deal.cursor[d];
                             const int64_t w0 = static_cast<int64_t>(d) * dt;
                             const int64_t w1 = std::min<int64_t>(team, w0 + dt);
-                            shares = c.r0 == next
-                                    && c.r0 == p.m_blocks * w0 / team
-                                    && c.r0 + c.rows == p.m_blocks * w1 / team
+                            const int64_t r0 = std::min<int64_t>(
+                                    s[0], row_units * w0 / team * unit);
+                            const int64_t r1 = std::min<int64_t>(
+                                    s[0], row_units * w1 / team * unit);
+                            const int64_t units = (r1 - r0 + unit - 1) / unit;
+                            const int64_t cap = std::max(1, p.mb / unit);
+                            shares = c.r0 == next && c.r0 == r0 && c.r1 == r1
+                                    && c.unit == unit && c.units == units
+                                    && c.blocks >= (units + cap - 1) / cap
+                                    && c.blocks <= units
+                                    && (units == 0 || c.blocks > 0)
+                                    && (c.blocks == 0
+                                            || (units + c.blocks - 1) / c.blocks
+                                                            * unit
+                                                    <= p.mb)
                                     && c.end
-                                            == static_cast<int64_t>(c.rows)
+                                            == static_cast<int64_t>(c.blocks)
                                                     * groups
                                     && c.next.load() == 0;
-                            next = c.r0 + c.rows;
+                            next = c.r1;
+                            dealt += c.end;
                         }
-                        report.check(shares && next == p.m_blocks,
+                        report.check(shares && next == s[0],
                                 [&] { return where + ": the domain shares"; });
+                        report.check(dealt <= part.units(), [&] {
+                            return where + ": a deal of "
+                                    + std::to_string(dealt)
+                                    + " units above units() "
+                                    + std::to_string(part.units());
+                        });
                         for (int w : {0, team / 2, team - 1}) {
                             nat::native_unit_deal_t fresh;
                             part.deal(team, fresh);
-                            const std::vector<unit_t> want = reference_blocks(
-                                    p, s[0], c0, c1, w, fresh);
+                            const int own = std::min(
+                                    w / fresh.domain_threads, fresh.count - 1);
+                            const std::vector<unit_t> want
+                                    = reference_blocks(p, c0, c1, w, fresh,
+                                            fresh.cursor[own].end == 0);
                             std::vector<unit_t> got;
                             part.for_each(w, team, [&](const unit_t &u) {
                                 got.push_back(u);
@@ -551,21 +585,177 @@ TEST(NativeTuningPartition, BlocksDealsEveryTileOnce) {
                             report.check(same_units(got, want), [&] {
                                 return where + ": worker "
                                         + std::to_string(w)
-                                        + " alone does not take the "
-                                          "reference order";
+                                        + " does not take its domain's units "
+                                          "in the reference order";
+                            });
+                            nat::native_unit_deal_t other;
+                            part.deal(team, other);
+                            const std::vector<unit_t> all = reference_blocks(
+                                    p, c0, c1, w, other, true);
+                            std::vector<unit_t> alone;
+                            part.for_each(w, team + 1, [&](const unit_t &u) {
+                                alone.push_back(u);
+                            }, &other);
+                            report.check(same_units(alone, all), [&] {
+                                return where + ": worker "
+                                        + std::to_string(w)
+                                        + " of a larger run alone does not "
+                                          "take the reference order";
                             });
                             const ::testing::AssertionResult once
-                                    = covers_once(got, p, s[0], c0, c1);
+                                    = covers_once(alone, p, s[0], c0, c1);
                             report.check(static_cast<bool>(once), [&] {
                                 return where + ": " + once.message();
                             });
                         }
+                        nat::native_unit_deal_t team_deal;
+                        part.deal(team, team_deal);
+                        std::vector<unit_t> together;
+                        for (int w = 0; w < team; ++w)
+                            part.for_each(w, team, [&](const unit_t &u) {
+                                together.push_back(u);
+                            }, &team_deal);
+                        const ::testing::AssertionResult every
+                                = covers_once(together, p, s[0], c0, c1);
+                        report.check(static_cast<bool>(every), [&] {
+                            return where + ": the team: " + every.message();
+                        });
                         ++exercised;
                     }
                 }
             }
     report.finish();
     EXPECT_GT(exercised, 0) << "no blocks plan exercised";
+}
+
+// A blocks plan of fewer row blocks times column groups than threads (M 1024
+// in 29 blocks of 36 rows of one column tile, 31 threads of 8-thread domains:
+// the planner's plan of N 128, K 4096 on 8-core domains) counts its units in
+// row units: the run's team of min(threads, units()) workers is all 31, and
+// the deal gives each worker of each domain one unit.
+TEST(NativeTuningPartition, BlocksTeamTakesEveryWorkerTheDealFeeds) {
+    nat::native_plan_t p;
+    p.kind = nat::native_kernel_kind_t::bf16;
+    p.nr = 32;
+    p.mb = 36;
+    p.m_blocks = 29;
+    p.n_tiles = 1;
+    p.threads = 31;
+    p.row_unit = 12;
+    p.unit_tiles = 1;
+    p.domain_threads = 8;
+    constexpr int kM = 1024;
+    const nat::native_partition_t part(p, kM, 0, p.n_tiles);
+    EXPECT_EQ(part.units(), (kM + p.row_unit - 1) / p.row_unit);
+    const int team
+            = static_cast<int>(std::min<int64_t>(p.threads, part.units()));
+    ASSERT_EQ(team, p.threads);
+    nat::native_unit_deal_t deal;
+    part.deal(team, deal);
+    ASSERT_EQ(deal.count, 4);
+    for (int d = 0; d < deal.count; ++d)
+        EXPECT_EQ(deal.cursor[d].end,
+                std::min(team, (d + 1) * p.domain_threads)
+                        - d * p.domain_threads)
+                << "domain " << d;
+}
+
+/// A blocks plan of one column tile per group over n_tiles tiles, rows in
+/// blocks of at most mb rows of row units of row_unit rows, threads workers
+/// in domains of domain_threads.
+nat::native_plan_t blocks_plan(int M, int mb, int row_unit, int n_tiles,
+        int threads, int domain_threads) {
+    nat::native_plan_t p;
+    p.kind = nat::native_kernel_kind_t::bf16;
+    p.nr = 32;
+    p.mb = mb;
+    p.m_blocks = static_cast<int>((static_cast<int64_t>(M) + mb - 1) / mb);
+    p.n_tiles = n_tiles;
+    p.threads = threads;
+    p.row_unit = row_unit;
+    p.unit_tiles = 1;
+    p.domain_threads = domain_threads;
+    return p;
+}
+
+// M 24 over 32 workers of four 8-worker domains deals the domains rows 0,
+// 0..12, 0 and 12..24: the workers of the two domains dealt none take the
+// other domains' units, and the team still takes every tile once.
+TEST(NativeTuningPartition, BlocksWorkersOfAnEmptyDomainTakeTheOthersUnits) {
+    constexpr int kM = 24, kTeam = 32;
+    const nat::native_plan_t p = blocks_plan(kM, 12, 12, 4, kTeam, 8);
+    const nat::native_partition_t part(p, kM, 0, p.n_tiles);
+    nat::native_unit_deal_t deal;
+    part.deal(kTeam, deal);
+    ASSERT_EQ(deal.count, 4);
+    EXPECT_EQ(deal.cursor[0].end, 0);
+    EXPECT_GT(deal.cursor[1].end, 0);
+    EXPECT_EQ(deal.cursor[2].end, 0);
+    EXPECT_GT(deal.cursor[3].end, 0);
+    std::vector<unit_t> first;
+    part.for_each(
+            0, kTeam, [&](const unit_t &u) { first.push_back(u); }, &deal);
+    EXPECT_FALSE(first.empty()) << "a worker of an empty domain stays idle";
+    std::vector<unit_t> together = first;
+    for (int w = 1; w < kTeam; ++w)
+        part.for_each(w, kTeam, [&](const unit_t &u) { together.push_back(u); },
+                &deal);
+    EXPECT_TRUE(covers_once(together, p, kM, 0, p.n_tiles));
+}
+
+// M = INT_MAX in blocks of 192 rows of 12-row units over 32 workers of
+// 8-worker domains: the last domain's last block, whose whole units end past
+// INT_MAX, ends at M, counted without a matrix.
+TEST(NativeTuningPartition, BlocksLastBlockOfRowsNearIntMax) {
+    constexpr int kM = std::numeric_limits<int>::max(), kTeam = 32;
+    const nat::native_plan_t p = blocks_plan(kM, 192, 12, 1, kTeam, 8);
+    const nat::native_partition_t part(p, kM, 0, p.n_tiles);
+    nat::native_unit_deal_t deal;
+    part.deal(kTeam, deal);
+    nat::native_unit_cursor_t &last = deal.cursor[deal.count - 1];
+    ASSERT_EQ(last.r1, kM);
+    ASSERT_GT(last.end, 0);
+    last.next.store(last.end - 1, std::memory_order_relaxed);
+    std::vector<unit_t> got;
+    part.for_each(kTeam - 1, kTeam, [&](const unit_t &u) { got.push_back(u); },
+            &deal);
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_GT(got[0].rows, 0);
+    EXPECT_LE(got[0].rows, p.mb);
+    EXPECT_EQ(static_cast<int64_t>(got[0].m0) + got[0].rows, int64_t {kM});
+}
+
+// The deal's block counts.  The vocabulary projection (M 8192, 1571 column
+// tiles) over 31 workers of 8-worker domains keeps the fewest blocks of 192
+// rows, 11, 11, 11 and 10: its domains' workers take many units each.  M
+// 4096 at 24 column tiles: domains 0 to 2 keep their fewest 6 blocks (the
+// best of more leaves the busiest worker 2.2 percent fewer rows, below
+// kGainPct), the last domain of 7 workers takes 6 for its fewest 5 (5.2
+// percent).  One 8-worker domain of M 96 in blocks of 96 rows takes 8
+// blocks at 31 column tiles (3.1 percent) and keeps 1 at 39 (2.5 percent).
+TEST(NativeTuningPartition, BlocksDealTakesMoreBlocksOnlyWhereTheyPay) {
+    struct case_t {
+        int M, mb, n_tiles, team;
+        std::vector<int> blocks;
+    };
+    const case_t cases[] = {
+            {8192, 192, 1571, 31, {11, 11, 11, 10}},
+            {4096, 192, 24, 31, {6, 6, 6, 6}},
+            {96, 96, 31, 8, {8}},
+            {96, 96, 39, 8, {1}},
+    };
+    for (const case_t &c : cases) {
+        const nat::native_plan_t p
+                = blocks_plan(c.M, c.mb, 12, c.n_tiles, c.team, 8);
+        const nat::native_partition_t part(p, c.M, 0, p.n_tiles);
+        nat::native_unit_deal_t deal;
+        part.deal(c.team, deal);
+        ASSERT_EQ(deal.count, static_cast<int>(c.blocks.size()))
+                << "M " << c.M << " tiles " << c.n_tiles;
+        for (int d = 0; d < deal.count; ++d)
+            EXPECT_EQ(deal.cursor[d].blocks, c.blocks[d])
+                    << "M " << c.M << " tiles " << c.n_tiles << " domain " << d;
+    }
 }
 
 // nb sizes the units of the blocks deal in columns: nb / nr whole tiles, at

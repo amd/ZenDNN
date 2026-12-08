@@ -71,7 +71,7 @@ struct heuristic_params_t {
     int unit_tiles = 0;
     int threads_cap = 0; ///< 0: the requested team
     int min_tiles_per_thread = 1;
-    int row_unit = 12; ///< rows per unit of the row-group ranges
+    int row_unit = 12; ///< rows per unit of the row groups and blocks deal
     // Rule constants.
     int tile_rows = 6; ///< BF16 rows per call at nr 16; INT8 split unit
     int tall_rows = 12; ///< BF16 rows per call of a tile of 32 columns or more
@@ -186,11 +186,15 @@ struct heuristic_params_t {
     /// cores), of a BF16 slice of 32-column tiles with at most two
     /// column tiles per L3 domain that bf16_narrow_n leaves (a BF16 weight
     /// that fits twice the L2, up to K 2048, unless unit_tiles or nb names the
-    /// units), or of the slice of an INT8 plan.  Also, in place of the slice of
-    /// a BF16 call of 8192 rows or more over at least two column tiles of an N
-    /// not a multiple of the layout's blocks, whose output rows are not whole
-    /// cache lines apart and whose output exceeds twice the l3_pct share (but
-    /// a weight that fits twice the L2, up to K 2048).
+    /// units), or of the slice of an INT8 plan.  In place of a BF16 slice of
+    /// 4096 to 16383 rows, N above 3072 up to 4096 a multiple of the layout's
+    /// blocks and K of 512 to 1024, on a team of at most four L3 domains of
+    /// at most 8 cores, it takes units of two column tiles.  Also, in place
+    /// of the slice of a BF16 call of 8192 rows or more over at least two
+    /// column tiles of an N not a multiple of the layout's blocks, whose
+    /// output rows are not whole cache lines apart and whose output exceeds
+    /// twice the l3_pct share (but a weight that fits twice the L2, up to K
+    /// 2048).
     int blocks = 1;
     int bf16_blocks_min_m = 1024;
     /// 1: a BF16 plan of tiles of 32 columns or more and at least as many
@@ -204,13 +208,19 @@ struct heuristic_params_t {
     /// three calls; an s4 plan to M blocks (cm_int4_min_m) and, over one
     /// group, to its K passes (int4_l1_pct).  The model places the team's
     /// threads in L3 domains in order, domain_threads to a domain.
+    /// Also a rule the model does not price: a BF16 plan of tiles of 32
+    /// columns or more and fewer column tiles than threads, above decode_m,
+    /// of K above 128 and one K pass, takes 8 rows per call where an L3
+    /// domain holds more than 16 cores, unless that grid gives its busiest
+    /// worker more work; it reads neither cm_short_rows nor cm_tall_pct.
     int cost_model = 1;
     int cm_gain_pct = 5;
     // Cost model (native_cost_model.hpp): the inputs of the modeled time of
     // a BF16, per-channel INT8 or s4 plan, in cycles of one core.
     /// Rows per call of the shorter BF16 call the model weighs against
-    /// tall_rows; a BF16 or INT8 call of more rows takes cm_tall_pct percent
-    /// more cycles per row.
+    /// tall_rows, taken only where the model rates it more than cm_gain_pct
+    /// percent faster; a BF16 or INT8 call of more rows takes cm_tall_pct
+    /// percent more cycles per row.
     int cm_short_rows = 8;
     /// Dot products a cycle of every kernel family; 0: its compute path's
     /// (UarchParams::dot) where the machine's model prices kernels

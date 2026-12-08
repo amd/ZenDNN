@@ -153,13 +153,14 @@ std::string name_of(const types_t &t) {
 /// [N, K] with transB), each count 1 or the batch, into max(batch_a,
 /// batch_b) results [M, N]; an s8 weight with a per-tensor source scale and
 /// per-column weight scales.  pad widens every leading dimension and batch
-/// stride by that many elements.
+/// stride by that many elements; beta scales what dst holds.
 struct batch_t {
     int batch_a, batch_b, M, N, K;
     types_t t;
     bool transB;
     int pad;
     bool constant = false;
+    float beta = 0.0f;
     nt::buffer_t src, wei, raw, wei_scale;
     float src_scale = 0.0625f;
 
@@ -244,7 +245,7 @@ struct batch_t {
             batch.batch_stride_dst = dst_stride();
         }
         return mm::matmul_direct('r', false, transB, M, N, K, 1.0f, src.get(),
-                lda(), wei.get(), ldb(), bias, 0.0f, dst.get(), ldc(), constant,
+                lda(), wei.get(), ldb(), bias, beta, dst.get(), ldc(), constant,
                 batch, p);
     }
 
@@ -259,6 +260,7 @@ struct batch_t {
         c.lda = lda();
         c.ldb = ldb();
         c.ldc = ldc();
+        c.beta = beta;
         c.src = src_of(b);
         c.wei = wei_of(b, wei);
         c.bias = bias;
@@ -289,11 +291,15 @@ struct batch_t {
         return ::testing::AssertionSuccess();
     }
 
-    /// Matrix b is the reference kernel's result on the raw weight.
+    /// Matrix b is the reference kernel's result on the raw weight, over the
+    /// matrix b of held (beta's dst) when held is set.
     ::testing::AssertionResult matches_reference(int b,
             const mm::matmul_params &p, const nt::buffer_t &got,
-            const void *bias = nullptr) const {
+            const void *bias = nullptr,
+            const nt::buffer_t *held = nullptr) const {
         nt::buffer_t ref = nt::make_buffer(dst_stride() * nt::dt_bytes(t.dst));
+        if (held != nullptr)
+            std::memcpy(ref.get(), dst_of(b, *held), ref.bytes);
         const nt::call_t c = one(b, p, ref.get(), bias);
         const status_t st = nt::run_reference(c, wei_of(b, raw), ref.get());
         if (st != status_t::success)
@@ -1346,6 +1352,47 @@ TEST_F(NativeBatched, ForeignInPlaceImageIsNotPackedAsRaw) {
                 bytes, bytes + dst.bytes, [](uint8_t v) { return v == 0x5A; }));
     }
     ::reset_grp_matmul_caches();
+}
+
+// A batched call of beta 1 over its dst (alpha 1, no bias or post-op), whose
+// tiles take beta as an add of their rows of dst: each matrix has the bits of
+// one native call of beta 1 over the same dst, and the reference kernel's
+// acc + 1 * dst, at one row, at M the layer splits over the threads of a
+// batch (13 rows over four: tiles of 4, 4, 4 and 1 rows) and at M it leaves
+// whole, over padded rows and matrices, which keep their bytes.
+TEST_F(NativeBatched, BetaOneAddsTheDstOfEachTile) {
+    struct shape_t {
+        int M, threads;
+    };
+    const shape_t shapes[] = {{1, 4}, {13, 8}, {13, 1}};
+    uint32_t seed = 43500;
+    for (const types_t &t : {types_t {f32, f32, f32},
+                 types_t {bf16, bf16, bf16}, types_t {bf16, bf16, f32}}) {
+        if (!runs_here(t.wei)) continue;
+        for (const shape_t &s : shapes) {
+            SCOPED_TRACE(name_of(t) + " M " + std::to_string(s.M) + " threads "
+                    + std::to_string(s.threads));
+            batch_t d(t, 2, 2, s.M, 70, 96, seed += 7, false, 3);
+            d.beta = 1.0f;
+            const mm::matmul_params p = d.params(s.threads);
+            const nt::buffer_t held = nt::random_buffer(t.dst,
+                    d.dst_bytes() / nt::dt_bytes(t.dst), seed + 5, -1.0f, 1.0f);
+            nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
+            nt::buffer_t want = nt::make_buffer(d.dst_bytes());
+            std::memcpy(dst.get(), held.get(), d.dst_bytes());
+            std::memcpy(want.get(), held.get(), d.dst_bytes());
+            on();
+            ASSERT_EQ(d.run(p, dst), status_t::success);
+            for (int b = 0; b < d.batches(); ++b) {
+                ASSERT_EQ(native_single(d, b, [&](int) { return p; },
+                                  d.dst_of(b, want)),
+                        status_t::success);
+                EXPECT_TRUE(d.matches_reference(b, p, dst, nullptr, &held));
+            }
+            EXPECT_EQ(std::memcmp(dst.get(), want.get(), d.dst_bytes()), 0);
+            ::reset_grp_matmul_caches();
+        }
+    }
 }
 
 // The batched algorithm selects the kernel of the tiles: the native BRGEMM

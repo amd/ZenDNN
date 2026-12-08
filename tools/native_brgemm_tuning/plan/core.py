@@ -924,18 +924,19 @@ def schedule_terms(c: PlanCtx, q: Plan) -> ScheduleTerms:
     return ScheduleTerms(False, c.hp["bf16_blocks_min_m"], "slab_over_l2")
 
 
-def take_blocks(c: PlanCtx, q: Plan) -> None:
-    """native_take_blocks: the blocks schedule: units of nb columns (in tiles, at least one), else of unit_tiles
-    tiles, else BLOCKS_TILES, at most the column tiles, dealt per L3 domain of domain_threads workers.  Non-INT8
-    K passes keep the accumulators of every tile of a unit in the worker's scratch: at most the tiles whose
-    accumulators fit the bf16_l2_pct share of L2 that sizes the K pass, and at least one."""
+def take_blocks(c: PlanCtx, q: Plan, unit_tiles: int = 0) -> None:
+    """native_take_blocks: the blocks schedule: units of nb columns (in tiles, at least one), else of the
+    config's unit_tiles tiles, else of a rule's unit_tiles above 0, else BLOCKS_TILES, at most the column
+    tiles, dealt per L3 domain of domain_threads workers.  Non-INT8 K passes keep the accumulators of every
+    tile of a unit in the worker's scratch: at most the tiles whose accumulators fit the bf16_l2_pct share of
+    L2 that sizes the K pass, and at least one."""
     hp = c.hp
     q.col_groups = 0
     q.sb_blocks = 0
     if hp["nb"] > 0:
         tiles = max(1, hp["nb"] // max(1, q.nr))
     else:
-        tiles = hp["unit_tiles"] if hp["unit_tiles"] > 0 else BLOCKS_TILES
+        tiles = hp["unit_tiles"] if hp["unit_tiles"] > 0 else unit_tiles if unit_tiles > 0 else BLOCKS_TILES
     q.unit_tiles = min(max(1, q.n_tiles), tiles)
     if not c.int8 and q.kc < c.p.k and q.unit_tiles > 1:
         share = c.uarch.l2_bytes * hp["bf16_l2_pct"] // 100

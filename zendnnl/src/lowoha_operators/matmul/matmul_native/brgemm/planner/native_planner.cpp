@@ -320,12 +320,14 @@ native_plan_ctx_t native_plan_ctx(const native_problem_t &p,
             native_row_groups_any_shape(rd.family)};
 }
 
-void native_take_blocks(const native_plan_ctx_t &c, native_plan_t &q) {
+void native_take_blocks(
+        const native_plan_ctx_t &c, native_plan_t &q, int unit_tiles) {
     const heuristic_params_t &hp = c.hp;
     q.col_groups = 0;
     q.sb_blocks = 0;
     const int tiles = hp.nb > 0 ? std::max(1, hp.nb / std::max(1, q.nr))
             : hp.unit_tiles > 0 ? hp.unit_tiles
+            : unit_tiles > 0    ? unit_tiles
                                 : kBlocksTiles;
     q.unit_tiles = std::min(std::max(1, q.n_tiles), tiles);
     // The K passes of rows calls keep the accumulators of every tile of a
@@ -563,8 +565,8 @@ shaped_plan_t shaped_plan(
         // family's blocks_min_m rows: of a plan of rows calls whose B slab
         // over all of K exceeds the bf16_l2_pct share of L2, of the slice of
         // an INT8 plan (native_schedule_terms_t).  The deal gives each domain
-        // row blocks in proportion to its workers, so a full domain's share is
-        // M * de / threads rows.
+        // the rows of its workers' share in whole row units, so a full
+        // domain's share is about M * de / threads rows.
         s.domains = ceil_div(q.threads, std::max(1, dt));
         const int de = std::min(std::max(1, dt), q.threads);
         s.share_bytes = (static_cast<int64_t>(M) * de + q.threads - 1)

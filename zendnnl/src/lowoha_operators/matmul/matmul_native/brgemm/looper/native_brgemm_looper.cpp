@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -121,6 +122,47 @@ void copy_f32_columns(const float *src, size_t ld_src, float *dst,
     }
 }
 
+/// The row calls of a one-pass tile of full columns of a direct-store route
+/// (native_block_traits::direct_store, operands op) whose kernels store a
+/// bf16 dst: mb rows from m0, the tile's slabs at slab_b, nr columns from n,
+/// scratch the tile's unused f32 accumulators.  A loop of its own, which
+/// keeps the call's operands in registers: the general loop reads them again
+/// after every kernel call.
+template <typename Op>
+ZENDNNL_NOINLINE void direct_rows(const Op &op, const native_epilogue_t &ep,
+        const uint16_t *const *slab_b, int slabs, int slab, int b_stride,
+        int mr_max, int nr, int mb, int m0, int n, int K, float *scratch) {
+    const auto *const kern = op.kern;
+    const int lda = op.lda, ldc = ep.ldc;
+    const fused_postop_t post = ep.direct_op;
+    const float *bias
+            = op.direct_bias != nullptr ? op.direct_bias + n : nullptr;
+    const uint16_t *a = op.A + static_cast<size_t>(m0) * lda;
+    uint16_t *d = static_cast<uint16_t *>(ep.dst)
+            + static_cast<size_t>(m0) * ldc + n;
+    const size_t a_step = static_cast<size_t>(mr_max) * lda;
+    const size_t d_step = static_cast<size_t>(mr_max) * ldc;
+    if (slabs == 1) {
+        const uint16_t *const b = slab_b[0];
+        const auto full = kern[mr_max];
+        int ir = 0;
+        for (; ir + mr_max <= mb; ir += mr_max, a += a_step, d += d_step)
+            full(a, lda, b, b_stride, scratch, nr, K, K, 0.0f, bias, post, d,
+                    ldc);
+        if (ir < mb)
+            kern[mb - ir](a, lda, b, b_stride, scratch, nr, K, K, 0.0f, bias,
+                    post, d, ldc);
+        return;
+    }
+    for (int ir = 0; ir < mb; ir += mr_max, a += a_step, d += d_step) {
+        const auto f = kern[std::min(mr_max, mb - ir)];
+        for (int s = 0; s < slabs; ++s)
+            f(a, lda, slab_b[s], b_stride, scratch, nr, K, K, 0.0f,
+                    bias != nullptr ? bias + s * slab : nullptr, post,
+                    d + s * slab, ldc);
+    }
+}
+
 /// The kernel calls of tiles column tiles from n0 on the kernels of float
 /// route R (native_block_traits<R>, ops its operands): per K pass, per tile,
 /// per row call, the slabs of the tile (one slab, or nr / slab slabs, each
@@ -194,6 +236,14 @@ void route_block(const native_plan_t &p, const void *ops,
             const typename tiles_t::b_t *slab_b[max_slabs(kind)];
             for (int s = 0; s < slabs; ++s)
                 slab_b[s] = tiles_t::column(w, n + s * slab) + k_off;
+            if constexpr (tiles_t::direct_store) {
+                if (op.direct && ep.dst_dt == data_type_t::bf16
+                        && (!Tail || cols == p.nr)) {
+                    direct_rows(op, ep, slab_b, slabs, slab, b_stride, p.mr,
+                            p.nr, mb, m0, n, K, tile_acc);
+                    continue;
+                }
+            }
             for (int ir = 0; ir < mb; ir += p.mr) {
                 const int mr = std::min(p.mr, mb - ir);
                 const auto *a
@@ -248,26 +298,20 @@ void route_block(const native_plan_t &p, const void *ops,
                                     0, cols);
                         continue;
                     }
+                    // An f32 dst: a bf16 one took direct_rows.
                     if (op.direct && (!Tail || cols == p.nr)) {
+                        assert(ep.dst_dt == data_type_t::f32);
                         const size_t at
                                 = static_cast<size_t>(m0 + ir) * ep.ldc + n;
                         for (int s = 0; s < slabs; ++s) {
                             const float *bias = op.direct_bias != nullptr
                                     ? op.direct_bias + n + s * slab
                                     : nullptr;
-                            if (ep.dst_dt == data_type_t::bf16)
-                                op.kern[mr](a, op.lda, slab_b[s], b_stride,
-                                        tile_acc, p.nr, kl, kl, beta, bias,
-                                        ep.direct_op,
-                                        static_cast<uint16_t *>(ep.dst) + at
-                                                + s * slab,
-                                        ep.ldc);
-                            else
-                                op.kern[mr](a, op.lda, slab_b[s], b_stride,
-                                        static_cast<float *>(ep.dst) + at
-                                                + s * slab,
-                                        ep.ldc, kl, kl, beta, bias,
-                                        ep.direct_op, nullptr, 0);
+                            op.kern[mr](a, op.lda, slab_b[s], b_stride,
+                                    static_cast<float *>(ep.dst) + at
+                                            + s * slab,
+                                    ep.ldc, kl, kl, beta, bias, ep.direct_op,
+                                    nullptr, 0);
                         }
                         continue;
                     }
@@ -1389,6 +1433,7 @@ status_t native_matrix_tiles_t::run_rows(
     s.view.base = static_cast<const uint8_t *>(packed);
     s.ep.dst = dst;
     s.ep.beta_src = dst;
+    if (s.ep.adds_dst) s.ep.ops[0].operand.buf = dst;
     if (s.ops == &s.bf16_op) {
         s.bf16_op.A = static_cast<const uint16_t *>(src);
         if (s.bf16_op.dst != nullptr) s.bf16_op.dst = static_cast<float *>(dst);

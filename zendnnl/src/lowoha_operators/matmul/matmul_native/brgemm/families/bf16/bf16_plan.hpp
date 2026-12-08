@@ -51,7 +51,8 @@ void native_bf16_shape(
 bool native_bf16_refine(const native_plan_ctx_t &c, native_plan_t &q);
 
 /// The cost model's plan for a BF16 plan: native_rows_model_plan with the K
-/// bound of the M blocks of long weight streams.
+/// bound of the M blocks of long weight streams; with fewer column tiles than
+/// threads, the rows per call of the short-rows rule.
 native_plan_t native_bf16_model_plan(
         const native_plan_ctx_t &ctx, const native_plan_t &q);
 

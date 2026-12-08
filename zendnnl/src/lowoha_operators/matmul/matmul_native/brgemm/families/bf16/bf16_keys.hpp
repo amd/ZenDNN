@@ -42,9 +42,18 @@ struct native_bf16_params_t {
     /// rows, of several row blocks and column tiles and K at most 8192, walks
     /// the columns of each row block (n_inner) where an L3 domain does not
     /// keep its source (a quarter of one at K up to 1024, two at any K) or
-    /// where N is at most 2048 from 4096 rows.  The rule reads traversal at
+    /// where N is at most 2048 from 4096 rows.  So does a BF16 slice of
+    /// several row blocks and column tiles and K at most 8192 from 8192 rows,
+    /// of any N, whose output rows are not whole cache lines apart (an N not a
+    /// multiple of the layout's blocks), on a team of several threads inside
+    /// one L3 domain of more than 16 cores.  The rule reads traversal at
     /// m_inner, its default: such a call keeps m_inner only with
-    /// bf16_traversal=0.
+    /// bf16_traversal=0.  Where an L3 domain holds more than 16 cores, a BF16
+    /// slice that walks the columns (n_inner, by the rule or pinned) in one K
+    /// pass, whose row block's source rows exceed 75 percent of L2 over the
+    /// threads that share one L2 (one a physical core), also takes row blocks
+    /// of the most whole calls that fit it, unless mb is pinned; row groups
+    /// and the blocks schedule keep their rows.
     int traversal = 1;
     /// bf16_superblock: a BF16 slice above decode_m that walks the rows of
     /// each column tile (m_inner) takes its row blocks in superblocks of

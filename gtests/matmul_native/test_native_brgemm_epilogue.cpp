@@ -25,11 +25,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <omp.h>
@@ -656,6 +658,22 @@ TEST(NativeBrgemmEpilogue, PostOpChains) {
                     eltwise(post_op_type_t::gelu_tanh)},
             {eltwise(post_op_type_t::none), eltwise(post_op_type_t::relu),
                     eltwise(post_op_type_t::none)},
+            // More post-ops than the epilogue's list holds in place.
+            {eltwise(post_op_type_t::relu),
+                    eltwise(post_op_type_t::clip, -0.25f, 2.0f),
+                    binary(post_op_type_t::binary_add, data_type_t::f32,
+                            {M, N}),
+                    eltwise(post_op_type_t::abs),
+                    binary(post_op_type_t::binary_mul, data_type_t::bf16,
+                            {1, N})},
+            {eltwise(post_op_type_t::tanh),
+                    binary(post_op_type_t::binary_mul, data_type_t::f32,
+                            {M, N}),
+                    eltwise(post_op_type_t::swish, 0.5f),
+                    binary(post_op_type_t::binary_add, data_type_t::bf16,
+                            {1, N}),
+                    eltwise(post_op_type_t::square),
+                    eltwise(post_op_type_t::clip, -1.0f, 1.5f)},
     };
     uint32_t seed = 3;
     for (const auto &chain : chains)
@@ -669,6 +687,47 @@ TEST(NativeBrgemmEpilogue, PostOpChains) {
             pb.seed = seed++;
             check(pb, 1e-3f);
         }
+}
+
+// The post-ops of a call of up to four, the add of dst a beta-1 call takes
+// among them, lie in the epilogue itself: preparing the call allocates none.
+// A longer chain lies outside it (PostOpChains checks its values).
+TEST(NativeBrgemmEpilogue, FewPostOpsLieInTheEpilogue) {
+    SKIP_WITHOUT_AVX512();
+    const int M = 3, N = 32;
+    std::vector<float> dst(static_cast<size_t>(M) * N, 1.0f);
+    const auto in_epilogue = [](const nat::native_epilogue_t &ep) {
+        const auto lo = reinterpret_cast<uintptr_t>(&ep);
+        const auto at = reinterpret_cast<uintptr_t>(&ep.ops[0]);
+        return at >= lo && at < lo + sizeof(ep);
+    };
+    nat::GemmDescriptor d;
+    d.M = M;
+    d.N = N;
+    d.ldc = N;
+    d.dst_dt = data_type_t::f32;
+    for (size_t n = 1; n <= 6; ++n) {
+        SCOPED_TRACE(::testing::Message() << n << " post-ops");
+        mm::matmul_params p;
+        p.dtypes.dst = data_type_t::f32;
+        mm::matmul_post_op relu;
+        relu.po_type = post_op_type_t::relu;
+        p.postop_.assign(n, relu);
+        nat::native_epilogue_t ep;
+        ASSERT_EQ(nat::prepare_epilogue(d, p, nullptr, dst.data(), false, ep),
+                status_t::success);
+        ASSERT_EQ(ep.ops.size(), n);
+        EXPECT_EQ(in_epilogue(ep), n <= 4);
+    }
+    nat::GemmDescriptor beta1 = d;
+    beta1.beta = 1.0f;
+    mm::matmul_params p;
+    p.dtypes.dst = data_type_t::f32;
+    nat::native_epilogue_t ep;
+    ASSERT_EQ(nat::prepare_epilogue(beta1, p, nullptr, dst.data(), false, ep),
+            status_t::success);
+    ASSERT_EQ(ep.ops.size(), 1u);
+    EXPECT_TRUE(in_epilogue(ep));
 }
 
 TEST(NativeBrgemmEpilogue, BinaryDtypesShapesLeadingDim) {
@@ -1302,6 +1361,322 @@ TEST(NativeBrgemmEpilogue, StoreOnlyStoresTheGeneralPathsBytes) {
     EXPECT_FALSE(store_only(q, requant, nullptr, false));
 }
 
+// A call of alpha 1 and beta 1 over its dst, with no bias, post-op, gated
+// activation or quantized weight, into an f32 or bf16 dst, takes its beta
+// as a binary add of dst itself: beta 0 and one binary_add whose operand is
+// dst (its rows ldc apart; one value per column at M = 1, one value at
+// M = N = 1), with the store that a call of
+// beta 0 taking that add as its post-op takes.  A call of another alpha or
+// beta, a bias, a post-op, a gated activation, an f16 dst or a quantized
+// weight keeps its beta and its post-ops.
+TEST(NativeBrgemmEpilogue, BetaOneOverItsDstTakesTheAddStore) {
+    SKIP_WITHOUT_AVX512();
+    using kind_t = nat::native_operand_t::kind_t;
+    const int N = 40, ldc = N + 3;
+    const auto base = [&](int M, int n, data_type_t dt) {
+        nat::GemmDescriptor d;
+        d.M = M;
+        d.N = n;
+        d.ldc = ldc;
+        d.beta = 1.0f;
+        d.src_dt = data_type_t::bf16;
+        d.wei_dt = data_type_t::bf16;
+        d.dst_dt = dt;
+        return d;
+    };
+    struct shape_t {
+        int M, N;
+        kind_t kind;
+    };
+    for (const data_type_t dt : {data_type_t::f32, data_type_t::bf16})
+        for (const shape_t &s :
+                {shape_t {5, N, kind_t::matrix}, shape_t {1, N, kind_t::column},
+                        shape_t {1, 1, kind_t::scalar}}) {
+            SCOPED_TRACE(::testing::Message() << zendnnl::common::dtype_info(dt)
+                                              << " M " << s.M << " N " << s.N);
+            buf_t dst;
+            dst.init(dt, static_cast<int64_t>(s.M) * ldc);
+            const nat::GemmDescriptor d = base(s.M, s.N, dt);
+            mm::matmul_params p;
+            p.dtypes.dst = dt;
+            nat::native_epilogue_t ep;
+            ASSERT_EQ(
+                    nat::prepare_epilogue(d, p, nullptr, dst.data(), false, ep),
+                    status_t::success);
+            EXPECT_EQ(ep.beta, 0.0f);
+            EXPECT_FALSE(ep.store_only);
+            EXPECT_FALSE(ep.direct);
+            ASSERT_EQ(ep.ops.size(), 1u);
+            const nat::native_operand_t &o = ep.ops[0].operand;
+            EXPECT_EQ(ep.ops[0].type, post_op_type_t::binary_add);
+            EXPECT_EQ(o.kind, s.kind);
+            EXPECT_EQ(o.buf, dst.data());
+            EXPECT_EQ(o.dt, dt);
+            if (s.kind == kind_t::matrix) { EXPECT_EQ(o.ld, ldc); }
+            mm::matmul_post_op add;
+            add.po_type = post_op_type_t::binary_add;
+            add.dtype = dt;
+            add.buff = dst.data();
+            add.dims = {s.M, s.N};
+            add.leading_dim = ldc;
+            mm::matmul_params with_add = p;
+            with_add.postop_ = {add};
+            nat::GemmDescriptor beta0 = d;
+            beta0.beta = 0.0f;
+            nat::native_epilogue_t ep_add;
+            ASSERT_EQ(nat::prepare_epilogue(beta0, with_add, nullptr,
+                              dst.data(), false, ep_add),
+                    status_t::success);
+            ASSERT_NE(ep.fused, nullptr);
+            EXPECT_EQ(ep.fused, ep_add.fused);
+        }
+
+    const int M = 5;
+    std::vector<float> dst(static_cast<size_t>(M) * ldc, 1.0f);
+    const std::vector<float> bias(N, 0.5f);
+    const std::vector<float> group_scales(static_cast<size_t>(2) * N, 0.25f);
+    using change_t = std::function<void(
+            nat::GemmDescriptor &, mm::matmul_params &, const void *&)>;
+    const std::vector<std::pair<const char *, change_t>> keeps = {
+            {"alpha 2",
+                    [](nat::GemmDescriptor &d, mm::matmul_params &,
+                            const void *&) { d.alpha = 2.0f; }},
+            {"beta 0.5",
+                    [](nat::GemmDescriptor &d, mm::matmul_params &,
+                            const void *&) { d.beta = 0.5f; }},
+            {"a bias",
+                    [&](nat::GemmDescriptor &, mm::matmul_params &p,
+                            const void *&b) {
+        p.dtypes.bias = data_type_t::f32;
+        b = bias.data();
+    }},
+            {"a relu",
+                    [](nat::GemmDescriptor &, mm::matmul_params &p,
+                            const void *&) {
+        mm::matmul_post_op po;
+        po.po_type = post_op_type_t::relu;
+        p.postop_ = {po};
+    }},
+            {"a gated activation",
+                    [](nat::GemmDescriptor &d, mm::matmul_params &,
+                            const void *&) {
+        d.gated_act = gated_t::silu_and_mul;
+    }},
+            {"an f16 dst",
+                    [](nat::GemmDescriptor &d, mm::matmul_params &p,
+                            const void *&) {
+        d.dst_dt = data_type_t::f16;
+        p.dtypes.dst = data_type_t::f16;
+    }},
+            {"an s8 weight of per-group scales",
+                    [&](nat::GemmDescriptor &d, mm::matmul_params &p,
+                            const void *&) {
+        d.src_dt = data_type_t::u8;
+        d.wei_dt = data_type_t::s8;
+        p.dtypes.src = data_type_t::u8;
+        p.dtypes.wei = data_type_t::s8;
+        p.quant_params.wei_scale.buff = group_scales.data();
+        p.quant_params.wei_scale.dt = data_type_t::f32;
+        p.quant_params.wei_scale.dims = {2, N};
+    }},
+    };
+    for (const auto &[name, change] : keeps) {
+        SCOPED_TRACE(name);
+        nat::GemmDescriptor d = base(M, N, data_type_t::f32);
+        mm::matmul_params p;
+        p.dtypes.dst = data_type_t::f32;
+        const void *b = nullptr;
+        change(d, p, b);
+        nat::native_epilogue_t ep;
+        ASSERT_EQ(nat::prepare_epilogue(d, p, b, dst.data(), false, ep),
+                status_t::success);
+        EXPECT_EQ(ep.beta, d.beta);
+        EXPECT_EQ(ep.ops.size(), p.postop_.size());
+        for (const nat::native_postop_t &op : ep.ops)
+            EXPECT_NE(op.operand.buf, static_cast<const void *>(dst.data()));
+    }
+}
+
+/// Sets bits of the MXCSR (FTZ 0x8000, DAZ 0x0040) while it lives.
+class mxcsr_pin_t {
+public:
+    explicit mxcsr_pin_t(unsigned bits) : csr_(_mm_getcsr()) {
+        _mm_setcsr(csr_ | bits);
+    }
+    ~mxcsr_pin_t() { _mm_setcsr(csr_); }
+    mxcsr_pin_t(const mxcsr_pin_t &) = delete;
+    mxcsr_pin_t &operator=(const mxcsr_pin_t &) = delete;
+
+private:
+    unsigned csr_;
+};
+
+// The add of dst that a beta-1 call takes stores the bytes of the general
+// path's acc + 1 * dst, and of the fast tile store a beta-1 epilogue takes
+// without the add (that of a call of no rows, which the add skips): NaNs,
+// infinities, signed zeros, subnormals and rounding ties in the sums and in
+// dst, at every width and tail, over a padded dst, on a tile below row 0,
+// and nothing outside the tile; in the default floating-point environment
+// and under DAZ, with FTZ or without.  Under FTZ alone the add differs from
+// the general path only where dst holds a subnormal, which 1 * dst flushes
+// to zero: FLT_MIN plus 2^-127 is one such sum.
+TEST(NativeBrgemmEpilogue, BetaOneAddStoresTheGeneralPathsBytes) {
+    SKIP_WITHOUT_AVX512();
+    const float b = 1.0f / 256.0f;
+    std::vector<float> specials = {0.0f, -0.0f, 1.0f, -1.0f, 1 + b, 1 + 3 * b,
+            -(1 + b), 1 + b + 1.0f / (1 << 20),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::denorm_min(),
+            -std::numeric_limits<float>::denorm_min(), 1e-40f, -3e-39f,
+            std::numeric_limits<float>::min(),
+            std::numeric_limits<float>::max(),
+            -std::numeric_limits<float>::max()};
+    for (const uint32_t bits :
+            {0x7FC00000u, 0xFFC00001u, 0x7F800001u, 0xFF812345u}) {
+        float v;
+        std::memcpy(&v, &bits, sizeof(v));
+        specials.push_back(v);
+    }
+    constexpr int M = 6, N = 80, ldc = N + 5, m0 = 1, n0 = 8;
+    std::mt19937 rng(20261202);
+    std::uniform_real_distribution<float> any(-4.0f, 4.0f);
+    // Counts in differ the elements where the add's bytes differ from the
+    // general path's, under the MXCSR bits csr; each must hold a subnormal
+    // dst when subnormal_dst_may_differ, and none may differ otherwise.
+    const auto add_differs
+            = [&](unsigned csr, bool subnormal_dst_may_differ, int &differ) {
+        differ = 0;
+        for (const data_type_t dt : {data_type_t::f32, data_type_t::bf16})
+            for (const int nr : {1, 15, 16, 17, 31, 32, 48, 64})
+                for (const int mr : {1, 3}) {
+                    SCOPED_TRACE(::testing::Message()
+                            << zendnnl::common::dtype_info(dt) << " nr " << nr
+                            << " mr " << mr);
+                    const int ld = nr + 3;
+                    std::vector<float> acc(static_cast<size_t>(mr) * ld);
+                    for (size_t i = 0; i < acc.size(); ++i)
+                        acc[i] = i % 3 == 0
+                                ? specials[(i / 3) % specials.size()]
+                                : any(rng);
+                    // The dst the call adds, with specials of its own, and
+                    // which of its elements are subnormal.
+                    const size_t esz = size_of(dt);
+                    const size_t cells = static_cast<size_t>(M) * ldc;
+                    std::vector<uint8_t> held(cells * esz);
+                    std::vector<bool> tiny(cells);
+                    const auto hold = [&](size_t i, uint32_t bits) {
+                        if (dt == data_type_t::bf16) bits &= 0xFFFF0000u;
+                        tiny[i] = (bits & 0x7F800000u) == 0
+                                && (bits & 0x007FFFFFu) != 0;
+                        if (dt == data_type_t::f32) {
+                            std::memcpy(&held[i * 4], &bits, 4);
+                        } else {
+                            const uint16_t h
+                                    = static_cast<uint16_t>(bits >> 16);
+                            std::memcpy(&held[i * 2], &h, 2);
+                        }
+                    };
+                    for (size_t i = 0; i < cells; ++i) {
+                        const float v = i % 3 == 1
+                                ? specials[(i / 3 + 5) % specials.size()]
+                                : any(rng);
+                        uint32_t bits;
+                        std::memcpy(&bits, &v, sizeof(bits));
+                        hold(i, bits);
+                    }
+                    acc[0] = std::numeric_limits<float>::min();
+                    hold(static_cast<size_t>(m0) * ldc + n0, 0x00400000u);
+                    std::vector<uint8_t> add(held), general(held), fast(held);
+                    mm::matmul_params p;
+                    p.dtypes.dst = dt;
+                    nat::GemmDescriptor d;
+                    d.M = M;
+                    d.N = N;
+                    d.ldc = ldc;
+                    d.beta = 1.0f;
+                    d.src_dt = data_type_t::bf16;
+                    d.wei_dt = data_type_t::bf16;
+                    d.dst_dt = dt;
+                    nat::native_epilogue_t e_add, e_general, e_fast, e_none;
+                    ASSERT_EQ(nat::prepare_epilogue(
+                                      d, p, nullptr, add.data(), false, e_add),
+                            status_t::success);
+                    ASSERT_EQ(e_add.beta, 0.0f);
+                    ASSERT_EQ(nat::prepare_epilogue(d, p, nullptr,
+                                      general.data(), false, e_general),
+                            status_t::success);
+                    ASSERT_EQ(nat::prepare_epilogue(d, p, nullptr, fast.data(),
+                                      false, e_fast),
+                            status_t::success);
+                    nat::GemmDescriptor no_rows = d;
+                    no_rows.M = 0;
+                    ASSERT_EQ(nat::prepare_epilogue(no_rows, p, nullptr,
+                                      fast.data(), false, e_none),
+                            status_t::success);
+                    ASSERT_EQ(e_none.beta, 1.0f);
+                    ASSERT_NE(e_none.fused, nullptr);
+                    // The epilogue of beta 1 without the add: the general
+                    // path, and the fast tile store.
+                    for (nat::native_epilogue_t *e : {&e_general, &e_fast}) {
+                        e->beta = 1.0f;
+                        e->ops.clear();
+                        e->softmax_at = 0;
+                    }
+                    e_general.fused = nullptr;
+                    e_fast.fused = e_none.fused;
+                    std::vector<float> c_add(acc), c_general(acc), c_fast(acc);
+                    {
+                        const mxcsr_pin_t pin(csr);
+                        nat::apply_epilogue_tile(
+                                e_add, c_add.data(), ld, m0, mr, n0, nr);
+                        nat::apply_epilogue_tile(e_general, c_general.data(),
+                                ld, m0, mr, n0, nr);
+                        nat::apply_epilogue_tile(
+                                e_fast, c_fast.data(), ld, m0, mr, n0, nr);
+                    }
+                    EXPECT_TRUE(general == fast);
+                    int outside = 0, unexpected = 0;
+                    for (size_t i = 0; i < cells; ++i) {
+                        const int m = static_cast<int>(i / ldc);
+                        const int n = static_cast<int>(i % ldc);
+                        const bool in_tile = m >= m0 && m < m0 + mr && n >= n0
+                                && n < n0 + nr;
+                        if (!in_tile)
+                            outside += std::memcmp(&add[i * esz],
+                                               &held[i * esz], esz)
+                                    != 0;
+                        if (std::memcmp(&add[i * esz], &general[i * esz], esz)
+                                == 0)
+                            continue;
+                        ++differ;
+                        unexpected += !(subnormal_dst_may_differ && tiny[i]);
+                    }
+                    EXPECT_EQ(outside, 0) << "bytes outside the tile written";
+                    EXPECT_EQ(unexpected, 0)
+                            << "the add differs where dst is not subnormal";
+                }
+    };
+    int differ = -1;
+    add_differs(0, false, differ);
+    EXPECT_EQ(differ, 0);
+    {
+        SCOPED_TRACE("DAZ");
+        add_differs(0x0040, false, differ);
+        EXPECT_EQ(differ, 0);
+    }
+    {
+        SCOPED_TRACE("FTZ and DAZ");
+        add_differs(0x8040, false, differ);
+        EXPECT_EQ(differ, 0);
+    }
+    {
+        SCOPED_TRACE("FTZ");
+        add_differs(0x8000, true, differ);
+        EXPECT_GT(differ, 0);
+    }
+}
+
 // Where tanh(x) rounds to x, the tanh post-op returns x: tiny and subnormal
 // inputs keep their value, signed zeros their sign.  That is within one ulp
 // of the reference's tanhf, which rounds some of them away from x.
@@ -1750,6 +2125,97 @@ TEST(NativeBrgemmEpilogueE2E, PostOpsVsReference) {
             }, 1e-4f, abs);
         }
     }
+}
+
+/// A beta-1 call of M x N x K over a dst of three padding columns, into a
+/// dst of dt, on four threads.
+e2e_t beta_one_call(int M, int N, int K, data_type_t dt, uint32_t seed) {
+    e2e_t c;
+    c.M = M;
+    c.N = N;
+    c.K = K;
+    c.ldc_pad = 3;
+    c.beta = 1.0f;
+    c.dst_dt = dt;
+    c.threads = 4;
+    c.seed = seed;
+    return c;
+}
+
+/// The elements of got outside the band of want of the reference
+/// comparisons of this file (expect_native), and the padding columns got
+/// changed.
+int outside_band(const e2e_t &c, const e2e_data_t &d, const buf_t &got,
+        const buf_t &want) {
+    int bad = 0;
+    for (int m = 0; m < c.M; ++m)
+        for (int o = 0; o < c.ldc(); ++o) {
+            const int64_t at = static_cast<int64_t>(m) * c.ldc() + o;
+            const float g = got.get(at), w = want.get(at);
+            if (o >= c.n_out()) {
+                bad += g != d.dst0.get(at);
+                continue;
+            }
+            float tol = 1e-4f + 2e-7f * c.K + 1e-4f * std::fabs(w);
+            if (c.dst_dt == data_type_t::bf16) tol += std::fabs(w) / 128.0f;
+            bad += !(std::fabs(g - w) <= tol);
+        }
+    return bad;
+}
+
+// A beta-1 call over its dst (alpha 1, no bias or post-op) through
+// matmul_direct on the native BRGEMM, which takes its beta as an add of dst,
+// gives the reference algorithm's acc + 1 * dst over a padded dst, into f32
+// and bf16 dsts: at M = 1 (the GEMV kernels, dst one value per column), at
+// M = N = 1 (one value, read when the call prepares) and on tiles; and with
+// K passes (a plan of kc 32 over K 96, which stores dst at its last pass
+// only), in a process of its own.
+TEST(NativeBrgemmEpilogueE2E, BetaOneOverItsDstMatchesTheReference) {
+    SKIP_WITHOUT_AVX512_BF16();
+    struct shape_t {
+        int M, N, K;
+    };
+    uint32_t seed = 5100;
+    for (const data_type_t dt : {data_type_t::f32, data_type_t::bf16})
+        for (const shape_t &s : {shape_t {1, 70, 64}, shape_t {1, 1, 64},
+                     shape_t {13, 70, 96}}) {
+            const e2e_t c = beta_one_call(s.M, s.N, s.K, dt, seed++);
+            SCOPED_TRACE(c.str());
+            const e2e_data_t d = make_e2e(c);
+            buf_t got = d.dst0, want = d.dst0;
+            ASSERT_EQ(run_routed(c, d, got), status_t::success);
+            ASSERT_EQ(run_reference(c, d, false, want), status_t::success);
+            EXPECT_EQ(outside_band(c, d, got, want), 0);
+        }
+    nt::expect_in_child({{"ZENDNNL_MATMUL_NATIVE_CONFIG", "kc=32"},
+                                {"ZENDNNL_MATMUL_NATIVE_TUNING_FILE", nullptr},
+                                {"ZENDNNL_API_LOG_LEVEL", "4"}},
+            [] {
+        int bad = 0;
+        uint32_t seed = 5200;
+        for (const data_type_t dt : {data_type_t::f32, data_type_t::bf16}) {
+            const e2e_t c = beta_one_call(13, 70, 96, dt, seed++);
+            const e2e_data_t d = make_e2e(c);
+            buf_t got = d.dst0, want = d.dst0;
+            ::testing::internal::CaptureStdout();
+            const status_t st = run_routed(c, d, got);
+            const std::string log = ::testing::internal::GetCapturedStdout();
+            const bool passes = log.find(" kc=32 ") != std::string::npos;
+            const int off = st != status_t::success
+                            || run_reference(c, d, false, want)
+                                    != status_t::success
+                    ? -1
+                    : outside_band(c, d, got, want);
+            if (!passes || off != 0) {
+                std::fprintf(stderr, "%s: %s, %d outputs off\n%s\n",
+                        c.str().c_str(),
+                        passes ? "K passes" : "no plan of kc 32", off,
+                        log.c_str());
+                ++bad;
+            }
+        }
+        return bad;
+    }, "beta-1 calls over K passes");
 }
 
 TEST(NativeBrgemmEpilogueE2E, GatedVsReferenceAndGroupCall) {

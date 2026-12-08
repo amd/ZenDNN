@@ -237,6 +237,122 @@ inline void bf16_brgemm_plain_body(const uint16_t *__restrict A, int lda,
     (bf16_store_row_f32<NV, Masked>(acc[R], C + R * ld, keep), ...);
 }
 
+/// Accumulator I of an MR x NV tile (row I / NV, vector I % NV) stored as
+/// the generic store loop of bf16_brgemm_body stores it: plus the bias of its
+/// columns, through Op, converted to bf16 when Bf16.  b holds the bias.
+template <int NV, int I, bool Masked, bool Bias, bool Bf16, fused_postop_t Op,
+        int MR>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_store_one(const __m512 (&acc)[MR][NV],
+        const __mmask16 (&keep)[NV], const __m512 (&b)[NV], float *__restrict C,
+        int ldc, uint16_t *__restrict C_bf16, int ldc_bf16) {
+    constexpr int m = I / NV, v = I % NV;
+    if (Masked && keep[v] == 0) return;
+    __m512 val = acc[m][v];
+    if constexpr (Bias) val = _mm512_add_ps(val, b[v]);
+    if constexpr (Op != fused_postop_t::none) val = avx512_store_op(val, Op);
+    if constexpr (Bf16) {
+        const __m256i h = avx512_f32_to_bf16_rne(val);
+        if (Masked)
+            _mm512_mask_cvtepi32_storeu_epi16(C_bf16 + m * ldc_bf16 + v * 16,
+                    keep[v], _mm512_cvtepu16_epi32(h));
+        else
+            _mm256_storeu_si256(
+                    reinterpret_cast<__m256i *>(C_bf16 + m * ldc_bf16 + v * 16),
+                    h);
+    } else if (Masked) {
+        _mm512_mask_storeu_ps(C + m * ldc + v * 16, keep[v], val);
+    } else {
+        _mm512_storeu_ps(C + m * ldc + v * 16, val);
+    }
+}
+
+/// Accumulator I of the tile as bf16_store_one stores it to the bf16 dst, by
+/// the conversion instruction (avx512_f32_to_bf16_cvt): its subnormal lanes
+/// join subnormal.
+template <int NV, int I, bool Masked, bool Bias, fused_postop_t Op, int MR>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_store_one_cvt(const __m512 (&acc)[MR][NV],
+        const __mmask16 (&keep)[NV], const __m512 (&b)[NV],
+        uint16_t *__restrict C_bf16, int ldc_bf16, __mmask16 &subnormal) {
+    constexpr int m = I / NV, v = I % NV;
+    if (Masked && keep[v] == 0) return;
+    __m512 val = acc[m][v];
+    if constexpr (Bias) val = _mm512_add_ps(val, b[v]);
+    if constexpr (Op != fused_postop_t::none) val = avx512_store_op(val, Op);
+    const __m256i h = avx512_f32_to_bf16_cvt(val, keep[v], subnormal);
+    if (Masked)
+        _mm256_mask_storeu_epi16(C_bf16 + m * ldc_bf16 + v * 16, keep[v], h);
+    else
+        _mm256_storeu_si256(
+                reinterpret_cast<__m256i *>(C_bf16 + m * ldc_bf16 + v * 16), h);
+}
+
+/// Every accumulator of the tile stored by bf16_store_one, at indices known
+/// at compile time, so that the accumulators are read where they lie.  A
+/// bf16 dst takes the conversion instruction first; a tile with a subnormal
+/// value is stored again by the integer rounding.
+template <bool Masked, bool Bias, bool Bf16, fused_postop_t Op, int MR, int NV,
+        int... I>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_store_all(const __m512 (&acc)[MR][NV],
+        const __mmask16 (&keep)[NV], const float *__restrict bias,
+        float *__restrict C, int ldc, uint16_t *__restrict C_bf16, int ldc_bf16,
+        std::integer_sequence<int, I...>) {
+    __m512 b[NV];
+    for (int v = 0; v < NV; ++v)
+        b[v] = !Bias     ? _mm512_setzero_ps()
+                : Masked ? _mm512_maskz_loadu_ps(keep[v], bias + v * 16)
+                         : _mm512_loadu_ps(bias + v * 16);
+    if constexpr (Bf16) {
+        __mmask16 subnormal = 0;
+        (bf16_store_one_cvt<NV, I, Masked, Bias, Op>(
+                 acc, keep, b, C_bf16, ldc_bf16, subnormal),
+                ...);
+        if (ZENDNNL_EXPECT(subnormal != 0, 0))
+            (bf16_store_one<NV, I, Masked, Bias, true, Op>(
+                     acc, keep, b, C, ldc, C_bf16, ldc_bf16),
+                    ...);
+    } else {
+        (bf16_store_one<NV, I, Masked, Bias, false, Op>(
+                 acc, keep, b, C, ldc, C_bf16, ldc_bf16),
+                ...);
+    }
+}
+
+/// The stores of the tile without a post-op or with relu, the bias and the
+/// destination's type taken once per call.
+template <int MR, int NV, bool Masked, fused_postop_t Op>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_store_tile(const __m512 (&acc)[MR][NV],
+        const __mmask16 (&keep)[NV], const float *__restrict bias,
+        float *__restrict C, int ldc, uint16_t *__restrict C_bf16,
+        int ldc_bf16) {
+    using seq = std::make_integer_sequence<int, MR * NV>;
+    if (bias != nullptr) {
+        if (C_bf16 != nullptr)
+            bf16_store_all<Masked, true, true, Op>(
+                    acc, keep, bias, C, ldc, C_bf16, ldc_bf16, seq {});
+        else
+            bf16_store_all<Masked, true, false, Op>(
+                    acc, keep, bias, C, ldc, C_bf16, ldc_bf16, seq {});
+    } else if (C_bf16 != nullptr) {
+        bf16_store_all<Masked, false, true, Op>(
+                acc, keep, bias, C, ldc, C_bf16, ldc_bf16, seq {});
+    } else {
+        bf16_store_all<Masked, false, false, Op>(
+                acc, keep, bias, C, ldc, C_bf16, ldc_bf16, seq {});
+    }
+}
+
+/// dst = acc, element by element at indices known at compile time.
+template <int MR, int NV, int... I>
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
+inline void bf16_copy_acc(const __m512 (&acc)[MR][NV], __m512 (&dst)[MR][NV],
+        std::integer_sequence<int, I...>) {
+    ((dst[I / NV][I % NV] = acc[I / NV][I % NV]), ...);
+}
+
 /// The kernel of bf16_brgemm_ukernel; with Paired the second 16 columns of
 /// B start b_second elements after B_vnni (else 16 * VNNI_PAIR); with Masked
 /// only the first cols columns of C, C_bf16 and the bias are read or stored;
@@ -244,13 +360,14 @@ inline void bf16_brgemm_plain_body(const uint16_t *__restrict A, int lda,
 /// the loop of that pass alone, not also the one of the passes of BK.
 template <int MR, int NV, bool Paired, bool Masked = false,
         bool OnePass = false>
-ZENDNNL_INLINE_TARGET("avx512f,avx512bf16,fma")
+ZENDNNL_INLINE_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, size_t b_second,
         float *__restrict C, int ldc, int K, int BK, float beta,
         const float *__restrict bias, fused_postop_t fused_op,
         uint16_t *__restrict C_bf16, int ldc_bf16, int cols = 16 * NV) {
     __mmask16 keep[NV];
+#pragma GCC unroll 12
     for (int v = 0; v < NV; ++v) {
         const int lim = cols - 16 * v;
         keep[v] = !Masked || lim >= 16 ? static_cast<__mmask16>(0xFFFF)
@@ -261,14 +378,18 @@ inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
 
     if (beta != 0.0f) {
         __m512 bv = _mm512_set1_ps(beta);
+#pragma GCC unroll 12
         for (int m = 0; m < MR; ++m)
+#pragma GCC unroll 12
             for (int v = 0; v < NV; ++v)
                 acc[m][v] = _mm512_mul_ps(bv,
                         Masked ? _mm512_maskz_loadu_ps(
                                          keep[v], C + m * ldc + v * 16)
                                : _mm512_loadu_ps(C + m * ldc + v * 16));
     } else {
+#pragma GCC unroll 12
         for (int m = 0; m < MR; ++m)
+#pragma GCC unroll 12
             for (int v = 0; v < NV; ++v)
                 acc[m][v] = _mm512_setzero_ps();
     }
@@ -280,10 +401,24 @@ inline void bf16_brgemm_body(const uint16_t *__restrict A, int lda,
         bf16_brgemm_k_passes<MR, NV, Paired>(A, lda, B_vnni, b_stride, b_second,
                 K, BK, acc, std::make_integer_sequence<int, MR> {});
 
+    if (fused_op == fused_postop_t::none) {
+        bf16_store_tile<MR, NV, Masked, fused_postop_t::none>(
+                acc, keep, bias, C, ldc, C_bf16, ldc_bf16);
+        return;
+    }
+    if (fused_op == fused_postop_t::relu) {
+        bf16_store_tile<MR, NV, Masked, fused_postop_t::relu>(
+                acc, keep, bias, C, ldc, C_bf16, ldc_bf16);
+        return;
+    }
+    // The loop below indexes its copy of the accumulators: indexed by loop
+    // variables, acc itself would live in memory on every path.
+    __m512 rows[MR][NV];
+    bf16_copy_acc(acc, rows, std::make_integer_sequence<int, MR * NV> {});
     for (int m = 0; m < MR; ++m) {
         for (int v = 0; v < NV; ++v) {
             if (Masked && keep[v] == 0) continue;
-            __m512 val = acc[m][v];
+            __m512 val = rows[m][v];
             if (bias)
                 val = _mm512_add_ps(val,
                         Masked ? _mm512_maskz_loadu_ps(keep[v], bias + v * 16)
@@ -332,7 +467,7 @@ void bf16_brgemm_plain_ukernel(const uint16_t *__restrict A, int lda,
 }
 
 template <int MR, int NV>
-ZENDNNL_TARGET_NOIPA("avx512f,avx512bf16,fma")
+ZENDNNL_TARGET_NOIPA("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 void bf16_brgemm_general_ukernel(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
         int ldc, int K, int BK, float beta, const float *__restrict bias,
@@ -345,7 +480,7 @@ void bf16_brgemm_general_ukernel(const uint16_t *__restrict A, int lda,
 /// holds the loop of that pass alone: the kernel of
 /// bf16_brgemm_general_table.
 template <int MR, int NV>
-ZENDNNL_TARGET_NOIPA("avx512f,avx512bf16,fma")
+ZENDNNL_TARGET_NOIPA("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 void bf16_brgemm_general_one_pass_ukernel(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
         int ldc, int K, int, float beta, const float *__restrict bias,
@@ -389,7 +524,7 @@ void bf16_brgemm_plain_masked_ukernel(const uint16_t *__restrict A, int lda,
 }
 
 template <int MR, int NV>
-ZENDNNL_TARGET_NOIPA("avx512f,avx512bf16,fma")
+ZENDNNL_TARGET_NOIPA("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 void bf16_brgemm_general_masked_ukernel(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, float *__restrict C,
         int ldc, int K, int BK, float beta, const float *__restrict bias,
@@ -402,7 +537,7 @@ void bf16_brgemm_general_masked_ukernel(const uint16_t *__restrict A, int lda,
 /// bf16_brgemm_general_masked_ukernel of a call of one K pass (BK >= K): the
 /// kernel of bf16_brgemm_general_masked_table.
 template <int MR, int NV>
-ZENDNNL_TARGET_NOIPA("avx512f,avx512bf16,fma")
+ZENDNNL_TARGET_NOIPA("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 void bf16_brgemm_general_one_pass_masked_ukernel(const uint16_t *__restrict A,
         int lda, const uint16_t *__restrict B_vnni, int b_stride,
         float *__restrict C, int ldc, int K, int, float beta,
@@ -464,7 +599,7 @@ void bf16_brgemm_plain_paired_ukernel(const uint16_t *__restrict A, int lda,
 }
 
 template <int MR>
-ZENDNNL_TARGET_NOIPA("avx512f,avx512bf16,fma")
+ZENDNNL_TARGET_NOIPA("avx512f,avx512bw,avx512vl,avx512dq,avx512bf16,fma")
 void bf16_brgemm_general_paired_ukernel(const uint16_t *__restrict A, int lda,
         const uint16_t *__restrict B_vnni, int b_stride, size_t b_second,
         float *__restrict C, int ldc, int K, int BK, float beta,

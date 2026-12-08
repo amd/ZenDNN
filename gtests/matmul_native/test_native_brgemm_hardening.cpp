@@ -53,6 +53,7 @@
 #endif
 
 #include "gtest_utils.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
@@ -914,6 +915,65 @@ TEST(NativeBrgemmHardeningTeam, FewerWorkersKeepTheCallersTeam) {
         }
     }
 }
+
+// A check of the native BRGEMM leaves the OpenMP thread count of its caller
+// as it was: a check at one thread (as the batched path makes it for its
+// tiles) inside a guard of two threads leaves two, not the count of the
+// process.
+TEST(NativeBrgemmHardeningTeam, ACheckLeavesTheCallersThreadCount) {
+    if (!nat::native_base_isa())
+        GTEST_SKIP() << "no native kernels on this CPU";
+    const int M = 4, N = 64, K = 64;
+    std::vector<float> src(static_cast<size_t>(M) * K, 0.5f);
+    std::vector<float> wei(static_cast<size_t>(K) * N, 0.25f);
+    std::vector<float> dst(static_cast<size_t>(M) * N, 0.0f);
+    zendnnl::lowoha::matmul::matmul_params params;
+    params.dtypes.src = data_type_t::f32;
+    params.dtypes.wei = data_type_t::f32;
+    params.dtypes.dst = data_type_t::f32;
+    params.lowoha_algo = zendnnl::common::matmul_algo_t::native_brgemm_blocked;
+    params.num_threads = 1;
+    const zendnnl::lowoha::thread_guard two(
+            2, zendnnl::lowoha::thread_guard::max_threads());
+    ASSERT_EQ(omp_get_max_threads(), 2);
+    status_t st = status_t::failure;
+    const char *reason = nullptr;
+    EXPECT_TRUE(nat::native_layout_check('r', false, false, M, N, K, 1.0f,
+            src.data(), K, wei.data(), N, nullptr, 0.0f, dst.data(), N, true,
+            /*batch_count=*/1, /*num_threads=*/1,
+            zendnnl::lowoha::matmul::matmul_gated_act_t::none, params, st,
+            reason));
+    EXPECT_EQ(st, status_t::success) << (reason != nullptr ? reason : "");
+    EXPECT_EQ(omp_get_max_threads(), 2);
+}
+
+#if defined(__GLIBC__)
+/// The scratch the exit hook of AnExitHookTakesAScratchOfItsOwn takes.
+constexpr size_t kExitScratchFloats = 4096;
+
+/// Exits with code 2 when the main thread's scratch outlived its
+/// thread-local objects, and with code 3 when the hook gets no scratch.
+void scratch_at_exit() {
+    if (nat::native_thread_scratch_floats() != 0) std::_Exit(2);
+    float *const s = nat::native_thread_scratch(kExitScratchFloats);
+    if (s == nullptr) std::_Exit(3);
+    s[0] = 1.0f;
+    s[kExitScratchFloats - 1] = 1.0f;
+}
+
+// A worker's scratch is freed with its thread's thread-local objects, which
+// glibc destroys for the main thread before it runs the exit hooks: a hook
+// the process registered after the main thread took its scratch takes a
+// scratch of its own rather than the freed one.
+TEST(NativeBrgemmHardeningTeam, AnExitHookTakesAScratchOfItsOwn) {
+    nt::expect_in_child({}, [] {
+        if (nat::native_thread_scratch(kExitScratchFloats) == nullptr
+                || nat::native_thread_scratch_floats() < kExitScratchFloats)
+            return 1;
+        return std::atexit(scratch_at_exit) == 0 ? 0 : 1;
+    }, "a scratch taken from an exit hook");
+}
+#endif
 
 // An M = 1 call on a layout of at most a quarter of the L2 runs its units on
 // the calling thread, whatever its plan's threads: its plan line says
@@ -2013,6 +2073,228 @@ TEST(NativeBrgemmHardeningKernel, MaskedKernelsReadOnlyTheirColumnsOfC) {
         }
     }
     EXPECT_EQ(bad, 0);
+}
+
+/// f rounded to bf16 to nearest even by integer arithmetic, a NaN quieted
+/// (its upper half with the quiet bit set): the oracle of the bf16 stores.
+uint16_t bf16_rne_of(uint32_t f) {
+    if ((f & 0x7FFFFFFFu) > 0x7F800000u)
+        return static_cast<uint16_t>((f >> 16) | 0x40u);
+    return static_cast<uint16_t>((f + 0x7FFFu + ((f >> 16) & 1u)) >> 16);
+}
+
+bool f32_bits_subnormal(uint32_t f) {
+    return (f & 0x7F800000u) == 0 && (f & 0x007FFFFFu) != 0;
+}
+
+/// The BF16 kernels of the native registry: full, masked or paired tiles of
+/// nr columns and 1 .. rows rows.
+struct bf16_kernel_t {
+    const char *name;
+    int nr, rows;
+    bool masked, paired;
+};
+
+constexpr int kBf16Kernels = 5;
+const bf16_kernel_t kBf16KernelList[kBf16Kernels] = {
+        {"full 32", 32, 12, false, false}, {"full 16", 16, 6, false, false},
+        {"masked 32", 32, 12, true, false}, {"masked 16", 16, 12, true, false},
+        {"paired", 32, 12, false, true}};
+
+/// Kernel k's call of mr rows over cols columns (all of them unless
+/// masked) of the sums over K = 2 of A (rows K apart) and B (one VNNI pair
+/// row of k.nr columns), with bias and op: an f32 store at C, or a bf16
+/// store at C_bf16 when that is set.
+void bf16_kernel_store(const bf16_kernel_t &k, int mr, int cols,
+        const uint16_t *A, const uint16_t *B, const float *bias,
+        nat::fused_postop_t op, float *C, uint16_t *C_bf16) {
+    constexpr int K = 2;
+    const int b_stride = 2 * k.nr;
+    const int ldh = C_bf16 != nullptr ? k.nr : 0;
+    if (k.paired)
+        nat::bf16_brgemm_paired_table()[mr](A, K, B, b_stride, 32, C, k.nr, K,
+                K, 0.0f, bias, op, C_bf16, ldh);
+    else if (k.masked)
+        nat::bf16_brgemm_masked_table(k.nr)[mr](A, K, B, b_stride, C, k.nr, K,
+                K, 0.0f, bias, op, C_bf16, ldh, cols);
+    else
+        nat::select_bf16_brgemm_tall_kernel(mr, k.nr)(
+                A, K, B, b_stride, C, k.nr, K, K, 0.0f, bias, op, C_bf16, ldh);
+}
+
+/// What the compared bf16 stores held, and per kernel the tiles that held a
+/// subnormal value (stored by the integer rounding again) and the others
+/// (by the conversion instruction alone).
+struct bf16_stores_seen_t {
+    int64_t values = 0, bad = 0, subnormal = 0, ties = 0, nan = 0, inf = 0,
+            to_inf = 0;
+    int64_t again[kBf16Kernels] = {};
+    int64_t cvt[kBf16Kernels] = {};
+};
+
+/// One tile of kernel ki stored both ways: its bf16 store must be the
+/// oracle's rounding of its f32 store, and neither may write a column past
+/// cols, nor the bf16 store C.
+void compare_bf16_store(int ki, int mr, int cols, const uint16_t *A,
+        const uint16_t *B, const float *bias, nat::fused_postop_t op,
+        bf16_stores_seen_t &seen) {
+    const bf16_kernel_t &k = kBf16KernelList[ki];
+    constexpr uint16_t kUntouched = 0x7fc1;
+    const uint32_t untouched = bits_of(-7.0f);
+    const size_t n = static_cast<size_t>(mr) * k.nr;
+    std::vector<float> c32(n, from_bits(untouched)), c(c32);
+    std::vector<uint16_t> c16(n, kUntouched);
+    bf16_kernel_store(k, mr, cols, A, B, bias, op, c32.data(), nullptr);
+    bf16_kernel_store(k, mr, cols, A, B, bias, op, c.data(), c16.data());
+    bool subnormal = false;
+    for (size_t i = 0; i < n; ++i) {
+        seen.bad += bits_of(c[i]) != untouched;
+        if (static_cast<int>(i % k.nr) >= cols) {
+            seen.bad += c16[i] != kUntouched || bits_of(c32[i]) != untouched;
+            continue;
+        }
+        const uint32_t v = bits_of(c32[i]), mag = v & 0x7FFFFFFFu;
+        const uint16_t want = bf16_rne_of(v);
+        ++seen.values;
+        subnormal = subnormal || f32_bits_subnormal(v);
+        seen.subnormal += f32_bits_subnormal(v);
+        seen.ties += mag < 0x7F800000u && (v & 0xFFFFu) == 0x8000u;
+        seen.nan += mag > 0x7F800000u;
+        seen.inf += mag == 0x7F800000u;
+        seen.to_inf += mag < 0x7F800000u && (want & 0x7FFFu) == 0x7F80u;
+        if (c16[i] != want && seen.bad++ < 5)
+            ADD_FAILURE() << k.name << " mr " << mr << " cols " << cols
+                          << " element " << i << ": f32 " << std::hex << v
+                          << " bf16 " << c16[i] << " want " << want;
+    }
+    ++(subnormal ? seen.again : seen.cvt)[ki];
+}
+
+// The BF16 kernels' bf16 stores (vcvtneps2bf16 for a tile, and the integer
+// rounding again for a tile with a subnormal value, which the instruction
+// takes for zero) store the integer round-to-nearest-even of the f32 values
+// the same call stores without C_bf16: for every kernel (full tiles of 1 ..
+// 12 rows at 32 columns and 1 .. 6 at 16, masked tiles of 1 .. 12 rows and
+// every column count at both, paired tiles of 1 .. 12 rows), without a bias
+// and with one, with no post-op and with relu.  Over sums that hold every
+// rounding case (ties to even and to odd, values that round to infinity,
+// infinities, NaN and a signalling NaN), and over sums of 2^-125 whose bias
+// makes values subnormal (2^-127 from -1.5 * 2^-126, subnormal ties, one
+// rounding to FLT_MIN, negative ones) in tiles of no subnormal value (the
+// conversion alone), of one, of some and of all (the rounding again).  The
+// columns past a masked tile, and C beside C_bf16, keep their bytes.  Also
+// under FTZ and DAZ, where no value is subnormal.
+TEST(NativeBrgemmHardeningKernel, Bf16StoresRoundToNearestEven) {
+    if (!nat::detect_uarch().avx512bf16 || !nat::native_base_isa())
+        GTEST_SKIP() << "needs AVX512-BF16 and AVX-512 F / BW / VL / DQ";
+    std::mt19937 gen(5);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    // The sums t + s * d of the rows (1, s) of A over the columns (t, d) of
+    // B.
+    const float scales[12] = {1.0f, 0.0f, 0.5f, 1.5f, -1.0f, 2.0f, 0.75f, 1.25f,
+            -0.5f, 3.0f, 0.25f, -2.0f};
+    std::vector<uint16_t> sum_a(24);
+    for (int m = 0; m < 12; ++m) {
+        sum_a[2 * m] = 0x3F80;
+        sum_a[2 * m + 1] = bf16_of(scales[m]);
+    }
+    std::vector<std::pair<uint16_t, uint16_t>> pairs = {
+            {0x3F80, 0x3B80}, // 1 + s * 2^-8: a tie to even at s = 1
+            {0x3F81, 0x3B80}, // a tie to odd at s = 1
+            {0xBF81, 0x3B80},
+            {0x7F7F, 0x7B00}, // the largest bf16 + s 2^119: Inf at s = 1
+            {0xFF7F, 0x7B00}, {0x7F80, 0x3F80}, // Inf
+            {0xFF80, 0x3F80}, // -Inf
+            {0x7FC1, 0x3F80}, // NaN
+            {0x7F81, 0x3F80}, // a signalling NaN
+            {0x3F80, 0xBF80}}; // 1 - s
+    while (pairs.size() < 16)
+        pairs.push_back({bf16_of(dist(gen)), bf16_of(dist(gen))});
+    // A = B = 2^-63: every sum 2^-125, which a bias takes to its value.
+    const std::vector<uint16_t> tiny_a(24, 0x2000);
+    const float tiny_sum = std::ldexp(1.0f, -125);
+    const auto to = [&](uint32_t value) { return from_bits(value) - tiny_sum; };
+    const float tie_odd = from_bits(0x3F818000u);
+    const std::vector<float> normal_bias = {0.75f, from_bits(0x3F808000u),
+            tie_odd, std::numeric_limits<float>::max(), from_bits(0x7F7F8000u),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(), from_bits(0x7F800001u),
+            -1.25f, -tie_odd};
+    const std::vector<float> subnormal_bias = {-1.5f * std::ldexp(1.0f, -126),
+            to(0x00208000u), to(0x00218000u), to(0x007F8000u), to(0x00000001u),
+            -tiny_sum - std::ldexp(1.0f, -148),
+            -tiny_sum - 3 * std::ldexp(1.0f, -148)};
+    // B and the bias of trial t over nr columns: of the sums, or of 2^-125
+    // with a bias that leaves no value subnormal (t % 4 == 0), one (1),
+    // some (2) or every one (3).
+    const auto inputs = [&](int nr, bool tiny, int t, std::vector<uint16_t> &b,
+                                std::vector<float> &bias) {
+        b.assign(static_cast<size_t>(2) * nr, 0x2000);
+        bias.assign(nr, 0.0f);
+        const size_t nn = normal_bias.size(), ns = subnormal_bias.size();
+        for (int c = 0; c < nr; ++c) {
+            const float normal = normal_bias[(c + t) % nn];
+            const float sub = subnormal_bias[(c + t) % ns];
+            if (!tiny) {
+                const auto &pr = pairs[(c + t) % pairs.size()];
+                b[2 * c] = pr.first;
+                b[2 * c + 1] = pr.second;
+                bias[c] = c % 2 == 0 ? -0.0f : dist(gen);
+            } else if (t % 4 == 0) {
+                bias[c] = normal;
+            } else if (t % 4 == 1) {
+                bias[c] = c == (5 * t) % nr ? sub : normal;
+            } else if (t % 4 == 2) {
+                bias[c] = c % 3 == 0 ? sub : normal;
+            } else {
+                bias[c] = sub;
+            }
+        }
+    };
+    const auto compare_all = [&](bf16_stores_seen_t &seen) {
+        std::vector<uint16_t> b;
+        std::vector<float> bias;
+        for (int ki = 0; ki < kBf16Kernels; ++ki) {
+            const bf16_kernel_t &k = kBf16KernelList[ki];
+            for (const bool tiny : {false, true})
+                for (int t = 0; t < 8; ++t) {
+                    inputs(k.nr, tiny, t, b, bias);
+                    const uint16_t *a = tiny ? tiny_a.data() : sum_a.data();
+                    for (int mr = 1; mr <= k.rows; ++mr)
+                        for (const float *bp : {
+                                     static_cast<const float *>(nullptr),
+                                     static_cast<const float *>(bias.data())})
+                            for (const nat::fused_postop_t op :
+                                    {nat::fused_postop_t::none,
+                                            nat::fused_postop_t::relu})
+                                for (int cols = k.masked ? 1 : k.nr;
+                                        cols <= k.nr; ++cols)
+                                    compare_bf16_store(ki, mr, cols, a,
+                                            b.data(), bp, op, seen);
+                }
+        }
+    };
+    bf16_stores_seen_t seen;
+    compare_all(seen);
+    EXPECT_EQ(seen.bad, 0);
+    EXPECT_GT(seen.subnormal, 0);
+    EXPECT_GT(seen.ties, 0);
+    EXPECT_GT(seen.nan, 0);
+    EXPECT_GT(seen.inf, 0);
+    EXPECT_GT(seen.to_inf, 0);
+    for (int ki = 0; ki < kBf16Kernels; ++ki) {
+        EXPECT_GT(seen.again[ki], 0)
+                << kBf16KernelList[ki].name << ": no tile rounded again";
+        EXPECT_GT(seen.cvt[ki], 0)
+                << kBf16KernelList[ki].name << ": no tile converted alone";
+    }
+    const unsigned int csr = _mm_getcsr();
+    _mm_setcsr(csr | 0x8040);
+    bf16_stores_seen_t ftz;
+    compare_all(ftz);
+    _mm_setcsr(csr);
+    EXPECT_EQ(ftz.bad, 0) << "under FTZ and DAZ";
+    EXPECT_EQ(ftz.subnormal, 0) << "under FTZ and DAZ";
 }
 
 // The native route needs AVX-512 F, BW, VL and DQ and FMA besides its dot

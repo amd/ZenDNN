@@ -17,10 +17,10 @@ team are its traits' (`bf16_traits.hpp`, below):
 |---|---|
 | `native_bf16_k_passes` | the K passes of rows calls (`native_rows_k_passes`), the L1 pass only up to `decode_m` rows (`native_rows_passes_t::l1_max_m`) |
 | `native_bf16_schedule_terms` | the terms of the rows calls, and a small weight, which keeps the slice under the traffic rule and the narrow blocks |
-| `native_bf16_schedule` | after the blocks rule: the blocks of a mid-sized slice, the row groups of a team that is not a multiple of the L3 domain, the blocks of a vocabulary projection; whether the narrow blocks follow |
-| `native_bf16_shape` | the traversal of a slice (`bf16_traversal`) and its superblocks (`bf16_superblock`, `sb_kib`) |
+| `native_bf16_schedule` | after the blocks rule: the blocks of a mid-sized slice, the blocks of two column tiles of a wide slice on a team of two to four L3 domains of at most 8 cores, the row groups of a team that is not a multiple of the L3 domain, the blocks of a vocabulary projection; whether the narrow blocks follow |
+| `native_bf16_shape` | the traversal of a slice (`bf16_traversal`: also the column walk of a vocabulary projection by several threads of one large L3 domain, and row blocks of a column walk on a large domain cut to each thread's share of L2) and its superblocks (`bf16_superblock`, `sb_kib`) |
 | `native_bf16_refine` | tiles of 64 or 128 columns where the 32-column plan has fewer than two column tiles per L3 domain of the team (`bf16_narrow_n`, from `bf16_narrow_n_min_m` rows), planned by every rule at their width |
-| `native_bf16_model_plan` | `native_rows_model_plan` with the K bound of the M blocks of long weight streams (`cm_block_k`, `native_rows_model_t::block_k_bound`) |
+| `native_bf16_model_plan` | `native_rows_model_plan` with the K bound of the M blocks of long weight streams (`cm_block_k`, `native_rows_model_t::block_k_bound`); a plan of fewer column tiles than threads, which the model leaves to the rules, takes 8 rows per call on a large L3 domain unless its busiest worker gets more work (the short-rows rule) |
 | `plan_line_pass` | the core's `native_rows_plan_line_pass` (`kc=`) |
 
 ## Keys
@@ -51,8 +51,10 @@ them);
 `native_block_traits<native_route_t::bf16>` (the operands, the
 kernel calls and the direct-store flag, which `route_block` reads at
 compile time; the direct and masked store calls stay in `route_block`, on
-the BF16 operands and kernel signature); `native_bf16_gemv_kernel` (the
-M = 1 kernel of the call's blocks, which the core's GEMV driver runs).
+the BF16 operands and kernel signature, the row calls of a one-pass tile
+of full columns into a bf16 dst in a loop of their own, `direct_rows`);
+`native_bf16_gemv_kernel` (the M = 1 kernel of the call's blocks, which
+the core's GEMV driver runs).
 `bf16_traits.hpp`:
 `native_family_exec_traits` (the defaults, `native_family_exec_defaults`:
 row groups of any team and column count, read by the partition and by the
@@ -61,8 +63,12 @@ planner through `native_row_groups_any_shape`).
 ## Machine conditions
 
 A wide L3 domain (`c.machine.wide_domain`: the least N of the slice's
-blocks), the threads of a domain (`c.dt`: the narrow-N rule, the
-superblocks), the L2 and L3 bytes of the machine model.
+blocks, the vocabulary column walk, the L2 panel, the short rows), the
+cores of a domain (`native_plan_domain_cores`: the wide blocks' domains of
+at most 8 cores), the threads of a domain (`c.dt`: the narrow-N rule, the
+superblocks, the vocabulary column walk), the L2 caches a team shares
+(`native_plan_l2_caches`: the L2 panel), the L2 and L3 bytes of the
+machine model.
 
 ## Tests and fixture
 

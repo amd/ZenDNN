@@ -984,6 +984,31 @@ status_t prepare_epilogue(const GemmDescriptor &desc,
         ep.ops.push_back(op);
     }
     if (!softmax) ep.softmax_at = ep.ops.size();
+    // dst = acc + dst (a linear whose bias the framework copied into dst
+    // first) as a binary add of dst itself, which each tile reads before it
+    // stores over it: the tile takes the store of an add rather than the
+    // general store.  acc + dst has the bits of
+    // acc + 1 * dst in the default floating-point environment and under
+    // DAZ; with FTZ set and DAZ clear it adds a subnormal dst value that
+    // 1 * dst flushes to zero.
+    ep.adds_dst = false;
+    if (!is_gated && !is_int8 && desc.M > 0 && ep.alpha == 1.0f
+            && ep.beta == 1.0f && ep.bias == nullptr && ep.bias_raw == nullptr
+            && ep.ops.empty()
+            && (ep.dst_dt == data_type_t::f32
+                    || ep.dst_dt == data_type_t::bf16)) {
+        native_postop_t op;
+        op.type = post_op_type_t::binary_add;
+        if (make_operand(dst, ep.dst_dt,
+                    static_cast<int64_t>(desc.M) * ep.n_out, ep.ldc, desc.M,
+                    ep.n_out, false, op.operand)
+                == status_t::success) {
+            ep.ops.push_back(op);
+            ep.softmax_at = ep.ops.size();
+            ep.beta = 0.0f;
+            ep.adds_dst = true;
+        }
+    }
 
     ep.rows.reset();
     ep.row_cols.reset();

@@ -162,10 +162,13 @@ struct native_plan_t {
     int col_groups = 0; ///< 0: slice schedule; > 0: row-group schedule
     /// > 0: the blocks schedule (col_groups 0): units of a row block by
     /// unit_tiles column tiles; each domain_threads adjacent threads take
-    /// the units of their rows from one counter, then the other domains'.
+    /// the units of their domain's rows (its workers' share, in whole row
+    /// units) from one counter; those of a domain dealt no rows, and every
+    /// thread of a run of another team size, take the other domains' units
+    /// in turn (native_partition_t::deal).
     int unit_tiles = 0;
     int domain_threads = 1;
-    int row_unit = 12; ///< rows per unit of the row-group ranges
+    int row_unit = 12; ///< rows per unit of the row groups and blocks deal
     native_traversal_t traversal = native_traversal_t::m_inner;
     /// > 0: an m_inner slice walks its row blocks in superblocks of this
     /// many, the team splitting each superblock's tiles (bf16_superblock).
