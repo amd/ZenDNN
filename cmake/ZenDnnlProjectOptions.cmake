@@ -15,6 +15,8 @@
 # *******************************************************************************/
 include_guard(GLOBAL)
 
+include(ZenDnnlBuildTypes)
+
 set(ZENDNNL_DEPS_DIR       "${ZENDNNL_SOURCE_DIR}/dependencies"
   CACHE PATH "zendnnl dependencies dir")
 set(ZENDNNL_BINARY_DIR     "${ZENDNNL_SOURCE_DIR}/build"
@@ -26,6 +28,15 @@ set(ZENDNNL_VERBOSE_MAKEFILE ON CACHE BOOL "zendnnl verbose makefile")
 set(ZENDNNL_MESSAGE_LOG_LEVEL "DEBUG" CACHE STRING "zendnnl log level")
 set(ZENDNNL_BUILD_TYPE "Release" CACHE STRING "zendnnl build type")
 set(ZENDNNL_MSG_PREFIX "(ZENDNNL) " CACHE STRING "zendnnl message prefix")
+
+set_property(CACHE ZENDNNL_BUILD_TYPE PROPERTY STRINGS ${ZENDNNL_BUILD_TYPES})
+string(TOUPPER "${ZENDNNL_BUILD_TYPE}" _zendnnl_build_type)
+string(TOUPPER "${ZENDNNL_BUILD_TYPES}" _zendnnl_build_types)
+if(NOT _zendnnl_build_type IN_LIST _zendnnl_build_types)
+  list(JOIN ZENDNNL_BUILD_TYPES ", " _zendnnl_expected)
+  message(FATAL_ERROR "${ZENDNNL_MSG_PREFIX}Invalid ZENDNNL_BUILD_TYPE "
+    "'${ZENDNNL_BUILD_TYPE}'; expected one of: ${_zendnnl_expected}.")
+endif()
 
 # cmake variables
 set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH} ${CMAKE_MODULE_PATH}")

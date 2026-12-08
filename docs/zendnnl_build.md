@@ -100,7 +100,7 @@ In order to configure the build according to dependencies, components, and stand
 | ZENDNNL_BINARY_DIR | Path to ZenDNN build directory | PATH | ${ZENDNNL_SOURCE_DIR}/build |
 | ZENDNNL_DEPS_DIR | Path where dependency sources are downloaded or linked | PATH | ${ZENDNNL_SOURCE_DIR}/dependencies |
 | ZENDNNL_INSTALL_PREFIX | Library install prefix | PATH | ${ZENDNNL_SOURCE_DIR}/build/install |
-| ZENDNNL_BUILD_TYPE | Library build type (Release/Debug). Set with `-DZENDNNL_BUILD_TYPE=Debug` when configuring with CMake; the build maps this to `CMAKE_BUILD_TYPE`. | STRING | Release |
+| ZENDNNL_BUILD_TYPE | Library build type: Release, Debug, RelWithDebInfo, MinSizeRel or RelWithAssert (Release with `NDEBUG` undefined, so `assert()` and debug-only code such as `LOG_DEBUG_INFO` are compiled in; not meant for performance measurements). Set with `-DZENDNNL_BUILD_TYPE=Debug` when configuring with CMake; the build maps this to `CMAKE_BUILD_TYPE`. Other values stop the configure with an error. | STRING | Release |
 | ZENDNNL_MESSAGE_LOG_LEVEL | CMake log level (`ERROR`, `WARNING`, `NOTICE`, `STATUS`, `VERBOSE`, `DEBUG`, `TRACE`) | STRING | DEBUG |
 | ZENDNNL_VERBOSE_MAKEFILE | CMake verbose makefile | BOOL | ON |
 

@@ -71,7 +71,15 @@ if(ZENDNNL_DEPENDS_AOCLUTILS)
     # for every platform below.
     string(APPEND AU_CXX_FLAGS " /D_CRT_SECURE_NO_WARNINGS")
     string(APPEND AU_C_FLAGS " /D_CRT_SECURE_NO_WARNINGS")
-    list(APPEND AU_CMAKE_ARGS "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}")
+    # aocl-utils accepts only Debug, Release, Developer and RelWithDebInfo.
+    # MinSizeRel and RelWithAssert use the release CRT, so build it as Release,
+    # as the other dependencies are.
+    set(AU_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _au_build_type)
+    if(_au_build_type MATCHES "^(MINSIZEREL|RELWITHASSERT)$")
+      set(AU_BUILD_TYPE Release)
+    endif()
+    list(APPEND AU_CMAKE_ARGS "-DCMAKE_BUILD_TYPE=${AU_BUILD_TYPE}")
     # Force aocl-utils' STATIC libraries onto the dynamic CRT (/MD) so they
     # match ZenDNNL's Windows build (which links /MD). Without this the static
     # libs default to the static CRT (/MT) and folding them into the /MD
@@ -98,8 +106,8 @@ if(ZENDNNL_DEPENDS_AOCLUTILS)
 
   # On Windows, build aocl-utils in the ZenDNNL configuration so the C runtimes match.
   set(AU_CONFIG Release)
-  if(WIN32 AND CMAKE_BUILD_TYPE)
-    set(AU_CONFIG ${CMAKE_BUILD_TYPE})
+  if(WIN32 AND AU_BUILD_TYPE)
+    set(AU_CONFIG ${AU_BUILD_TYPE})
   endif()
 
   set(NPROC ${ZENDNNL_BUILD_SYS_NPROC})

@@ -49,6 +49,7 @@ set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 set(CMAKE_MESSAGE_LOG_LEVEL "DEBUG")
 set(CMAKE_MODULE_PATH "${ZENDNNL_SOURCE_DIR}/cmake")
 set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH} ${CMAKE_MODULE_PATH}")
+include(ZenDnnlBuildTypes)
 
 # informative messages
 message(STATUS

@@ -32,6 +32,7 @@ set(CMAKE_VERBOSE_MAKEFILE ON)
 # cmake module path
 set(CMAKE_MODULE_PATH "${ZENDNNL_SOURCE_DIR}/cmake")
 set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH} ${CMAKE_MODULE_PATH}")
+include(ZenDnnlBuildTypes)
 
 # display cmake variables
 message(DEBUG "EXAMPLES CMAKE_MODULE_PATH = ${CMAKE_MODULE_PATH}")

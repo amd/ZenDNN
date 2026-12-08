@@ -27,6 +27,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # cmake module path
 set(CMAKE_MODULE_PATH "${ZENDNNL_SOURCE_DIR}/cmake")
 set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH} ${CMAKE_MODULE_PATH}")
+include(ZenDnnlBuildTypes)
 
 # display cmake variables
 message(DEBUG "BENCHDNN CMAKE_MODULE_PATH = ${CMAKE_MODULE_PATH}")
