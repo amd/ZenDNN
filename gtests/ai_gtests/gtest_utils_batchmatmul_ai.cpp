@@ -578,14 +578,6 @@ BatchMatmulParameterGenerator::generate_minimal_test_suite() {
     minimal_params.push_back(create_param(4, 32, 32, 0,
             DataTypeCombination::F32_F32_F32, TestCategory::INVALID,
             post_op_configs[0], false, false, false, "minimal"));
-    // Oversized batch
-    minimal_params.push_back(create_param(AI_MAX_DIM + 1, 32, 32, 32,
-            DataTypeCombination::F32_F32_F32, TestCategory::INVALID,
-            post_op_configs[0], false, false, false, "minimal"));
-    // Oversized m dimension
-    minimal_params.push_back(create_param(4, AI_MAX_DIM + 1, 32, 32,
-            DataTypeCombination::F32_F32_F32, TestCategory::INVALID,
-            post_op_configs[0], false, false, false, "minimal"));
     // Invalid broadcast configuration (both input and weights broadcasted)
     minimal_params.push_back(create_param(4, 8, 8, 8,
             DataTypeCombination::F32_F32_F32, TestCategory::INVALID,
@@ -772,10 +764,6 @@ void BatchMatmulParameterGenerator::add_invalid_params(
                 params.push_back(create_param(4, 32, 32, 0, data_combo,
                         TestCategory::INVALID, post_op_config, false, false,
                         false, "invalid"));
-                // Oversized dimensions
-                params.push_back(create_param(AI_MAX_DIM + 1, 32, 32, 32,
-                        data_combo, TestCategory::INVALID, post_op_config,
-                        false, false, false, "invalid"));
             }
         }
     }

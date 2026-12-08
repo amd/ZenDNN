@@ -495,7 +495,7 @@ private:
     // Parameters:
     //   params - Batch matmul test parameters
     // Returns:
-    //   Failure status if kernel behaves correctly
+    //   Status of the call: failure if the library rejects the input
     // -----------------------------------------------------------------------------
     status_t run_invalid_batchmatmul_test(const BatchMatmulParamsAI &params) {
         // Use test_name substring matching for case_type
@@ -537,10 +537,9 @@ private:
                         = matmul_operator_t()
                                   .set_context(matmul_context)
                                   .create();
-                matmul_operator.set_input("matmul_input", input)
+                return matmul_operator.set_input("matmul_input", input)
                         .set_output("matmul_output", output)
                         .execute();
-                return status_t::failure;
             } catch (...) { return status_t::failure; }
         }
 
@@ -563,10 +562,9 @@ private:
             if (!matmul_context.check()) { return status_t::failure; }
             matmul_operator_t matmul_operator
                     = matmul_operator_t().set_context(matmul_context).create();
-            matmul_operator.set_input("matmul_input", input)
+            return matmul_operator.set_input("matmul_input", input)
                     .set_output("matmul_output", output)
                     .execute();
-            return status_t::failure;
         } catch (...) { return status_t::failure; }
     }
 
