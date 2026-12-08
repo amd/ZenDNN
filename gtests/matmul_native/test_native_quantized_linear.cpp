@@ -312,7 +312,10 @@ bool runs_here(data_type_t wei_dt) {
     return wei_dt == data_type_t::f32 || wei_dt == data_type_t::f16;
 }
 
-mm::matmul_post_op op_of(post_op_type_t type,
+// Not inlined: GCC 13 at -O3 otherwise constant-folds the empty dims of the
+// returned post-op into a vector copy and reports -Wnonnull, which -Werror
+// turns into a build error.
+ZENDNNL_NOINLINE mm::matmul_post_op op_of(post_op_type_t type,
         float alpha = std::numeric_limits<float>::quiet_NaN(),
         float beta = 0.0f) {
     mm::matmul_post_op po;
