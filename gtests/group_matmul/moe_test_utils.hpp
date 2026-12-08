@@ -1992,12 +1992,21 @@ inline status_t run_legacy_2call_ref(int num_ops, int M, int K_in,
             bool_to_fp_dt(is_bf16), act_type, src, wei1, wei2, d1_ref, d2_ref);
 }
 
+/// Row-scaled tolerance of an INT8 fused MoE on the ALGO 3 custom kernel or
+/// N-tile flat parallel against an AOCL two-call reference whose Op2 source
+/// is requantized per token or per group: twice the worst row error of the
+/// INT8 fused tests in test_fused_moe.cpp (1.5% of the row's peak).  The GGML
+/// N-tile scenarios in test_fused_moe_ggml.cpp measure under 0.5%.
+constexpr float kInt8FusedActRowFrac = 0.03f;
+
 /// Per-row tolerance check: each element of a row may differ from the
 /// reference by `row_frac` of that row's largest reference magnitude.  For
-/// an INT8 fused MoE on the custom kernel's in-register activation, which
-/// rounds the gated pair once in FP32 where the two-call reference rounds it
-/// to BF16 first; W2's per-token requantization turns that into an error
-/// scaled to the row, not to each element.  M=0 experts are skipped.
+/// an INT8 fused MoE whose Op1 output is rounded differently from the
+/// two-call reference: the custom kernel's in-register activation rounds the
+/// gated pair once in FP32 where the reference rounds it to BF16 first, and
+/// the custom kernel's INT8 GEMM can land one BF16 ULP away from AOCL's.
+/// W2's dynamic requantization turns either into an error scaled to the row,
+/// not to each element.  M=0 experts are skipped.
 template <typename Label>
 inline void verify_per_expert_2d_row_scaled(const TypedBuffers &got,
         size_t got_row_stride, const TypedBuffers &ref, size_t ref_row_stride,

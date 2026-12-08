@@ -2691,12 +2691,6 @@ TEST_P(TestFusedMoEQuantDynINT8, BothPasses) {
             tol_fused(is_bf16), lbl.str());
 }
 
-/// Row-scaled tolerance of an INT8 fused MoE whose gated activation runs in
-/// registers (the ALGO 3 custom kernel's, N-tile flat parallel's) against a
-/// two-call reference: twice the worst row error these tests measure (1.5% of
-/// the row's peak).
-constexpr float kInt8FusedActRowFrac = 0.03f;
-
 TEST(TestFusedMoEQuantDynINT8AllAlgos, GroupDynamicQuantBothPasses) {
     using namespace zendnnl::lowoha::matmul;
     using namespace moe_test_utils;

@@ -268,6 +268,7 @@ void run_fused_ggml_scenario(const std::string &label,
 
     // ── Test: single fused call (Op1 → act → Op2) with GGML weights ──
     int mtile_tag = 0;
+    std::string fused_mode;
     {
         // Default: ALGO 1 two-pass.  Opt-in: ALGO 2 + FORCED vertical fusion with
         // a generous per-thread scratch budget so the GGML / per-group M-tile
@@ -328,6 +329,7 @@ void run_fused_ggml_scenario(const std::string &label,
 
         auto d1_p = d1_test.ptrs(true);
         moe_test_utils::MTilePathCaptureGuard cap;
+        ExecutionPathCaptureGuard mode_capture;
         ASSERT_EQ(
                 group_matmul_direct(layout, transA, transB, Ms, Ns, Ks, alpha,
                         srcs, lda, w1_pk_p, ldb, no_bias, beta, d1_p, ldc,
@@ -336,6 +338,10 @@ void run_fused_ggml_scenario(const std::string &label,
                 << label << ": fused call";
         mtile_tag = zendnnl::lowoha::matmul::test_api::s_last_m_tile_path.load(
                 std::memory_order_relaxed);
+        const char *m = zendnnl::lowoha::matmul::test_api::
+                                s_last_group_matmul_direct_execution_path.load(
+                                        std::memory_order_relaxed);
+        fused_mode = m != nullptr ? m : "";
         if (ntile_algo_pin >= 0) {
             namespace prepack = zendnnl::lowoha::matmul::group_matmul_prepack;
             const auto stats = prepack::test_api::get_last_invocation_stats();
@@ -410,9 +416,19 @@ void run_fused_ggml_scenario(const std::string &label,
     }
 
     // ── Fused output must match the 2-call reference on every routed expert ──
-    verify_per_expert_2d(d2_test, static_cast<size_t>(H), d2_ref,
-            static_cast<size_t>(H), Ms, H, /*is_bf16=*/true, tol_fused(true),
-            label);
+    // The INT8 custom kernel rounds a few Op1 elements one bf16 ULP away from
+    // the AOCL reference; Op2's per-group dynamic requantization scales that
+    // difference to the row, so a near-zero element of a large row cannot meet
+    // a per-element tolerance.  AOCL N-tiles match the reference bit for bit.
+    if (fused_mode.find("custom") != std::string::npos) {
+        verify_per_expert_2d_row_scaled(d2_test, static_cast<size_t>(H), d2_ref,
+                static_cast<size_t>(H), Ms, H, dt, kInt8FusedActRowFrac,
+                label + " mode=" + fused_mode);
+    } else {
+        verify_per_expert_2d(d2_test, static_cast<size_t>(H), d2_ref,
+                static_cast<size_t>(H), Ms, H, /*is_bf16=*/true,
+                tol_fused(true), label);
+    }
 
     // ── Warm-all: the fused call must have unpacked + cached EVERY expert's
     //    gate/up AND down weight (2 entries per expert), not just the routed
