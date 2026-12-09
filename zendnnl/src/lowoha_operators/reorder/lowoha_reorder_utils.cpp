@@ -316,8 +316,7 @@ const char *reorder_algo_to_string(reorder_algo_t algo) {
     }
 }
 
-reorder_algo_t select_reorder_algo(
-        const reorder_params_t &params, size_t nelems) {
+bool reorder_native_isa_available() {
     // Native reorder / dynamic-quant kernels are compiled for
     // avx512f + avx512bw + avx512vl (they emit VPMOVDB narrowing plus
     // byte/word and 128/256-bit masked AVX-512 instructions). Selecting
@@ -328,6 +327,12 @@ reorder_algo_t select_reorder_algo(
             = zendnnl::common::zendnnl_platform_info().get_avx512f_status()
             && zendnnl::common::zendnnl_platform_info()
                        .get_avx512_bw_vl_status();
+    return has_native_isa;
+}
+
+reorder_algo_t select_reorder_algo(
+        const reorder_params_t &params, size_t nelems) {
+    static const bool has_native_isa = reorder_native_isa_available();
     // If user explicitly specified an algorithm (not DT), use it
     if (params.algo != reorder_algo_t::DT
             && params.algo != reorder_algo_t::none) {
@@ -605,7 +610,7 @@ status_t validate_dynamic_quant_params(
 }
 
 status_t compute_dynamic_quant_params(
-        const void *src, const reorder_params_t &params) {
+        const void *src, const reorder_params_t &params, bool has_native_isa) {
     const auto &scale_dims = params.quant_params.scale.dims;
     const auto &shape = params.src_shape;
 
@@ -924,7 +929,10 @@ status_t compute_dynamic_quant_params(
             // The fast-path kernels always emit f32 scales; if the caller
             // requested a narrowed scale dtype (bf16 or f16), we stage into a
             // local f32 buffer and narrow afterwards via write_scale().
-            if (contiguous_batch1 && M > 0 && N > 0
+            //
+            // They are AVX-512 kernels; without that ISA the generic code
+            // below computes the same scales.
+            if (has_native_isa && contiguous_batch1 && M > 0 && N > 0
                     && skind != src_kind_t::f16) {
                 const bool is_bf16_src = (skind == src_kind_t::bf16);
                 // Pick a destination buffer the AVX kernel can write f32 scales

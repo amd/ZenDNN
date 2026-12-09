@@ -130,7 +130,9 @@ bool dispatch_per_token_contiguous_rows(const void *src, void *dst,
  * @return true if a matching kernel was dispatched, false otherwise
  */
 bool dispatch_fused_per_token(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t N) {
+        const reorder_params_t &params, int64_t M, int64_t N,
+        bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     const auto scale_dt = params.quant_params.scale.dt;
     if (scale_dt != data_type_t::f32 && scale_dt != data_type_t::bf16
             && scale_dt != data_type_t::f16)
@@ -235,7 +237,9 @@ bool dispatch_fused_per_token(const void *src, void *dst,
  */
 
 bool dispatch_unfused_per_token(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t N) {
+        const reorder_params_t &params, int64_t M, int64_t N,
+        bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     const auto scale_dt = params.quant_params.scale.dt;
     if (scale_dt != data_type_t::f32 && scale_dt != data_type_t::bf16
             && scale_dt != data_type_t::f16)
@@ -338,7 +342,9 @@ bool dispatch_unfused_per_token(const void *src, void *dst,
  * kernel computes scale/zp and quantizes one contiguous K-direction group.
  */
 bool dispatch_fused_per_group(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t K) {
+        const reorder_params_t &params, int64_t M, int64_t K,
+        bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     const auto scale_dt = params.quant_params.scale.dt;
     if (scale_dt != data_type_t::f32 && scale_dt != data_type_t::bf16
             && scale_dt != data_type_t::f16)
@@ -450,7 +456,8 @@ bool dispatch_group_dynamic_per_token(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params) {
+        const group_dynamic_quant_params_t &params, bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     if (params.dst_dtype != data_type_t::s8) return false;
     if (params.scale_dtype != data_type_t::f32
             && params.scale_dtype != data_type_t::bf16
@@ -521,7 +528,8 @@ bool dispatch_group_dynamic_per_channel(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params) {
+        const group_dynamic_quant_params_t &params, bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     if (params.src_dtype != data_type_t::bf16
             || params.dst_dtype != data_type_t::s8) {
         return false;
@@ -574,7 +582,8 @@ bool dispatch_group_dynamic_per_group(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params) {
+        const group_dynamic_quant_params_t &params, bool has_native_isa) {
+    if (!has_native_isa) { return false; }
     if (params.dst_dtype != data_type_t::s8) return false;
     if (params.scale_dtype != data_type_t::f32
             && params.scale_dtype != data_type_t::bf16) {

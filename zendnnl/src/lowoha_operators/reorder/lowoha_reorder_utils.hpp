@@ -767,6 +767,14 @@ const char *reorder_data_type_to_string(data_type_t dtype);
 const char *reorder_algo_to_string(reorder_algo_t algo);
 
 /**
+ * @brief Whether this CPU runs the native reorder and dynamic-quant kernels.
+ *
+ * They are compiled for avx512f + avx512bw + avx512vl. Detected once per
+ * process.
+ */
+bool reorder_native_isa_available();
+
+/**
  * @brief Select the optimal reorder algorithm based on parameters.
  */
 reorder_algo_t select_reorder_algo(
@@ -849,10 +857,13 @@ status_t validate_dynamic_quant_params(
  *
  * @param src Source data buffer
  * @param params Reorder parameters (modified: scale/zp buffers filled)
+ * @param has_native_isa Whether the native per-token scale kernels may run;
+ *        without them every granularity takes the portable loops
  * @return status_t::success on success, status_t::failure on error
  */
-status_t compute_dynamic_quant_params(
-        const void *src, const reorder_params_t &params);
+status_t compute_dynamic_quant_params(const void *src,
+        const reorder_params_t &params,
+        bool has_native_isa = reorder_native_isa_available());
 
 /**
  * @brief Helper to get the number of quantization parameter elements

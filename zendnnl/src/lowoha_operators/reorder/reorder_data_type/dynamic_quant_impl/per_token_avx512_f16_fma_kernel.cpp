@@ -268,20 +268,23 @@ void dynamic_per_token_quant_f16_s8_avx512fp16(
     const int cores_per_ccx = 8;
 
     if (nthreads >= cores_per_ccx && M < nthreads) {
-        const int num_ccxs = std::max(1, nthreads / cores_per_ccx);
-
 #pragma omp parallel
         {
+            // Split over the team the region actually gets, which may be
+            // smaller than nthreads; threads past the last CCX group get no
+            // rows and wait at the barrier.
+            const int team = omp_get_num_threads();
             const int tid = omp_get_thread_num();
-            const int ccx_id = tid / cores_per_ccx;
-            const int local_id = tid % cores_per_ccx;
+            const int group = std::min(cores_per_ccx, team);
+            const int num_ccxs = team / group;
+            const int ccx_id = tid / group;
+            const int local_id = tid % group;
 
             const int64_t rows_per_ccx = (M + num_ccxs - 1) / num_ccxs;
             const int64_t ccx_start = ccx_id * rows_per_ccx;
             const int64_t ccx_end = std::min(ccx_start + rows_per_ccx, M);
 
-            for (int64_t m = ccx_start + local_id; m < ccx_end;
-                    m += cores_per_ccx)
+            for (int64_t m = ccx_start + local_id; m < ccx_end; m += group)
                 row_loop(m);
         }
     } else {

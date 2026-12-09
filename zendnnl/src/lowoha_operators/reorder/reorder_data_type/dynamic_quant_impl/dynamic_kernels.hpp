@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <vector>
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
+#include "lowoha_operators/reorder/lowoha_reorder_utils.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -162,28 +163,37 @@ void dynamic_per_group_group_quant_f32_s8_native(
         const std::vector<void *> &dst, const std::vector<int> &dst_lda,
         const std::vector<float *> &scales, int64_t G, int num_threads);
 
-// Dynamic dispatch functions (moved from lowoha_reorder.cpp)
+// Dynamic dispatch functions (moved from lowoha_reorder.cpp). Each runs the
+// native AVX-512 kernels and returns false, having written nothing, when
+// has_native_isa is false or no kernel matches; the caller then takes its
+// portable path.
 bool dispatch_fused_per_token(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t N);
+        const reorder_params_t &params, int64_t M, int64_t N,
+        bool has_native_isa = reorder_native_isa_available());
 bool dispatch_unfused_per_token(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t N);
+        const reorder_params_t &params, int64_t M, int64_t N,
+        bool has_native_isa = reorder_native_isa_available());
 bool dispatch_fused_per_group(const void *src, void *dst,
-        const reorder_params_t &params, int64_t M, int64_t K);
+        const reorder_params_t &params, int64_t M, int64_t K,
+        bool has_native_isa = reorder_native_isa_available());
 bool dispatch_group_dynamic_per_token(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params);
+        const group_dynamic_quant_params_t &params,
+        bool has_native_isa = reorder_native_isa_available());
 bool dispatch_group_dynamic_per_channel(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params);
+        const group_dynamic_quant_params_t &params,
+        bool has_native_isa = reorder_native_isa_available());
 bool dispatch_group_dynamic_per_group(const std::vector<const void *> &src,
         const std::vector<int> &M, const std::vector<int> &K,
         const std::vector<int> &lda, const std::vector<void *> &dst,
         const std::vector<int> &dst_lda, const std::vector<void *> &scale,
-        const group_dynamic_quant_params_t &params);
+        const group_dynamic_quant_params_t &params,
+        bool has_native_isa = reorder_native_isa_available());
 
 } // namespace reorder
 } // namespace lowoha

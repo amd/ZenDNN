@@ -28,6 +28,9 @@ target_sources(gtests
     ${CMAKE_CURRENT_SOURCE_DIR}/test_reorder_regular.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_static_quant_dequant.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_dynamic_quant.cpp
+    # Per-token kernels on a smaller team; plain TEST(), limits in children.
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_dynamic_quant_team.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_dynamic_quant_isa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_strided_cases.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conversion.cpp
     # group_reorder — grouped wrapper that loops reorder_direct; plain
