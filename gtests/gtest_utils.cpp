@@ -755,6 +755,15 @@ bool is_binary_postop(post_op_type_t post_op) {
     return zendnnl::common::is_binary_post_op(post_op);
 }
 
+template <typename T>
+static void replace_zeros(tensor_t &tensor, float value) {
+    T *p = static_cast<T *>(tensor.get_raw_handle_unsafe());
+    const uint64_t nelem = tensor.get_nelem();
+    for (uint64_t i = 0; i < nelem; ++i) {
+        if (static_cast<float>(p[i]) == 0.0f) { p[i] = T(value); }
+    }
+}
+
 std::vector<tensor_t> make_binary_postop_tensors(
         tensor_factory_t &tensor_factory,
         const std::vector<post_op_type_t> &po_types,
@@ -764,8 +773,21 @@ std::vector<tensor_t> make_binary_postop_tensors(
     out.reserve(po_types.size());
     for (const auto &po : po_types) {
         if (is_binary_postop(po)) {
-            out.push_back(tensor_factory.uniform_dist_tensor(
-                    output_shape, binary_dtype, uniform_range));
+            tensor_t operand = tensor_factory.uniform_dist_tensor(
+                    output_shape, binary_dtype, uniform_range);
+            // Every operand of one shape holds the same values (each draw
+            // reseeds), so a zero divisor turns (x * 0 - 0) / 0 into NaN in
+            // the kernel and the reference alike, which the comparator rejects.
+            if (po == post_op_type_t::binary_div && operand.check()) {
+                if (binary_dtype == data_type_t::f32) {
+                    replace_zeros<float>(operand, uniform_range);
+                } else if (binary_dtype == data_type_t::bf16) {
+                    replace_zeros<bfloat16_t>(operand, uniform_range);
+                } else if (binary_dtype == data_type_t::f16) {
+                    replace_zeros<float16_t>(operand, uniform_range);
+                }
+            }
+            out.push_back(operand);
         }
     }
     return out;
