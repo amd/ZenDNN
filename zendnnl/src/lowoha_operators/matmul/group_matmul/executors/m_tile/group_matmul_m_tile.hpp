@@ -111,6 +111,7 @@
 #include <vector>
 
 #include "../../common/group_matmul_parallel_common.hpp"
+#include "common/zendnnl_api.hpp"
 #include "group_matmul_m_tile_planner.hpp"
 
 namespace zendnnl {
@@ -166,8 +167,8 @@ namespace test_api {
 //               expert gating.
 //   * any other value → undefined; tests should only use the
 //               documented set.
-inline std::atomic<int> s_grp_matmul_m_tile_hybrid_override {
-        std::numeric_limits<int>::min()};
+ZENDNNL_INLINE_DATA std::atomic<int> s_grp_matmul_m_tile_hybrid_override
+        ZENDNNL_INLINE_INIT({std::numeric_limits<int>::min()});
 
 // ── M-tile (ALGO 2) heuristic-constant overrides ─────────────────────
 //
@@ -188,11 +189,15 @@ inline std::atomic<int> s_grp_matmul_m_tile_hybrid_override {
 // sentinel `-1`) falls through to the cached env path.  RAII helpers
 // live in `gtests/group_matmul/moe_test_utils.hpp` so tests can flip
 // these mid-process without re-launching the process.
-inline std::atomic<int> s_grp_matmul_m_tile_slice_target_override {-1};
-inline std::atomic<int> s_grp_matmul_m_tile_hybrid_min_max_m_override {-1};
-inline std::atomic<int> s_grp_matmul_m_tile_hybrid_min_skew_override {-1};
-inline std::atomic<int> s_grp_matmul_m_tile_hybrid_lights_per_thread_override {
-        -1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_slice_target_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_hybrid_min_max_m_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_hybrid_min_skew_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_hybrid_lights_per_thread_override
+                ZENDNNL_INLINE_INIT({-1});
 
 // ── Vertical fusion (MoE FFN W13 → gated act → W2) dispatch knob ─────
 //
@@ -227,8 +232,9 @@ inline std::atomic<int> s_grp_matmul_m_tile_hybrid_lights_per_thread_override {
 // at `flat_m_tile_dispatch` (see `group_matmul_m_tile.cpp`).  Grouping
 // the knob name under `M_TILE_*` keeps the env namespace flat and
 // signals scope at a glance.
-inline std::atomic<int> s_grp_matmul_m_tile_vertical_fusion_override {
-        std::numeric_limits<int>::min()};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_vertical_fusion_override ZENDNNL_INLINE_INIT(
+                {std::numeric_limits<int>::min()});
 
 // ── Vertical fusion per-thread scratch budget (KB) ──────────────────
 //
@@ -273,8 +279,9 @@ inline std::atomic<int> s_grp_matmul_m_tile_vertical_fusion_override {
 // sentinel value itself is `matmul::kMTilePipelineScratchKbUnbounded`
 // (defined in the enclosing `matmul` namespace so the env getter and
 // the executor `.cpp` can both name it unqualified).
-inline std::atomic<int> s_grp_matmul_m_tile_pipeline_scratch_kb_override {
-        std::numeric_limits<int>::min()};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_m_tile_pipeline_scratch_kb_override ZENDNNL_INLINE_INIT(
+                {std::numeric_limits<int>::min()});
 
 // =====================================================================
 // Section H.2 — M-tile path tag capture machinery (test_api)
@@ -338,8 +345,10 @@ inline std::atomic<int> s_grp_matmul_m_tile_pipeline_scratch_kb_override {
 // stay type-safe (no magic numbers).  This file already re-includes
 // the planner header, so any TU that pulls in
 // `group_matmul_m_tile.hpp` sees the tags.
-inline std::atomic<bool> s_capture_m_tile_path {false};
-inline std::atomic<int> s_last_m_tile_path {-1};
+ZENDNNL_INLINE_DATA std::atomic<bool> s_capture_m_tile_path ZENDNNL_INLINE_INIT(
+        {false});
+ZENDNNL_INLINE_DATA std::atomic<int> s_last_m_tile_path ZENDNNL_INLINE_INIT(
+        {-1});
 
 } // namespace test_api
 

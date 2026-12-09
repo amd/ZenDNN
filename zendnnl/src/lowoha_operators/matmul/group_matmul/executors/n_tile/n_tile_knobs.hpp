@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <limits>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_env.hpp"
 
 namespace zendnnl {
@@ -61,7 +62,8 @@ namespace test_api {
 // 32 (e.g. 128, 256, 512).  Other positive values pass `ovr >= 0` but
 // are normalised to 0 by `get_grp_matmul_custom_kernel_n_tile()` (see
 // the doc-block on that getter for the full override semantics).
-inline std::atomic<int> s_grp_matmul_custom_kernel_n_tile_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_n_tile_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `-1` = no override.  Settable values: 0 (auto, default —
 // try StaticExpertTeams if eligible, fall through to Rounds), 1 (decode —
@@ -70,12 +72,14 @@ inline std::atomic<int> s_grp_matmul_custom_kernel_n_tile_override {-1};
 // (rounds — skip StaticExpertTeams attempt entirely, always run Rounds-based
 // ProportionalRounds/FixedTeamRounds).  See `get_grp_n_tile_strategy()` for the
 // production env path.
-inline std::atomic<int> s_grp_n_tile_strategy_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_n_tile_strategy_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `-1` = no override.  A positive multiple of 32 sets
 // `ZENDNNL_GRP_MATMUL_N_TILE_FLOOR`; any other non-negative value gives its
 // default 32.
-inline std::atomic<int> s_grp_n_tile_floor_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_n_tile_floor_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `INT_MIN` = no override; falls through to the cached env
 // path (which itself applies the documented default 0 = AUTO).
@@ -100,19 +104,22 @@ inline std::atomic<int> s_grp_n_tile_floor_override {-1};
 // previous value across test scopes; it must be used for any test
 // that touches this atomic to guarantee teardown ordering on test
 // failure.
-inline std::atomic<int> s_grp_matmul_n_tile_heavy_threshold_override {
-        std::numeric_limits<int>::min()};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_n_tile_heavy_threshold_override ZENDNNL_INLINE_INIT(
+                {std::numeric_limits<int>::min()});
 
 // Sentinel `-1` = no override (falls through to the env, then the auto
 // default).  `0` = force OFF (decode uses uniform Phase B base+1), `1` =
 // force ON (decode M-proportional split).  RAII helper
 // `DecodeProportionalOverride` in `gtests/group_matmul/moe_test_utils.hpp`
 // saves/restores it.
-inline std::atomic<int> s_grp_matmul_decode_proportional_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_decode_proportional_override ZENDNNL_INLINE_INIT({-1});
 
 // Calls whose source group sums `n_tile_execute` hoisted (see
 // `kSrcGroupSumsHoistMinBytes`), for tests to confirm the hoist ran.
-inline std::atomic<int> s_src_group_sum_hoists {0};
+ZENDNNL_INLINE_DATA std::atomic<int> s_src_group_sum_hoists ZENDNNL_INLINE_INIT(
+        {0});
 
 } // namespace test_api
 

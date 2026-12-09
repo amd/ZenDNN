@@ -29,6 +29,8 @@
 #include <cstdint>
 #include <string>
 
+#include "common/zendnnl_api.hpp"
+
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
@@ -77,12 +79,14 @@ bool parse_single_expert_block(
 
 namespace test_api {
 /// A knob for the lifetime of a test; nullptr uses the cached env value.
-inline std::atomic<const SingleExpertBlockConfig *>
-        s_single_expert_block_override {nullptr};
+ZENDNNL_INLINE_DATA std::atomic<const SingleExpertBlockConfig *>
+        s_single_expert_block_override ZENDNNL_INLINE_INIT({nullptr});
 /// `0` / `1` force `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_KSPLIT`; `-1` env.
-inline std::atomic<int> s_grp_matmul_single_expert_ksplit_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_ksplit_override ZENDNNL_INLINE_INIT({-1});
 /// Calls `single_expert_plan_execute` ran, for tests to confirm a plan ran.
-inline std::atomic<int> s_single_expert_executor_runs {0};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_single_expert_executor_runs ZENDNNL_INLINE_INIT({0});
 } // namespace test_api
 
 const SingleExpertBlockConfig &get_single_expert_block_knob();

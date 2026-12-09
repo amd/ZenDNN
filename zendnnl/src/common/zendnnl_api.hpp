@@ -72,4 +72,29 @@
 #define ZENDNNL_API
 #endif
 
+/*
+ * ZENDNNL_INLINE_DATA / ZENDNNL_INLINE_INIT - for header inline variables that
+ * code outside the library also reads or writes, such as the test_api hooks:
+ *
+ *     ZENDNNL_INLINE_DATA std::atomic<bool> s_flag ZENDNNL_INLINE_INIT({false});
+ *
+ * A Windows DLL and each binary that links it would otherwise hold separate
+ * copies of an inline variable. The DLL defines and exports the variable, and
+ * a consumer of the DLL imports it; MSVC rejects an initializer on dllimport
+ * data, so the consumer gets only the declaration. Everywhere else this is a
+ * plain inline variable. thread_local variables cannot be imported.
+ */
+#if (defined(_WIN32) || defined(__CYGWIN__)) && defined(ZENDNNL_DLL)
+#if defined(ZENDNNL_DLL_EXPORTS)
+#define ZENDNNL_INLINE_DATA inline __declspec(dllexport)
+#define ZENDNNL_INLINE_INIT(...) __VA_ARGS__
+#else
+#define ZENDNNL_INLINE_DATA extern __declspec(dllimport)
+#define ZENDNNL_INLINE_INIT(...)
+#endif
+#else
+#define ZENDNNL_INLINE_DATA inline
+#define ZENDNNL_INLINE_INIT(...) __VA_ARGS__
+#endif
+
 #endif // _ZENDNNL_API_HPP_

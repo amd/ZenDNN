@@ -55,6 +55,7 @@
 #include <memory>
 #include <vector>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/group_matmul_parallel_common.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/formats/formats.hpp"
 
@@ -140,7 +141,8 @@ namespace test_api {
 
 /// Test-only: while set, every expert's allocation in `prepack` fails inside
 /// its parallel loop, as when memory runs out.
-inline std::atomic<bool> s_pack_allocation_fails {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_pack_allocation_fails ZENDNNL_INLINE_INIT({false});
 
 } // namespace test_api
 

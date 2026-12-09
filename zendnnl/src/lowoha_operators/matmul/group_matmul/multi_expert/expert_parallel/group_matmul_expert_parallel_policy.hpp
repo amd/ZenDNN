@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "../../common/group_matmul_parallel_common.hpp"
+#include "common/zendnnl_api.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -53,16 +54,19 @@ namespace test_api {
 // `ZENDNNL_GRP_MATMUL_DECODE_ALGO5_GATE` off / on for a test's lifetime.  The
 // getters below latch their env read, so a mid-process `setenv` cannot flip
 // the path; every atom here exists for that reason.
-inline std::atomic<int> s_grp_matmul_decode_algo5_gate_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_decode_algo5_gate_override ZENDNNL_INLINE_INIT({-1});
 
 // Prompt twin of the atom above
 // (`ZENDNNL_GRP_MATMUL_PROMPT_ALGO5_GATE`).
-inline std::atomic<int> s_grp_matmul_prompt_algo5_gate_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_prompt_algo5_gate_override ZENDNNL_INLINE_INIT({-1});
 
 // Forces the fused W13 -> act -> W2 pipeline
 // (`ZENDNNL_GRP_MATMUL_ALGO5_VERTICAL_FUSION`) off / on, so a gtest can A/B it
 // against the two-pass over the same buffers.
-inline std::atomic<int> s_grp_matmul_algo5_vertical_fusion_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_algo5_vertical_fusion_override ZENDNNL_INLINE_INIT({-1});
 
 } // namespace test_api
 

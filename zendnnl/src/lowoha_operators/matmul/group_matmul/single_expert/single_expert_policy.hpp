@@ -44,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_env.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
@@ -90,35 +91,47 @@ namespace test_api {
 // a test.  Needed because the getter caches its env read in a
 // function-local `static const`, so a gtest cannot A/B the rule by
 // setting the env var after the first call has already latched it.
-inline std::atomic<int> s_grp_matmul_dense_decode_ntile_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_dense_decode_ntile_override ZENDNNL_INLINE_INIT({-1});
 
 // A `single_expert_dtype` mask for
 // `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_PROMPT_TILE` for the lifetime of a test;
 // `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_single_expert_prompt_tile_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_prompt_tile_override ZENDNNL_INLINE_INIT(
+                {-1});
 
 // A `single_expert_dtype` mask for
 // `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_DECODE_TILE` for the lifetime of a test;
 // `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_single_expert_decode_tile_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_decode_tile_override ZENDNNL_INLINE_INIT(
+                {-1});
 
 // A `single_expert_dtype` mask for `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_FORCE_CK`
 // for the lifetime of a test; `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_single_expert_force_ck_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_force_ck_override ZENDNNL_INLINE_INIT({-1});
 
 // `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_PROMPT_KC` for the lifetime of a test;
 // `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_single_expert_prompt_kc_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_prompt_kc_override ZENDNNL_INLINE_INIT({-1});
 
 // `single_expert_dtype` masks for
 // `ZENDNNL_GRP_MATMUL_SINGLE_EXPERT_{PROMPT,DECODE}_BALANCE` for the lifetime
 // of a test; `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_single_expert_prompt_balance_override {-1};
-inline std::atomic<int> s_grp_matmul_single_expert_decode_balance_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_prompt_balance_override ZENDNNL_INLINE_INIT(
+                {-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_single_expert_decode_balance_override ZENDNNL_INLINE_INIT(
+                {-1});
 
 // `ZENDNNL_GRP_MATMUL_N_TILE_OVERSUB` for the lifetime of a test; `-1` uses
 // the cached env value.
-inline std::atomic<int> s_grp_n_tile_oversub_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_n_tile_oversub_override ZENDNNL_INLINE_INIT({-1});
 
 } // namespace test_api
 

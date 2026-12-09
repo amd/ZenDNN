@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <limits>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 
 namespace zendnnl {
@@ -170,25 +171,31 @@ inline int get_grp_matmul_algo() {
 // is cleared on scope exit, including on test failure / fixture
 // teardown.
 namespace test_api {
-inline std::atomic<int> s_grp_n_rounds_mode_override {-1};
-inline std::atomic<int> s_grp_matmul_custom_kernel_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_n_rounds_mode_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_override ZENDNNL_INLINE_INIT({-1});
 // Fused-MoE arena knob.  Needed because the getter latches in a
 // `static const`, so a test that flips the env with setenv changes
 // nothing and silently compares a configuration against itself.
 // Sentinel `-1` = no override (env / default).
-inline std::atomic<int> s_grp_matmul_fused_moe_tight_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_fused_moe_tight_override ZENDNNL_INLINE_INIT({-1});
 // ALGO 3 fused-epilogue knob.  Same latching problem as the arena knob
 // above.  Sentinel `-1` = no override (env / default).
-inline std::atomic<int> s_grp_n_tile_fused_act_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_n_tile_fused_act_override ZENDNNL_INLINE_INIT({-1});
 // DQ-INT8 CK sub-knob — independent from the master CK switch so
 // tests / deployments can toggle the int8 fast path without
 // disturbing the bf16 path.  Sentinel `-1` = no override (env / default).
-inline std::atomic<int> s_grp_matmul_custom_kernel_int8_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_int8_override ZENDNNL_INLINE_INIT({-1});
 // FP16 CK sub-knob — independent from the master CK switch and the
 // int8 sub-knob so tests / deployments can A/B the native
 // AVX-512-FP16 fast path in isolation.  Sentinel `-1` = no override
 // (env / default).
-inline std::atomic<int> s_grp_matmul_custom_kernel_f16_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_f16_override ZENDNNL_INLINE_INIT({-1});
 // NOTE: `s_grp_matmul_custom_kernel_n_tile_override` and
 // `s_grp_n_tile_strategy_override` moved to `group_matmul_n_tile.hpp`
 // (Section A.3) together with the rest of the N-tile override atoms.
@@ -203,7 +210,8 @@ inline std::atomic<int> s_grp_matmul_custom_kernel_f16_override {-1};
 //   * any non-negative value other than 32 / 64 → clamped to 0 by
 //     the getter, matching the env-parse "validate or treat as
 //     unset" behaviour.
-inline std::atomic<int> s_grp_matmul_custom_kernel_nr_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_nr_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `-1` = no override. Settable values: 0 (explicit legacy
 // 3-rule cascade), {1,2,3,5,6} (force the matching generic ALGO), and 4
@@ -221,8 +229,10 @@ inline std::atomic<int> s_grp_matmul_custom_kernel_nr_override {-1};
 //                  generic routing sees the inherited default (2 prompt /
 //                  3 decode).
 //   * > 6        — invalid: inherits the default and is not a policy pin.
-inline std::atomic<int> s_grp_matmul_auto_prompt_algo_override {-1};
-inline std::atomic<int> s_grp_matmul_auto_decode_algo_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_auto_prompt_algo_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_auto_decode_algo_override ZENDNNL_INLINE_INIT({-1});
 
 // NOTE: `s_grp_matmul_dense_decode_ntile_override`,
 // `s_grp_matmul_single_expert_*_override` and their `test_api_*_override()`
@@ -238,14 +248,16 @@ inline std::atomic<int> s_grp_matmul_auto_decode_algo_override {-1};
 // `get_grp_matmul_enable_group_dq()` latches its env read, so a plain
 // `setenv` after any prior library call is invisible; a test that wants
 // the per-expert DQ fallback must use this.
-inline std::atomic<int> s_grp_matmul_enable_group_dq_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_enable_group_dq_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `-1` = no override (use the cached env path).  `0` / `1` force
 // `ZENDNNL_GRP_MATMUL_KBLOCK` off / on, and `2` restores the automatic
 // policy, so a gtest can A/B the K-blocked kernel against the straight-line
 // one inside a single process — the getter caches its env read, so the env
 // var alone cannot flip the path once latched.
-inline std::atomic<int> s_grp_matmul_kblock_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_kblock_override ZENDNNL_INLINE_INIT({-1});
 
 // Sentinel `-1` = no override (use cached env path).  Settable values
 // 0..6 mirror the requested selector surface (`0` = AUTO,
@@ -255,9 +267,11 @@ inline std::atomic<int> s_grp_matmul_kblock_override {-1};
 // sets the env-var AND stores into this atomic so that any gtest using
 // `AlgoEnvGuard(N)` continues to flip the effective algo mid-process —
 // without paying the `std::getenv` cost on every production call site.
-inline std::atomic<int> s_grp_matmul_algo_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_algo_override ZENDNNL_INLINE_INIT({-1});
 // Override of `get_grp_matmul_algo_legacy` (-1 = none, 0 = off, 1 = on).
-inline std::atomic<int> s_grp_matmul_algo_legacy_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_algo_legacy_override ZENDNNL_INLINE_INIT({-1});
 
 // NOTE: `s_grp_matmul_n_tile_heavy_threshold_override` moved to
 // `group_matmul_n_tile.hpp` (Section A.3) together with the rest of
@@ -284,14 +298,17 @@ inline std::atomic<int> s_grp_matmul_algo_legacy_override {-1};
 //   * 0 → ON returns false; 1 (or any other positive value) → ON
 //     returns true.  Mirrors the env-parse "0 means off, anything
 //     else means on" convention of `get_grp_n_tile_fused_act()`.
-inline std::atomic<int> s_grp_matmul_custom_kernel_subtile_per_expert_override {
-        -1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_custom_kernel_subtile_per_expert_override
+                ZENDNNL_INLINE_INIT({-1});
 
 // Gated-activation form knobs (`get_grp_matmul_gelu_tanh`,
 // `get_grp_matmul_fast_act`).  Sentinel `-1` = no override (env / default);
 // 0 / 1 = off / on.
-inline std::atomic<int> s_grp_matmul_gelu_tanh_override {-1};
-inline std::atomic<int> s_grp_matmul_fast_act_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_gelu_tanh_override ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_fast_act_override ZENDNNL_INLINE_INIT({-1});
 
 // Last `execution_path` string set by `group_matmul_direct` on a
 // successful return.  Read-only inspection hook for tests that need
@@ -318,17 +335,21 @@ inline std::atomic<int> s_grp_matmul_fast_act_override {-1};
 //   tax on multi-rank serving deployments that have no use for
 //   the test hook.  Same pattern as `s_capture_phase_b` (see
 //   `group_matmul_n_tile.hpp`).
-inline std::atomic<bool> s_capture_execution_path {false};
-inline std::atomic<const char *> s_last_group_matmul_direct_execution_path {
-        nullptr};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_capture_execution_path ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<const char *>
+        s_last_group_matmul_direct_execution_path ZENDNNL_INLINE_INIT(
+                {nullptr});
 
 // Whether a deep-K K-blocked custom-kernel tile ran (BF16 or symmetric INT8).
 // Gated by its own capture flag because the decision sits per TILE, not per
 // call: an unconditional store would write a shared line from every worker on
 // every tile.  The gating load is of a flag that only a test ever flips, so it
 // stays in shared state and costs nothing in production.
-inline std::atomic<bool> s_capture_kblock {false};
-inline std::atomic<bool> s_last_kblock_used {false};
+ZENDNNL_INLINE_DATA std::atomic<bool> s_capture_kblock ZENDNNL_INLINE_INIT(
+        {false});
+ZENDNNL_INLINE_DATA std::atomic<bool> s_last_kblock_used ZENDNNL_INLINE_INIT(
+        {false});
 
 // NOTE: The M-tile (ALGO 2) branch-tag capture hook —
 // `s_capture_m_tile_path`, `s_last_m_tile_path`, and the

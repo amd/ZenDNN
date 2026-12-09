@@ -32,6 +32,7 @@
 #include <limits>
 #include <shared_mutex>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe.hpp"
 
 namespace zendnnl {
@@ -189,19 +190,26 @@ enum class w4_reduction_path_t : uint8_t {
 /// activity or merely entering the public API cannot satisfy it.  The path is
 /// written only while capture is armed; an all-inactive call deliberately
 /// records its early return without advancing the completion counter.
-inline std::atomic<bool> s_capture_native_w4 {false};
-inline std::atomic<uint64_t> s_native_w4_completed {0};
-inline std::atomic<w4_reduction_path_t> s_last_w4_reduction_path {
-        w4_reduction_path_t::none};
+ZENDNNL_INLINE_DATA std::atomic<bool> s_capture_native_w4 ZENDNNL_INLINE_INIT(
+        {false});
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_native_w4_completed ZENDNNL_INLINE_INIT({0});
+ZENDNNL_INLINE_DATA std::atomic<w4_reduction_path_t> s_last_w4_reduction_path
+        ZENDNNL_INLINE_INIT({w4_reduction_path_t::none});
 /// One-shot failure injection between mutation-sentinel and cache insertion.
 /// Used to verify strong exception safety before caller storage is overwritten.
-inline std::atomic<bool> s_fail_inplace_registration_after_sentinel {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_fail_inplace_registration_after_sentinel ZENDNNL_INLINE_INIT({false});
 /// Deterministic synchronization hooks for the mixed generic/routed race test.
 /// Dormant unless explicitly armed by that test.
-inline std::atomic<bool> s_pause_generic_with_storage_guard {false};
-inline std::atomic<bool> s_generic_storage_guard_entered {false};
-inline std::atomic<bool> s_capture_inplace_pack_request {false};
-inline std::atomic<bool> s_inplace_pack_requested {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_pause_generic_with_storage_guard ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_generic_storage_guard_entered ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_capture_inplace_pack_request ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_inplace_pack_requested ZENDNNL_INLINE_INIT({false});
 
 } // namespace test_api
 

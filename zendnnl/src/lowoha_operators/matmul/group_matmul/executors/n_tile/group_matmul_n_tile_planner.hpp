@@ -117,6 +117,7 @@
 #include <cstdint>
 
 #include "../../common/group_matmul_parallel_common.hpp"
+#include "common/zendnnl_api.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -565,8 +566,9 @@ struct PhaseBSnapshot {
     bool se_balanced = false;
 };
 
-inline std::atomic<bool> s_capture_phase_b {false};
-inline PhaseBSnapshot s_last_phase_b_snapshot;
+ZENDNNL_INLINE_DATA std::atomic<bool> s_capture_phase_b ZENDNNL_INLINE_INIT(
+        {false});
+ZENDNNL_INLINE_DATA PhaseBSnapshot s_last_phase_b_snapshot;
 
 } // namespace test_api
 

@@ -149,6 +149,7 @@
 #include "common/bfloat16.hpp"
 #include "common/data_types.hpp"
 #include "common/error_status.hpp"
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/group_matmul_direct.hpp"
 #include "ukernel/bf16_microkernel.hpp"
 #include "ukernel/f16_microkernel.hpp"
@@ -163,7 +164,8 @@ namespace matmul {
 namespace test_api {
 /// Forces `custom_kernel::u8_src_pays()` for the lifetime of a test: 0 off,
 /// 1 on; `-1` keeps the CPU check.
-inline std::atomic<int> s_ck_u8_src_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int> s_ck_u8_src_override ZENDNNL_INLINE_INIT(
+        {-1});
 } // namespace test_api
 
 namespace custom_kernel {

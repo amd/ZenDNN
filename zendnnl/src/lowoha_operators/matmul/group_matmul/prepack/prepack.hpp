@@ -89,6 +89,7 @@
 #include <type_traits>
 
 #include "common/data_types.hpp"
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/ck_enable.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/w4_format.hpp"
 #include "lowoha_operators/matmul/group_matmul/group_matmul_direct.hpp"
@@ -850,7 +851,8 @@ void clear_last_invocation_stats();
 /// the test (via `LastInvocationCaptureGuard`); production code never
 /// touches it.  `inline` so the single definition lives in the header
 /// (same pattern as `s_capture_execution_path`).
-inline std::atomic<bool> s_capture_last_invocation {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_capture_last_invocation ZENDNNL_INLINE_INIT({false});
 
 } // namespace test_api
 

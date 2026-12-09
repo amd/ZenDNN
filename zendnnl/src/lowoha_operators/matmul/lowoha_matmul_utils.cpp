@@ -23,6 +23,7 @@
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
+#include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
@@ -34,6 +35,23 @@
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
+
+namespace {
+thread_local bool tls_grp_auto_track_inplace_mutation = false;
+} // namespace
+
+bool is_grp_auto_mutation_tracking_active() {
+    return tls_grp_auto_track_inplace_mutation;
+}
+
+void set_grp_auto_mutation_tracking(bool enable) {
+    tls_grp_auto_track_inplace_mutation = enable;
+}
+
+rewritten_weights_t &rewritten_weights() {
+    static auto *registry = new rewritten_weights_t;
+    return *registry;
+}
 
 // Global mutex for thread-safe lowoha operations (cache, auto-tuner map, etc.)
 std::mutex &get_lowoha_mutex() {

@@ -77,6 +77,8 @@
 #include <string>
 #include <vector>
 
+#include "common/zendnnl_api.hpp"
+
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
@@ -283,9 +285,10 @@ void sanitize(Tunables &t, int row_align, int min_mr);
 
 namespace test_api {
 /// Per-knob gtest override, stored as value + 1 (0 = none).
-inline std::atomic<int> s_override[kNumKnobs] {};
+ZENDNNL_INLINE_DATA std::atomic<int> s_override[kNumKnobs] ZENDNNL_INLINE_INIT(
+        {});
 /// Calls served by the prompt tile executor (engagement probe for tests).
-inline std::atomic<long> s_calls_served {0};
+ZENDNNL_INLINE_DATA std::atomic<long> s_calls_served ZENDNNL_INLINE_INIT({0});
 
 class ScopedOverride {
 public:

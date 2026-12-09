@@ -30,6 +30,7 @@
 
 #include "common/op_config.hpp"
 #include "common/post_op.hpp"
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/lru_cache/lru_cache.hpp"
 #include "lowoha_operators/matmul/lru_cache/zendnnl_key.hpp"
 #include "lowoha_operators/reorder/reorder_format_tag.hpp"
@@ -566,18 +567,23 @@ static inline int32_t warm_wct_for_full_weight(int32_t weight_cache_type) {
 // older WC=2 snapshot, so it cannot distinguish a grouped reorder from an
 // unrelated scalar/BMM reorder. Group dispatch scopes this TLS flag around
 // preparation and execution; scalar paths leave it false.
-inline thread_local bool tls_grp_auto_track_inplace_mutation = false;
+//
+// The flag is thread_local and defined in the library: a Windows binary that
+// links the DLL cannot import thread_local data, so code outside the library,
+// such as the tests, must reach it through these functions.
+ZENDNNL_API bool is_grp_auto_mutation_tracking_active();
+ZENDNNL_API void set_grp_auto_mutation_tracking(bool enable);
 
 class scoped_grp_auto_mutation_tracking {
 public:
     explicit scoped_grp_auto_mutation_tracking(bool enable = false)
-        : previous_(tls_grp_auto_track_inplace_mutation) {
-        tls_grp_auto_track_inplace_mutation = enable;
+        : previous_(is_grp_auto_mutation_tracking_active()) {
+        set_grp_auto_mutation_tracking(enable);
     }
     ~scoped_grp_auto_mutation_tracking() {
-        tls_grp_auto_track_inplace_mutation = previous_;
+        set_grp_auto_mutation_tracking(previous_);
     }
-    void set(bool enable) { tls_grp_auto_track_inplace_mutation = enable; }
+    void set(bool enable) { set_grp_auto_mutation_tracking(enable); }
 
     scoped_grp_auto_mutation_tracking(const scoped_grp_auto_mutation_tracking &)
             = delete;
@@ -588,10 +594,6 @@ public:
 private:
     bool previous_;
 };
-
-static inline bool is_grp_auto_mutation_tracking_active() {
-    return tls_grp_auto_track_inplace_mutation;
-}
 
 /// The backends whose reorder at weight cache mode 2 rewrites a caller's
 /// weight buffer in place.
@@ -611,10 +613,9 @@ struct rewritten_weights_t {
     std::atomic<size_t> count {0};
 };
 
-inline rewritten_weights_t &rewritten_weights() {
-    static auto *registry = new rewritten_weights_t;
-    return *registry;
-}
+/// Defined in the library, so that a Windows binary that links the DLL, such
+/// as the tests, records into and reads the library's registry.
+ZENDNNL_API rewritten_weights_t &rewritten_weights();
 
 inline void record_weights_rewritten_in_place(
         const void *weights, const weight_rewriter by) {

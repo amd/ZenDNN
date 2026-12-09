@@ -95,6 +95,7 @@
 #include <vector>
 
 #include "../../common/group_matmul_parallel_common.hpp"
+#include "common/zendnnl_api.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -291,59 +292,79 @@ namespace test_api {
 
 /// Dormant test-only counters: while armed, the calls `execute` and
 /// `execute_grouped` completed and the routed layer entries `execute` made.
-inline std::atomic<bool> s_capture_ntile_flat_parallel {false};
-inline std::atomic<uint64_t> s_ntile_flat_parallel_completed {0};
-inline std::atomic<uint64_t> s_ntile_flat_parallel_grouped_completed {0};
-inline std::atomic<uint64_t> s_ntile_flat_parallel_layer_entries {0};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_capture_ntile_flat_parallel ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_completed ZENDNNL_INLINE_INIT({0});
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_grouped_completed ZENDNNL_INLINE_INIT({0});
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_layer_entries ZENDNNL_INLINE_INIT({0});
 
 /// Test-only pin of whether DA8W8 layers prepacked from now on run the
 /// kernels that read source bytes XOR-ed with 0x80: -1 leaves it to the CPU,
 /// 0 and 1 force it off and on.
-inline std::atomic<int> s_ntile_flat_parallel_u8_src_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_ntile_flat_parallel_u8_src_override ZENDNNL_INLINE_INIT({-1});
 /// Counts, while `s_capture_ntile_flat_parallel` is set, the calls of either
 /// API that ran the kernels that read source bytes XOR-ed with 0x80.
-inline std::atomic<uint64_t> s_ntile_flat_parallel_u8_src_calls {0};
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_u8_src_calls ZENDNNL_INLINE_INIT({0});
 
 /// Test-only pin of whether a decode call's threads run their own units
 /// first: -1 leaves it to the team size, 0 forces queue order, 1 own units.
-inline std::atomic<int> s_ntile_flat_parallel_own_units_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_ntile_flat_parallel_own_units_override ZENDNNL_INLINE_INIT({-1});
 
 /// The last call's unit queue, while `s_capture_ntile_flat_parallel` is
 /// set: its units, whether they swept L2-sized column chunks, whether it was
 /// planned shared (its units cut into chunks the threads share), and the
 /// chunks it planned: a shared unit's chunks, one for any other unit.
-inline std::atomic<int> s_ntile_flat_parallel_last_units {0};
-inline std::atomic<bool> s_ntile_flat_parallel_last_sweep {false};
-inline std::atomic<bool> s_ntile_flat_parallel_last_shared {false};
-inline std::atomic<uint64_t> s_ntile_flat_parallel_last_chunks {0};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_ntile_flat_parallel_last_units ZENDNNL_INLINE_INIT({0});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_last_sweep ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_last_shared ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_last_chunks ZENDNNL_INLINE_INIT({0});
 /// Counts, while `s_capture_ntile_flat_parallel` is set, the chunks calls
 /// run, so a test can check each planned chunk ran once.
-inline std::atomic<uint64_t> s_ntile_flat_parallel_chunks_run {0};
+ZENDNNL_INLINE_DATA std::atomic<uint64_t>
+        s_ntile_flat_parallel_chunks_run ZENDNNL_INLINE_INIT({0});
 /// Test-only, while `s_capture_ntile_flat_parallel` is set and this is a
 /// unit's index in a shared queue (-1: none): the thread that runs the
 /// unit's first chunk holds it, unfinished, until another thread takes one of
 /// the unit's chunks or two seconds pass, so the unit ends on that chunk;
 /// `s_ntile_flat_parallel_held_unit_shared` says whether one did.
-inline std::atomic<int> s_ntile_flat_parallel_hold_unit {-1};
-inline std::atomic<bool> s_ntile_flat_parallel_held_unit_shared {false};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_ntile_flat_parallel_hold_unit ZENDNNL_INLINE_INIT({-1});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_held_unit_shared ZENDNNL_INLINE_INIT({false});
 
 /// Test-only: while `s_pause_ntile_flat_parallel` is set, a routed call waits
 /// at the start of `execute`, after setting `s_ntile_flat_parallel_paused`.
-inline std::atomic<bool> s_pause_ntile_flat_parallel {false};
-inline std::atomic<bool> s_ntile_flat_parallel_paused {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_pause_ntile_flat_parallel ZENDNNL_INLINE_INIT({false});
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_paused ZENDNNL_INLINE_INIT({false});
 /// Test-only: while set, the next pack lookup flushes N-tile flat parallel's
 /// state between finding its weights and publishing their packs, and clears the
 /// flag.
-inline std::atomic<bool> s_ntile_flat_parallel_flush_before_publish {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_flush_before_publish ZENDNNL_INLINE_INIT({false});
 /// Test-only: while set, the next `group_matmul_direct` call flushes ALGO
 /// 4's state right after it reads the flush count, and clears the flag.
-inline std::atomic<bool> s_ntile_flat_parallel_flush_after_entry {false};
+ZENDNNL_INLINE_DATA std::atomic<bool>
+        s_ntile_flat_parallel_flush_after_entry ZENDNNL_INLINE_INIT({false});
 /// Test-only: the next flush calls this after its first step, dropping the
 /// store, and clears it.
-inline std::atomic<void (*)()> s_ntile_flat_parallel_during_flush {nullptr};
+ZENDNNL_INLINE_DATA std::atomic<void (*)()>
+        s_ntile_flat_parallel_during_flush ZENDNNL_INLINE_INIT({nullptr});
 /// The packs alive, whoever keeps them: the store, a call site, a routed
 /// layer or a call.
-inline std::atomic<int64_t> s_ntile_flat_parallel_live_packs {0};
+ZENDNNL_INLINE_DATA std::atomic<int64_t>
+        s_ntile_flat_parallel_live_packs ZENDNNL_INLINE_INIT({0});
 
 /// How many layers have their state kept.
 size_t ntile_flat_parallel_layers();

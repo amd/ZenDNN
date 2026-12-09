@@ -136,9 +136,38 @@ case "$MODE" in
         if [ "$FAILED" -eq 1 ]; then
             echo ""
             echo "Formatting check FAILED. Run 'scripts/check_format.sh --fix' to auto-format."
-            exit 1
+        else
+            echo "All files are correctly formatted."
         fi
-        echo "All files are correctly formatted."
+
+        # A plain inline variable in a header gets one copy per Windows module,
+        # so a test hook set in gtests.exe would not be seen by zendnnl.dll.
+        # Atomics and s_* hooks in zendnnl/src headers must use
+        # ZENDNNL_INLINE_DATA (common/zendnnl_api.hpp).
+        echo "Checking zendnnl/src headers for plain inline hook variables..."
+        DATA_FAILED=0
+        REAL_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
+        INLINE_DATA_RE='^\s*(static\s+)?inline\s+(thread_local\s+)?(std::atomic<.*>(\s*$|\s+[A-Za-z_][A-Za-z_0-9]*(\[[^]]*\])?\s*(\{|=|;))|[^()=;]*[[:space:]*]s_[A-Za-z_0-9]+(\[[^]]*\])?\s*(\{|=|;))'
+        while IFS= read -r file; do
+            rel="${file#"$REPO_ROOT"/}"
+            case "${rel#"$REAL_ROOT"/}" in
+                zendnnl/src/*.h|zendnnl/src/*.hpp) ;;
+                *) continue ;;
+            esac
+            if grep -HnE "$INLINE_DATA_RE" "$file" \
+                    | grep -vE '\bconstexpr\b|\binline\s+(thread_local\s+)?const\s+[^*<]*$'; then
+                DATA_FAILED=1
+            fi
+        done <<< "$FILES"
+
+        if [ "$DATA_FAILED" -eq 1 ]; then
+            echo ""
+            echo "Inline hook variable check FAILED: declare the lines above with"
+            echo "ZENDNNL_INLINE_DATA and ZENDNNL_INLINE_INIT (common/zendnnl_api.hpp)."
+        else
+            echo "No plain inline hook variables found."
+        fi
+        [ "$FAILED" -eq 0 ] && [ "$DATA_FAILED" -eq 0 ] || exit 1
         ;;
     --fix)
         echo "Formatting files in-place..."

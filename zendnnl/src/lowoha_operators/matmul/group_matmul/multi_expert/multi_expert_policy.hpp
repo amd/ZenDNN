@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "common/zendnnl_api.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_env.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_n_split.hpp"
@@ -52,7 +53,8 @@ inline bool grp_matmul_auto_algo3_layer(bool ck_family, int layer_experts) {
 namespace test_api {
 // A `single_expert_dtype` mask for `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` for
 // the lifetime of a test; `-1` uses the cached env value.
-inline std::atomic<int> s_grp_matmul_multi_expert_algo3_override {-1};
+ZENDNNL_INLINE_DATA std::atomic<int>
+        s_grp_matmul_multi_expert_algo3_override ZENDNNL_INLINE_INIT({-1});
 } // namespace test_api
 
 /// `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3`: the dtypes (`single_expert_dtype`
