@@ -32,13 +32,13 @@ namespace lowoha {
  *
  * Values describe bytes, not execution policy. The descriptor is input-only:
  * callers pass the same value to reorder and MatMul. @c any is resolved
- * independently by both APIs from the weight dtype.
+ * independently by both APIs from the effective source/weight contract.
  */
 enum class packed_format : uint32_t {
     aocl_dlp = 0, ///< AOCL-DLP blocked weight layout.
     native_brgemm = 1, ///< Native BRGEMM NR32 weight layout.
     moe_custom_kernel = 2, ///< Group-matmul custom-kernel weight layout.
-    any = 3, ///< Supported MatMul env algo, else BF16 native/others AOCL.
+    any = 3, ///< Matching env algo; A16W4 AOCL, otherwise native BRGEMM.
     unspecified = 4, ///< Explicit invalid/unknown provenance sentinel.
     moe_custom_kernel_split_halves = 5, ///< CK pack derived from [gate | up].
 };
@@ -80,8 +80,9 @@ constexpr const char *packed_format_name(packed_format format) noexcept {
  * object. Dimensions, strides, quantization, threading and capacity stay in
  * their existing reorder/MatMul parameters rather than being duplicated here.
  * For any, supported ZENDNNL_MATMUL_ALGO values select the matching
- * format; otherwise BF16 and s8 resolve native and all other weight dtypes
- * resolve AOCL-DLP. Runtime resolution ISA-gates the two native defaults.
+ * format; otherwise BF16-source S4/U4 WOQ resolves AOCL-DLP and every other
+ * supported contract resolves native BRGEMM. The runtime resolver also falls
+ * back to AOCL-DLP when the host cannot execute the implicit native default.
  */
 struct reorder_format_tag {
     packed_format format = packed_format::any;
@@ -95,18 +96,31 @@ struct reorder_format_tag {
     }
 };
 
+constexpr packed_format resolve_packed_format(packed_format format,
+        common::data_type_t wei_dtype, common::data_type_t src_dtype) noexcept {
+    if (format != packed_format::any) return format;
+    if (src_dtype == common::data_type_t::bf16
+            && (wei_dtype == common::data_type_t::s4
+                    || wei_dtype == common::data_type_t::u4))
+        return packed_format::aocl_dlp;
+    return packed_format::native_brgemm;
+}
+
+/// Backward-compatible dtype-only query. Without a source contract this cannot
+/// identify A16W4 and therefore returns the generic weight-family default.
 constexpr packed_format resolve_packed_format(
         packed_format format, common::data_type_t wei_dtype) noexcept {
-    if (format != packed_format::any) return format;
-    return wei_dtype == common::data_type_t::bf16
-                    || wei_dtype == common::data_type_t::s8
-            ? packed_format::native_brgemm
-            : packed_format::aocl_dlp;
+    return resolve_packed_format(format, wei_dtype, common::data_type_t::none);
+}
+
+constexpr packed_format resolve_packed_format(const reorder_format_tag &tag,
+        common::data_type_t wei_dtype, common::data_type_t src_dtype) noexcept {
+    return resolve_packed_format(tag.format, wei_dtype, src_dtype);
 }
 
 constexpr packed_format resolve_packed_format(
         const reorder_format_tag &tag, common::data_type_t wei_dtype) noexcept {
-    return resolve_packed_format(tag.format, wei_dtype);
+    return resolve_packed_format(tag, wei_dtype, common::data_type_t::none);
 }
 
 constexpr bool is_format_directed_matmul_algo(
@@ -153,15 +167,22 @@ constexpr bool packed_format_matches_matmul_algo(
 }
 
 constexpr packed_format resolve_packed_format(const reorder_format_tag &tag,
-        common::data_type_t wei_dtype,
+        common::data_type_t wei_dtype, common::data_type_t src_dtype,
         common::matmul_algo_t configured_algo) noexcept {
     if (tag.format != packed_format::any)
-        return resolve_packed_format(tag, wei_dtype);
+        return resolve_packed_format(tag, wei_dtype, src_dtype);
     const packed_format configured
             = packed_format_for_matmul_algo(configured_algo);
     return configured != packed_format::unspecified
             ? configured
-            : resolve_packed_format(tag, wei_dtype);
+            : resolve_packed_format(tag, wei_dtype, src_dtype);
+}
+
+constexpr packed_format resolve_packed_format(const reorder_format_tag &tag,
+        common::data_type_t wei_dtype,
+        common::matmul_algo_t configured_algo) noexcept {
+    return resolve_packed_format(
+            tag, wei_dtype, common::data_type_t::none, configured_algo);
 }
 
 } // namespace lowoha

@@ -2508,10 +2508,10 @@ TEST(NativeBrgemmRefusal, BroadSuitesTakeOnlyRefusalsTheirCallsExplain) {
             "refused a call these tests expect it to serve");
 }
 
-// With the process algorithm unset, the implicit BF16×BF16 and valid raw INT8
-// defaults ask for native BRGEMM. A safe refusal still hands raw weights to the
-// default route; a form that route cannot compute retains native's status.
-TEST(NativeBrgemmRefusal, UnsetCallsFollowTheScopedBf16AndInt8Defaults) {
+// With the process algorithm unset, each supported implicit dtype family asks
+// for native BRGEMM. A safe refusal still hands raw weights to the default
+// route; a form that route cannot compute retains native's status.
+TEST(NativeBrgemmRefusal, UnsetCallsFollowTheScopedDtypeDefaults) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
     const nt::algo_pin_t pin(matmul_algo_t::none);

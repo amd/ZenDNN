@@ -28,6 +28,7 @@
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_brgemm_looper.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/gemm_descriptor.hpp"
@@ -94,6 +95,35 @@ native_layout_query_t native_layout_query_for(
                 : -1;
     }
     return q;
+}
+
+bool is_default_native_matmul(const matmul_params &params) {
+    if (!native_default_isa(params.dtypes.wei)) return false;
+    switch (params.dtypes.wei) {
+        case data_type_t::bf16: return params.dtypes.src == data_type_t::bf16;
+        case data_type_t::f32: return params.dtypes.src == data_type_t::f32;
+        case data_type_t::f16: return params.dtypes.src == data_type_t::f16;
+        case data_type_t::s8:
+            if (params.packing.pack_format_b != 0) return false;
+            return is_default_native_int8(params);
+        case data_type_t::s4:
+            // GGML Q4 normalization remains an explicitly selected native
+            // path. The automatic INT4 compute route is DA8W4 only.
+            if (params.packing.pack_format_b != 0) return false;
+            if (is_w4a8_config(params)) return true;
+            // Static DA8W4 permits an omitted source scale. Selection must
+            // happen before prepare_direct_call materializes its per-row ones.
+            return params.dtypes.src == data_type_t::s8
+                    && params.dtypes.compute == data_type_t::s8
+                    && (params.dtypes.dst == data_type_t::bf16
+                            || params.dtypes.dst == data_type_t::f32)
+                    && !params.dynamic_quant
+                    && params.quant_params.src_scale.buff == nullptr
+                    && params.quant_params.src_zp.buff == nullptr
+                    && params.quant_params.wei_zp.buff == nullptr
+                    && has_quant_scale_metadata(params.quant_params.wei_scale);
+        default: return false;
+    }
 }
 
 namespace {
@@ -588,9 +618,9 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
     }
     // AOCL-DLP and oneDNN record caller buffers they rewrote at WC=2. Their
     // images are not raw native input. This also closes the legacy-image case
-    // for the implicit BF16 and INT8 native defaults; explicit non-native
-    // calls on those weights are kept out of place so they cannot create a
-    // new conflicting image.
+    // for implicit native defaults; explicit non-native calls of those
+    // families are kept out of place so they cannot create a conflicting
+    // image.
     if (weights_rewritten_in_place(weight)) {
         return refuse(
                 "a buffer another backend rewrote in place", status_t::failure);
@@ -673,18 +703,16 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                 = effective_weight_cache_type(params.weight_cache_type);
         ref.weight_cache_mode = mode == 2 && !process_blocked ? 1 : mode;
     }
-    // The implicit BF16 and INT8 defaults race legacy AOCL/oneDNN WC=2
-    // publication unless their image check and this native raw read share one
-    // lease. Keep the lease narrowly on that out-of-place path:
-    // process-native WC=1 may wait on a same-buffer native WC=2 pack, whose
-    // exclusive publication would otherwise deadlock behind this shared
-    // lease.
+    // An implicit native default races legacy AOCL/oneDNN WC=2 publication
+    // unless their image check and this native raw read share one lease. Keep
+    // the lease narrowly on that out-of-place path: process-native WC=1 may
+    // wait on a same-buffer native WC=2 pack, whose exclusive publication
+    // would otherwise deadlock behind this shared lease.
     const bool hold_raw_against_backend_rewrite = params.mem_format_b == 'n'
             && params.packing.pack_format_b == 0 && batch_count == 1
             && params.lowoha_algo == matmul_algo_t::none
             && process_algo == matmul_algo_t::none
-            && (is_default_native_bf16(params)
-                    || is_default_native_int8(params));
+            && is_default_native_matmul(params);
     weight_raw_read_guard backend_raw_read(hold_raw_against_backend_rewrite);
     const native_source_t source
             = classify_source(params, weight, K, N, ldb, transB, batch_count,

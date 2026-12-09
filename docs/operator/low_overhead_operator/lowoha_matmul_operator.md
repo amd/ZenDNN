@@ -125,8 +125,8 @@ struct matmul_params {
   matmul_quantization_params_t quant_params; // Quantization parameters
   char mem_format_a;                         // Memory format for A ('n'=non-reordered, 'r'=reordered)
   char mem_format_b;                         // 'n'=raw, 'r'=caller-prepacked
-  reorder_format_tag reorder_format;         // 'r' layout; any => BF16/S8 native, every other dtype AOCL
-  matmul_algo_t lowoha_algo;                 // Per-call override; unset defaults supported BF16/INT8 to native
+  reorder_format_tag reorder_format;         // 'r' layout; any => A16W4 AOCL, other supported contracts native
+  matmul_algo_t lowoha_algo;                 // Per-call override; unset defaults supported dense/INT8/DA8W4 calls to native
   int32_t num_threads;                       // Number of threads (0 = auto)
   std::string plugin_op;                     // Plugin op name
   bool dynamic_quant;                        // Enable dynamic quantization of source (default: false)
@@ -137,14 +137,19 @@ struct matmul_params {
 
 For `mem_format_b = 'r'`, pass the same input `reorder_format_tag` that the
 framework supplied to `reorder_direct`. The tag is not an output of reorder and
-is never mutated. A default-constructed `any` tag resolves BF16 to native
-BRGEMM when its execution ISA is available (AOCL-DLP otherwise), and every
-other weight dtype to AOCL-DLP in both APIs, unless
+is never mutated. A default-constructed `any` tag resolves A16W4 WOQ
+(BF16×S4/U4, non-dynamic) to AOCL-DLP. Every other supported contract—BF16,
+FP32, FP16, INT8, and DA8W4—resolves to native BRGEMM when its execution ISA
+is available (AOCL-DLP otherwise), unless
 `ZENDNNL_MATMUL_ALGO` is one of the supported format-directed values:
 `aocl_dlp_blocked`, `native_brgemm_blocked`, or `moe_custom_kernel`. Explicit
 API tags and per-call algorithms override the environment. The only legal
 explicit pairs are AOCL/AOCL-blocked, native/native-blocked, and either CK
 physical tag/CK; mismatches return failure before execution. The
+per-call algorithm is not visible to `reorder_direct`: a caller selecting
+`aocl_dlp_blocked` per call must pass concrete `packed_format::aocl_dlp` to
+both reorder and MatMul rather than `any`, which may produce native bytes.
+The
 `moe_custom_kernel_split_halves` tag is required for a CK prepack derived from
 canonical `[gate | up]` columns and is validated against fused SiLU/GELU before
 the buffer is aliased. Dimensions, quantization,
@@ -182,7 +187,7 @@ struct matmul_data_types {
 | U8/S8 | S8 | F32/BF16/S8/U8/S32 | F32/BF16/S8/U8/S32/F16 | INT8. U8 source scale is per-tensor only. An S8 per-token or per-group source scale writes F32 or BF16 only. S32, S8, U8, and F16 outputs need a per-tensor source scale. |
 | BF16/F32 | S8 | F32/BF16/S8/U8 | F32/BF16/S8/U8 | INT8. No S32 or F16 output. A per-token source scale writes F32 or BF16 only. |
 
-> **Note:** F16 MatMul requires AVX512-FP16. Without that ISA, F16 operations return `status_t::isa_unsupported`, except a call that asks for the native BRGEMM, which needs AVX-512 F instead (see [Native BRGEMM](#native-brgemm)). F32, BF16, and F16 matmul have no scales and no zero-points.
+> **Note:** The default F16 MatMul uses native BRGEMM, which needs the native AVX-512 base ISA and can widen F16 internally. An explicitly selected non-native F16 route requires AVX512-FP16 and returns `status_t::isa_unsupported` without it. F32, BF16, and F16 matmul have no scales and no zero-points.
 
 ### `matmul_post_op`
 
@@ -382,7 +387,7 @@ Two entry contracts:
 | Output  | BF16 or F32 (F32 for an F32 source) | —             | —           | —                 | —          |
 
 > **Notes:**
-> - **Backends:** with the algorithm unset, the custom-kernel route where it serves the call and AOCL-DLP (`aocl_dlp` / `aocl_dlp_blocked`) otherwise. A call that explicitly asks for blocked native BRGEMM (`ZENDNNL_MATMUL_ALGO=3`, or `lowoha_algo = matmul_algo_t::native_brgemm_blocked`) may use a raw W4A8 weight or a dense GGML Q4_0/Q4_K pack; GGML Q4 is unpacked once to raw S4 plus `{G, N}` scales before native runs.
+> - **Backends:** with the algorithm unset, an eligible DA8W4 call defaults to native BRGEMM when AVX512-VNNI is available. Explicit AOCL/custom-kernel policy retains its route. A call that explicitly asks for blocked native BRGEMM (`ZENDNNL_MATMUL_ALGO=3`, or `lowoha_algo = matmul_algo_t::native_brgemm_blocked`) may use a raw W4A8 weight or a dense GGML Q4_0/Q4_K pack; GGML Q4 is unpacked once to raw S4 plus `{G, N}` scales before native runs.
 > - **Shape constraints:** `src_scale` dims `{M, 1}` or `{M, G}` (`G` matching `wei_scale.dims[0]`); `wei_scale` dims `{G, N}` with `N` matching the matmul `N`; `K` divisible by `G`; `K / G` (group size) a multiple of 4. Compact `{M, 1}` scales are broadcast to `{M, G}` in the AOCL path before GEMM.
 > - **Default source scale:** a static call without `src_scale.buff` reads it as 1, as oneDNN does. `matmul_direct` makes it `{M, 1}` ones of the weight scale's type (F32 or BF16; F16 on the native BRGEMM) in its copy of `params`; the caller's buffers are not modified. This holds for raw weights and for weights prepacked by AOCL-DLP (`mem_format_b = 'r'`). The weight scale is never defaulted: its dims give the group count of a prepacked weight, so a prepacked W4A8 weight, or a prepacked S8 weight with a per-token or per-group source scale over several rows, is rejected without one. At `M = 1` a one-value S8 source scale looks the same as a per-tensor one, so on a prepacked S8 weight the weight scale's form picks the kernel: `{1, N}` (or `{G, N}`) runs the sym-quant kernel and needs a sym-quant prepack (`sym_group_size`); `{N}`, or no weight scale, runs the classic kernel and needs a classic prepack. The default applies only in `matmul_direct`: `group_matmul_direct` / MoE static W4A8, MXFP4 (which requires its source scale) and GGML packed weights are not defaulted, nor is a call with a zero-point or dynamic quantization. W4A8 with `Batch_B > 1` is rejected, with or without a source scale, unless `batch_stride_wei = 0` (one weight shared by every batch): the default batch stride of several packed S4 weight matrices is out of bounds. The rejection precedes building the default scale.
 > - **vs WOQ:** WOQ is bf16×s4 with `dynamic_quant = false`. W4A8 uses the symmetric grouped blocked weight layout, not the weight-only s4 layout.
@@ -438,9 +443,9 @@ These refusals, the role rule above and the whole MXFP4 contract run outside the
 | MXFP4     | Weights | Scale      | ✗ *(custom kernel: F8_E8M0)*       | ✗ *(custom kernel only)*            |
 
 > **Notes:**
-> - **WOQ Routing:** WOQ is supported by the AOCL-DLP backend only. A caller-owned native S4/U4 prepack is unreordered once and cached in AOCL-DLP form; this is the only direct-MatMul native-prepack fallback.
+> - **WOQ Routing:** WOQ is supported by the AOCL-DLP backend only. With `packed_format::any`, BF16×S4/U4 is packed directly as AOCL-DLP and executes on AOCL-DLP. A caller-owned prepack explicitly tagged `native_brgemm` uses the existing native-to-AOCL adapter.
 > - **WOQ metadata:** A weight scale is required, with F32 or BF16 storage and per-tensor, per-channel (`{N}` / `{1,N}`), or per-group (`{G,N}`) shape. A partial-K group must divide K and have even size. Native-packed S4 is symmetric and rejects a weight zero point. U4 requires an S8 or BF16 zero point with the same shape choices; a per-group zero point must use the scale's group count.
-> - **W4A8 Routing:** W4A8 runs on the custom-kernel route or AOCL-DLP with the algorithm unset, and on the native BRGEMM for a call that asks for it. A selected dense GGML Q4_0/Q4_K call enters the same native S4 path; Q4_K keeps its F32 `{K/32, N}` affine offset.
+> - **W4A8 Routing:** Eligible raw or native-prepacked DA8W4 defaults to native BRGEMM when AVX512-VNNI is available. An explicit non-native algorithm retains its route. A selected dense GGML Q4_0/Q4_K call enters the same native S4 path; Q4_K keeps its F32 `{K/32, N}` affine offset.
 > - **MXFP4 Routing:** MXFP4 is supported by the group-matmul custom kernel only; see [MXFP4](#mxfp4-f4_e2m1-weights-f8_e8m0-scales).
 > - **S4 vs U4:** S4 weights use symmetric quantization (no zero-point). U4 weights use asymmetric quantization with zero-point.
 > - **U4 Zero-Point Domain:** The dequantization formula for U4 depends on the zero-point data type. See the dequantization formulas in the WOQ key points section below for details.
@@ -1062,7 +1067,7 @@ int lowoha_int8_per_group_dynamic_quant_example() {
 
 ### Example 8: W4A8 dynamic (bf16 activations + symmetric s4 weights)
 
-W4A8 runs on the custom-kernel route or **AOCL DLP** with the algorithm unset. A supported raw W4A8 or dense GGML Q4_0/Q4_K call runs on blocked native BRGEMM under `ZENDNNL_MATMUL_ALGO=3`. Dynamic entry: the library quantizes **bf16** activations to **s8** at runtime (`dynamic_quant = true`, `dtypes.compute = s8`). Packed **s4** weights use **per-group** `wei_scale` `{G, N}`; `src_scale` is `{M, 1}` or `{M, G}`. Output is **bf16** or **f32** (**f32** for an **f32** source). Scale tensors may be **f32** or **bf16**; a call on native BRGEMM also takes **f16** weight scales. No ordinary `src_zp` / `wei_zp`; normalized Q4_K alone carries its marked F32 affine offset in `wei_zp`. Requires **`K` divisible by `G`** and **`(K/G) % 4 == 0`**.
+Eligible DA8W4 defaults to **native BRGEMM** when AVX512-VNNI is available. An explicit non-native algorithm keeps the custom-kernel/AOCL route. A supported raw W4A8 or dense GGML Q4_0/Q4_K call runs on blocked native BRGEMM under `ZENDNNL_MATMUL_ALGO=3`. Dynamic entry: the library quantizes **bf16** activations to **s8** at runtime (`dynamic_quant = true`, `dtypes.compute = s8`). Packed **s4** weights use **per-group** `wei_scale` `{G, N}`; `src_scale` is `{M, 1}` or `{M, G}`. Output is **bf16** or **f32** (**f32** for an **f32** source). Scale tensors may be **f32** or **bf16**; a call on native BRGEMM also takes **f16** weight scales. No ordinary `src_zp` / `wei_zp`; normalized Q4_K alone carries its marked F32 affine offset in `wei_zp`. Requires **`K` divisible by `G`** and **`(K/G) % 4 == 0`**.
 
 ```cpp
 int lowoha_w4a8_matmul_example() {
@@ -1296,27 +1301,28 @@ The same algorithms can be selected by either the `matmul_algo_t` enum value (in
 | `11`                  | `moe_custom_kernel`  | Group matmul's MoE custom kernel. A weight packed for it (`reorder_direct` with `prepack.format_tag.format = packed_format::moe_custom_kernel`) is read only by group matmul's custom-kernel route: a single call on such a weight returns `status_t::failure`, and a single call on any other weight runs on AOCL-DLP |
 
 > **Note:** When `params.lowoha_algo` and the runtime setting are unset,
-> supported single BF16×BF16 and INT8 MatMul calls default to
-> `native_brgemm_blocked` when the host supports their native execution ISA;
-> otherwise they retain the AOCL main-flow selection. Raw batched MatMul
-> defaults to `native_brgemm_blocked`.
+> supported single BF16×BF16, F32×F32, F16×F16, INT8, and DA8W4 MatMul
+> defaults to `native_brgemm_blocked` when the host supports that family's
+> ISA. A16W4 and unsupported hosts retain their main-flow selection. Raw
+> batched MatMul defaults to `native_brgemm_blocked`.
 
 ### Native BRGEMM
 
 A call asks for cached native BRGEMM with `params.lowoha_algo =
 matmul_algo_t::native_brgemm_blocked`, with `ZENDNNL_MATMUL_ALGO=3`, or by
-leaving both unset on a supported single BF16×BF16 or INT8 call. Explicit
-algorithm selections keep their existing precedence.
+leaving both unset on a supported single BF16×BF16, F32×F32, F16×F16, INT8, or
+DA8W4 call. Explicit algorithm selections keep their existing precedence.
 A selected dense GGML Q4_0 or Q4_K call is normalized through its unpack cache
 before entering the same native S4 path as raw W4A8; Q4_K additionally applies
 its F32 affine offset in both GEMV and tile kernels. ID 6 (`native_brgemm`) is
 the transient/nonblocked route. Raw batched calls default to blocked native,
 while native-prepacked batches follow their format tag.
 
-`reorder_direct` uses `packed_format::any` by default: BF16 and s8 weights
-resolve to native BRGEMM when the host can execute their kernels and to
-AOCL-DLP otherwise, while every other dtype resolves to AOCL-DLP and retains
-main-flow behavior. Explicit
+`reorder_direct` uses `packed_format::any` by default: A16W4 WOQ packs directly
+as AOCL-DLP, while BF16, F32, F16, S8/INT8, and eligible S4 DA8W4 resolve to
+native BRGEMM when the host can execute the family and to AOCL-DLP otherwise.
+An explicitly native-tagged S4/U4 A16W4 prepack uses the existing
+native-to-AOCL adapter because native has no WOQ kernel. Explicit
 `prepack.format_tag` format selection and `lowoha_algo` execution overrides
 remain available.
 
@@ -1333,7 +1339,7 @@ In short, under `ZENDNNL_MATMUL_ALGO=3` (the lists below give every form):
 |---|---|
 | bf16, DA8W8 (u8 / s8 sources, given or quantized from bf16 / f32), DA8W4 (s8 sources over symmetric s4 weights with `{G, N}` scales), dense GGML Q4_0/Q4_K with Q4_K's F32 affine offset, f32 and f16 single row-major calls on raw or caller-prepacked native weights, AOCL-DLP blocked prepacks of bf16 × bf16 or static u8 × s8 calls (in a build with AOCL-DLP, with no DLP M hint) or images of the native BRGEMM, any M, N and K within the bounds above, with the post-ops, gated activations, biases, alpha and beta of `matmul_direct`; batched calls of the non-GGML types on raw weights or native prepacks (see [Batched calls](#batched-calls)) | the native BRGEMM |
 | raw-weight single calls the native BRGEMM safely hands back; GGML packed weights other than the supported dense Q4_0/Q4_K forms; an s8 weight's zero point of one value over a static u8 / s8 source; explicitly tagged AOCL-DLP prepacks and other non-native formats | the API-selected backend; an explicit AOCL format/algo pair stays on AOCL-DLP and outranks `ZENDNNL_MATMUL_ALGO=3` |
-| caller-owned native S4/U4 prepack with BF16 source (A16W4 WOQ) | cached native→AOCL-DLP conversion, then AOCL-DLP |
+| caller-owned explicitly native-tagged S4/U4 prepack with BF16 source (A16W4 WOQ) | cached native→AOCL-DLP conversion, then AOCL-DLP; `any` WOQ is AOCL-DLP already |
 | grouped BF16 or INT8 MatMul on caller-owned native prepacks | unreorder to temporary plain weights, then cached native→custom-kernel conversion when every active expert and the complete epilogue are CK-eligible; cached native→AOCL-DLP conversion otherwise |
 | grouped non-BF16/non-INT8 MatMul | existing grouped routing and fallback behavior remains unchanged |
 | every other direct/BMM caller-owned native prepack the native BRGEMM declines | `unimplemented` with destination and packed weight untouched |
@@ -1424,13 +1430,13 @@ Each call's plan (tile widths, rows per call, M blocks, K passes, schedule and t
 
 ### AOCL-DLP route
 
-With `lowoha_algo` and the algorithm unset, non-BF16 single calls retain the
-`aocl_dlp_blocked` main flow; BF16×BF16 first tries native BRGEMM and safely
-hands unsupported forms back to this route. `aocl_dlp`, `aocl_dlp_blocked`,
-and every other kernel except the reference kernel and oneDNN pass the calls
-they do not serve to AOCL-DLP. On that route:
-- **Sharing raw BF16 with the implicit native default.** With the process algorithm unset, an explicit non-native BF16×BF16 call caps effective weight-cache mode 2 to mode 1 and holds a shared raw-reader lease for the call. A concurrent backend may publish an in-place image only after that reader finishes. If native already published an image, the later non-native call fails without touching dst instead of interpreting native bytes as raw AOCL input.
-- **Post-ops the chain does not map.** The AOCL-DLP chain applies relu, leaky relu, gelu tanh, gelu erf, sigmoid, swish, tanh, clip, mish, binary add, binary mul and sum (from a copy of dst, see [Sum Post-Op](#sum-post-op)). A call whose chain holds elu, square, abs, sqrt, exp, log, hardswish, hardsigmoid, binary sub, binary div or softmax runs on the reference kernel instead, with one info line, and gets the results of the same call with `lowoha_algo = matmul_algo_t::reference`. It returns `status_t::unimplemented` where the reference kernel does not serve it: a column-major call, AOCL-prepacked or GGML packed weights, per-group weight scales of an S8 or S4 weight without a source scale of the same groups, a BF16 / F32 source with S8 weights and no source scale, or a binary operand that is neither `{1, N}` nor rows of N values. The reference kernel reads the weight buffer as given. Outside the shared raw-BF16 case above, every call on one weight buffer must take the same route, since at weight cache mode 2 AOCL-DLP may rewrite a constant weight in place.
+With `lowoha_algo` and the algorithm unset, BF16×BF16, F32×F32, F16×F16,
+INT8, and eligible DA8W4 first try native BRGEMM and safely hand supported
+raw-weight refusals back to this route. A16W4 retains the main flow. `aocl_dlp`,
+`aocl_dlp_blocked`, and every other kernel except the reference kernel and
+oneDNN pass the calls they do not serve to AOCL-DLP. On that route:
+- **Sharing raw weights with an implicit native default.** With the process algorithm unset, an explicit non-native call of a default-native family caps effective weight-cache mode 2 to mode 1 and holds a shared raw-reader lease for the call. A concurrent backend may publish an in-place image only after that reader finishes. If native already published an image, the later non-native call fails without touching dst instead of interpreting native bytes as raw AOCL input.
+- **Post-ops the chain does not map.** The AOCL-DLP chain applies relu, leaky relu, gelu tanh, gelu erf, sigmoid, swish, tanh, clip, mish, binary add, binary mul and sum (from a copy of dst, see [Sum Post-Op](#sum-post-op)). A call whose chain holds elu, square, abs, sqrt, exp, log, hardswish, hardsigmoid, binary sub, binary div or softmax runs on the reference kernel instead, with one info line, and gets the results of the same call with `lowoha_algo = matmul_algo_t::reference`. It returns `status_t::unimplemented` where the reference kernel does not serve it: a column-major call, AOCL-prepacked or GGML packed weights, per-group weight scales of an S8 or S4 weight without a source scale of the same groups, a BF16 / F32 source with S8 weights and no source scale, or a binary operand that is neither `{1, N}` nor rows of N values. The reference kernel reads the weight buffer as given. Outside the shared-raw case above, every call on one weight buffer must take the same route, since at weight cache mode 2 AOCL-DLP may rewrite a constant weight in place.
 - **Refused post-ops.** A `pooling` post-op returns `status_t::unimplemented`, and so does a gated activation with any of the post-ops above.
 - **Weight scales.** With s8 weights, one weight scale value or one per column runs on any wiring. Per-group weight scales `{G, N}` run only on the S8 rows of the INT8 pair table with F32 or BF16 output, with no zero point, a group size `K / G` that is a multiple of 4 and `G × N` values. Those rows run on the sym-quant kernel, which reads F32 weight scales, or weight scales of the source scale's type. Any other weight scale returns `status_t::unimplemented`.
 - **INT8 alpha and beta.** AOCL-DLP's GEMMs with s8 weights, or with s4 weights and a u8 / s8 source, take alpha and beta as int32. An alpha or beta that is not an integer int32 holds returns `status_t::unimplemented`. A nonzero beta with s8 weights is applied in two places. For a u8 / s8 source with one source scale value into an S32, S8 or U8 destination, beta * C is added to the int32 sum before the scales. On the sym-quant kernel (S8 source, no zero point, F32 or BF16 destination), it is added after the scales, with per-token source scales (`{1, 1}` at M = 1 included), per-group source scales or per-group weight scales. Any other nonzero beta with s8 weights returns `status_t::unimplemented`: for example into an F32, BF16 or F16 destination with one source scale value and per-tensor or per-channel weight scales, or with a BF16 / F32 source the call does not quantize. The reference kernel and the native BRGEMM place beta * C as these kernels do: after the scales into an F32, BF16 or F16 destination, `alpha * (A x B) + beta * C`. Into an S32, S8 or U8 destination they add it to the integer sum before the scales, `(alpha * S + beta * C) * src_scale * wei_scale`, when the source scale and the weight scale have one group over K each (per tensor or per token, over per-tensor or per-channel weight scales); with `{G, N}` weight scales it follows the sum of the scaled groups, `alpha * sum + beta * C`, and with `{M, G}` source scales over per-tensor or per-channel weight scales it precedes the weight scale only, `(alpha * sum + beta * C) * wei_scale`, where sum adds each group's integer sum times its source scale.

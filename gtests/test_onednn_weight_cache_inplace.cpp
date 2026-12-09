@@ -36,9 +36,9 @@ using zendnnl::lowoha::matmul::matmul_params;
 class TestOnednnWeightCacheInplace : public ::testing::Test {
 protected:
     // Keep the custom-kernel route out of these oneDNN blocked ownership
-    // tests.  Under an unset process algorithm, explicit oneDNN BF16 stays
+    // tests. Under an unset process algorithm, explicit oneDNN BF16/F16 stays
     // out of place so the same raw buffer remains safe for the implicit native
-    // default; F16 retains its existing WC=2 in-place behavior.
+    // default.
     void SetUp() override {
         auto &config = zendnnl::common::matmul_config_t::instance();
         custom_kernel_route_ = config.get_custom_kernel_route();
@@ -254,7 +254,7 @@ TEST_F(TestOnednnWeightCacheInplace, Bf16Blocked_OutOfPlaceWeightReuse) {
     }
 }
 
-TEST_F(TestOnednnWeightCacheInplace, F16Blocked_InPlaceWeightReuse) {
+TEST_F(TestOnednnWeightCacheInplace, F16Blocked_PreservesSharedRawWeight) {
     const int m = 32, k = 256, n = 256;
     const data_type_t dtype = data_type_t::f16;
 
@@ -274,8 +274,8 @@ TEST_F(TestOnednnWeightCacheInplace, F16Blocked_InPlaceWeightReuse) {
     for (int iter = 0; iter < 3; ++iter) {
         ASSERT_RUN_BLOCKED(
                 params, input, weight, bias.get_raw_handle_unsafe(), output, m);
-        EXPECT_FALSE(tensor_bytes_match(weight, pristine_weight))
-                << "WC=2 must mutate F16 weights before cache reuse";
+        EXPECT_TRUE(tensor_bytes_match(weight, pristine_weight))
+                << "explicit oneDNN F16 must preserve the shared raw weight";
         compare_onednn_blocked_output(output, reference, m, n, k,
                 /*is_quant=*/false, dtype,
                 "WEIGHT_CACHE=2 oneDNN F16 output diverged from the reference");

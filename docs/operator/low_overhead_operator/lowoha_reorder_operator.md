@@ -455,8 +455,8 @@ bytes; `matmul_algo_t` still selects execution for raw weights.
 
 | `prepack.format_tag.format` | Supported weights | Consumer |
 |---|---|---|
-| `packed_format::any` | **Default.** bf16 and s8 → native BRGEMM when their execution ISA is available, otherwise AOCL-DLP; every other dtype → AOCL-DLP | Resolved internally by `weight_prepack_size` / `reorder_direct`; the tag remains unchanged |
-| `packed_format::native_brgemm` | bf16, f16, f32, s8, s4, storage-only u4 | Native BRGEMM directly. A16W4 WOQ derives cached AOCL-DLP. Grouped BF16 and INT8 unreorder to temporary plain weights and derive cached CK when eligible, or cached AOCL-DLP otherwise. Other direct/BMM refusals fail closed with `unimplemented`. |
+| `packed_format::any` | **Default.** A16W4 WOQ (bf16×s4/u4) → AOCL-DLP; every other supported contract → native BRGEMM when its ISA is available, otherwise AOCL-DLP | Resolved internally by `weight_prepack_size` / `reorder_direct`; the tag remains unchanged |
+| `packed_format::native_brgemm` | bf16, f16, f32, s8, s4, storage-only u4 | Eligible BF16/F32/F16/INT8/DA8W4 runs directly on native BRGEMM. Explicitly native A16W4 WOQ uses the existing native-to-AOCL adapter. Grouped BF16 and INT8 unreorder to temporary plain weights and derive cached CK when eligible, or cached AOCL-DLP otherwise. Other direct/BMM refusals fail closed. |
 | `packed_format::aocl_dlp` | f32, bf16, f16, s8, s4, u4 | AOCL-DLP blocked kernel |
 | `packed_format::moe_custom_kernel` | bf16, f16, s8 | Group-matmul ALGO-3 custom kernel |
 | `packed_format::moe_custom_kernel_split_halves` | bf16, f16, s8 | Group-matmul ALGO-3 custom kernel for a `[gate \| up]` producer used by fused SiLU/GELU |
@@ -466,17 +466,18 @@ An explicit format packs deterministically and independently of
 values. Native
 storage admission depends on weight dtype and geometry rather than whether the
 native execution kernel supports the activation/quantization contract. For
-example, S4 and U4 A16W4 can be explicitly native-packed and later converted to
-AOCL-DLP for WOQ; U4 never executes on a native kernel.
+example, S4 and U4 A16W4 with `any` pack directly as AOCL-DLP; an explicit
+native tag remains available and is later converted to AOCL-DLP. U4 never
+executes on a native kernel.
 
 ### Two-step caller workflow
 
 1. Construct the input `reorder_format_tag` to use for both APIs. It contains
    only `format`, whose default is `any`. `ZENDNNL_MATMUL_ALGO` values
    `aocl_dlp_blocked`, `native_brgemm_blocked`, and `moe_custom_kernel` select
-   the matching format; otherwise BF16 and s8 resolve native when their
-   execution ISA is available and AOCL on other hosts; all other dtypes
-   resolve AOCL.
+   the matching format; otherwise A16W4 resolves AOCL-DLP and every other
+   supported contract resolves native when its dtype ISA is available (AOCL
+   on other hosts).
    Dimensions, threading and CK packing inputs remain in
    `reorder_params_t::prepack`; they are not duplicated in the tag.
 2. Assign that tag to `rp.prepack.format_tag` and call
@@ -510,9 +511,9 @@ rebuilt with the same ZenDNN headers.
 - Pass the same input `format_tag` to prepack and
   `matmul_params::reorder_format`; physical bytes are never inferred from
   `lowoha_algo`.
-- The `any` default resolves BF16 and s8 weights to native BRGEMM when
-  supported by the host ISA (AOCL-DLP otherwise), and every other dtype to
-  the prior AOCL-DLP flow.
+- The `any` default resolves A16W4 WOQ to AOCL-DLP. BF16/F32/F16/S8 and S4
+  DA8W4 resolve to native BRGEMM when supported by the host ISA (AOCL-DLP
+  otherwise).
 
 ```cpp
 struct prepack_params_t {
@@ -534,7 +535,9 @@ struct prepack_params_t {
 `prepack.format_tag.format` is `packed_format::aocl_dlp`.
 `sym_group_size > 0` selects a symmetric pack only for S8 weights with an
 effective BF16/S8 source, or S4 weights with an effective S8 source. The group
-must not exceed K and must either equal K or be a multiple of 4. Other
+must not exceed K and must either equal K or be a multiple of 4. BF16×S4/U4
+WOQ accepts but ignores the value because its physical layout is independent
+of quantization groups. Other
 dtype/source combinations reject a positive group instead of silently choosing
 a different layout.
 
@@ -542,7 +545,7 @@ a different layout.
 |--------------|--------------|-------------|
 | f32, bf16, or f16 | any | none |
 | s4 | s8 | W4A8. Group size is `sym_group_size`, or all of K when that field is 0 |
-| s4 or u4 | other than s4 with an s8 source | Weight-only. Weight scale is per-tensor, per-channel, or per-group. The u4 zero-point has its own granularity |
+| s4 or u4 | bf16 | Weight-only. `sym_group_size` is accepted but ignored. Weight scale is per-tensor, per-channel, or per-group. The u4 zero-point has its own granularity |
 | s8 | s8 or bf16, and `sym_group_size > 0` | Source per-token or per-group. Weight per-channel or per-group. Group size is `sym_group_size` |
 | s8 | u8 | Source per-tensor. Weight per-tensor or per-channel. The column-sum buffer is appended |
 | s8 | s8, bf16, or f32 | Plain INT8, not the symmetric grouped row |
@@ -610,8 +613,8 @@ different source zero-points.
 **AOCL DLP blocked** — hand the prepacked buffer to `matmul_direct` with:
 
 - `matmul_params::mem_format_b = 'r'`
-- the copied AOCL tag when AOCL was explicit for a BF16 weight; non-BF16
-  `any` prepack and consumer defaults already resolve AOCL
+- the copied AOCL tag when AOCL was explicit, or the same `any` tag when the
+  dtype/ISA default resolves AOCL (including S8/INT8)
 
 `mem_format_b = 'r'` tells the matmul backend that the weight is already
 blocked. The resolved format tag—not `lowoha_algo`—selects the AOCL reader.
@@ -817,17 +820,19 @@ A single CK prepack op covers one weight; prepacking a **group** of experts is d
 
 ### Native BRGEMM Prepack
 
-`packed_format::any` resolves BF16 and s8 weights to native BRGEMM when their
-native execution ISA is available and to AOCL-DLP otherwise.
-`packed_format::native_brgemm` explicitly selects the same layout for another
-supported dtype, independently of `ZENDNNL_MATMUL_ALGO`. Columns go in blocks
-of 32; a weight whose N is not a multiple of 32 is padded with zero columns.
+`packed_format::any` defaults A16W4 WOQ to AOCL-DLP and every other supported
+contract—BF16, F32, F16, S8/INT8, and S4 DA8W4—to native BRGEMM when the
+family's execution ISA is available (AOCL-DLP otherwise).
+`packed_format::native_brgemm`
+explicitly selects the same layout independently of `ZENDNNL_MATMUL_ALGO`.
+Columns go in blocks of 32; a weight whose N is not a multiple of 32 is padded
+with zero columns.
 
 | `prepack_params_t` field | Native BRGEMM meaning |
 |---|---|
-| `wei_dtype` | `bf16` → `[N/32][ceil(K/2)][32][2]` K pairs; `f16` / `f32` → `[N/32][K][32]`; `s8` → `[N/32][ceil(K/4)][32][4]` K quads, then 32 int32 column sums per block; `s4` → `[N/32][ceil(K/8)][32][4 bytes]` K octets |
+| `wei_dtype` | `bf16` → `[N/32][ceil(K/2)][32][2]` K pairs; `f16` / `f32` → `[N/32][K][32]`; `s8` → `[N/32][ceil(K/4)][32][4]` K quads, then 32 int32 column sums per block; `s4` / storage-only `u4` → `[N/32][ceil(K/8)][32][4 bytes]` K octets |
 | `src_dtype` | the effective source the call multiplies with: the weight's own type for bf16 / f16 / f32; `u8` or `s8` after any dynamic quantization for s8 / s4 weights (`none` defaults integer weights to `s8`) |
-| `sym_group_size` | `> 0` is checked as the weight scale group (whole K quads; for s4 at most the int32 accumulation bound); it does not change the layout |
+| `sym_group_size` | `> 0` is checked as the weight scale group for INT8/W4A8; it is accepted but ignored for A16W4 WOQ and does not change the native layout |
 | `pack_nr` | `0` or `32` |
 | `interleave_split_halves` | must be `false`: the native layout keeps the weight's columns and the gated tiles pair the halves at run time |
 | `K`, `N`, `ldb`, `transposed` | same meaning as the AOCL path; K, N and ldb at most `INT_MAX` |
@@ -894,15 +899,15 @@ The mode is selected by setting `reorder_params_t::is_unreorder = true` on the s
 | `s4` or `u4` | other effective source | yes, via the BF16×S4 inverse |
 
 `matmul_algo_t::native_brgemm` is invertible for `bf16`, `f16`, `f32`,
-`s8`, and `s4`. The inverse needs no source dtype, quantization metadata, or
-native-kernel ISA. It ignores packed K/N padding and S8 column sums; `pack_nr`
-is `0` (native default) or `32`.
+`s8`, `s4`, and storage-only `u4`. The inverse needs no source dtype,
+quantization metadata, or native-kernel ISA. It ignores packed K/N padding and
+S8 column sums; `pack_nr` is `0` (native default) or `32`.
 
 Everything else is rejected — `weight_unreorder_size` returns `0` and `reorder_direct` returns `status_t::unimplemented`:
 
 - `matmul_algo_t::moe_custom_kernel` / `onednn_blocked`
-- a positive `sym_group_size` on any family other than symmetric S8 or native
-  S8×S4
+- a positive `sym_group_size` on any family other than symmetric S8, native
+  S8×S4, or BF16×S4/U4 WOQ (where it is ignored)
 
 `prepack.consider_m_hint` defaults to true and, for bf16 and plain s8 with
 `src_dtype` s8 or u8, forwards `ZENDNNL_DLP_M_HINT` and `num_threads` as
@@ -2244,9 +2249,9 @@ The operator performs the following validations:
 18. **Null pointer checks:** `weights` must not be null; `dst` must not be null (both the AOCL and custom-kernel paths write the prepacked layout into the caller's `dst`)
 19. **Dimensions:** `prepack.K > 0` and `prepack.N > 0`
 20. **Leading dimension:** `prepack.ldb` must be ≥ `prepack.K` (transposed) or ≥ `prepack.N` (non-transposed)
-21. **Format tag:** `prepack.format_tag.format` may be `any` (default:
-    BF16 → native, others → AOCL), `aocl_dlp`, `native_brgemm`, or
-    `moe_custom_kernel`.
+21. **Format tag:** `prepack.format_tag.format` may be `any` (A16W4 → AOCL;
+    ISA-gated BF16/F32/F16/S8/DA8W4 → native), `aocl_dlp`,
+    `native_brgemm`, or `moe_custom_kernel`.
 22. **Buffer size:** `dst` must hold at least `weight_prepack_size(params)`
     bytes. The query returns the size without mutating `format_tag`.
 23. **Appended column-sum buffer (AOCL, static-INT8):** for `wei_dtype = s8` + `src_dtype = u8` + `sym_group_size <= 0`, `weight_prepack_size` returns the packed-weight size **plus** `round_up(N * sizeof(int32_t), 64)` for the appended column-sum. This is implicit — there is no flag to enable or disable it, and no separate validation. Sizing the allocation from a raw `aocl_get_reorder_buf_size_*` call instead of `weight_prepack_size` under-allocates by exactly that tail.
@@ -2271,7 +2276,7 @@ Unreorder validation runs **unconditionally** (not diagnostic-gated), because it
 30. **Dimensions / leading dimension:** `prepack.K > 0`, `prepack.N > 0`, and `prepack.ldb` ≥ `prepack.K` (transposed) or ≥ `prepack.N` (non-transposed) → else `status_t::failure`
 31. **Format:** `prepack.format_tag.format` must be `packed_format::aocl_dlp` or `packed_format::native_brgemm` (custom-kernel / oneDNN have no unreorder API) → else `status_t::unimplemented` / size `0`
 32. **dtype:** `prepack.wei_dtype` must be `f32` / `bf16` / `f16` / `s8` / `s4` / `u4`
-33. **symmetric group:** a positive `sym_group_size` is valid only for S8 with effective BF16/S8 source or S4 with effective S8 source; it must be ≤ K and either equal K or be divisible by 4 → otherwise failure / size `0`
+33. **symmetric group:** a positive `sym_group_size` is valid for S8 with effective BF16/S8 source or S4 with effective S8 source; it must then be ≤ K and either equal K or be divisible by 4. BF16×S4/U4 WOQ accepts and ignores the value. Other families fail / return size `0`
 34. **m_hint:** default `consider_m_hint` forwards `ZENDNNL_DLP_M_HINT` and `num_threads` for bf16 and plain s8 with `src_dtype` s8 or u8. Symmetric S8/S4 remains unhinted. AOCL derives NR from hints, so hinted pack and inverse must agree.
 35. **Null pointers:** `packed` and `dst` must be non-null in `weight_unreorder_into` → else `status_t::failure`
 36. **Buffer size:** the caller is responsible — `dst` must hold at least `weight_unreorder_size(params)` bytes (`rows * ldb * sizeof(element)`, or `ceil(rows * ldb / 2)` for S4/U4). The library does **not** verify this. AOCL failures are returned as `status_t::failure` (or `unimplemented` for `NOT_SUPPORTED`) and `dst` is not treated as valid.

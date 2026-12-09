@@ -37,10 +37,13 @@ inline bool is_native_brgemm_algo(matmul_algo_t algo) {
             || algo == matmul_algo_t::native_brgemm;
 }
 
-inline bool is_default_native_bf16(const matmul_params &params) {
-    return params.dtypes.src == data_type_t::bf16
-            && params.dtypes.wei == data_type_t::bf16 && native_bf16_isa();
-}
+/// Whether an otherwise-unselected raw single MatMul belongs to the implicit
+/// native default. F32, F16 and BF16 use their like-typed native family; plain
+/// S8 weights use native for static S8/U8 input and supported dynamic
+/// quantization; signed-S4 uses native only for a valid DA8W4 call. A16W4 and
+/// U4 have no native compute family and remain on their existing execution
+/// route.
+bool is_default_native_matmul(const matmul_params &params);
 
 inline bool is_default_native_int8(const matmul_params &params) {
     if (params.dtypes.wei != data_type_t::s8 || !native_int8_isa())
@@ -61,12 +64,13 @@ inline bool is_default_native_int8(const matmul_params &params) {
 
 inline packed_format effective_prepacked_format(
         const matmul_params &params, matmul_algo_t configured) {
-    return resolve_runtime_packed_format(
-            params.reorder_format, params.dtypes.wei, configured);
+    return resolve_runtime_packed_format(params.reorder_format,
+            params.dtypes.wei, prepacked_effective_src_dtype(params),
+            configured);
 }
 
 /// The native BRGEMM looks at a native-tagged prepack, an explicit native
-/// selection, or an otherwise-unset single BF16xBF16 or supported INT8 call.
+/// selection, or an otherwise-unset supported default-native call.
 inline bool native_brgemm_selected(const matmul_params &params) {
     if (params.mem_format_b == 'r') {
         const auto configured = static_cast<matmul_algo_t>(
@@ -89,14 +93,11 @@ inline bool native_brgemm_selected(const matmul_params &params) {
     if (params.lowoha_algo != matmul_algo_t::none)
         return is_native_brgemm_algo(params.lowoha_algo);
     if (is_native_brgemm_algo(process)) return true;
-    return process == matmul_algo_t::none
-            && (is_default_native_bf16(params)
-                    || is_default_native_int8(params));
+    return process == matmul_algo_t::none && is_default_native_matmul(params);
 }
 
 /// The native algorithm requested by this call. Explicit policy wins;
-/// otherwise an unset single BF16xBF16 or supported INT8 call defaults to
-/// blocked native.
+/// otherwise an unset supported single call defaults to blocked native.
 inline matmul_algo_t native_brgemm_requested_algo(
         const matmul_params &params, int batch_count) {
     if (params.mem_format_b == 'r') {
@@ -118,9 +119,7 @@ inline matmul_algo_t native_brgemm_requested_algo(
         const matmul_algo_t process = static_cast<matmul_algo_t>(
                 matmul_config_t::instance().get_algo());
         if (is_native_brgemm_algo(process)) return process;
-        if (process == matmul_algo_t::none
-                && (is_default_native_bf16(params)
-                        || is_default_native_int8(params)))
+        if (process == matmul_algo_t::none && is_default_native_matmul(params))
             return matmul_algo_t::native_brgemm_blocked;
     }
     return matmul_algo_t::none;

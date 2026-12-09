@@ -1507,9 +1507,9 @@ TEST_F(NativeBatched, NamedNativeCallUsesSelectedBmmBeforeF16IsaFallback) {
     }
 }
 
-// A BMM-only native setting changes no single-matmul validation: an infinite
-// clip bound is still rejected when the single-matmul algorithm is unset.
-TEST_F(NativeBatched, BmmAlgorithmDoesNotSelectASingleCall) {
+// A BMM-only setting does not suppress the independent automatic native
+// default of a supported single F32 call.
+TEST_F(NativeBatched, BmmAlgorithmDoesNotSuppressSingleCallNativeDefault) {
     if (!runs_here(f32)) GTEST_SKIP() << "needs AVX-512";
     const batch_t d(types_t {f32, f32, f32}, 1, 1, 3, 16, 16, 44900);
     mm::matmul_params p = d.params(4);
@@ -1522,9 +1522,10 @@ TEST_F(NativeBatched, BmmAlgorithmDoesNotSelectASingleCall) {
     bmm_algo(matmul_algo_t::native_brgemm_blocked);
     nt::buffer_t dst = nt::make_buffer(d.dst_bytes());
     std::memset(dst.get(), 0x5A, dst.bytes);
-    EXPECT_EQ(d.run(p, dst), status_t::failure);
+    EXPECT_TRUE(nt::native_selected(p));
+    EXPECT_EQ(d.run(p, dst), status_t::success);
     const uint8_t *bytes = dst.as<uint8_t>();
-    EXPECT_TRUE(std::all_of(
+    EXPECT_FALSE(std::all_of(
             bytes, bytes + dst.bytes, [](uint8_t v) { return v == 0x5A; }));
 }
 

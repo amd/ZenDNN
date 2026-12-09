@@ -103,11 +103,15 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  * @note native_brgemm_blocked uses the native kernels with persistent weight
  *       packing; process-wide selection may use weight cache mode 2 in place.
  *       native_brgemm uses the same kernels but always packs transiently.
+ *       With both selectors unset, supported single BF16, F32, F16, INT8 and
+ *       DA8W4 calls default to native_brgemm_blocked; A16W4 keeps its
+ *       main-flow kernel.
  *       As the algorithm a call names, both serve only a single matrix: a
  *       batched call that names one takes its kernel from the batched
  *       route. A safe refusal on raw weights may go to the normal fallback.
- *       A native prepack fails closed unless it is A16W4 WOQ, which derives a
- *       cached AOCL-DLP image. Native BMM selection is otherwise terminal.
+ *       A native prepack fails closed unless it is A16W4 WOQ, which uses the
+ *       existing native-to-AOCL adapter. Native BMM selection is otherwise
+ *       terminal.
  *
  * @note The tiles of a batched call without @c lowoha_algo run on the
  *       native BRGEMM by default (ZENDNNL_BMM_ALGO defaults to 3), or under

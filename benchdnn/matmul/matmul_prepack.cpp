@@ -23,10 +23,10 @@
 #include "common/bfloat16.hpp"
 #include "common/float16.hpp"
 #include "common/op_config.hpp"
-#include "common/platform_info.hpp"
 #include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
+#include "src/lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 
 #include <memory>
 #include "matmul_utils.hpp"
@@ -40,23 +40,12 @@ using zendnnl::lowoha::reorder::reorder_params_t;
 using zendnnl::lowoha::reorder::weight_prepack_size;
 
 std::string prepack_request_t::describe() const {
-    // The format reorder and the call resolve any to: the process selection,
-    // else the weight type, where a BF16 weight falls back to AOCL-DLP on a
-    // CPU without the native BF16 ISA.
+    // Report the same process/ISA-gated format that reorder and MatMul use.
     const auto algo = static_cast<matmul_algo_t>(
             zendnnl::common::matmul_config_t::instance().get_algo());
-    packed_format resolved = zendnnl::lowoha::resolve_packed_format(
-            reorder_format_tag {format}, wei, algo);
-    if (format == packed_format::any
-            && zendnnl::lowoha::packed_format_for_matmul_algo(algo)
-                    == packed_format::unspecified
-            && wei == data_type_t::bf16) {
-        const auto &isa = zendnnl::common::zendnnl_platform_info();
-        if (!(isa.get_avx512f_status() && isa.get_avx512_bw_vl_status()
-                    && isa.get_avx512_bf16_status())) {
-            resolved = packed_format::aocl_dlp;
-        }
-    }
+    const packed_format resolved
+            = zendnnl::lowoha::matmul::native::resolve_runtime_packed_format(
+                    reorder_format_tag {format}, wei, src, algo);
     std::ostringstream out;
     out << packed_format_name(resolved) << ", src " << datatypeToStr(src);
     if (sym_group_size > 0) { out << ", group " << sym_group_size; }

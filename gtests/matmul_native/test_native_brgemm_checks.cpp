@@ -17,9 +17,9 @@
 // What matmul_direct's checks take only for a call that asks for the native
 // BRGEMM (lowoha_algo native_brgemm_blocked, or ZENDNNL_MATMUL_ALGO=3):
 // runs on the native BRGEMM with the result of the same call on its own;
-// with the algorithm unset the checks refuse it, and so do the default
-// route's checks of a call the native BRGEMM hands back under
-// ZENDNNL_MATMUL_ALGO=3.
+// with the algorithm unset the checks refuse it unless the dtype family now
+// selects native by default, and so do the default route's checks of a call
+// the native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3.
 
 #include <cmath>
 #include <cstdint>
@@ -267,8 +267,9 @@ matmul_algo_t pin_of(const request_t &r) {
 // result of the same call without it (an f32 dst, within the band of the
 // epilogue's mish); with the algorithm unset, and on a gated call with beta
 // over a dst of N / 2 columns native BRGEMM hands back under
-// ZENDNNL_MATMUL_ALGO=3, the checks refuse it, dst untouched. Real GGML Q4
-// native mish is covered with its packed representation in the refusal suite.
+// ZENDNNL_MATMUL_ALGO=3, the checks refuse it, dst untouched. With selectors
+// unset, both DA8W4 and S8/INT8 take the native default. Real GGML Q4 native
+// mish is covered with its packed representation in the refusal suite.
 TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -301,18 +302,30 @@ TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
             EXPECT_EQ(bad, 0);
         }
         SCOPED_TRACE(form_name(f));
-        buffer_t s;
-        nt::call_t c = with_dst(*q, q->dst.get(), s);
-        c.params.postop_.push_back(mish);
+        buffer_t default_dst = nt::make_buffer(q->prior.bytes);
+        std::memcpy(default_dst.get(), q->prior.get(), q->prior.bytes);
+        buffer_t default_scale;
+        nt::call_t default_call
+                = with_dst(*q, default_dst.get(), default_scale);
+        default_call.params.postop_.push_back(mish);
         {
             const nt::algo_pin_t unset(matmul_algo_t::none);
-            EXPECT_EQ(nt::run_matmul(c), status_t::failure);
+            EXPECT_EQ(nt::run_matmul(default_call), status_t::success);
         }
+
+        buffer_t refused_dst = nt::make_buffer(q->prior.bytes);
+        std::memcpy(refused_dst.get(), q->prior.get(), q->prior.bytes);
+        buffer_t refused_scale;
+        nt::call_t refused = with_dst(*q, refused_dst.get(), refused_scale);
+        refused.params.postop_.push_back(mish);
         {
             const nt::algo_pin_t algo3(matmul_algo_t::native_brgemm_blocked);
-            EXPECT_EQ(nt::run_matmul(gated_with_beta(c)), status_t::failure);
+            EXPECT_EQ(nt::run_matmul(gated_with_beta(refused)),
+                    status_t::failure);
         }
-        EXPECT_EQ(std::memcmp(q->dst.get(), q->prior.get(), q->prior.bytes), 0)
+        EXPECT_EQ(
+                std::memcmp(refused_dst.get(), q->prior.get(), q->prior.bytes),
+                0)
                 << "a refused call wrote dst";
     }
 }
@@ -321,10 +334,10 @@ TEST(NativeBrgemmChecks, MishOnQuantizedCalls) {
 // for the native BRGEMM, which serves it with the bits of the same call on
 // native_brgemm_execute (a bf16 source quantized in the call per token or
 // per group, or a static s8 source); a static source has the bits of the
-// same call with f32 scales of the same values.  With the algorithm unset,
-// and on a gated call with beta over a dst of N / 2 columns the native
-// BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks refuse them,
-// dst untouched.
+// same call with f32 scales of the same values. With the algorithm unset,
+// DA8W4 takes the native default. On a gated call with beta over a dst of
+// N / 2 columns the native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3 and
+// the checks refuse it, dst untouched.
 TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
     if (!native_isa())
         GTEST_SKIP() << "needs AVX512-BF16, AVX512-VNNI and AVX-512 F";
@@ -370,19 +383,33 @@ TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
                         << "differs from the call with f32 scales";
             }
             SCOPED_TRACE(form_name(f));
-            buffer_t s;
-            const nt::call_t c = with_dst(*q, q->dst.get(), s);
+            buffer_t default_dst = nt::make_buffer(q->prior.bytes);
+            buffer_t native_dst = nt::make_buffer(q->prior.bytes);
+            buffer_t s0, s1;
             {
                 const nt::algo_pin_t unset(matmul_algo_t::none);
-                EXPECT_EQ(nt::run_matmul(c), status_t::failure);
+                ASSERT_EQ(nt::run_matmul(with_dst(*q, default_dst.get(), s0)),
+                        status_t::success);
             }
+            ASSERT_EQ(run_on_native(with_dst(*q, native_dst.get(), s1)),
+                    status_t::success);
+            EXPECT_EQ(std::memcmp(default_dst.get(), native_dst.get(),
+                              q->prior.bytes),
+                    0);
+
+            buffer_t refused_dst = nt::make_buffer(q->prior.bytes);
+            std::memcpy(refused_dst.get(), q->prior.get(), q->prior.bytes);
+            buffer_t refused_scale;
+            const nt::call_t refused
+                    = with_dst(*q, refused_dst.get(), refused_scale);
             {
                 const nt::algo_pin_t algo3(
                         matmul_algo_t::native_brgemm_blocked);
-                EXPECT_EQ(
-                        nt::run_matmul(gated_with_beta(c)), status_t::failure);
+                EXPECT_EQ(nt::run_matmul(gated_with_beta(refused)),
+                        status_t::failure);
             }
-            EXPECT_EQ(std::memcmp(q->dst.get(), q->prior.get(), q->prior.bytes),
+            EXPECT_EQ(std::memcmp(refused_dst.get(), q->prior.get(),
+                              q->prior.bytes),
                     0)
                     << "a refused call wrote dst";
         }
@@ -396,8 +423,9 @@ TEST(NativeBrgemmChecks, F16SourceScalesOfW4A8) {
 // integer of its range): a static s8 or a bf16 source quantized in the call
 // per token, over per-column or per-group weight scales, and a static s8
 // source per group, with and without a dst scale and zero point.  With the
-// algorithm unset, and on a gated call with beta over a dst of N / 2 columns
-// native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3, the checks
+// algorithm unset, u8/s8 destinations take the native default while s32 keeps
+// main's exact-integer route. On a gated call with beta over a dst of N / 2
+// columns native BRGEMM hands back under ZENDNNL_MATMUL_ALGO=3 and the checks
 // refuse them; an f16 dst stays refused.
 TEST(NativeBrgemmChecks, IntegerDestinationsOfPerTokenAndPerGroupCalls) {
     if (!native_isa())
@@ -475,12 +503,35 @@ TEST(NativeBrgemmChecks, IntegerDestinationsOfPerTokenAndPerGroupCalls) {
                     EXPECT_EQ(bad, 0);
                 }
                 SCOPED_TRACE(name);
-                buffer_t s;
-                const nt::call_t c = with_dst(*q, q->dst.get(), s);
+                buffer_t default_dst = nt::make_buffer(q->prior.bytes);
+                buffer_t native_dst = nt::make_buffer(q->prior.bytes);
+                std::memcpy(default_dst.get(), q->prior.get(), q->prior.bytes);
+                std::memcpy(native_dst.get(), q->prior.get(), q->prior.bytes);
+                buffer_t default_scale, native_scale;
+                status_t default_status;
                 {
                     const nt::algo_pin_t unset(matmul_algo_t::none);
-                    EXPECT_EQ(nt::run_matmul(c), status_t::failure);
+                    default_status = nt::run_matmul(
+                            with_dst(*q, default_dst.get(), default_scale));
                 }
+                ASSERT_EQ(run_on_native(
+                                  with_dst(*q, native_dst.get(), native_scale)),
+                        status_t::success);
+                if (dst == kS32) {
+                    EXPECT_EQ(default_status, status_t::failure);
+                    EXPECT_EQ(std::memcmp(default_dst.get(), q->prior.get(),
+                                      default_dst.bytes),
+                            0)
+                            << "the exact-integer route wrote a refused dst";
+                } else {
+                    ASSERT_EQ(default_status, status_t::success);
+                    EXPECT_EQ(std::memcmp(default_dst.get(), native_dst.get(),
+                                      default_dst.bytes),
+                            0)
+                            << "the default INT8 route differs from native";
+                }
+                buffer_t s;
+                const nt::call_t c = with_dst(*q, q->dst.get(), s);
                 {
                     // Without AOCL-DLP, weight groups over a per-token
                     // source keep the native error: the reference kernel

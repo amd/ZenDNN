@@ -66,21 +66,48 @@ bool native_int8_isa() {
     return native_base_isa() && detect_uarch().avx512vnni;
 }
 
+bool native_default_isa(data_type_t wei_dtype) {
+    if (!native_base_isa()) return false;
+    switch (wei_dtype) {
+        case data_type_t::bf16: return detect_uarch().avx512bf16;
+        case data_type_t::f32:
+        case data_type_t::f16: return true;
+        case data_type_t::s8:
+        case data_type_t::s4:
+        case data_type_t::u4: return detect_uarch().avx512vnni;
+        default: return false;
+    }
+}
+
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, data_type_t src_dtype,
+        common::matmul_algo_t configured_algo, bool native_default_available) {
+    packed_format resolved
+            = resolve_packed_format(tag, wei_dtype, src_dtype, configured_algo);
+    const bool implicit_contract_default = tag.format == packed_format::any
+            && packed_format_for_matmul_algo(configured_algo)
+                    == packed_format::unspecified;
+    if (implicit_contract_default && !native_default_available)
+        resolved = packed_format::aocl_dlp;
+    return resolved;
+}
+
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, data_type_t src_dtype,
+        common::matmul_algo_t configured_algo) {
+    return resolve_runtime_packed_format(tag, wei_dtype, src_dtype,
+            configured_algo, native_default_isa(wei_dtype));
+}
+
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo,
         bool native_bf16_available, bool native_int8_available) {
-    packed_format resolved
-            = resolve_packed_format(tag, wei_dtype, configured_algo);
-    const bool implicit_dtype_default = tag.format == packed_format::any
-            && packed_format_for_matmul_algo(configured_algo)
-                    == packed_format::unspecified;
-    if (implicit_dtype_default && wei_dtype == data_type_t::bf16
-            && !native_bf16_available)
-        resolved = packed_format::aocl_dlp;
-    if (implicit_dtype_default && wei_dtype == data_type_t::s8
-            && !native_int8_available)
-        resolved = packed_format::aocl_dlp;
-    return resolved;
+    const bool available = wei_dtype == data_type_t::bf16
+            ? native_bf16_available
+            : wei_dtype == data_type_t::s8 ? native_int8_available
+                                           : native_default_isa(wei_dtype);
+    return resolve_runtime_packed_format(
+            tag, wei_dtype, data_type_t::none, configured_algo, available);
 }
 
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,

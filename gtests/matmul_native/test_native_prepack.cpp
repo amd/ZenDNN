@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/op_config.hpp"
+#include "common/platform_info.hpp"
 #include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
@@ -230,6 +231,45 @@ TEST(NativePrepack, AnyFormatIsResolvedWithoutMutatingInputTag) {
     constexpr int K = 64, N = 96;
     const zendnnl::lowoha::reorder_format_tag any {
             zendnnl::lowoha::packed_format::any};
+    struct automatic_t {
+        data_type_t wei, src;
+    };
+    for (const automatic_t c : {automatic_t {kBf16, kBf16}, {kF32, kF32},
+                 {kF16, kF16}, {kS8, kU8}, {kS4, kS8}}) {
+        SCOPED_TRACE(static_cast<int>(c.wei));
+        EXPECT_EQ(zendnnl::lowoha::resolve_packed_format(
+                          zendnnl::lowoha::packed_format::any, c.wei, c.src),
+                zendnnl::lowoha::packed_format::native_brgemm);
+        EXPECT_EQ(nat::resolve_runtime_packed_format(
+                          any, c.wei, c.src, matmul_algo_t::none, false),
+                zendnnl::lowoha::packed_format::aocl_dlp);
+        EXPECT_EQ(nat::resolve_runtime_packed_format(
+                          any, c.wei, c.src, matmul_algo_t::none, true),
+                zendnnl::lowoha::packed_format::native_brgemm);
+    }
+    for (const data_type_t wei : {kS4, data_type_t::u4}) {
+        EXPECT_EQ(zendnnl::lowoha::resolve_packed_format(
+                          zendnnl::lowoha::packed_format::any, wei, kBf16),
+                zendnnl::lowoha::packed_format::aocl_dlp);
+        EXPECT_EQ(nat::resolve_runtime_packed_format(
+                          any, wei, kBf16, matmul_algo_t::none, true),
+                zendnnl::lowoha::packed_format::aocl_dlp);
+    }
+    EXPECT_EQ(nat::resolve_runtime_packed_format(any, kBf16, kBf16,
+                      matmul_algo_t::native_brgemm_blocked, false),
+            zendnnl::lowoha::packed_format::native_brgemm);
+    const zendnnl::lowoha::reorder_format_tag explicit_native {
+            zendnnl::lowoha::packed_format::native_brgemm};
+    EXPECT_EQ(nat::resolve_runtime_packed_format(explicit_native, kBf16, kBf16,
+                      matmul_algo_t::none, false),
+            zendnnl::lowoha::packed_format::native_brgemm);
+    const zendnnl::lowoha::reorder_format_tag explicit_aocl {
+            zendnnl::lowoha::packed_format::aocl_dlp};
+    EXPECT_EQ(nat::resolve_runtime_packed_format(explicit_aocl, kF32, kF32,
+                      matmul_algo_t::native_brgemm_blocked, true),
+            zendnnl::lowoha::packed_format::aocl_dlp);
+
+    // The dtype-only overloads remain source-compatible for existing callers.
     EXPECT_EQ(nat::resolve_runtime_packed_format(
                       any, kBf16, matmul_algo_t::none, false, false),
             zendnnl::lowoha::packed_format::aocl_dlp);
@@ -239,8 +279,6 @@ TEST(NativePrepack, AnyFormatIsResolvedWithoutMutatingInputTag) {
     EXPECT_EQ(nat::resolve_runtime_packed_format(any, kBf16,
                       matmul_algo_t::native_brgemm_blocked, false, false),
             zendnnl::lowoha::packed_format::native_brgemm);
-    const zendnnl::lowoha::reorder_format_tag explicit_native {
-            zendnnl::lowoha::packed_format::native_brgemm};
     EXPECT_EQ(nat::resolve_runtime_packed_format(explicit_native, kBf16,
                       matmul_algo_t::none, false, false),
             zendnnl::lowoha::packed_format::native_brgemm);
@@ -251,17 +289,11 @@ TEST(NativePrepack, AnyFormatIsResolvedWithoutMutatingInputTag) {
                       any, kS8, matmul_algo_t::none, false, true),
             zendnnl::lowoha::packed_format::native_brgemm);
 
-    EXPECT_EQ(zendnnl::lowoha::resolve_packed_format(
-                      zendnnl::lowoha::packed_format::any, kBf16),
-            zendnnl::lowoha::packed_format::native_brgemm);
-    EXPECT_EQ(zendnnl::lowoha::resolve_packed_format(
-                      zendnnl::lowoha::packed_format::any, kS8),
-            zendnnl::lowoha::packed_format::native_brgemm);
     for (const data_type_t dt :
-            {kF32, data_type_t::f16, kS4, data_type_t::u4}) {
+            {kBf16, kF32, data_type_t::f16, kS8, kS4, data_type_t::u4}) {
         EXPECT_EQ(zendnnl::lowoha::resolve_packed_format(
                           zendnnl::lowoha::packed_format::any, dt),
-                zendnnl::lowoha::packed_format::aocl_dlp);
+                zendnnl::lowoha::packed_format::native_brgemm);
     }
 
     reorder::reorder_params_t bf16;
@@ -286,7 +318,12 @@ TEST(NativePrepack, AnyFormatIsResolvedWithoutMutatingInputTag) {
     f32.prepack.format_tag = {};
     f32.prepack.wei_dtype = kF32;
     f32.prepack.src_dtype = kF32;
-    EXPECT_GT(reorder::weight_prepack_size(f32), 0u);
+    reorder::reorder_params_t expected_f32 = f32;
+    expected_f32.prepack.format_tag.format = nat::native_default_isa(kF32)
+            ? zendnnl::lowoha::packed_format::native_brgemm
+            : zendnnl::lowoha::packed_format::aocl_dlp;
+    EXPECT_EQ(reorder::weight_prepack_size(f32),
+            reorder::weight_prepack_size(expected_f32));
     EXPECT_EQ(
             f32.prepack.format_tag.format, zendnnl::lowoha::packed_format::any);
 }
@@ -388,12 +425,12 @@ TEST(NativePrepack, ExplicitNativeFormatPacksSymmetricS8) {
                "prepack";
 }
 
-TEST(NativePrepack, WoqNativePackFallsBackToAocl) {
+TEST(NativePrepack, DefaultInt4WoqPackAndKernelUseAocl) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
     GTEST_SKIP() << "WOQ prepack needs AOCL-DLP";
 #else
     constexpr int M = 4, K = 64, N = 64;
-    const nt::algo_pin_t pin(matmul_algo_t::native_brgemm_blocked);
+    const nt::algo_pin_t pin(matmul_algo_t::none);
     uint32_t seed = 41910;
     for (const data_type_t wei_dt : {kS4, data_type_t::u4}) {
         SCOPED_TRACE(wei_dt == kS4 ? "s4" : "u4");
@@ -401,17 +438,16 @@ TEST(NativePrepack, WoqNativePackFallsBackToAocl) {
                 kU8, static_cast<size_t>(K) * N / 2, seed += 4, 0, 255);
         reorder::reorder_params_t rp;
         rp.is_prepack = true;
-        rp.prepack.format_tag.format
-                = zendnnl::lowoha::packed_format::native_brgemm;
         rp.prepack.wei_dtype = wei_dt;
         rp.prepack.src_dtype = kBf16;
         rp.prepack.K = K;
         rp.prepack.N = N;
         rp.prepack.ldb = N;
+        rp.prepack.sym_group_size = 3; // Accepted and ignored for A16W4 WOQ.
         const size_t bytes = reorder::weight_prepack_size(rp);
         ASSERT_GT(bytes, 0u);
         EXPECT_EQ(rp.prepack.format_tag.format,
-                zendnnl::lowoha::packed_format::native_brgemm);
+                zendnnl::lowoha::packed_format::any);
         nt::buffer_t packed = nt::make_buffer(bytes);
         ASSERT_EQ(reorder::reorder_direct(raw.get(), packed.get(), rp),
                 status_t::success);
@@ -423,10 +459,22 @@ TEST(NativePrepack, WoqNativePackFallsBackToAocl) {
                 = zendnnl::lowoha::packed_format::aocl_dlp;
         const size_t aocl_bytes = reorder::weight_prepack_size(aocl_rp);
         ASSERT_GT(aocl_bytes, 0u);
+        ASSERT_EQ(bytes, aocl_bytes);
         nt::buffer_t aocl_packed = nt::make_buffer(aocl_bytes);
         ASSERT_EQ(
                 reorder::reorder_direct(raw.get(), aocl_packed.get(), aocl_rp),
                 status_t::success);
+        EXPECT_EQ(std::memcmp(packed.get(), aocl_packed.get(), bytes), 0);
+        reorder::reorder_params_t inverse = aocl_rp;
+        inverse.is_prepack = false;
+        inverse.is_unreorder = true;
+        const size_t plain_bytes = reorder::weight_unreorder_size(inverse);
+        ASSERT_EQ(plain_bytes, raw.bytes);
+        nt::buffer_t plain = nt::make_buffer(plain_bytes);
+        ASSERT_EQ(reorder::reorder_direct(
+                          aocl_packed.get(), plain.get(), inverse),
+                status_t::success);
+        EXPECT_EQ(std::memcmp(plain.get(), raw.get(), raw.bytes), 0);
 
         nt::buffer_t src = nt::random_buffer(
                 kBf16, static_cast<size_t>(M) * K, seed + 1, -1.0f, 1.0f);
@@ -460,16 +508,19 @@ TEST(NativePrepack, WoqNativePackFallsBackToAocl) {
         ASSERT_EQ(nt::run_matmul(call), status_t::success);
         call.wei = packed.get();
         call.params.reorder_format = rp.prepack.format_tag;
-        for (const matmul_algo_t selection :
-                {matmul_algo_t::none, matmul_algo_t::native_brgemm_blocked}) {
-            SCOPED_TRACE(
-                    "selection=" + std::to_string(static_cast<int>(selection)));
-            std::memset(got.get(), 0, got.bytes);
-            call.dst = got.get();
-            call.params.lowoha_algo = selection;
-            ASSERT_EQ(nt::run_matmul(call), status_t::success);
-            EXPECT_EQ(std::memcmp(got.get(), expected.get(), got.bytes), 0);
-        }
+        call.params.lowoha_algo = matmul_algo_t::none;
+        EXPECT_EQ(mm::prepacked_weight_format(call.params),
+                zendnnl::lowoha::packed_format::aocl_dlp);
+        std::memset(got.get(), 0, got.bytes);
+        call.dst = got.get();
+        ASSERT_EQ(nt::run_matmul(call), status_t::success);
+        EXPECT_EQ(std::memcmp(got.get(), expected.get(), got.bytes), 0);
+
+        call.params.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+        std::vector<uint8_t> before(got.bytes, 0xA5);
+        std::memcpy(got.get(), before.data(), got.bytes);
+        EXPECT_EQ(nt::run_matmul(call), status_t::failure);
+        EXPECT_EQ(std::memcmp(got.get(), before.data(), got.bytes), 0);
         EXPECT_EQ(std::memcmp(packed.get(), packed_before.data(), bytes), 0);
     }
 #endif
@@ -881,56 +932,75 @@ TEST(NativePrepack, DefaultAnyInt8PrepackRefusalIsUnimplemented) {
             std::memcmp(call.dst.get(), dst_before.data(), call.dst.bytes), 0);
 }
 
-TEST(NativePrepack, WoqNativeFallbackAoclCacheHitsAndClears) {
+TEST(NativePrepack, ExplicitNativeWoqFallbackAoclCacheHitsAndClears) {
 #if !ZENDNNL_DEPENDS_AOCLDLP
     GTEST_SKIP() << "fallback cache needs AOCL-DLP";
 #else
     const WeightCacheGuard cache(1);
-    const kind_t kind {"bf16 x s4 WOQ", kBf16, kS4};
-    if (!nat::native_base_isa()) GTEST_SKIP() << "needs AVX-512";
+    const nt::algo_pin_t pin(matmul_algo_t::none);
+    if (!nat::native_default_isa(kS4))
+        GTEST_SKIP() << "explicit INT4 native prepack needs AVX512-VNNI";
     constexpr int K = 64, N = 64;
-    const nt::buffer_t raw = raw_weight(kind, K, N, false, 42620);
-    reorder::reorder_params_t rp = prepack_of(kind, K, N, false);
-    const size_t bytes = reorder::weight_prepack_size(rp);
-    nt::buffer_t packed = nt::make_buffer(bytes);
-    ASSERT_EQ(reorder::reorder_direct(raw.get(), packed.get(), rp),
-            status_t::success);
+    uint32_t seed = 42620;
+    for (const data_type_t wei_dt : {kS4, data_type_t::u4}) {
+        SCOPED_TRACE(wei_dt == kS4 ? "S4" : "U4");
+        const nt::buffer_t raw = nt::random_buffer(
+                kU8, static_cast<size_t>(K) * N / 2, seed += 4, 0, 255);
+        reorder::reorder_params_t rp;
+        rp.is_prepack = true;
+        rp.prepack.wei_dtype = wei_dt;
+        rp.prepack.src_dtype = kBf16;
+        rp.prepack.K = K;
+        rp.prepack.N = N;
+        rp.prepack.ldb = N;
+        rp.prepack.sym_group_size = 3; // Accepted and ignored for A16W4 WOQ.
+        rp.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+        const size_t bytes = reorder::weight_prepack_size(rp);
+        ASSERT_GT(bytes, 0u);
+        EXPECT_EQ(rp.prepack.format_tag.format,
+                zendnnl::lowoha::packed_format::native_brgemm);
+        nt::buffer_t packed = nt::make_buffer(bytes);
+        ASSERT_EQ(reorder::reorder_direct(raw.get(), packed.get(), rp),
+                status_t::success);
 
-    mm::matmul_params params;
-    params.dtypes.src = kBf16;
-    params.dtypes.wei = kS4;
-    params.dtypes.dst = kF32;
-    params.weight_cache_type = 1;
-    mm::clear_native_aocl_weight_cache();
-    std::shared_ptr<void> first, second, after_group_clear, after_native_clear;
-    bool hit = true;
-    ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N, false,
-                      /*num_threads=*/1, params,
-                      /*is_weights_const=*/true, first, &hit),
-            status_t::success);
-    EXPECT_FALSE(hit);
-    ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N, false,
-                      /*num_threads=*/1, params,
-                      /*is_weights_const=*/true, second, &hit),
-            status_t::success);
-    EXPECT_TRUE(hit);
-    EXPECT_EQ(first.get(), second.get());
+        mm::matmul_params params;
+        params.dtypes.src = kBf16;
+        params.dtypes.wei = wei_dt;
+        params.dtypes.dst = kF32;
+        params.weight_cache_type = 1;
+        mm::clear_native_aocl_weight_cache();
+        std::shared_ptr<void> first, second, after_group_clear,
+                after_native_clear;
+        bool hit = true;
+        ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N,
+                          false, /*num_threads=*/1, params,
+                          /*is_weights_const=*/true, first, &hit),
+                status_t::success);
+        EXPECT_FALSE(hit);
+        ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N,
+                          false, /*num_threads=*/1, params,
+                          /*is_weights_const=*/true, second, &hit),
+                status_t::success);
+        EXPECT_TRUE(hit);
+        EXPECT_EQ(first.get(), second.get());
 
-    mm::clear_grp_matmul_weight_caches();
-    ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N, false,
-                      /*num_threads=*/1, params, /*is_weights_const=*/true,
-                      after_group_clear, &hit),
-            status_t::success);
-    EXPECT_TRUE(hit);
-    EXPECT_EQ(first.get(), after_group_clear.get());
+        mm::clear_grp_matmul_weight_caches();
+        ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N,
+                          false, /*num_threads=*/1, params,
+                          /*is_weights_const=*/true, after_group_clear, &hit),
+                status_t::success);
+        EXPECT_TRUE(hit);
+        EXPECT_EQ(first.get(), after_group_clear.get());
 
-    mm::clear_matmul_native_weight_caches();
-    ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N, false,
-                      /*num_threads=*/1, params, /*is_weights_const=*/true,
-                      after_native_clear, &hit),
-            status_t::success);
-    EXPECT_FALSE(hit);
-    mm::clear_matmul_native_weight_caches();
+        mm::clear_matmul_native_weight_caches();
+        ASSERT_EQ(mm::get_or_cache_native_aocl_weight(packed.get(), K, N, N,
+                          false, /*num_threads=*/1, params,
+                          /*is_weights_const=*/true, after_native_clear, &hit),
+                status_t::success);
+        EXPECT_FALSE(hit);
+        mm::clear_matmul_native_weight_caches();
+    }
 #endif
 }
 
@@ -1070,6 +1140,7 @@ TEST(NativePrepack, BatchedNativePrepackUsesNativeFormatRoute) {
         params.mem_format_b = 'r';
         params.reorder_format = rp.prepack.format_tag;
         params.lowoha_algo = selection.per_call;
+        params.wei_buffer_capacity_bytes = bytes;
         EXPECT_EQ(mm::matmul_direct('r', false, false, M, N, K, 1.0f, src.get(),
                           K, packed.get(), N, nullptr, 0.0f, got.get(), N, true,
                           batch, params),
@@ -1337,7 +1408,7 @@ TEST(NativePrepack, ColdGroupedAnyTagSeesEnvironmentBeforeCompatibilityCheck) {
             "a cold grouped any tag must resolve after process initialization");
 }
 
-TEST(NativePrepack, DefaultMatmulSelectsNativeForBf16AndInt8) {
+TEST(NativePrepack, DefaultMatmulSelectsSupportedNativeFamilies) {
     const nt::algo_pin_t pin(matmul_algo_t::none);
     mm::matmul_params params;
     params.dtypes.src = kBf16;
@@ -1353,26 +1424,114 @@ TEST(NativePrepack, DefaultMatmulSelectsNativeForBf16AndInt8) {
 
     params.dtypes.src = kF32;
     params.dtypes.wei = kF32;
-    EXPECT_FALSE(nt::native_selected(params));
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kF32));
     EXPECT_EQ(mm::native::native_brgemm_requested_algo(params, 1),
-            matmul_algo_t::none);
+            nat::native_default_isa(kF32) ? matmul_algo_t::native_brgemm_blocked
+                                          : matmul_algo_t::none);
+    EXPECT_EQ(mm::native::native_brgemm_requested_algo(params, 2),
+            matmul_algo_t::none)
+            << "the implicit default remains single-MatMul only";
 
+    params.dtypes.src = kF16;
+    params.dtypes.wei = kF16;
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kF16));
+
+    float src_scale = 0.125f, wei_scale = 0.25f;
+    params.dtypes.src = kS8;
+    params.dtypes.wei = kS4;
+    params.dtypes.compute = kS8;
+    params.quant_params.src_scale.buff = &src_scale;
+    params.quant_params.src_scale.dt = kF32;
+    params.quant_params.src_scale.dims = {1, 1};
+    params.quant_params.wei_scale.buff = &wei_scale;
+    params.quant_params.wei_scale.dt = kF32;
+    params.quant_params.wei_scale.dims = {1, 1};
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS4));
+    params.quant_params.src_scale = {};
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS4))
+            << "static DA8W4 defaults its missing source scale after routing";
+
+    params.dynamic_quant = false;
+    params.dtypes.src = kBf16;
+    EXPECT_FALSE(nt::native_selected(params))
+            << "raw A16W4 remains on the existing WOQ route";
+    params.dtypes.wei = data_type_t::u4;
+    EXPECT_FALSE(nt::native_selected(params))
+            << "U4 has native storage but no native compute family";
+
+    params.quant_params = {};
     params.dtypes.src = kS8;
     params.dtypes.wei = kS8;
-    EXPECT_EQ(nt::native_selected(params), nat::native_int8_isa());
+    params.dtypes.compute = data_type_t::none;
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS8));
     EXPECT_EQ(mm::native::native_brgemm_requested_algo(params, 1),
-            nat::native_int8_isa() ? matmul_algo_t::native_brgemm_blocked
-                                   : matmul_algo_t::none);
+            nat::native_default_isa(kS8) ? matmul_algo_t::native_brgemm_blocked
+                                         : matmul_algo_t::none);
+    params.dtypes.dst = kS32;
+    EXPECT_FALSE(nt::native_selected(params))
+            << "implicit INT8 keeps exact s32 accumulation on the main flow";
+    params.dtypes.dst = kF32;
+    params.dtypes.src = kU8;
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS8));
+    params.packing.pack_format_b = 1;
+    EXPECT_FALSE(nt::native_selected(params))
+            << "GGML Q8 remains on its normalization route";
+    params.packing.pack_format_b = 0;
     params.dtypes.src = kBf16;
-    params.dynamic_quant = true;
     params.dtypes.compute = kS8;
-    EXPECT_EQ(nt::native_selected(params), nat::native_int8_isa());
-    params.dtypes.compute = data_type_t::u8;
-    EXPECT_EQ(nt::native_selected(params), nat::native_int8_isa());
+    params.dynamic_quant = true;
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS8));
+    params.dtypes.compute = kU8;
+    EXPECT_EQ(nt::native_selected(params), nat::native_default_isa(kS8));
     params.dtypes.compute = data_type_t::none;
     EXPECT_FALSE(nt::native_selected(params));
+    params.dtypes.compute = kS8;
     params.dynamic_quant = false;
-    EXPECT_FALSE(nt::native_selected(params));
+    EXPECT_FALSE(nt::native_selected(params))
+            << "an unquantized float source is not an INT8 native call";
+}
+
+TEST(NativePrepack, ExplicitAoclAndNewDefaultsPreserveSharedRawWeight) {
+#if !ZENDNNL_DEPENDS_AOCLDLP
+    GTEST_SKIP() << "shared raw test needs AOCL-DLP";
+#else
+    const nt::algo_pin_t pin(matmul_algo_t::none);
+    constexpr int M = 4, K = 64, N = 64;
+    const std::vector<kind_t> kinds {{"f32", kF32, kF32}, {"f16", kF16, kF16},
+            {"s8 x u8", kS8, kU8}, {"s4 x s8", kS4, kS8}};
+    uint32_t seed = 43004;
+    for (const kind_t &kind : kinds) {
+        if (!served_here(kind)) continue;
+        if (kind.wei == kF16
+                && !zendnnl::common::zendnnl_platform_info()
+                            .get_avx512_f16_status())
+            continue;
+        SCOPED_TRACE(kind.name);
+        mm::clear_matmul_weight_caches();
+        const nt::buffer_t original = raw_weight(kind, K, N, false, seed += 4);
+        nt::buffer_t shared = nt::make_buffer(original.bytes);
+        std::memcpy(shared.get(), original.get(), original.bytes);
+
+        op_t aocl(kind, shared.get(), M, N, K, false, seed + 1);
+        aocl.c.params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+        aocl.c.params.weight_cache_type = 2;
+        ASSERT_EQ(nt::run_matmul(aocl.c), status_t::success);
+        EXPECT_EQ(std::memcmp(shared.get(), original.get(), original.bytes), 0);
+        EXPECT_FALSE(mm::weights_rewritten_in_place(shared.get()));
+        EXPECT_FALSE(nat::native_weight_packed_in_place(
+                shared.get(), original.bytes));
+
+        op_t automatic(kind, shared.get(), M, N, K, false, seed + 1);
+        automatic.c.params.weight_cache_type = 2;
+        ASSERT_TRUE(nt::native_selected(automatic.c.params));
+        ASSERT_EQ(nt::run_matmul(automatic.c), status_t::success);
+        EXPECT_EQ(std::memcmp(shared.get(), original.get(), original.bytes), 0);
+        EXPECT_FALSE(mm::weights_rewritten_in_place(shared.get()));
+        EXPECT_FALSE(nat::native_weight_packed_in_place(
+                shared.get(), original.bytes));
+    }
+    mm::clear_matmul_weight_caches();
+#endif
 }
 
 TEST(NativePrepack, AoclFormatRequiresMatchingBlockedAlgorithm) {
@@ -1598,12 +1757,13 @@ TEST(NativePrepack, SameAnyInputTagMatchesProducerAndConsumer) {
     const nt::algo_pin_t pin(matmul_algo_t::none);
     constexpr int M = 4, K = 64, N = 64;
 
-    std::vector<kind_t> kinds {bf16, s8_u8, s8_s8};
-#if ZENDNNL_DEPENDS_AOCLDLP
-    kinds.push_back({"f32", kF32, kF32});
-#endif
+    std::vector<kind_t> kinds {bf16, {"f32", kF32, kF32}, {"f16", kF16, kF16},
+            s8_u8, s8_s8, {"s4 x s8", kS4, kS8}};
     uint32_t seed = 43044;
     for (const kind_t &kind : kinds) {
+        if ((kind.wei == kF16 || kind.wei == kS8 || kind.wei == kS4)
+                && !nat::native_default_isa(kind.wei))
+            continue;
         SCOPED_TRACE(kind.name);
         const nt::buffer_t raw = raw_weight(kind, K, N, false, seed += 4);
         reorder::reorder_params_t rp;
@@ -1613,13 +1773,12 @@ TEST(NativePrepack, SameAnyInputTagMatchesProducerAndConsumer) {
         rp.prepack.K = K;
         rp.prepack.N = N;
         rp.prepack.ldb = N;
+        if (kind.wei == kS4) rp.prepack.sym_group_size = K;
         ASSERT_EQ(rp.prepack.format_tag.format,
                 zendnnl::lowoha::packed_format::any);
         const size_t bytes = reorder::weight_prepack_size(rp);
         ASSERT_GT(bytes, 0u);
-        const bool expected_native
-                = (kind.wei == kBf16 && nat::native_bf16_isa())
-                || (kind.wei == kS8 && nat::native_int8_isa());
+        const bool expected_native = nat::native_default_isa(kind.wei);
         const auto expected_format = expected_native
                 ? zendnnl::lowoha::packed_format::native_brgemm
                 : zendnnl::lowoha::packed_format::aocl_dlp;
@@ -1630,10 +1789,9 @@ TEST(NativePrepack, SameAnyInputTagMatchesProducerAndConsumer) {
                 status_t::success);
 
         op_t expected(kind, raw.get(), M, N, K, false, seed + 1);
-        expected.c.params.lowoha_algo = expected_native
-                ? matmul_algo_t::native_brgemm
-                : matmul_algo_t::aocl_dlp_blocked;
+        expected.c.params.lowoha_algo = matmul_algo_t::none;
         expected.c.params.weight_cache_type = 0;
+        EXPECT_EQ(nt::native_selected(expected.c.params), expected_native);
         ASSERT_EQ(nt::run_matmul(expected.c), status_t::success);
 
         op_t actual(kind, packed.get(), M, N, K, false, seed + 1);

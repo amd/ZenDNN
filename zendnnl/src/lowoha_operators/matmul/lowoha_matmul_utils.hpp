@@ -47,9 +47,10 @@ inline bool has_valid_prepacked_format(const matmul_params &params) noexcept {
 
 /// Resolve the physical bytes exactly as reorder_direct did. `any` is a
 /// producer/consumer input tag, so it follows initialized environment and the
-/// dtype default; a MatMul-only lowoha_algo must not reinterpret an already
-/// produced buffer. Callers overriding that policy pass the same concrete tag
-/// to both APIs, after which format/algo compatibility is enforced below.
+/// effective source/weight default; a MatMul-only lowoha_algo must not
+/// reinterpret an already produced buffer. Callers overriding that policy pass
+/// the same concrete tag to both APIs, after which format/algo compatibility is
+/// enforced below.
 packed_format prepacked_weight_format(const matmul_params &params) noexcept;
 
 inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
@@ -57,9 +58,9 @@ inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
             && prepacked_weight_format(params) == packed_format::aocl_dlp;
 }
 
-/// A weight in the native BRGEMM layout. Automatic provenance resolves BF16
-/// and s8 weights to native when their execution ISA is available; explicit
-/// tags remain authoritative.
+/// A weight in the native BRGEMM layout. Automatic provenance resolves every
+/// supported contract except A16W4 WOQ to native when its ISA is available;
+/// explicit tags remain authoritative.
 inline bool is_native_prepacked_weight(const matmul_params &params) noexcept {
     return is_prepacked_weight(params) && params.reorder_format.valid()
             && prepacked_weight_format(params) == packed_format::native_brgemm;

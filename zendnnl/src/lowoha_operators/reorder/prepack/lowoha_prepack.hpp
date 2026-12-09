@@ -42,14 +42,14 @@ struct reorder_params_t;
 // Supported packed formats:
 //   - packed_format::any (default)
 //       ZENDNNL_MATMUL_ALGO values 1, 3 and 11 resolve to aocl_dlp,
-//       native_brgemm and moe_custom_kernel respectively. Otherwise bf16 and
-//       s8 resolve native when their execution ISA is available, and resolve
-//       AOCL-DLP when it is not; every other dtype resolves AOCL-DLP.
+//       native_brgemm and moe_custom_kernel respectively. Otherwise A16W4
+//       resolves AOCL-DLP and every other supported contract resolves native
+//       when its ISA is available.
 //   - packed_format::native_brgemm
-//       Native BRGEMM NR32 layout. Single MatMul reads it directly and returns
-//       unimplemented if native BRGEMM cannot serve it (except A16W4 WOQ's
-//       documented AOCL derivative). Group MatMul unreorders it into temporary
-//       plain storage and builds the selected grouped-kernel layout.
+//       Native BRGEMM NR32 layout. Matmul reads supported calls directly.
+//       A16W4 WOQ uses the existing native-to-AOCL adapter. Group MatMul
+//       unreorders it into temporary plain storage and builds the selected
+//       grouped-kernel layout.
 //   - packed_format::aocl_dlp
 //       AOCL-DLP blocked layout, consumed by the blocked AOCL reader.
 //   - packed_format::moe_custom_kernel
@@ -79,12 +79,14 @@ struct reorder_params_t;
  *
  * Backend-specific fields:
  *
- *   AOCL (s8 sym-quant variant):
- *     - @c sym_group_size > 0 selects the s8 sym-quant variant
- *       (s8s8s32os32_sym_quant). The value populates
+ *   AOCL (s8/S4 sym-quant variant):
+ *     - @c sym_group_size > 0 selects the symmetric INT8/W4A8 variant.
+ *       The value populates
  *       @c dlp_quant_op_t::group_size on the metadata's @c b_quant_op;
  *       the caller should compute it from the B-side weight scale
  *       granularity (for wei_scale {G, N}, group_size = K / G).
+ *     - For BF16xS4/U4 WOQ the field is accepted but ignored because the
+ *       physical weight-only pack does not depend on quantization groups.
  */
 struct prepack_params_t {
     reorder_format_tag format_tag; ///< Target/output physical layout.
@@ -99,7 +101,7 @@ struct prepack_params_t {
     int64_t N; ///< Weight cols
     int64_t ldb; ///< Physical leading dimension
     bool transposed; ///< true => 't', false => 'n'
-    int sym_group_size; ///< AOCL: >0 selects s8 sym-quant variant
+    int sym_group_size; ///< AOCL: sym-quant group; ignored for A16W4 WOQ
     ///< Unreorder only. True (default): forward @c ZENDNNL_DLP_M_HINT for
     ///< bf16 and s8 with src s8/u8. Must match the pack. False omits it.
     bool consider_m_hint;
@@ -151,9 +153,10 @@ struct prepack_params_t {
 //
 // params.format_tag.format defaults to packed_format::any. Supported
 // ZENDNNL_MATMUL_ALGO values choose the matching physical format; otherwise
-// bf16 and s8 resolve native when their execution ISA is available, and every
-// other dtype (or either dtype without its ISA) resolves AOCL. Reorder does not
-// mutate the caller's tag. An explicit tag overrides the process setting.
+// A16W4 WOQ resolves AOCL-DLP; BF16, F32, F16, INT8 and eligible DA8W4
+// resolve native when their ISA is available. Other unsupported contracts
+// resolve AOCL-DLP. Reorder does not mutate the caller's tag. An explicit tag
+// overrides the process setting.
 //
 // Currently supported formats:
 //   - packed_format::aocl_dlp

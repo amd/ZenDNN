@@ -1399,7 +1399,8 @@ TEST_P(NativeBrgemmInt4Calls, MatchTheirOrder) {
                 << "vs the reference algorithm";
     }
 
-    // the default route's custom kernel, in the fused order
+    // The automatic route now selects native BRGEMM for DA8W4 before the
+    // custom-kernel hook. It must keep the same bits and leave CK disengaged.
     if (!ck_takes(c) || !ck_keeps_bits(c)) return;
     if (!nt::default_route_reachable()) {
         RecordProperty("ck", "not_run (process-wide algorithm)");
@@ -1415,14 +1416,13 @@ TEST_P(NativeBrgemmInt4Calls, MatchTheirOrder) {
     {
         nt::ck_route_pin_t route;
         nt::ck_engagement_t engagement;
-        ASSERT_EQ(nt::run_matmul(kc), status_t::success) << "default route";
-        EXPECT_TRUE(engagement.engaged())
-                << "the custom kernel did not serve the call on the default "
-                   "route";
+        ASSERT_EQ(nt::run_matmul(kc), status_t::success) << "automatic route";
+        EXPECT_FALSE(engagement.engaged())
+                << "DA8W4 must select native before the custom-kernel route";
         EXPECT_TRUE(nt::within_steps(
                 got.get(), o.ldc, ck_dst.get(), o.ldc, c.dst, c.M, cols, 0))
-                << "vs the custom kernel of the default route";
-        RecordProperty("ck", engagement.engaged() ? "served" : "not_served");
+                << "vs the automatic native route";
+        RecordProperty("automatic", engagement.engaged() ? "custom" : "native");
     }
     ::reset_grp_matmul_caches();
 }
@@ -2198,10 +2198,10 @@ TEST(NativeBrgemmInt4LayoutRule, TakesAndDeclines) {
 }
 
 // matmul_direct's checks take f16 weight scales of a DA8W4 call only when
-// the call asks for blocked native BRGEMM (the process-wide ALGO 3, or
-// lowoha_algo native_brgemm_blocked on one call): every other call is refused,
-// a batched call or one that names another algorithm under ALGO 3 too. An f32
-// source or dst is taken on every route; an f32 source with a bf16 dst on
+// the call selects native BRGEMM (the DA8W4 automatic default, process-wide
+// ALGO 3, or lowoha_algo native_brgemm_blocked on one call). A batched call
+// and one that names another algorithm under ALGO 3 retain the old checks. An
+// f32 source or dst is taken on every route; an f32 source with a bf16 dst on
 // none, as for any call.
 TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
     struct combo_t {
@@ -2245,7 +2245,8 @@ TEST(NativeBrgemmInt4Validation, F16ScalesOnlyOnTheNativeBrgemm) {
                 p.lowoha_algo = matmul_algo_t::reference;
             const int batch = route == route_t::batched ? 2 : 1;
             const bool native
-                    = route == route_t::per_call || route == route_t::process;
+                    = (route == route_t::unset && nat::native_default_isa(kS4))
+                    || route == route_t::per_call || route == route_t::process;
             EXPECT_EQ(
                     mm::validate_matmul_direct_inputs(o.src.get(), o.wei.get(),
                             dst.get(), c.M, c.N, c.K(), batch, batch, p, true),

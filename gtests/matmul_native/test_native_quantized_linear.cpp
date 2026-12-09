@@ -685,7 +685,7 @@ TEST(NativeQuantizedLinear, ClipWithAnInfiniteBoundOffTheNativeBrgemm) {
                     + std::to_string(bounds.second));
             l.ops = {op_of(post_op_type_t::clip, bounds.first, bounds.second)};
             for (const matmul_algo_t process :
-                    {matmul_algo_t::none, kAlgoOffNative}) {
+                    std::vector<matmul_algo_t> {kAlgoOffNative}) {
                 const nt::algo_pin_t off(process);
                 nt::buffer_t dst = l.fresh_dst();
                 nt::call_t c = l.call(dst.get());

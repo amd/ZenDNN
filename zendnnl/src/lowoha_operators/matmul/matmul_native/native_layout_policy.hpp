@@ -103,17 +103,33 @@ native_layout_decision_t decide_native_layout(const native_layout_query_t &q);
 /// use besides AVX512-BF16 / AVX512-VNNI (native_hw_t::base_isa).
 bool native_base_isa();
 
-/// Whether this host can execute the implicit BF16 native default. Explicit
-/// native requests remain explicit and may report isa_unsupported instead.
+/// Whether this host can execute the implicit BF16 native default. Kept as a
+/// named query for callers and tests that specifically exercise BF16.
 bool native_bf16_isa();
 
 /// Whether this host can execute the implicit INT8 native default.
 bool native_int8_isa();
 
-/// Resolve an input tag to the physical producer/consumer format. The
-/// implicit BF16 and s8 dtype defaults are ISA-gated; concrete tags and an
-/// explicit process algorithm remain authoritative and may later report ISA
-/// failure.
+/// Whether this host can use the implicit native default for wei_dtype.
+/// F32/F16 need the native base ISA, BF16 additionally needs AVX512-BF16,
+/// and S8/S4/U4 additionally need AVX512-VNNI. Dtypes without a native
+/// implementation return false. Explicit native requests remain authoritative
+/// and may report isa_unsupported instead.
+bool native_default_isa(data_type_t wei_dtype);
+
+/// Resolve an input tag to the physical producer/consumer format. Automatic
+/// A16W4 stays on AOCL-DLP; every other implicit supported contract is
+/// ISA-gated native. Concrete tags and an explicit process algorithm remain
+/// authoritative and may later report ISA failure.
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, data_type_t src_dtype,
+        common::matmul_algo_t configured_algo, bool native_default_available);
+packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
+        data_type_t wei_dtype, data_type_t src_dtype,
+        common::matmul_algo_t configured_algo);
+
+/// Backward-compatible dtype-only resolvers. Without a source contract these
+/// cannot identify A16W4 and therefore use the generic weight-family default.
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo,
         bool native_bf16_available, bool native_int8_available);

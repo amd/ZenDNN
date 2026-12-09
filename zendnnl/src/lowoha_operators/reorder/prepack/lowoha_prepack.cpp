@@ -85,6 +85,12 @@ inline bool is_symmetric_pack_family(const prepack_params_t &params) {
                     && params.src_dtype == data_type_t::s8);
 }
 
+inline bool is_woq_pack_family(const prepack_params_t &params) {
+    return params.src_dtype == data_type_t::bf16
+            && (params.wei_dtype == data_type_t::s4
+                    || params.wei_dtype == data_type_t::u4);
+}
+
 inline bool valid_symmetric_group(const prepack_params_t &params) {
     const int64_t group = params.sym_group_size;
     return group <= 0
@@ -325,13 +331,15 @@ status_t validate_prepack_params(
                 packed_format_name(params.format_tag.format), ")");
         return status_t::failure;
     }
-    if (params.sym_group_size > 0 && !is_symmetric_pack_family(params)) {
+    const bool woq = is_woq_pack_family(params);
+    if (params.sym_group_size > 0 && !is_symmetric_pack_family(params)
+            && !woq) {
         apilog_error(caller,
                 ": sym_group_size > 0 requires s8 weights with bf16/s8 "
                 "effective source, or s4 weights with s8 effective source");
         return status_t::failure;
     }
-    if (!valid_symmetric_group(params)) {
+    if (!woq && !valid_symmetric_group(params)) {
         apilog_error(caller, ": invalid symmetric quantization group_size=",
                 params.sym_group_size, " for K=", params.K,
                 " (expected group <= K and either group == K or group % 4 "
@@ -426,14 +434,16 @@ status_t validate_unreorder_params(
         return status_t::unimplemented;
     }
 
-    if (params.sym_group_size > 0 && !is_symmetric_pack_family(params)) {
+    const bool woq = is_woq_pack_family(params);
+    if (params.sym_group_size > 0 && !is_symmetric_pack_family(params)
+            && !woq) {
         apilog_error(caller,
                 ": sym_group_size > 0 is only supported for s8 or native "
                 "s8xs4 symmetric-quantized weights (wei_dtype=",
                 dtype_info(params.wei_dtype), ")");
         return status_t::unimplemented;
     }
-    if (!valid_symmetric_group(params)) {
+    if (!woq && !valid_symmetric_group(params)) {
         apilog_error(caller, ": invalid symmetric quantization group_size=",
                 params.sym_group_size, " for K=", params.K,
                 " (expected group <= K and either group == K or group % 4 "
@@ -1001,8 +1011,9 @@ prepack_params_t resolve_input_descriptor(const prepack_params_t &params) {
     zendnnl::common::zendnnl_global_block_t::get();
     const auto configured_algo = static_cast<zendnnl::common::matmul_algo_t>(
             zendnnl::common::matmul_config_t::instance().get_algo());
-    resolved.format_tag.format = nv::resolve_runtime_packed_format(
-            params.format_tag, params.wei_dtype, configured_algo);
+    resolved.format_tag.format
+            = nv::resolve_runtime_packed_format(params.format_tag,
+                    params.wei_dtype, params.src_dtype, configured_algo);
     return resolved;
 }
 

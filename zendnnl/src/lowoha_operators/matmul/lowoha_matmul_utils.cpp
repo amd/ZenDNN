@@ -62,8 +62,9 @@ std::mutex &get_lowoha_mutex() {
 packed_format prepacked_weight_format(const matmul_params &params) noexcept {
     const auto configured_algo = static_cast<matmul_algo_t>(
             matmul_config_t::instance().get_algo());
-    return native::resolve_runtime_packed_format(
-            params.reorder_format, params.dtypes.wei, configured_algo);
+    return native::resolve_runtime_packed_format(params.reorder_format,
+            params.dtypes.wei, prepacked_effective_src_dtype(params),
+            configured_algo);
 }
 
 size_t prepacked_weight_required_bytes(
@@ -771,9 +772,11 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
             // of a one-sided clamp) and only a NaN names no bound.  Every
             // other call is held to finite bounds, as before.
             const float lower = po.alpha_or_default();
-            const bool open_side = native::native_brgemm_selected(params)
-                    || (std::max(Batch_A, Batch_B) > 1
-                            && native::native_bmm_selected(params));
+            const int batch_count = std::max(Batch_A, Batch_B);
+            const bool open_side
+                    = (batch_count == 1
+                              && native::native_brgemm_selected(params))
+                    || (batch_count > 1 && native::native_bmm_selected(params));
             const bool no_bound = open_side
                     ? std::isnan(lower) || std::isnan(po.beta)
                     : !std::isfinite(lower) || !std::isfinite(po.beta);

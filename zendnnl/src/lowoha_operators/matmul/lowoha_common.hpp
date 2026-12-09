@@ -329,11 +329,12 @@ struct matmul_params {
     ///<         NOT implied by 'r' alone — it is described by
     ///<         @c reorder_format. Packing provenance is independent of
     ///<         @c lowoha_algo execution policy. The `any` format defaults
-    ///<         bf16 and s8 weights to native BRGEMM when their execution ISA
-    ///<         is available and all other dtypes to AOCL-DLP. Native-packed
-    ///<         A16W4 WOQ derives cached AOCL-DLP. Grouped BF16 and INT8 derive
-    ///<         cached custom-kernel weights when eligible and cached AOCL-DLP
-    ///<         otherwise. Other direct/BMM native refusals fail closed.
+    ///<         A16W4 WOQ to AOCL-DLP and every other supported contract to
+    ///<         native BRGEMM when its ISA is available. Explicitly
+    ///<         native-packed A16W4 WOQ uses the existing native-to-AOCL
+    ///<         adapter. Grouped BF16 and INT8 derive cached custom-kernel
+    ///<         weights when eligible and cached AOCL-DLP otherwise. Other
+    ///<         direct/BMM native refusals fail closed.
     ///<         The prepack must also have used matching K / N / ldb / dtypes
     ///<         / transposed / quantization metadata.
     char mem_format_b;
@@ -441,11 +442,24 @@ struct matmul_params {
     bool wei_is_column_tile = false;
 
     /// Physical layout when mem_format_b == 'r'. The `any` default mirrors
-    /// reorder_direct: BF16 and s8 resolve native when their execution ISA is
-    /// available; every other weight dtype resolves AOCL.
+    /// reorder_direct: A16W4 WOQ resolves AOCL-DLP; every other supported
+    /// contract resolves native when its ISA is available.
     /// Kept at the tail so format provenance does not move existing offsets.
     reorder_format_tag reorder_format {};
 };
+
+/// Source type the prepack contract stores: dynamic INT8 calls pack for their
+/// quantized compute source; other calls use the source dtype as given.
+inline data_type_t prepacked_effective_src_dtype(
+        const matmul_params &params) noexcept {
+    if (params.dynamic_quant
+            && (params.dtypes.src == data_type_t::bf16
+                    || params.dtypes.src == data_type_t::f32)
+            && (params.dtypes.compute == data_type_t::s8
+                    || params.dtypes.compute == data_type_t::u8))
+        return params.dtypes.compute;
+    return params.dtypes.src;
+}
 
 /// The chain of params has a sum post-op.
 inline bool has_sum_post_op(const matmul_params &params) noexcept {

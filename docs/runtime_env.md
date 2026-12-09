@@ -18,18 +18,21 @@ This document lists all environment variables available for configuring ZenDNNL 
 ## MatMul Algorithm Configuration
 | Variable | Description | Default | Valid Values |
 |----------|-------------|---------|--------------|
-| `ZENDNNL_MATMUL_ALGO` | Selects the MatMul algorithm/kernel to use for 2D matrix multiplication | unset (`none`): supported BF16×BF16 and INT8 calls default to `native_brgemm_blocked`; other dtypes keep the normal main-flow selection | `auto` (auto_tuner)<br>`0` (dynamic_dispatch)<br>`1` (aocl_dlp_blocked)<br>`2` (onednn_blocked)<br>`3` (native_brgemm_blocked; native is preferred for supported single MatMul calls. A native-prepacked call that native cannot serve fails closed, except A16W4 WOQ, which is unreordered once and cached in AOCL-DLP form. Raw-weight safe refusals retain the normal fallback. Batched calls use `ZENDNNL_BMM_ALGO`; grouped BF16 and INT8 unreorder native prepacks to temporary plain weights, then derive cached CK when eligible and cached AOCL-DLP otherwise.)<br>`4` (aocl_dlp)<br>`5` (onednn)<br>`6` (native_brgemm; transient/nonblocked native execution, with the same native-prepacked WOQ-only exception)<br>`7` (batched_sgemm, AOCL-DLP's batch GEMM for batched calls; a single call runs on AOCL-DLP)<br>`8` (auto_tuner)<br>`9` (reference)<br>`11` (moe_custom_kernel, the algorithm of group matmul's MoE custom kernel: a single call on a weight packed for that kernel returns failure, and a single call on any other weight runs on AOCL-DLP)<br>Any other value, `-1` included, names no algorithm and does not select the default: a single call without a per-call `lowoha_algo` then runs on `aocl_dlp` (`reference` in a build without AOCL-DLP) |
+| `ZENDNNL_MATMUL_ALGO` | Selects the MatMul algorithm/kernel to use for 2D matrix multiplication | unset (`none`): supported BF16×BF16, F32×F32, F16×F16, INT8, and eligible DA8W4 default to `native_brgemm_blocked`; A16W4 retains its main-flow kernel | `auto` (auto_tuner)<br>`0` (dynamic_dispatch)<br>`1` (aocl_dlp_blocked)<br>`2` (onednn_blocked)<br>`3` (native_brgemm_blocked; native is preferred for supported single MatMul calls. A native-prepacked call that native cannot serve fails closed, except A16W4 WOQ, which is unreordered once and cached in AOCL-DLP form. Raw-weight safe refusals retain the normal fallback. Batched calls use `ZENDNNL_BMM_ALGO`; grouped BF16 and INT8 unreorder native prepacks to temporary plain weights, then derive cached CK when eligible and cached AOCL-DLP otherwise.)<br>`4` (aocl_dlp)<br>`5` (onednn)<br>`6` (native_brgemm; transient/nonblocked native execution, with the same native-prepacked WOQ-only exception)<br>`7` (batched_sgemm, AOCL-DLP's batch GEMM for batched calls; a single call runs on AOCL-DLP)<br>`8` (auto_tuner)<br>`9` (reference)<br>`11` (moe_custom_kernel, the algorithm of group matmul's MoE custom kernel: a single call on a weight packed for that kernel returns failure, and a single call on any other weight runs on AOCL-DLP)<br>Any other value, `-1` included, names no algorithm and does not select the default: a single call without a per-call `lowoha_algo` then runs on `aocl_dlp` (`reference` in a build without AOCL-DLP) |
 
 > With an `any` input tag, values `1`, `3`, and `11` also select the
 > matching prepack format: AOCL-DLP, native BRGEMM, and MoE custom-kernel
-> respectively. Unset/other values retain the dtype default (BF16 and s8
-> native, every other dtype AOCL). Explicit API `format_tag` / `lowoha_algo` values
-> outrank this environment setting. The only legal explicit pairs are
+> respectively. Unset/other values retain the contract-aware default
+> (BF16/F32/F16/INT8/DA8W4 native when ISA-supported; A16W4 AOCL-DLP).
+> Explicit API
+> `format_tag` / `lowoha_algo` values outrank this environment setting. The
+> only legal explicit pairs are
 > `aocl_dlp`/`aocl_dlp_blocked`, `native_brgemm`/`native_brgemm_blocked`, and
 > `moe_custom_kernel`/`moe_custom_kernel`; a mismatch fails before execution.
 > The tag is input-only and the same descriptor is passed to reorder and
-> MatMul. Native-packed WOQ and other safely declined calls are unpacked and
-> cached in AOCL-DLP format.
+> MatMul. `any` A16W4 is already AOCL-DLP. Explicitly native-packed A16W4 WOQ
+> uses the existing native-to-AOCL adapter. Other unsupported native-prepacked
+> consumers fail closed.
 
 | `ZENDNNL_MATMUL_NATIVE_CONFIG` | Developer override of the native BRGEMM's plan (ALGO 3): clauses `[filters:]key=value,...` separated by `;`, the first clause whose filters hold applies to a call. A call whose N is not a multiple of 32 matches `n` on its width padded to whole 32-column blocks, which the `[MATMUL.NATIVE_BRGEMM]` line shows as `padded_n=`. A call on s4 weights matches `dtype=s4` and `group` on its group size (`group` is 0 for other weights). `int8_scheme` is `per_group` for a call on s8 weights whose weight or source scales come in groups of K and for a call on s4 weights, `per_channel` for any other. A bad clause is dropped with one warning; a setting that is illegal for a call is dropped for that call, with one warning the first time; a call never fails because of either. Read once, at the first native call. Takes precedence over `ZENDNNL_MATMUL_NATIVE_TUNING_FILE`. | unset (built-in plan) | e.g. `nr=16,mb=24` or `m=1-16,n=4096:nr=16;dtype=s8:int8_mr=8` |
 

@@ -116,8 +116,10 @@ document.
 - `weight_prepack_size` and `weight_prepack_into` validate the same K/N/ldb,
   transpose, dtype, packed-format tag, group-size, pack-NR, and interleave contract.
   Callers reuse identical params between size query and write.
-- The `any` packed format resolves BF16 and s8 weights to native BRGEMM when
-  their execution ISA is available, and every other dtype to AOCL-DLP.
+- The `any` packed format resolves A16W4 WOQ to AOCL-DLP and every other
+  supported contract (BF16/F32/F16/INT8/DA8W4) to native BRGEMM when its ISA
+  is available. Eligible DA8W4 consumes native directly, while explicitly
+  native-tagged A16W4 uses the existing native-to-AOCL adapter.
 - Every prepack writes into caller storage. The API does not know capacity:
   the caller allocates at least the queried, alignment-rounded byte count.
   Any size-formula change updates writer, consumer, documentation, and a

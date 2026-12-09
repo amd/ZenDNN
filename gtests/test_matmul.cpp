@@ -4194,8 +4194,9 @@ int moved_sum_call_keeps_weight_raw(
  */
 TEST(MatmulSumPostOp, MovedCallKeepsTheWeightRaw) {
     if (!ZENDNNL_DEPENDS_AOCLDLP) GTEST_SKIP() << "needs AOCL-DLP";
-    native_brgemm_test::expect_in_child(
-            {{"ZENDNNL_MATMUL_WEIGHT_CACHE", "2"}}, [] {
+    native_brgemm_test::expect_in_child({{"ZENDNNL_MATMUL_WEIGHT_CACHE", "2"},
+                                                {"ZENDNNL_MATMUL_ALGO", "1"}},
+            [] {
         int bad = moved_sum_call_keeps_weight_raw<float>(
                 "f32 call", data_type_t::f32, 1, true);
         if (zendnnl_platform_info().get_avx512_f16_status())
