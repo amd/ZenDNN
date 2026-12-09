@@ -928,7 +928,8 @@ TEST_P(TestMatmul, BF16_F32) {
     if (is_test_successful) {
         compare_tensor_2D_matrix(output_tensor, output_tensor_ref, m, n, k,
                 rtol_f32, epsilon_f32, is_test_successful,
-                enable_f32_relaxation, alpha, false, beta);
+                enable_f32_relaxation, alpha, false, beta, &po_types,
+                &binary_tensors);
     }
 
     EXPECT_TRUE(is_test_successful);
