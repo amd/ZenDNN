@@ -25,7 +25,15 @@
 # AOCL-DLP's CMake package config is edited to match, so it offers only the
 # static library.
 #
-# Each edit expects its text exactly once and is a no-op when already applied.
+# AOCL-Utils' static C API library (aoclutils_c_static) is also moved onto the
+# dynamic CRT (/MD, /MDd). AU_STATIC_FORCE_CRT_MD does this for its other static
+# libraries but not for this one, which kept AOCL-Utils' /MT default; it is
+# installed with the others, and a /MD consumer linking it would mix CRTs.
+#
+# Each edit fails if the text it expects is missing and is a no-op when already
+# applied. The CRT edit appends to Library/Cpuid/CMakeLists.txt rather than
+# matching aoclutils_c_static's properties, which differ across AOCL-Utils
+# versions.
 #
 # Invoke (run as the PATCH_COMMAND of the AOCL external projects):
 #   cmake -DDEPENDENCY=<aocldlp|aoclutils> -DSOURCE_DIR=<dir> -P StripAoclDllExport.cmake
@@ -49,6 +57,24 @@ function(_strip_aocl_replace file old new)
   endif()
   string(REPLACE "${old}" "${new}" _text "${_text}")
   file(WRITE "${_path}" "${_text}")
+  message(STATUS "StripAoclDllExport: patched ${file}")
+endfunction()
+
+# Appends `text` to `file`, which must contain `anchor`, unless `marker` (a
+# line of `text`) is already there.
+function(_strip_aocl_append file anchor marker text)
+  set(_path "${SOURCE_DIR}/${file}")
+  file(READ "${_path}" _text)
+  string(REPLACE "\r" "" _text "${_text}")
+  string(FIND "${_text}" "${marker}" _pos)
+  if(NOT _pos EQUAL -1)
+    return()
+  endif()
+  string(FIND "${_text}" "${anchor}" _pos)
+  if(_pos EQUAL -1)
+    message(FATAL_ERROR "StripAoclDllExport: '${anchor}' not found in ${_path}")
+  endif()
+  file(WRITE "${_path}" "${_text}${text}")
   message(STATUS "StripAoclDllExport: patched ${file}")
 endfunction()
 
@@ -98,6 +124,17 @@ elseif(DEPENDENCY STREQUAL "aoclutils")
       "#define AUD_API_EXPORT __declspec(dllexport)"
       "#define AUD_API_EXPORT ${_not_exported}")
   endforeach()
+  set(_marker "# StripAoclDllExport: aoclutils_c_static on the DLL CRT")
+  string(CONCAT _c_static_crt
+    "\n${_marker}\n"
+    "if(TARGET aoclutils_c_static)\n"
+    "  set_target_properties(aoclutils_c_static PROPERTIES\n"
+    "    MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>DLL\")\n"
+    "endif()\n")
+  _strip_aocl_append("Library/Cpuid/CMakeLists.txt"
+    "add_library(aoclutils_c_static STATIC"
+    "${_marker}"
+    "${_c_static_crt}")
 else()
   message(FATAL_ERROR "StripAoclDllExport: unknown DEPENDENCY '${DEPENDENCY}'")
 endif()
