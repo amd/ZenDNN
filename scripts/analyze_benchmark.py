@@ -64,7 +64,10 @@ def _compute_ops_per_cycle():
 
 set_arch("zen5")   # default until [ARCH] detected
 
+DETECTED = {}      # hardware values from BenchDNN's [CACHE] line
+PLACEMENT = {}     # CPUs, cores and L3s of the affinity mask the run used
 HW_OVERRIDES = {}  # hardware values given on the command line
+TOPOLOGY_SOURCE = "arch table (no BenchDNN [CACHE] line in the files)"
 
 def set_freq(ghz):
     global CPU_FREQ_GHZ
@@ -73,11 +76,14 @@ def set_freq(ghz):
 
 def apply_overrides():
     global L2_BW_B_PER_CYCLE, L1D_KB, L2_KB, L3_KB, L3_BW_GBS, DRAM_BW_GBS
-    o = HW_OVERRIDES
+    global CORES_PER_CCD
+    o = {**DETECTED, **HW_OVERRIDES}
+    if "cores_per_l3" in o: CORES_PER_CCD = o["cores_per_l3"]
     if "freq" in o:    set_freq(o["freq"])
     if "l2_bw" in o:   L2_BW_B_PER_CYCLE = o["l2_bw"]
     if "l1d" in o:     L1D_KB = o["l1d"]
     if "l2" in o:      L2_KB = o["l2"]
+    if "l3_kb" in o:   L3_KB = o["l3_kb"]
     if "l3" in o:      L3_KB = o["l3"] * 1024
     if "l3_bw" in o:   L3_BW_GBS = o["l3_bw"]
     if "dram_bw" in o: DRAM_BW_GBS = o["dram_bw"]
@@ -122,14 +128,33 @@ def peak_gops(cls):
 def l2_peak_gbs():
     return L2_BW_B_PER_CYCLE * CPU_FREQ_GHZ
 
-def team_ccds():
-    return -(-max(1, THREADS) // CORES_PER_CCD)
+def placed(nt):
+    """Whether nt threads fill the [CACHE] line's mask: one per CPU, or one
+    per core of it (OMP_PLACES=cores on an SMT mask)."""
+    return nt in (PLACEMENT.get("cpus"), PLACEMENT.get("cores"))
+
+def team_cores(nt=None):
+    """Cores nt threads (default: the team) run on: the [CACHE] line's count
+    when they fill its mask (SMT siblings share a core), else one per thread."""
+    nt = max(1, nt or THREADS)
+    if placed(nt) and PLACEMENT.get("cores", 0) > 0:
+        return PLACEMENT["cores"]
+    return nt
+
+def team_ccds(nt=None):
+    """L3s (CCDs) nt threads use: the [CACHE] line's count when nt is its
+    CPUs (a mask need not follow CCD boundaries), else the estimate from the
+    cores per L3."""
+    nt = max(1, nt or THREADS)
+    if placed(nt) and PLACEMENT.get("l3", 0) > 0:
+        return PLACEMENT["l3"]
+    return -(-team_cores(nt) // CORES_PER_CCD)
 
 def team_peak_gops(cls):
     """Compute peak of the team: measured with --ceilings, else per core x N."""
     if CEIL is not None and CEIL.has_compute(cls):
         return CEIL.compute_gflops(cls, THREADS)
-    return peak_gops(cls) * THREADS
+    return peak_gops(cls) * team_cores()
 
 def level_bw(level, nt=None):
     """Read bandwidth (GB/s) nt threads (default: the team) get from l2, l3
@@ -139,10 +164,10 @@ def level_bw(level, nt=None):
     if CEIL is not None and CEIL.has_level(level):
         return CEIL.bandwidth_gbps(level, nt)
     if level == "l2":
-        return l2_peak_gbs() * nt
+        return l2_peak_gbs() * team_cores(nt)
     if level == "l3":
-        return L3_BW_GBS * nt
-    return DRAM_BW_GBS * -(-nt // CORES_PER_CCD)
+        return L3_BW_GBS * team_cores(nt)
+    return DRAM_BW_GBS * team_ccds(nt)
 
 def team_cache_kb(level):
     """Capacity (KB) of a cache level summed over the cores or CCDs the team
@@ -154,9 +179,9 @@ def team_cache_kb(level):
     if CEIL is not None and level == "l3" and CEIL.team_l3_bytes(THREADS) > 0:
         return CEIL.team_l3_bytes(THREADS) / 1024
     if level == "l1":
-        return L1D_KB * THREADS
+        return L1D_KB * team_cores()
     if level == "l2":
-        return L2_KB * THREADS
+        return L2_KB * team_cores()
     return L3_KB * team_ccds()
 
 def ws_bytes(m, k, n, dt, bs=1):
@@ -559,7 +584,8 @@ def print_arch_header(mode_label="Single Core Analysis"):
     print(f"\n{'='*120}")
     print(f"  AMD EPYC ({ARCH_NAME}) — {mode_label}")
     print(f"  CPU freq: {CPU_FREQ_GHZ} GHz | L1d: {L1D_KB} KB | L2: {L2_KB} KB"
-          f" | L3: {L3_KB//1024} MB/CCD | L2 BW: {L2_BW_B_PER_CYCLE} B/cycle")
+          f" | L3: {L3_KB//1024} MB per {CORES_PER_CCD} cores | L2 BW: {L2_BW_B_PER_CYCLE} B/cycle")
+    print(f"  Topology: {TOPOLOGY_SOURCE}")
     print(f"  NOTE: Actual freq under sustained AVX-512 may be ~3-5% lower than max boost.")
     print(f"{'='*120}")
     print(f"  Compute peaks/core:")
@@ -585,6 +611,37 @@ def load_ceilings(path):
         return Ceilings.load(path)
     except (OSError, ValueError, CeilingsError) as e:
         sys.exit(f"--ceilings {path}: {e}")
+
+CACHE_LINE = re.compile(r'\[CACHE\]\s*(\d+) CPUs: (\d+) L3 x (\d+) KiB \+ (\d+) cores x '
+                        r'\((\d+) KiB L2 \+ (\d+) KiB L1d\)')
+
+def apply_cache_line(paths):
+    """Take the machine's cache sizes, cores per L3 and clock from the first
+    [CACHE] line BenchDNN printed in the files, in place of the arch table;
+    command-line hardware values still win."""
+    for path in paths:
+        try:
+            with open(path, errors="replace") as f:
+                line = next((ln for ln in f if ln.lstrip().startswith("[CACHE]")), None)
+        except OSError:
+            continue
+        m = CACHE_LINE.search(line or "")
+        if not m:
+            continue
+        cpus, l3_n, l3_kib, cores_n, l2_kib, l1_kib = (int(g) for g in m.groups())
+        PLACEMENT.update(cpus=cpus, cores=cores_n, l3=l3_n)
+        if l3_n and l3_kib: DETECTED["l3_kb"] = l3_kib
+        if l2_kib: DETECTED["l2"] = l2_kib
+        if l1_kib: DETECTED["l1d"] = l1_kib
+        cores = re.search(r'(\d+) cores per L3', line)
+        if cores and int(cores.group(1)) > 0:
+            DETECTED["cores_per_l3"] = int(cores.group(1))
+        freq = re.search(r'max_freq=([\d.]+)GHz', line)
+        if freq:
+            DETECTED["freq"] = float(freq.group(1))
+        apply_overrides()
+        return True
+    return False
 
 def threads_from_name(path):
     """The team size the sweep runner puts in its file names (_<N>c)."""
@@ -1223,6 +1280,12 @@ def perf_analysis(path, verbose=False, bottleneck=False, num_threads=1, clevel=N
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
 def build_parser():
     prog = os.path.basename(sys.argv[0])
     parser = argparse.ArgumentParser(
@@ -1269,15 +1332,17 @@ labels:
     # hardware parameter overrides (override --arch defaults)
     hw = parser.add_argument_group("hardware overrides (override --arch defaults)")
     hw.add_argument("--freq", type=float, default=None, metavar="GHZ",
-                    help="CPU frequency in GHz (e.g. 2.7 for boost-off, 4.121 for boost)")
+                    help="CPU frequency in GHz (default: the files' max_freq, else the arch table)")
     hw.add_argument("--l2-bw", type=int, default=None, metavar="B/CYC",
                     help="L2 fill bandwidth in bytes/cycle (Zen5=64, Zen4=32)")
-    hw.add_argument("--l1d", type=int, default=None, metavar="KB",
-                    help="L1d cache size in KB (Zen5=48, Zen4=32)")
-    hw.add_argument("--l2", type=int, default=None, metavar="KB",
-                    help="L2 cache size in KB (default: 1024)")
-    hw.add_argument("--l3", type=int, default=None, metavar="MB",
-                    help="L3 cache size per CCD in MB (default: 32)")
+    hw.add_argument("--l1d", type=positive_int, default=None, metavar="KB",
+                    help="L1d cache size in KB (default: from the [CACHE] line, else Zen5=48, Zen4=32)")
+    hw.add_argument("--l2", type=positive_int, default=None, metavar="KB",
+                    help="L2 cache size in KB (default: from the [CACHE] line, else 1024)")
+    hw.add_argument("--l3", type=positive_int, default=None, metavar="MB",
+                    help="L3 cache size per CCD in MB (default: from the [CACHE] line, else 32)")
+    hw.add_argument("--cores-per-l3", type=positive_int, default=None, metavar="N",
+                    help="Cores sharing one L3 (CCD) (default: from the [CACHE] line, else 8)")
     hw.add_argument("--l3-bw", type=float, default=None, metavar="GB/S",
                     help="L3 BW per core in GB/s (Zen5=120, Zen4=80)")
     hw.add_argument("--dram-bw", type=float, default=None, metavar="GB/S",
@@ -1317,7 +1382,8 @@ def main():
     # Hardware overrides win over --arch and over the [ARCH] line of a file.
     HW_OVERRIDES.update({k: v for k, v in dict(
         freq=args.freq, l2_bw=args.l2_bw, l1d=args.l1d, l2=args.l2,
-        l3=args.l3, l3_bw=args.l3_bw, dram_bw=args.dram_bw).items()
+        l3=args.l3, l3_bw=args.l3_bw, dram_bw=args.dram_bw,
+        cores_per_l3=args.cores_per_l3).items()
         if v is not None})
     apply_overrides()
 
@@ -1331,6 +1397,17 @@ def main():
             print(f"WARNING: files ran with {named} threads; analyzing as {THREADS} "
                   f"(pass -t)", file=sys.stderr)
     THREADS = max(1, THREADS)
+    global TOPOLOGY_SOURCE
+    if apply_cache_line(args.files):
+        found = [label for key, label in (("l3_kb", "caches"),
+                                          ("cores_per_l3", "cores per L3"),
+                                          ("freq", "clock")) if key in DETECTED]
+        TOPOLOGY_SOURCE = f"BenchDNN [CACHE] line ({', '.join(found) or 'placement only'})"
+        if placed(THREADS):
+            TOPOLOGY_SOURCE += (f"; team on {PLACEMENT['cores']} cores, "
+                                f"{PLACEMENT['l3']} L3s")
+    if HW_OVERRIDES:
+        TOPOLOGY_SOURCE += f"; command line: {', '.join(sorted(HW_OVERRIDES))}"
     if args.ceilings:
         CEIL = load_ceilings(args.ceilings)
 

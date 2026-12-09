@@ -39,7 +39,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <initializer_list>
 
@@ -577,10 +576,8 @@ static bool counted(std::initializer_list<int64_t> values) {
 
 // The highest clock the cores may reach, or the arch constant without cpufreq.
 static double max_freq_ghz(const ArchConstants &ac) {
-    std::ifstream f("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
-    double khz = 0.0;
-    if (f >> khz && khz > 0.0) return khz / 1e6;
-    return ac.cpu_freq_ghz;
+    const double ghz = max_cpu_freq_ghz();
+    return ghz > 0.0 ? ghz : ac.cpu_freq_ghz;
 }
 
 // Two 512-bit multiply-add pipes per core, two operations per multiply-add;

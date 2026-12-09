@@ -345,6 +345,7 @@ struct CacheTopology {
     int cpus = 0; /**< CPUs in the affinity mask. */
     int l2_instances = 0; /**< Distinct L2 caches those CPUs use. */
     int l3_instances = 0; /**< Distinct L3 caches those CPUs use. */
+    int l3_cores = 0; /**< Cores (L2 caches) behind one L3, machine-wide. */
     std::vector<int> l2_of_cpu; /**< CPU number -> L2 instance, -1 if unused. */
     std::vector<int> l3_of_cpu; /**< CPU number -> L3 instance, -1 if unused. */
 
@@ -363,6 +364,10 @@ const CacheTopology &get_cache_topology();
  *        affinity masks (empty on Windows or when it cannot be read).
  */
 std::vector<int> team_cpu_list();
+
+/** @brief The highest clock (GHz) the CPUs may reach (cpufreq
+ *         cpuinfo_max_freq), or 0 where the system does not report it. */
+double max_cpu_freq_ghz();
 
 /**
 * @brief Empties the caches of every core in the OpenMP team.

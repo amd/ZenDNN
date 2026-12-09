@@ -24,6 +24,10 @@
 #   D.  Roofline classification (memory-bound vs compute-bound IPC/stalls)
 #   E.  Stall attribution, TLB analysis, profile independence, GEMM M>1
 #
+# CPUs are the first ones of the process's affinity mask (run it under taskset
+# or a cpuset to pick them); tests needing more CPUs than that are skipped.
+# The shapes that must spill out of or fit in the L3 are sized from sysfs.
+#
 # Usage:  sudo bash scripts/validate_perf_counters.sh
 # Requires: sudo (perf_event_paranoid), built benchdnn in build/ (or set
 # BENCHDNN_BIN)
@@ -55,6 +59,35 @@ if [ -r /proc/sys/kernel/perf_event_paranoid ]; then
     fi
 fi
 
+# CPUs: the first N of this process's affinity mask, so a container's or
+# pod's cpuset is honored; tests that need more CPUs than it has are skipped.
+mapfile -t ALLOWED_CPUS < <(python3 -c "import os; print('\n'.join(map(str, sorted(os.sched_getaffinity(0)))))")
+cpus_first() { printf '%s\n' "${ALLOWED_CPUS[@]:0:$1}" | paste -sd, -; }
+has_cpus() { [ "${#ALLOWED_CPUS[@]}" -ge "$1" ]; }
+
+# The L3 of the first CPU, from sysfs: the shapes that must spill out of the
+# L3 or fit in it are sized from it (the L3 per CCD differs between SKUs).
+L3_BYTES=$(python3 -c "
+import glob, sys
+for d in sorted(glob.glob('/sys/devices/system/cpu/cpu%s/cache/index*' % sys.argv[1])):
+    try:
+        if open(d + '/level').read().strip() != '3':
+            continue
+        v = open(d + '/size').read().strip()
+        print(int(v[:-1]) * {'K': 1 << 10, 'M': 1 << 20}[v[-1]] if v[-1] in 'KM' else int(v))
+        sys.exit(0)
+    except (OSError, ValueError, KeyError, IndexError):
+        continue
+print('WARNING: no L3 size in sysfs; sizing the L3 shapes for 32 MB', file=sys.stderr)
+print(32 << 20)
+" "${ALLOWED_CPUS[0]}")
+# "K, N" of a bf16 weight of about the given bytes.
+kn_for() { python3 -c "import math,sys; e=int(sys.argv[1])//2; k=2**int(math.log2(math.isqrt(e))); print(f'{k}, {e//k}')" "$1"; }
+DRAM_KN=$(kn_for $((2 * L3_BYTES)))      # twice the L3: streams from DRAM
+L3FIT_KN=$(kn_for $((L3_BYTES / 2)))     # half the L3: stays in it
+DRAM_MB=$((2 * L3_BYTES >> 20))
+L3FIT_MB=$((L3_BYTES >> 21))
+
 log_pass() { PASS=$((PASS+1)); echo "  ✓ PASS: $1"; }
 log_fail() { FAIL=$((FAIL+1)); echo "  ✗ FAIL: $1"; }
 log_warn() { WARN=$((WARN+1)); echo "  ⚠ WARN: $1"; }
@@ -62,8 +95,8 @@ log_warn() { WARN=$((WARN+1)); echo "  ⚠ WARN: $1"; }
 # Helper: run benchdnn with perf and capture output
 run_perf() {
     local algo=$1 threads=$2 profile=$3 input=$4 outfile=$5
-    local cpus="0"
-    if [ "$threads" -gt 1 ]; then cpus="0-$((threads-1))"; fi
+    local cpus
+    cpus="$(cpus_first "$threads")"
     ZENDNNL_MATMUL_ALGO=$algo OMP_NUM_THREADS=$threads \
         numactl --physcpubind="$cpus" \
         "$BENCHDNN" --op=matmul --lowoha=true "--perf-counters=$profile" \
@@ -104,13 +137,13 @@ echo "════════════════════════�
 # L1-resident: 1x16x128, B = 16*128*2 = 4KB << L1d(32/48KB)
 # L2-resident: 1x256x256, B = 256*256*2 = 128KB << L2(1MB)
 # L3-spill:    1x1024x1024, B = 1024*1024*2 = 2MB > L2(1MB)
-# Large:       1x4096x4096, B = 4096*4096*2 = 32MB > L3(32MB)
+# Large:       B = twice the L3 of one CCD
 
-cat > "$TMPDIR/shapes.txt" <<'EOF'
+cat > "$TMPDIR/shapes.txt" <<EOF
 1, 16, 128, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 500
 1, 256, 256, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 500
 1, 1024, 1024, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 200
-1, 4096, 4096, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 50
+1, $DRAM_KN, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 50
 EOF
 
 echo ""
@@ -250,19 +283,32 @@ py_check "
 import re, sys
 data = open('$TMPDIR/t2_cache.txt').read()
 perfs = re.findall(r'\[PERF\]\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%', data)
+# The L1 sends an L1-resident weight's call only a few L2 requests, too few
+# for a miss ratio to be stable; reading the weight from the L2 would take
+# one request per line of it per call.
+def l2_requests_per_call(data, i):
+    blocks = re.split(r'\n(?=\d+, )', data)[1:]
+    if i >= len(blocks):
+        return None
+    b = blocks[i]
+    h = re.search(r'^\s+(\d+)\s+rF064', b, re.M)
+    m = re.search(r'^\s+(\d+)\s+r0864', b, re.M)
+    iters = int(b.split(',')[3])
+    return (int(h.group(1)) + int(m.group(1))) / iters if h and m and iters else None
 shapes = ['1x16x128 (B=4KB, L1)',
           '1x256x256 (B=128KB, L2)',
           '1x1024x1024 (B=2MB, L3)',
-          '1x4096x4096 (B=32MB, DRAM)']
+          'B=${DRAM_MB}MB (DRAM)']
 ok = True
 for i, (l1m, l2m, l3m, pfl2, pfl3, pfdr, l2bw) in enumerate(perfs):
     l2m, pfl2, pfl3, pfdr = float(l2m), float(pfl2), float(pfl3), float(pfdr)
-    if i == 0:  # L1 resident: L2miss should be low (some packing overhead OK)
-        if l2m > 25:
-            print(f'  ✗ {shapes[i]}: L2miss%={l2m:.1f} > 25% (expected low)')
+    if i == 0:  # L1 resident: far fewer L2 requests per call than its 64 lines
+        req = l2_requests_per_call(data, i)
+        if req is None or req > 16:
+            print(f'  ✗ {shapes[i]}: {req} L2 requests per call > 16 (B is 64 lines)')
             ok = False
         else:
-            print(f'  ✓ {shapes[i]}: L2miss%={l2m:.1f} < 25% (L1 resident, minor packing overhead)')
+            print(f'  ✓ {shapes[i]}: {req:.1f} L2 requests per call (L1 resident; B is 64 lines)')
     elif i == 1:  # L2 resident: PF→L2 should dominate
         if pfl2 < 80:
             print(f'  ✗ {shapes[i]}: PF→L2={pfl2:.1f}% < 80% (expected high)')
@@ -301,7 +347,7 @@ BENCH_SINGLE="$TMPDIR/bench_single.txt"
 cp "$TMPDIR/t6_shape.txt" "$BENCH_SINGLE"
 PERF_EVENTS="L1-dcache-loads,rFF70,rFF71,rFF72,rF064,r0864"
 perf stat -e "$PERF_EVENTS" -- \
-    env OMP_NUM_THREADS=1 ZENDNNL_MATMUL_ALGO=1 numactl --physcpubind=0 \
+    env OMP_NUM_THREADS=1 ZENDNNL_MATMUL_ALGO=1 numactl --physcpubind="$(cpus_first 1)" \
     "$BENCHDNN" --op=matmul --lowoha=true --input_file="$BENCH_SINGLE" \
     > "$TMPDIR/t6_ext.txt" 2>&1
 
@@ -340,6 +386,7 @@ cat > "$TMPDIR/t7_shape.txt" <<'EOF'
 1, 1024, 8192, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 200
 EOF
 
+if has_cpus 4; then
 run_perf 1 1 cache "$TMPDIR/t7_shape.txt" "$TMPDIR/t7_1t.txt"
 run_perf 1 4 cache "$TMPDIR/t7_shape.txt" "$TMPDIR/t7_4t.txt"
 
@@ -360,13 +407,16 @@ else:
     print(f'  ✗ FAIL: 4-thread total {mt} is not close to the 1-thread total {st}')
     exit(1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+else
+    log_warn "T7 skipped: needs 4 CPUs in the affinity mask"
+fi
 
 
 echo ""
 echo "══════════ T8: Default & Invalid Profile Handling ══════════"
 
 # Default (--perf-counters with no =profile suffix)
-ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=1 numactl --physcpubind=0 \
+ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=1 numactl --physcpubind="$(cpus_first 1)" \
     "$BENCHDNN" --op=matmul --lowoha=true --perf-counters \
     --input_file="$TMPDIR/t6_shape.txt" > "$TMPDIR/t8_default.txt" 2>&1 || true
 if grep -q '\[ARCH\].*profile=cache' "$TMPDIR/t8_default.txt"; then
@@ -376,7 +426,7 @@ else
 fi
 
 # Invalid profile
-ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=1 numactl --physcpubind=0 \
+ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=1 numactl --physcpubind="$(cpus_first 1)" \
     "$BENCHDNN" --op=matmul --lowoha=true "--perf-counters=invalid" \
     --input_file="$TMPDIR/t6_shape.txt" > "$TMPDIR/t8_invalid.txt" 2>&1 || true
 
@@ -396,23 +446,13 @@ data = open('$TMPDIR/t2_cache.txt').read()
 
 # Shape 2 (256x256): its timing row, then [PERF] values and raw counters.
 lines = data.split('\n')
-khz = 0.0
-try:
-    khz = float(open('/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq').read())
-except (OSError, ValueError):
-    pass
-bw_per_cycle = 64
-for dl in lines:
-    bw_m = re.search(r'L2 fill BW=(\d+) B/cycle', dl)
-    if bw_m:
-        bw_per_cycle = int(bw_m.group(1))
-        freq = 3.7 if ('Zen4' in dl or '0x19' in dl) else 4.121
-        break
-else:
-    freq = 4.121
-if khz > 0:
-    freq = khz / 1e6
-peak = bw_per_cycle * freq
+# The L2 fill rate and the clock BenchDNN priced L2BW%m at.
+bw = re.search(r'L2 fill BW=(\d+) B/cycle', data)
+fq = re.search(r'max_freq=([\d.]+)GHz', data)
+if not bw or not fq:
+    print('  ⚠ BenchDNN printed no L2 fill rate or clock; formula check skipped')
+    exit(2)
+peak = int(bw.group(1)) * float(fq.group(1))
 for i, line in enumerate(lines):
     if not line.startswith('1, 256, 256,'):
         continue
@@ -443,7 +483,10 @@ for i, line in enumerate(lines):
     exit(1)
 print('  ⚠ Could not extract data for formula check')
 exit(1)
-" && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+" && T9_RC=0 || T9_RC=$?
+if [ $T9_RC -eq 0 ]; then PASS=$((PASS+1))
+elif [ $T9_RC -eq 2 ]; then WARN=$((WARN+1))
+else FAIL=$((FAIL+1)); fi
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -454,12 +497,12 @@ exit(1)
 echo ""
 echo "══════════ A: Cache-Deterministic Shapes ══════════"
 
-# Pure L1: B=4KB, Pure L2: B=512KB, Forces L3: B=2MB, Forces DRAM: B=64MB
-cat > "$TMPDIR/a_shapes.txt" <<'EOF'
+# Pure L1: B=4KB, Pure L2: B=512KB, Forces L3: B=2MB, Forces DRAM: B=2 x L3
+cat > "$TMPDIR/a_shapes.txt" <<EOF
 1, 32, 64, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 2000
 1, 512, 512, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 500
 1, 1024, 1024, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 200
-1, 4096, 8192, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 10
+1, $DRAM_KN, 100, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 10
 EOF
 
 run_perf 1 1 cache "$TMPDIR/a_shapes.txt" "$TMPDIR/a_cache.txt"
@@ -469,17 +512,33 @@ import re, sys
 data = open('$TMPDIR/a_cache.txt').read()
 perfs = re.findall(r'\[PERF\]\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%', data)
 
+# The L1 sends an L1-resident weight's call only a few L2 requests, too few
+# for a miss ratio to be stable; reading the weight from the L2 would take
+# one request per line of it per call.
+def l2_requests_per_call(data, i):
+    blocks = re.split(r'\n(?=\d+, )', data)[1:]
+    if i >= len(blocks):
+        return None
+    b = blocks[i]
+    h = re.search(r'^\s+(\d+)\s+rF064', b, re.M)
+    m = re.search(r'^\s+(\d+)\s+r0864', b, re.M)
+    iters = int(b.split(',')[3])
+    return (int(h.group(1)) + int(m.group(1))) / iters if h and m and iters else None
 tests = [
-    ('Pure L1 (B=4KB)',   dict(l2m_max=25)),
+    ('Pure L1 (B=4KB)',   dict(l2req_max=16)),
     ('Pure L2 (B=512KB)', dict(l2m_max=5,  pfl2_min=90)),
     ('Forces L3 (B=2MB)', dict(l2m_min=15, pfl3_min=20)),
-    ('Forces DRAM (B=64MB)', dict(pfdr_min=3)),
+    ('Forces DRAM (B=${DRAM_MB}MB)', dict(pfdr_min=3)),
 ]
 ok = True
 for i, (name, exp) in enumerate(tests):
     if i >= len(perfs): break
     l1m, l2m, l3m, pfl2, pfl3, pfdr, l2bw = [float(x) for x in perfs[i]]
     fail = False
+    if 'l2req_max' in exp:
+        req = l2_requests_per_call(data, i)
+        if req is None or req > exp['l2req_max']:
+            print(f'  ✗ {name}: {req} L2 requests per call > {exp[\"l2req_max\"]} (B is 64 lines)'); fail = True
     if 'l2m_max' in exp and l2m > exp['l2m_max']:
         print(f'  ✗ {name}: L2miss%={l2m:.1f} > {exp[\"l2m_max\"]}'); fail = True
     if 'l2m_min' in exp and l2m < exp['l2m_min']:
@@ -809,27 +868,32 @@ else:
 echo ""
 echo "══════════ T10: mem Profile and Cache Modes ══════════"
 
-# A 16 MiB weight fits one CCD's L3: hot reads it from the L3, warm (every
-# call starts with nothing cached) reads about its bytes from DRAM per call.
-cat > "$TMPDIR/t10_shape.txt" <<'EOF'
-1, 2048, 4096, 200, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 50
+# A weight of half the L3 fits one CCD's L3: hot reads it from the L3, warm
+# (every call starts with nothing cached) reads about its bytes from DRAM per
+# call.
+cat > "$TMPDIR/t10_shape.txt" <<EOF
+1, $L3FIT_KN, 200, bf16:bf16:bf16, false, , , , aocl_dlp_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 50
 EOF
+if has_cpus 8; then
 for mode in hot warm; do
     ZENDNNL_MATMUL_ALGO=1 OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores \
-        numactl --physcpubind=0-7 "$BENCHDNN" --op=matmul --lowoha=true \
+        numactl --physcpubind="$(cpus_first 8)" "$BENCHDNN" --op=matmul --lowoha=true \
         --perf-counters=mem --cache_mode=$mode --input_file="$TMPDIR/t10_shape.txt" \
         > "$TMPDIR/t10_$mode.txt" 2>&1 || true
 done
 HOT_DRAM=$(get_derived "$TMPDIR/t10_hot.txt" 6)
 WARM_DRAM=$(get_derived "$TMPDIR/t10_warm.txt" 6)
-echo "  L2<-DRAM GB over 200 calls: hot ${HOT_DRAM:-?}, warm ${WARM_DRAM:-?}"
+echo "  L2<-DRAM GB over 200 calls (weight ${L3FIT_MB} MB): hot ${HOT_DRAM:-?}, warm ${WARM_DRAM:-?}"
 py_check "
-wb = 2048 * 4096 * 2 * 200 / 1e9
+wb = $(echo "$L3FIT_KN" | tr -d ' ' | tr ',' '*') * 2 * 200 / 1e9
 hot, warm = float('${HOT_DRAM:-0}' or 0), float('${WARM_DRAM:-0}' or 0)
 ok = 0.7 * wb <= warm <= 1.6 * wb and hot < 0.2 * wb
 print(('  ✓ PASS' if ok else '  ✗ FAIL') + f': warm {warm:.2f} GB, hot {hot:.2f} GB, weights {wb:.2f} GB')
 exit(0 if ok else 1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+else
+    log_warn "T10 skipped: needs 8 CPUs in the affinity mask"
+fi
 
 
 echo ""
@@ -840,8 +904,9 @@ echo "══════════ T11: core Profile ════════�
 cat > "$TMPDIR/t11_shape.txt" <<'EOF'
 512, 2048, 2048, 50, bf16:bf16:bf16, false, , , , native_brgemm_blocked, true, false, false, 1.0, 0.0, per-channel, 0, f32, 10
 EOF
+if has_cpus 8; then
 OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores \
-    numactl --physcpubind=0-7 "$BENCHDNN" --op=matmul --lowoha=true \
+    numactl --physcpubind="$(cpus_first 8)" "$BENCHDNN" --op=matmul --lowoha=true \
     --perf-counters=core --perf-csv="$TMPDIR/t11.csv" \
     --input_file="$TMPDIR/t11_shape.txt" > "$TMPDIR/t11.txt" 2>&1 || true
 T11_GHZ=$(get_derived "$TMPDIR/t11.txt" 2)
@@ -859,6 +924,9 @@ ok = 1.0 <= ghz <= 6.0 and 0.05 <= ipc <= 12 and 5.0 <= peak <= 100.0 and 0.0 <=
 print(('  ✓ PASS' if ok else '  ✗ FAIL') + ': clock, IPC, share of peak and imbalance in range, one CSV row')
 exit(0 if ok else 1)
 " && PASS=$((PASS+1)) || FAIL=$((FAIL+1))
+else
+    log_warn "T11 skipped: needs 8 CPUs in the affinity mask"
+fi
 
 
 # ═══════════════════════════════════════════════════════════════════════════

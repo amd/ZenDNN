@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #include <system_error>
@@ -357,7 +358,55 @@ static void sweep_lines(size_t bytes) {
     }
     sink = sum;
 }
+
+// CPUs of a sysfs CPU list such as "0-7,256-263"; empty if malformed.
+static std::vector<int> parse_cpu_list(const std::string &list) {
+    std::vector<int> out;
+    size_t pos = 0;
+    while (pos < list.size()) {
+        const size_t end = std::min(list.find(',', pos), list.size());
+        const std::string part = list.substr(pos, end - pos);
+        pos = end + 1;
+        if (part.empty()) { continue; }
+        const size_t dash = part.find('-');
+        try {
+            const int lo = std::stoi(part.substr(0, dash));
+            const int hi = dash == std::string::npos
+                    ? lo
+                    : std::stoi(part.substr(dash + 1));
+            for (int c = lo; c <= hi; ++c) {
+                out.push_back(c);
+            }
+        } catch (const std::exception &) { return {}; }
+    }
+    return out;
+}
+
+// The shared_cpu_list of the cache of a CPU at a level, or "".
+static std::string shared_list_at(int cpu, const char *level) {
+    for (int index = 0;; ++index) {
+        const std::string l = cache_attribute(cpu, index, "level");
+        if (l.empty()) { return ""; }
+        if (l == level && cache_attribute(cpu, index, "type") != "Instruction")
+            return cache_attribute(cpu, index, "shared_cpu_list");
+    }
+}
 #endif
+
+double max_cpu_freq_ghz() {
+#if defined(_WIN32)
+    return 0.0;
+#else
+    // The first CPU of the affinity mask that reports cpufreq.
+    for (int cpu : team_cpus()) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu)
+                + "/cpufreq/cpuinfo_max_freq");
+        double khz = 0.0;
+        if (f >> khz && khz > 0.0) { return khz / 1e6; }
+    }
+    return 0.0;
+#endif
+}
 
 std::vector<int> team_cpu_list() {
 #if defined(_WIN32)
@@ -433,6 +482,16 @@ const CacheTopology &get_cache_topology() {
         t.cpus = static_cast<int>(cpus.size());
         t.l2_instances = static_cast<int>(l2_ids.size());
         t.l3_instances = static_cast<int>(l3_ids.size());
+        // Cores behind one L3 on the machine, not only the masked ones:
+        // the L3's CPUs grouped by the L2 they share.
+        if (!l3_ids.empty()) {
+            std::set<std::string> cores;
+            for (int cpu : parse_cpu_list(l3_ids.begin()->first)) {
+                const std::string l2 = shared_list_at(cpu, "2");
+                if (!l2.empty()) { cores.insert(l2); }
+            }
+            t.l3_cores = static_cast<int>(cores.size());
+        }
 #endif
         return t;
     }();

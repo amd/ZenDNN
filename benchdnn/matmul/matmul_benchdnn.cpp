@@ -498,17 +498,19 @@ int bench(const std::string &in_filename, const std::string &out_filename,
         }
     }
 
-    if (std::any_of(matmulConfig.begin(), matmulConfig.end(),
-                [](const MatmulConfig &c) {
-        return c.cache_mode != CacheMode::HOT;
-    })) {
+    // analyze_benchmark.py reads the machine's caches, cores per L3 and
+    // clock from this line.
+    {
         const CacheTopology &topo = get_cache_topology();
         std::cout << "[CACHE] " << topo.cpus << " CPUs: " << topo.l3_instances
                   << " L3 x " << (topo.l3_bytes >> 10) << " KiB + "
                   << topo.l2_instances << " cores x (" << (topo.l2_bytes >> 10)
                   << " KiB L2 + " << (topo.l1d_bytes >> 10)
-                  << " KiB L1d) = " << (topo.aggregate_bytes() >> 20) << " MiB"
-                  << std::endl;
+                  << " KiB L1d) = " << (topo.aggregate_bytes() >> 20)
+                  << " MiB; " << topo.l3_cores << " cores per L3";
+        const double ghz = max_cpu_freq_ghz();
+        if (ghz > 0.0) { std::cout << "; max_freq=" << ghz << "GHz"; }
+        std::cout << std::endl;
     }
 
     std::vector<std::pair<MatmulConfig, std::vector<TimingStats>>>

@@ -33,7 +33,9 @@
 # (benchdnn --scale_granularity, --group_size, --scale_dt; omit to use benchdnn defaults).
 # Scaling: --alpha and --beta (defaults 1.0 and 0.0).
 # Per-input iters/warmup/OMP via --recsys-iters, --llm-omp, etc.
-# Uses numactl --physcpubind=0-(numthreads-1) --interleave=0 when available.
+# Binds to N CPUs of the process's affinity mask, one per core before any SMT
+# sibling, with numactl when available, adding --localalloc where the memory
+# policy is allowed.
 #
 # Usage:
 #   ./run_mini_benchdnn.sh [options]
@@ -116,6 +118,7 @@ KERNEL_USER_SPECIFIED=0
 KERNEL_MATMUL="$KERNEL_MATMUL_DEFAULT"
 KERNEL_BMM="$KERNEL_BMM_DEFAULT"
 RECSYS_OMP="$RECSYS_OMP_DEFAULT"
+RECSYS_OMP_GIVEN=0
 LLM_OMP="$LLM_OMP_DEFAULT"
 PYTORCH_OMP="$PYTORCH_OMP_DEFAULT"
 USE_NUMACTL=1
@@ -131,23 +134,66 @@ LLM_WARMUP="$LLM_WARMUP_DEFAULT"
 PYTORCH_ITERS="$PYTORCH_ITERS_DEFAULT"
 PYTORCH_WARMUP="$PYTORCH_WARMUP_DEFAULT"
 
-# Physical cores per socket (no hyperthreading)
+# CPUs this process may run on, one per line (a container's cpuset is honored).
+allowed_cpus() {
+  local part parts
+  IFS=',' read -ra parts <<< "$(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)"
+  for part in "${parts[@]}"; do
+    if [[ "$part" == *-* ]]; then seq "${part%-*}" "${part#*-}"; else echo "$part"; fi
+  done
+}
+
+# A container without CAP_SYS_NICE may deny memory policy calls, and numactl
+# then fails instead of running.
+NUMA_MEM=()
+if command -v numactl &>/dev/null && numactl --localalloc true &>/dev/null; then
+  NUMA_MEM=(--localalloc)
+fi
+
+# The CPUs this process may run on, one per core first and the SMT siblings
+# (CPUs sharing a thread_siblings_list) after, so the first N are N distinct
+# cores while N is at most the mask's cores.
+cpus_by_core() {
+  local cpu sib seen=" " rest=()
+  for cpu in $(allowed_cpus); do
+    sib="$(cat "/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list" 2>/dev/null || echo "$cpu")"
+    if [[ "$seen" == *" $sib "* ]]; then
+      rest+=("$cpu")
+    else
+      seen+="$sib "
+      echo "$cpu"
+    fi
+  done
+  if [[ ${#rest[@]} -gt 0 ]]; then printf '%s\n' "${rest[@]}"; fi
+}
+
+# Physical cores among the CPUs this process may run on.
+allowed_cores() {
+  local cpu
+  for cpu in $(allowed_cpus); do
+    cat "/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list" 2>/dev/null || echo "$cpu"
+  done | sort -u | wc -l
+}
+
+# Physical cores per socket (no hyperthreading), at most the cores this
+# process may run on
 get_cores_per_socket() {
+  local per_socket="" allowed
   if command -v lscpu &>/dev/null; then
-    lscpu | awk '/^Core\(s\) per socket:/ { print $4 }' | head -1
-  else
-    local online_cpus=""
-    if command -v getconf &>/dev/null; then
-      online_cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
-    fi
-    if [[ -z "$online_cpus" ]] && command -v nproc &>/dev/null; then
-      online_cpus="$(nproc 2>/dev/null || true)"
-    fi
-    if [[ -z "$online_cpus" ]]; then
-      online_cpus="64"
-    fi
-    echo "$online_cpus"
+    per_socket="$(lscpu | awk '/^Core\(s\) per socket:/ { print $4 }' | head -1)"
   fi
+  if [[ ! "$per_socket" =~ ^[0-9]+$ ]] && command -v getconf &>/dev/null; then
+    per_socket="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
+  if [[ ! "$per_socket" =~ ^[0-9]+$ ]] && command -v nproc &>/dev/null; then
+    per_socket="$(nproc 2>/dev/null || true)"
+  fi
+  [[ "$per_socket" =~ ^[0-9]+$ ]] || per_socket=64
+  allowed="$(allowed_cores)"
+  if [[ "$allowed" -gt 0 && "$allowed" -lt "$per_socket" ]]; then
+    per_socket="$allowed"
+  fi
+  echo "$per_socket"
 }
 
 # Comma-separated M list -> space-separated for "for m in ...". Positive integers only.
@@ -273,6 +319,7 @@ parse_args() {
         [[ $# -lt 2 || -z "$2" ]] && { echo "Error: --recsys-omp requires a value" >&2; exit 1; }
         require_positive_int "--recsys-omp" "$2" || exit 1
         RECSYS_OMP="$2"
+        RECSYS_OMP_GIVEN=1
         shift 2
         ;;
       --llm-omp)
@@ -376,6 +423,18 @@ parse_args() {
   LLM_M="$(normalize_m_values "--llm-m" "$LLM_M")" || exit 1
   [[ -z "$LLM_OMP" ]] && LLM_OMP="$(get_cores_per_socket)"
   [[ -z "$PYTORCH_OMP" ]] && PYTORCH_OMP="$(get_cores_per_socket)"
+  local n_cores v
+  n_cores="$(allowed_cores)"
+  if [[ $RECSYS_OMP_GIVEN -eq 0 && "$n_cores" -gt 0 && "$RECSYS_OMP" -gt "$n_cores" ]]; then
+    RECSYS_OMP="$n_cores"
+  fi
+  # An explicit count above the cores the mask allows shares cores between
+  # threads, which skews the timings.
+  for v in RECSYS_OMP LLM_OMP PYTORCH_OMP; do
+    if [[ "${!v}" =~ ^[0-9]+$ ]] && (( ${!v} > n_cores )); then
+      echo "Warning: $v=${!v} exceeds the $n_cores cores in the affinity mask; threads will share cores" >&2
+    fi
+  done
   if [[ "$KERNEL_USER_SPECIFIED" -eq 1 ]]; then
     KERNEL_MATMUL="$KERNEL"
     KERNEL_BMM="$KERNEL"
@@ -431,7 +490,9 @@ run_benchdnn_one() {
   local ndims="${6:-2}"  # 2=matmul, 3=bmm
   local numactl_cmd=()
   if [[ $USE_NUMACTL -eq 1 ]] && [[ "$omp" =~ ^[1-9][0-9]*$ ]] && command -v numactl &>/dev/null; then
-    numactl_cmd=(numactl --physcpubind=0-$((omp - 1)) --interleave=0 --)
+    local cpus
+    cpus="$(cpus_by_core | head -n "$omp" | paste -sd, -)"
+    numactl_cmd=(numactl --physcpubind="$cpus" "${NUMA_MEM[@]}" --)
   fi
   local sdt wdt ddt
   sdt="${DTYPE%%:*}"

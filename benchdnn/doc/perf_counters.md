@@ -319,9 +319,12 @@ python3 scripts/analyze_benchmark.py --perf --ceilings ceilings.json output_64c.
 ```
 
 The analyze script auto-detects the architecture from the `[ARCH]` line and
-uses the corresponding constants (L2 BW, cache sizes), with the clock the
-`[ARCH]` line's `max_freq` reports (the same one BenchDNN priced `L2BW%m`
-at) unless `--freq` is given. It computes the
+uses the corresponding constants (L2 BW, cache sizes). The cache sizes,
+the cores per L3 and the clock come from the files when BenchDNN printed
+them: the `[CACHE]` line (sysfs topology of the machine that ran) and the
+`[ARCH]` line's `max_freq` (the clock BenchDNN priced `L2BW%m` at).
+Command-line values (`--l1d`, `--l2`, `--l3`, `--cores-per-l3`, `--freq`)
+win over both. It computes the
 cache-profile metrics; a metric whose counters another profile did not
 collect shows `n/a`. `-t` (default: the `_<N>c` of the sweep runner's file
 name) sets the team the roofs and peaks are scaled to: compute, L2 and L3
