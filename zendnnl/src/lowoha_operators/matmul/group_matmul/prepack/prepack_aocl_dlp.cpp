@@ -631,9 +631,12 @@ status_t warm_aocl_weight_cache_n_tile(const std::vector<const void *> &weight,
             // BF16 single tile is written in place only in that mode.
             // F16 stays out of place: a CK-refused f16 weight must not be
             // rewritten while a later supported call can still read it raw.
+            // The mixed-mode licence is process-wide; a call capped below 2
+            // (e.g. an explicit non-native BF16 raw reader holding
+            // weight_raw_read_guard) must keep its weights raw.
             const int tile_cache_type
                     = (n_thr_e == 1 && wei_dtype == data_type_t::bf16
-                              && single_tile_inplace)
+                              && single_tile_inplace && weight_cache_type == 2)
                     ? 2
                     : 1;
             // Honour the return, as the three sibling warmers do. It is

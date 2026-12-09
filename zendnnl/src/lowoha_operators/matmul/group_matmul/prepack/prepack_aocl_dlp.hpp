@@ -175,10 +175,11 @@ status_t warm_aocl_weight_cache(const std::vector<const void *> &weight,
 /// on duplicate keys so re-warming an already-cached tile is free.
 ///
 /// `single_tile_inplace` (default false): when true, a BF16 expert whose
-/// plan is ONE full-N tile is packed in place.  The caller sets it only
-/// when the weights may be mutated (`mixed_inplace_for_wei`), so WC=1 and
-/// every other mode keep the caller's buffer raw.  All other tiles stay
-/// out of place.
+/// plan is ONE full-N tile is packed in place, provided the call's
+/// effective `weight_cache_type` is also 2.  The caller sets the flag only
+/// when the weights may be mutated (`mixed_inplace_for_wei`), which reads
+/// the process-wide mode alone; the effective-mode check keeps a call
+/// capped below 2 raw.  All other tiles stay out of place.
 status_t warm_aocl_weight_cache_n_tile(const std::vector<const void *> &weight,
         const std::vector<int> &K, const std::vector<int> &N,
         const std::vector<int> &ldb, const std::vector<bool> &transB,

@@ -613,6 +613,10 @@ bool reorderAndCacheWeights(Key_matmul key, const void *weights,
                     & ~(alignment - 1);
             reorder_weights
                     = (T *)zendnnl_aligned_alloc(alignment, reorder_size);
+            if (reorder_weights == nullptr) {
+                apilog_error("AOCL out-of-place reorder: aligned_alloc failed");
+                return false;
+            }
             reorder_func(order, trans, 'B', (T *)weights, (T *)reorder_weights,
                     k, n, ldb, reorder_meta);
             // Create new entry
@@ -1639,6 +1643,12 @@ void run_dlp(char layout, char transA, char transB, int M, int N, int K,
         if (blocked_flag) {
             is_weight_blocked = true;
             mem_format_b = 'r';
+        } else if (lowoha_param.dtypes.wei == data_type_t::s4
+                || lowoha_param.dtypes.wei == data_type_t::u4) {
+            // AOCL DLP has no GEMM over raw 4-bit weights.
+            log_error("[AOCL.run_dlp] 4-bit weight reorder failed");
+            cleanup_dlp_post_op(dlp_base_md);
+            return;
         }
     } else if (kernel == zendnnl::common::matmul_algo_t::aocl_dlp
             && (dtypes.wei == data_type_t::s4 || dtypes.wei == data_type_t::u4)

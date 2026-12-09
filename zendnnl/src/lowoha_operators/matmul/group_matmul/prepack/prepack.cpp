@@ -855,10 +855,11 @@ inline aocl_dlp::PackStats warm_aocl_n_tile(const PrepackRequest &p, int stable,
         int nr_align_eff, int group_schedule) {
     aocl_dlp::PackStats st;
     // Single-tile in-place pack is allowed only where the weights may be
-    // mutated (mixed in-place mode, same gate as the full-weight reorder).
-    // WC=1 and every other mode keep the caller's buffer raw.  The gate
-    // needs the schedule of the prepack that is running, the same one the
-    // full-weight path uses.
+    // mutated (mixed in-place mode, same gate as the full-weight reorder)
+    // and the call's effective cache type is 2.  The flag below reads the
+    // process-wide mode only; the warmer checks `p.weight_cache_type`, so a
+    // call capped below 2 keeps its buffer raw.  The gate needs the schedule
+    // of the prepack that is running, the same one the full-weight path uses.
     aocl_dlp::warm_aocl_weight_cache_n_tile(*p.weight, *p.K, *p.N, *p.ldb,
             *p.transB, warm_iwc(p), p.num_ops_total, p.wei_dtype, p.num_threads,
             stable, nr_align_eff, st, p.weight_cache_type,
