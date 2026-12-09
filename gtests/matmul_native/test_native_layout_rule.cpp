@@ -1897,6 +1897,67 @@ TEST_F(NativeLayoutRuleRoute, ExplicitAoclAndDefaultNativeShareRawBf16Safely) {
 #endif
 }
 
+TEST_F(NativeLayoutRuleRoute, ExplicitAoclAndDefaultNativeShareRawInt8Safely) {
+    if (!has_vnni()) GTEST_SKIP() << "needs AVX512-VNNI";
+#if !ZENDNNL_DEPENDS_AOCLDLP
+    GTEST_SKIP() << "needs AOCL-DLP";
+#else
+    config_.cfg.set_algo(kAlgoNone);
+    config_.cfg.set_weight_cache(2);
+    config_.cfg.set_custom_kernel_route(false);
+    const Int8Case c(4, 64, 64);
+    matmul_params aocl = c.params();
+    aocl.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
+    aocl.weight_cache_type = 2;
+    aocl.num_threads = 1;
+    matmul_params automatic = c.params();
+    automatic.weight_cache_type = 2;
+    automatic.num_threads = 1;
+
+    std::vector<int8_t> weight = c.wei;
+    std::vector<float> aocl_dst(static_cast<size_t>(c.M) * c.N, kCanary);
+    ASSERT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K, weight.data(),
+                      c.ldb, false, aocl_dst.data(), c.N, aocl),
+            status_t::success);
+    EXPECT_EQ(std::memcmp(weight.data(), c.wei.data(), weight.size()), 0);
+    EXPECT_FALSE(mm::weights_rewritten_in_place(weight.data()));
+    EXPECT_FALSE(packed_in_place(weight));
+    expect_matches_reference(c, aocl_dst, c.N);
+
+    std::vector<float> native_dst(aocl_dst.size(), kCanary);
+    ASSERT_EQ(routed_call(c.M, c.N, c.K, c.src.data(), c.K, weight.data(),
+                      c.ldb, false, native_dst.data(), c.N, automatic),
+            status_t::success);
+    EXPECT_EQ(std::memcmp(weight.data(), c.wei.data(), weight.size()), 0);
+    EXPECT_FALSE(mm::weights_rewritten_in_place(weight.data()));
+    EXPECT_FALSE(packed_in_place(weight));
+    EXPECT_GE(native::native_weight_layouts(weight.data()), 1u);
+    expect_matches_reference(c, native_dst, c.N);
+
+    reset_grp_matmul_caches();
+    weight = c.wei;
+    std::vector<float> concurrent_aocl(aocl_dst.size(), kCanary);
+    std::vector<float> concurrent_native(aocl_dst.size(), kCanary);
+    status_t status[2] = {status_t::failure, status_t::failure};
+#pragma omp parallel num_threads(2)
+    {
+        const int tid = omp_get_thread_num();
+        matmul_params p = tid == 0 ? aocl : automatic;
+        std::vector<float> &out
+                = tid == 0 ? concurrent_aocl : concurrent_native;
+        status[tid] = routed_call(c.M, c.N, c.K, c.src.data(), c.K,
+                weight.data(), c.ldb, false, out.data(), c.N, p);
+    }
+    EXPECT_EQ(status[0], status_t::success);
+    EXPECT_EQ(status[1], status_t::success);
+    EXPECT_EQ(std::memcmp(weight.data(), c.wei.data(), weight.size()), 0);
+    EXPECT_FALSE(mm::weights_rewritten_in_place(weight.data()));
+    EXPECT_FALSE(packed_in_place(weight));
+    expect_matches_reference(c, concurrent_aocl, c.N);
+    expect_matches_reference(c, concurrent_native, c.N);
+#endif
+}
+
 // ── AOCL-DLP prepacks under process ALGO 3 ──────────────────────────
 
 /// An aocl_dlp_blocked prepack of w, in a buffer of the size the prepack

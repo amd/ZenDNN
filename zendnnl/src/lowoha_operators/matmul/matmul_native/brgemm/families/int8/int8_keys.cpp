@@ -44,6 +44,8 @@ const native_key_field_t kNativeInt8KeyFields[] = {
         field<&c::copy_par_min, &p::copy_par_min>(),
         field<&c::blocks_min_m, &p::blocks_min_m>(),
         field<&c::cm_l1_pct, &p::cm_l1_pct>(),
+        field<&c::wide_min_m, &p::wide_min_m>(),
+        field<&c::u8_src, &p::u8_src>(),
 };
 
 } // namespace native

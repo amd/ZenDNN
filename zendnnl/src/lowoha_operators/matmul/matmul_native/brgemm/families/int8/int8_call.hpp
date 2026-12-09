@@ -40,6 +40,12 @@ namespace native {
 
 using zendnnl::error_handling::status_t;
 
+/// Bytes covered by complete 64-byte vectors. Loops use k < this end instead
+/// of k + 64 <= n, whose addition overflows when n is near INT32_MAX.
+inline constexpr int int8_full_vector_bytes(int n) {
+    return n > 0 ? n - n % 64 : 0;
+}
+
 /// The decision of an INT8 call with weight scales params.quant_params and
 /// bias (params.dtypes.bias, or nullptr):
 ///   * a weight of group scales only (kNativeGroupedTypes: an s4 weight):
@@ -84,6 +90,11 @@ struct native_int8_call_t {
     /// The route of the call's plan (native_problem_t::route()), whose
     /// kernels the tiles take.
     native_route_t route = native_route_t::s8_channel;
+    /// A holds an s8 source rewritten for the per-channel tile, each byte
+    /// s8 + 128 (its top bit flipped): the tile reads it on the kernels of a
+    /// u8 source, with the zero point src_signed raises by 128.  Only of a
+    /// per-channel call on the tiles (prepare_int8_call's u8_view).
+    bool src_flipped = false;
     /// Per row (stride 1) or per tensor (stride 0).
     const float *src_scale = nullptr;
     int src_scale_stride = 0;
@@ -301,11 +312,17 @@ inline int int8_shift_claim_rows(int K) {
 /// params it cannot use is unimplemented, with *why (when why is not null)
 /// naming the reason.  route is the route of the call's plan
 /// (native_problem_t::route() of the problem of desc, params and decision).
+/// u8_view: the s8 source of a per-channel call is rewritten as s8 + 128
+/// (native_int8_call_t::src_flipped), in place where the call owns its
+/// bytes (a source it quantized or copied), else in a copy; in blocks of
+/// copy_block rows, on the requested threads when M * K >= copy_par_min.
+/// Only a call whose tiles read the source (not its GEMV kernels) may ask
+/// for it.
 status_t prepare_int8_call(const GemmDescriptor &desc,
         const matmul_params &params, const native_int8_decision_t &decision,
         native_route_t route, const void *src, int copy_block,
         int64_t copy_par_min, native_int8_call_t &call,
-        const char **why = nullptr);
+        const char **why = nullptr, bool u8_view = false);
 
 /// The copy prepare_int8_call makes of a source it does not read in place:
 /// dst[m * ldd + k] = byte (m, k) of an M x K source stored row-major lds

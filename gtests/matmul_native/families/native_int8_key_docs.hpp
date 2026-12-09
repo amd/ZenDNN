@@ -48,6 +48,13 @@ inline constexpr key_doc_t kNativeInt8KeyDocs[] = {
                 &part_value<&hp_t::int8, &native_int8_params_t::blocks_min_m>},
         {"cm_int8_l1_pct", kInt8Families, true, false, "0",
                 &part_value<&hp_t::int8, &native_int8_params_t::cm_l1_pct>},
+        // The per-channel tile's wide calls and u8 view of an s8 source:
+        // each by its rule on a machine of wide INT8 dot products, none
+        // elsewhere.
+        {"int8_wide_min_m", kInt8Families, true, false, "int8_dot",
+                &part_value<&hp_t::int8, &native_int8_params_t::wide_min_m>},
+        {"int8_u8_src", kInt8Families, true, false, "int8_dot",
+                &part_value<&hp_t::int8, &native_int8_params_t::u8_src>},
 };
 
 } // namespace key_docs

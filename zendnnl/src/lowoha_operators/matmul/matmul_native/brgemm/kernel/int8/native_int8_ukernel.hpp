@@ -61,6 +61,9 @@ struct native_int8_ukernel_args_t {
     /// Bytes from B to quad 0 of the tile's second 16 columns (nv 2): 64
     /// inside one block, or where a paired tile's up run starts.
     size_t b_second = 64;
+    /// nv 4: bytes from B to quad 0 of the tile's third 16 columns, the
+    /// first of the next block; its fourth 16 lie b_second after them.
+    size_t b_next = 0;
     /// Bytes between consecutive K quads of B.
     int b_stride = 0;
     int k_quads = 0;
@@ -97,13 +100,20 @@ struct native_int8_ukernel_args_t {
 /// operations run in exactly this order, so equal inputs give equal bits.
 using native_int8_ukernel_fn_t = void (*)(const native_int8_ukernel_args_t &);
 
-/// Largest MR served for NR = 16 * nv (nv 1 or 2); 0 otherwise.
+/// Vectors of the widest call of these kernels: 64 columns, two blocks of
+/// 32 under one broadcast of each source quad.
+inline constexpr int kNativeInt8WideNv = 4;
+
+/// Largest MR served for NR = 16 * nv: 12 at nv 1 or 2, 6 at
+/// kNativeInt8WideNv, whose 4 * MR accumulators, four B vectors, broadcast
+/// and flip constant fit the 32 vector registers; 0 otherwise.
 int native_int8_ukernel_max_mr(int nv);
 
-/// The kernel of a weight of format, of an s8 source with src_signed;
-/// nullptr outside MR 1 .. native_int8_ukernel_max_mr(nv), and for a format
-/// whose decode is not byte_offset: these kernels read its bytes as they are
-/// against the source read as a + 128, the same sums.
+/// The kernel of a weight of format, of an s8 source with src_signed (a
+/// source whose bytes are already those of a + 128 takes the kernel of a u8
+/// one); nullptr outside MR 1 .. native_int8_ukernel_max_mr(nv), and for a
+/// format whose decode is not byte_offset: these kernels read its bytes as
+/// they are against the source read as a + 128, the same sums.
 native_int8_ukernel_fn_t select_native_int8_ukernel(
         native_format_t format, int mr, int nv, bool src_signed);
 

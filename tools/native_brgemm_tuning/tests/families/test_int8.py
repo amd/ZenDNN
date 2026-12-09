@@ -22,7 +22,8 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from helpers import (FamilyTable, DOMAINS8, LibraryPlans, SCHEMA, SMALL, UARCH, builtin, params, plan_of, rules_off)  # noqa: E402
+from helpers import (FamilyTable, DOMAINS8, LARGE, LibraryPlans, SCHEMA, SMALL, UARCH, builtin, params, plan_of,  # noqa: E402
+                     rules_off)
 
 from native_brgemm_tuning import candidates as C  # noqa: E402
 from native_brgemm_tuning import cost as CM  # noqa: E402
@@ -39,7 +40,7 @@ class TestLibraryPlans(LibraryPlans, unittest.TestCase):
 class TestTable(FamilyTable, unittest.TestCase):
     """The family's rows of the core's table (FAMILY: kNativeFamilyPlans) and its keys."""
 
-    FAMILY, KEY_COUNT = "int8", 9
+    FAMILY, KEY_COUNT = "int8", 11
 
     def test_its_rows(self):
         family = families.int8
@@ -47,11 +48,14 @@ class TestTable(FamilyTable, unittest.TestCase):
         self.assertEqual((row.tall_cols, row.row_groups_any_team, row.alias_rows, row.domain_groups_by_rules),
                          (0, False, False, False))
         self.assertEqual([m for m in PL.FamilyPlan._fields[4:] if getattr(row, m) is not None],
-                         ["schedule_terms", "fields", "model_plan", "validate", "tile_terms", "plan_line_tile",
-                          "signature", "features"])
+                         ["tile_cols", "schedule_terms", "fields", "model_plan", "validate", "tile_terms",
+                          "plan_line_tile", "signature", "features"])
         self.assertIs(family.PLANS["int8"], row)
-        # The row of the INT8 tile's family (native_int8_tile_family_plan) gives the members of the tile.
+        # The row of the INT8 tile's family (native_int8_tile_family_plan) gives the members of the tile: the
+        # widest tile of the wide calls is the INT8 row's alone.
         tile = families.int8.int8_tile_family_plan()
+        self.assertIsNone(tile.tile_cols)
+        self.assertIsNone(PL.FAMILY["int4"].tile_cols)
         for m in ("tall_cols", "row_groups_any_team", "alias_rows", "domain_groups_by_rules", "schedule_terms",
                   "tile_terms", "signature", "features"):
             self.assertEqual(getattr(row, m), getattr(tile, m), m)
@@ -108,6 +112,150 @@ class TestInt8Rules(unittest.TestCase):
         d = plan_of("nr=32", g, SMALL, SCHEMA)
         self.assertEqual((int8.int8_pass_cols(PL.paired_plan(q, g, 128)),
                           int8.int8_pass_cols(PL.paired_plan(d, g, 64))), (128, 32))
+
+    def test_int8_wide_calls_and_u8_view(self):
+        # As NativeTuningPlan.Int8WideCallsAndU8View states them: the per-channel INT8 plans of a
+        # machine of int8_wide_dot (the CPU's identity or the model's item, whatever rates a model gives its
+        # kernels) take wide calls of 6 rows on tiles of 64 columns from 32 rows (a call of at most
+        # l1_pass_max_mb rows only where the threads take the wide tiles evenly), and the u8 view of an s8
+        # source from 64 rows where the call's products per thread pay for the rewrite.  Another machine takes
+        # neither by the rules, and a call of fewer than 32 rows plans as on it.
+        wide = LARGE.with_overrides("int8_wide_dot=1")
+        self.assertEqual((PL.machine(wide).int8_wide_dot, PL.machine(LARGE).int8_wide_dot), (True, False))
+        self.assertFalse(PL.machine(LARGE.with_overrides("int8_ipc=4")).int8_wide_dot)
+        self.assertTrue(PL.machine(wide.with_overrides("int8_ipc=2,bf16_ipc=2,fp32_ipc=2")).int8_wide_dot)
+        # The item leaves the source of the model's rates as it is.
+        self.assertEqual((wide.dot_source, wide.priced), (LARGE.dot_source, LARGE.priced))
+        self.assertFalse(wide.with_overrides("int8_wide_dot=0").int8_wide_dot)
+        gate = int8.U8_SRC_MIN_WORK * 32
+        for n, k in ((4096, 4096), (6144, 4096), (24576, 4096), (4096, 12288)):
+            for m in (8, 12, 23, 24, 31, 32, 48, 63, 64, 128, 1024):
+                p = Problem("s8", m, n, k)
+                q, b = plan_of("", p, wide), plan_of("", p, LARGE)
+                self.assertIsNone(PL.validate_plan(q, p, SCHEMA), p)
+                self.assertEqual((q.int8_wide_rows, q.nr), (6, 64) if m >= 32 else (0, 32), p)
+                self.assertEqual(q.int8_src_u8, m >= 64 and m * n * k >= gate, p)
+                self.assertEqual((b.int8_wide_rows, b.int8_src_u8, b.nr), (0, False, 32), p)
+                if m < 32:
+                    self.assertEqual(q, b, p)
+        for m in (8, 12, 23, 24, 31, 32, 48, 63, 64, 128, 1024):
+            p = Problem("s8", m, 4096, 4096)
+            q = plan_of("", p, wide)
+            # The helpers of the tiles follow the plan.
+            self.assertEqual((int8.int8_wide_col_width(q, 128), int8.int8_wide_col_width(q, 48)),
+                             (64 if m >= 32 else 32, 32), m)
+            self.assertEqual((int8.int8_col_width(q, 128), int8.int8_wide_call_rows(q, int8.WIDE_NV)),
+                             (32, q.int8_wide_rows), m)
+        # The view only where the call's products, M * N * K, are at least 30 Mi per thread; the key gives it
+        # to any call.
+        self.assertEqual(int8.U8_SRC_MIN_WORK, 30 << 20)
+        for m, n, k, threads, view in ((512, 256, 256, 32, False), (512, 4096, 1024, 32, True),
+                                       (64, 4096, 3840, 32, True), (64, 4096, 3776, 32, False),
+                                       (128, 1024, 1408, 32, False), (24, 10240, 4096, 32, False),
+                                       (63, 65536, 5120, 32, False), (64, 5120, 4096, 32, True),
+                                       (64, 4096, 2048, 16, True),
+                                       (64, 4096, 2048, 32, False), (64, 4096, 4096, 64, False),
+                                       (128, 4096, 4096, 64, True), (192, 4096, 4096, 64, True)):
+            p = Problem("s8", m, n, k, threads=threads)
+            self.assertEqual(plan_of("", p, wide).int8_src_u8, view, p)
+            self.assertTrue(plan_of("int8_u8_src=1", p, wide).int8_src_u8, p)
+            self.assertFalse(plan_of("", p, LARGE).int8_src_u8, p)
+        # A call of at most l1_pass_max_mb rows takes the wide tiles only where they lengthen the busiest
+        # worker's share by at most an eighth; a call of more rows, and a row count the key sets, take them
+        # at any count.
+        for n, threads, even in ((2816, 32, False), (5120, 32, False), (4608, 32, False), (6656, 32, False),
+                                 (2560, 32, False), (3456, 32, True), (3840, 32, True), (4096, 32, True),
+                                 (35840, 32, True), (39936, 32, True), (2816, 16, True), (2816, 8, True),
+                                 (5120, 64, False)):
+            self.assertEqual(int8.wide_tiles_even(n, threads), even, (n, threads))
+            for m in (32, 48, 64, 65, 96, 128, 1024):
+                p = Problem("s8", m, n, 4096, threads=threads)
+                q = plan_of("", p, wide)
+                self.assertEqual(q.int8_wide_rows, 6 if even or m > 64 else 0, p)
+                self.assertEqual(plan_of("int8_wide_min_m=32", p, wide).int8_wide_rows, 6, p)
+                self.assertEqual(plan_of("l1_pass_max_mb=16", p, wide).int8_wide_rows, 6, p)
+                if not (even or m > 64):
+                    self.assertEqual(q, dataclasses.replace(plan_of("", p, LARGE),
+                                                            int8_src_u8=q.int8_src_u8), p)
+        # The keys give either to any machine, and none where set to 0.
+        p = Problem("s8", 1024, 4096, 4096)
+        self.assertEqual(plan_of("int8_wide_min_m=1", p, LARGE).int8_wide_rows, 6)
+        self.assertEqual(plan_of("int8_wide_min_m=0", p, wide).int8_wide_rows, 0)
+        self.assertTrue(plan_of("int8_u8_src=1", p, LARGE).int8_src_u8)
+        self.assertFalse(plan_of("int8_u8_src=0", p, wide).int8_src_u8)
+        # The view of a plan of calls of 32 columns from the same 64 rows.
+        for m in (24, 32, 48, 63, 64, 65, 96, 128, 129, 192):
+            v = Problem("s8", m, 4096, 12288)
+            self.assertEqual((plan_of("", v, wide).int8_src_u8, plan_of("int8_wide_min_m=0", v, wide).int8_src_u8,
+                              plan_of("int8_u8_src=1", v, wide).int8_src_u8),
+                             (m >= 64, m >= 64, True), m)
+        # Calls the wide calls do not serve keep tiles of 32 columns: an N that is not whole tiles of 64,
+        # blocks of 64 columns, a gated call, calls of 16 columns only; a pinned nr below 64 has none, and
+        # int8_mr bounds their rows.
+        for other in (Problem("s8", 1024, 4096 + 32, 4096), Problem("s8", 1024, 4096, 4096, pack_nr=64),
+                      Problem("s8", 1024, 4096, 4096, epilogue="gated")):
+            self.assertEqual((plan_of("", other, wide).int8_wide_rows, plan_of("", other, wide).nr), (0, 32), other)
+        self.assertEqual(plan_of("int8_cw=16", p, wide).int8_wide_rows, 0)
+        self.assertEqual(plan_of("nr=32", p, wide).int8_wide_rows, 0)
+        self.assertEqual((plan_of("nr=128", p, wide).int8_wide_rows, plan_of("int8_mr=4", p, wide).int8_wide_rows),
+                         (6, 4))
+        # A build without the kernels of 64 columns, or a schema of a build before the keys, has none of
+        # them.
+        older = type(SCHEMA)({k: v for k, v in SCHEMA.doc.items() if k != "int8_wide"}, "no wide kernels")
+        self.assertEqual((older.int8_wide_cols, older.int8_wide_max_mr), (0, 0))
+        self.assertEqual(plan_of("", p, wide, older).int8_wide_rows, 0)
+        before = type(SCHEMA)(dict(SCHEMA.doc, keys=[k for k in SCHEMA.doc["keys"]
+                                                    if k["name"] not in int8.RULE_OFF]), "before the keys")
+        q = PL.builtin_plan(p, wide, before)
+        self.assertEqual((q.int8_wide_rows, q.int8_src_u8, q.nr), (0, False, 32))
+        # A single row block of more than l1_pass_max_mb rows on a wide L3
+        # domain keeps all of K by the rule.
+        for m in (65, 96, 128):
+            p = Problem("s8", m, 4096, 4096)
+            self.assertEqual(plan_of("", p, wide).int8_pass_quads, 0, m)
+            self.assertTrue(plan_of("", p, wide).int8_src_u8, m)
+            self.assertEqual(plan_of("", p, LARGE).int8_pass_quads, 0, m)
+        self.assertEqual(plan_of("", Problem("s8", 129, 4096, 4096), wide).int8_pass_quads, 0)
+        # Neither a per-group plan nor another type takes any of them, by the rules or by the keys.
+        every = "int8_wide_min_m=1,int8_u8_src=1"
+        for p in (Problem("s8", 1024, 4096, 4096, int8_scheme="per_group"), Problem("bf16", 1024, 4096, 4096),
+                  Problem("s4", 1024, 4096, 4096, group=128, scale_bytes=2)):
+            for text in ("", every):
+                q = plan_of(text, p, wide)
+                self.assertEqual((q.int8_wide_rows, q.int8_src_u8), (0, False), (p, text))
+                self.assertIsNone(PL.validate_plan(q, p, SCHEMA), (p, text))
+            bad = dataclasses.replace(plan_of("", p, wide), int8_src_u8=True)
+            if p.int8:
+                self.assertIn("outside a per-channel plan", PL.validate_plan(bad, p, SCHEMA))
+        p = Problem("s8", 128, 4096, 4096)
+        self.assertIn("no INT8 kernel of 64 columns",
+                      PL.validate_plan(dataclasses.replace(plan_of("", p, wide), int8_wide_rows=7), p, SCHEMA))
+        # A gated call, whose tiles pair its halves, takes no wide calls.
+        g = Problem("s8", 64, 4096, 4096, epilogue="gated")
+        pinned = plan_of("nr=64,int8_wide_min_m=1", g, wide)
+        self.assertEqual((pinned.int8_wide_rows, PL.paired_plan(pinned, g, 64).int8_wide_rows), (0, 0))
+        # The view is part of a plan's work where a tile takes it. The plan
+        # line names it.
+        base = plan_of("", p, wide)
+        sig = PL.effective_signature(base, p)
+        for text in ("int8_u8_src=0", "int8_wide_min_m=0"):
+            self.assertNotEqual(PL.effective_signature(plan_of(text, p, wide), p), sig, text)
+        # A u8 source is read as it is: the view is no part of its call's work.
+        u8 = Problem("s8", 128, 4096, 4096, src="u8")
+        self.assertEqual(PL.effective_signature(plan_of("int8_u8_src=0", u8, wide), u8),
+                         PL.effective_signature(plan_of("", u8, wide), u8))
+        fields = PL.plan_log_fields(base, p)
+        self.assertEqual([fields[f] for f in ("int8_wide", "int8_src")], ["6", "u8"])
+        self.assertEqual(PL.compare_with_log(base, p, fields), [])
+        off = PL.plan_log_fields(plan_of("int8_wide_min_m=0,int8_u8_src=0", p, wide), p)
+        for name in ("int8_wide", "int8_src"):
+            self.assertNotIn(name, off)
+        # A line without them is one of a plan without them.
+        self.assertEqual(PL.compare_with_log(
+            plan_of("int8_wide_min_m=0,int8_u8_src=0", p, wide), p, off), [])
+        self.assertEqual(PL.compare_with_log(base, p, off),
+                         ["nr: model 64, log 32", "tiles: model 64, log 128", "int8_wide: model 6, log 0",
+                          "int8_src: model u8, log s8"])
 
     def test_step_floor_counts_the_kernels_sets(self):
         only = "cm_call_cycles=0,cm_tall_pct=0,cm_l2_bytes=4096,cm_l3_cycles=0"

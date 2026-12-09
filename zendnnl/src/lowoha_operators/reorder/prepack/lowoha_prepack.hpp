@@ -42,11 +42,14 @@ struct reorder_params_t;
 // Supported packed formats:
 //   - packed_format::any (default)
 //       ZENDNNL_MATMUL_ALGO values 1, 3 and 11 resolve to aocl_dlp,
-//       native_brgemm and moe_custom_kernel respectively. Otherwise bf16
-//       resolves native and every other dtype AOCL.
+//       native_brgemm and moe_custom_kernel respectively. Otherwise bf16 and
+//       s8 resolve native when their execution ISA is available, and resolve
+//       AOCL-DLP when it is not; every other dtype resolves AOCL-DLP.
 //   - packed_format::native_brgemm
-//       Native BRGEMM NR32 layout. Matmul reads it directly. A safe native
-//       refusal unreorders and caches an AOCL-DLP derivative.
+//       Native BRGEMM NR32 layout. Single MatMul reads it directly and returns
+//       unimplemented if native BRGEMM cannot serve it (except A16W4 WOQ's
+//       documented AOCL derivative). Group MatMul unreorders it into temporary
+//       plain storage and builds the selected grouped-kernel layout.
 //   - packed_format::aocl_dlp
 //       AOCL-DLP blocked layout, consumed by the blocked AOCL reader.
 //   - packed_format::moe_custom_kernel
@@ -148,8 +151,9 @@ struct prepack_params_t {
 //
 // params.format_tag.format defaults to packed_format::any. Supported
 // ZENDNNL_MATMUL_ALGO values choose the matching physical format; otherwise
-// bf16 resolves native and every other dtype AOCL. Reorder does not mutate the
-// caller's tag. An explicit tag overrides the process setting.
+// bf16 and s8 resolve native when their execution ISA is available, and every
+// other dtype (or either dtype without its ISA) resolves AOCL. Reorder does not
+// mutate the caller's tag. An explicit tag overrides the process setting.
 //
 // Currently supported formats:
 //   - packed_format::aocl_dlp

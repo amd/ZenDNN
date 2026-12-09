@@ -31,8 +31,9 @@ namespace native_brgemm_test {
 /// or prints the INT8 fields takes it.
 inline auto int8_planned_fields(
         const zendnnl::lowoha::matmul::native::native_int8_plan_t &f) {
-    return std::tie(f.rows_nv1, f.rows_nv2, f.cw_mask, f.pass_budget,
-            f.pass_quads, f.direct_store, f.bias_in_dequant, f.scheme);
+    return std::tie(f.rows_nv1, f.rows_nv2, f.cw_mask, f.wide_rows, f.src_u8,
+            f.pass_budget, f.pass_quads, f.direct_store, f.bias_in_dequant,
+            f.scheme);
 }
 
 /// Whether the INT8 tile's fields the planner sets are equal.

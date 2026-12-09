@@ -91,7 +91,8 @@ def parse_settings(text: str, schema: Schema) -> Dict[str, Any]:
 
 def builtin_value(spec: Any) -> Any:
     """The value heuristic_params_t{} holds for a key: its default, or its auto value where
-    that is a legal setting (row_unit 12, int4_l1_pct -1, l1_pct -1, int8_blocks_min_m -1, cm_tall_pct -1,
+    that is a legal setting (row_unit 12, int4_l1_pct -1, l1_pct -1, int8_blocks_min_m -1, int8_wide_min_m -1,
+    int8_u8_src -1, cm_tall_pct -1,
     cm_mem_cycles 0, cm_fma_pipes 0): setting a key to it is the same as leaving it unset."""
     if spec.default is not None:
         return spec.default

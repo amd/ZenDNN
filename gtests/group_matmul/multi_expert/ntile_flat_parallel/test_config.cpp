@@ -58,6 +58,8 @@ mm::native::native_hw_t amd(const int family, const int model) {
     hw.vendor = "AuthenticAMD";
     hw.family = family;
     hw.model = model;
+    // Model detect_uarch's centrally detected feature for this synthetic CPU.
+    hw.uarch.int8_wide_dot = family == 0x1A && model >= 0x50 && model <= 0x5F;
     return hw;
 }
 
@@ -144,6 +146,14 @@ TEST(GrpMatmulMachine, CachesAndTopology) {
     hw.l3_domain_threads = 8;
     EXPECT_EQ(gm::make_machine(hw).smt, 1);
     EXPECT_EQ(gm::make_machine(hw).l3_domain_cores, 8);
+}
+
+TEST(GrpMatmulMachine, UnmeasuredRatesUseNativeWideDotFeature) {
+    mm::native::native_hw_t hw;
+    std::array<gm::dot_rate, gm::kDotPaths> dot {};
+    EXPECT_FALSE(gm::make_dot_rates(hw, dot, false).u8_src_pays);
+    hw.uarch.int8_wide_dot = true;
+    EXPECT_TRUE(gm::make_dot_rates(hw, dot, false).u8_src_pays);
 }
 
 // The process's view holds this CPU's caches and its rates: the u8-source

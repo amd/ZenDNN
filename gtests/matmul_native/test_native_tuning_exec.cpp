@@ -211,10 +211,21 @@ const char *const kSameBitsSettings[] = {"nr=16", "nr=32", "mr=1", "mr=4",
         "domain_threads=1", "domain_threads=16", "l3_pct=1,domain_threads=4",
         "int8_mr=1", "int8_mr=5", "int8_mr=12", "int8_cw=16", "int8_cw=32/16",
         "int8_l2_pct=1", "int8_l2_pct=1000", "int8_kc=4", "int8_kc=64",
-        "int8_kc=1024", "direct_store=0", "copy_block=1", "copy_block=7",
-        "copy_block=4096", "bf16_copy_par_min=1",
-        "bf16_copy_par_min=1099511627776", "int8_copy_par_min=0",
-        "int8_copy_par_min=1099511627776",
+        "int8_kc=1024",
+        // Wide calls of the per-channel tile and its u8 view of an s8 source.
+        "int8_wide_min_m=1", "int8_wide_min_m=1,int8_mr=1",
+        "int8_wide_min_m=1,int8_mr=5,int8_kc=64", "nr=64,int8_wide_min_m=1",
+        "nr=128,int8_wide_min_m=1,mb=7", "nr=32,int8_wide_min_m=1",
+        "int8_wide_min_m=1,int8_cw=16", "int8_wide_min_m=1073741824",
+        "nr=64,int8_wide_min_m=1,schedule=blocks,unit_tiles=2",
+        "nr=64,int8_wide_min_m=1,col_groups=2,row_unit=5",
+        "nr=64,int8_wide_min_m=1,traversal=n_inner,mb=7", "int8_u8_src=1",
+        "int8_u8_src=1,copy_block=1,int8_copy_par_min=0",
+        "int8_u8_src=1,int8_copy_par_min=1099511627776", "int8_u8_src=0",
+        "nr=64,int8_u8_src=1,int8_wide_min_m=1,mb=24,int8_kc=64",
+        "direct_store=0", "copy_block=1", "copy_block=7", "copy_block=4096",
+        "bf16_copy_par_min=1", "bf16_copy_par_min=1099511627776",
+        "int8_copy_par_min=0", "int8_copy_par_min=1099511627776",
         "nr=16,mb=24,kc=64,traversal=n_inner,row_unit=6",
         "int8_mr=5,int8_cw=32/16,int8_kc=64,direct_store=0,copy_block=16",
         "l3_pct=1,domain_threads=32", "schedule=row_groups,domain_threads=64",
@@ -926,7 +937,7 @@ bool takes_model_plan(
 /// 32 MiB of L3 per 8 cores) and the class default's model, so that the
 /// rules it runs take the same calls on any host.
 std::unique_ptr<nat::native_planner_t> fixed_planner(const char *setting) {
-    nat::UarchParams u = nat::detect_uarch();
+    nat::UarchParams u = native_brgemm_test::native_example_uarch();
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
     u.l3_domain_bytes = 32 << 20;
@@ -1815,6 +1826,8 @@ bool same_plan(const nat::native_plan_t &a, const nat::native_plan_t &b) {
             && a.int8.rows_nv1 == b.int8.rows_nv1
             && a.int8.rows_nv2 == b.int8.rows_nv2
             && a.int8.cw_mask == b.int8.cw_mask
+            && a.int8.wide_rows == b.int8.wide_rows
+            && a.int8.src_u8 == b.int8.src_u8
             && a.int8.pass_budget == b.int8.pass_budget
             && a.int8.pass_quads == b.int8.pass_quads
             && a.int8.direct_store == b.int8.direct_store

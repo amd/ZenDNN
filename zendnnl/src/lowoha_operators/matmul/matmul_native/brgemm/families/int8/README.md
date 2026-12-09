@@ -18,12 +18,13 @@ route table), and these hooks (`int8_plan.hpp`, `int8_plan.cpp`,
 
 | Hook | Step |
 |---|---|
+| `native_int8_tile_cols` | the widest tile of a per-channel plan of wide calls: `kNativeInt8WideCols` (64) columns from `int8_wide_min_m` rows, at -1 from 32 rows on a machine of `int8_wide_dot` (a call of at most `l1_pass_max_mb` rows only where the threads take the wide tiles evenly) and never elsewhere; a plain call (not a gated one) over blocks of 32 columns and an N of whole such tiles, whose `int8_cw` allows 32; else the pack width (the INT8 row's only: INT4's takes the core's) |
 | `native_int8_schedule_terms` | the blocks rule from `int8_blocks_min_m` rows; at 0 or less (-1 by default) from `kInt8BlocksMinM` rows where the tile's B slab over K fills L1 and the L3 domain is not wide, else from half as many rows more (INT4 takes it too) |
-| `native_int8_fields` | the INT8 L1 pass of a per-channel plan (bounded by `l1_pass_max_mb` rows on a wide L3 domain), and the copy threshold of the INT8 source (`int8_copy_par_min`) |
+| `native_int8_fields` | the per-channel tile's fields (below); the INT8 L1 pass of a per-channel plan, bounded by `l1_pass_max_mb` rows on a wide L3 domain; and the copy threshold of the INT8 source (`int8_copy_par_min`) |
 | `native_int8_model_plan` | the cost model's choice for a per-channel plan: two row groups of half an even team that divide the column tiles, or of the larger and the smaller half of an odd team where no L3 domain reads more bytes than in the slice (`native_groups_traffic_holds`); where one core streams slower than its share of the domain's link and `cm_int8_l1_pct` is set, the block of three calls with the L1 pass at that share of L1 |
-| `native_int8_validate` | `native_int8_tile_misfit`: a kernel of the call's scheme for the rows per call at an allowed width |
+| `native_int8_validate` | `native_int8_tile_misfit`: a kernel of the call's scheme for the rows per call at an allowed width; the per-channel tile's fields in a per-channel plan only; wide calls of rows the kernels of 64 columns have |
 | `native_int8_tile_terms` | the cost terms of the tile: its call and pass widths, rows per call, the `int8_l2_pct` share of L2, the kernels' accumulator sets; per channel the K passes of each tile's rows, per group the groups over K and their L1 fit (INT4 takes it too) |
-| `native_int8_plan_line_tile` | `native_int8_plan_line_head` (rows per call, widths; scheme and direct store of a scheme other than per channel), then a per-channel call's K pass, direct store and bias placement |
+| `native_int8_plan_line_tile` | `native_int8_plan_line_head` (rows per call, widths; scheme and direct store of a scheme other than per channel), then of a per-channel call the rows of its wide calls (`int8_wide`) and the u8 view (`int8_src=u8`), each where the plan has it, its K pass, direct store and bias placement |
 
 `native_int8_plan_defaults`, which the core calls for every plan before
 `fields`, sets the INT8 tile's fields every plan carries (the rows per call
@@ -34,32 +35,65 @@ INT8 and INT4 fixtures, as a change of this module.
 `native_int8_pass_quads` (`int8_plan.cpp`, declared in `int8_tile_plan.hpp`)
 gives the quads of a K pass; the channel tile calls it per tile.
 
+### The per-channel tile's fields
+
+Two fields of the per-channel tile, each a key with a rule at -1, none of
+which changes a bit of the result (`native_int8_fields` sets them; a plan
+of another route has none, and a gated call, whose tiles pair its halves,
+takes no wide calls):
+
+| Field | Key | What the tile does | -1 |
+|---|---|---|---|
+| `wide_rows` | `int8_wide_min_m` | the calls of a tile of 64 columns or more take 64 columns, two pack blocks of 32 under one broadcast of each source quad, on the kernels of four vectors, at most 6 rows a call (`int8_mr` bounds them) | on a machine of `int8_wide_dot` from 32 rows; a call of at most `l1_pass_max_mb` rows, one row block whose workers take whole column tiles, only where the wide tiles lengthen the busiest worker's share by at most an eighth (`wide_tiles_even`); never elsewhere |
+| `src_u8` | `int8_u8_src` | the call rewrites an s8 source once as s8 + 128 (in place where it owns the bytes, else in its copy) and the tiles run the kernels of a u8 source, which do not flip every broadcast; never on the GEMV kernels | on a machine of `int8_wide_dot` from 64 rows, where the call's products (M * N * K) are at least 30 Mi per thread (the rewrite is one more pass over the source) |
+
+The constants of the rules (`kInt8WideMinM`, `kInt8WideUnevenNum` over
+`kInt8WideUnevenDen`, `kInt8U8SrcMinM`, `kInt8U8SrcMinWork`) are in
+`int8_plan.cpp` with what was measured for each.
+A machine without `int8_wide_dot` takes neither by the rules: its
+plans are those of a build before them, and the keys give each to any
+machine. A call of fewer than 32 rows takes none on any machine: its plan
+is the one of a build before them.
+
 ## Keys
 
 `int8_keys.hpp` (`native_int8_params_t`, `heuristic_params_t::int8`):
 `int8_mr`, `int8_cw`, `int8_l2_pct`, `int8_kc`, `direct_store`,
-`bias_in_dequant`, `int8_copy_par_min`, `int8_blocks_min_m` and
-`cm_int8_l1_pct`; `direct_store` and `bias_in_dequant` are older names,
-without the prefix. `int8_l2_pct`, `int8_kc`, `bias_in_dequant` and
-`cm_int8_l1_pct` apply to a per-channel call only: the planner drops them
-from the config of a call of another scheme (`native_config_for_scheme`),
-every s4 call included. The INT4 tile reads the other keys too.
+`bias_in_dequant`, `int8_copy_par_min`, `int8_blocks_min_m`,
+`cm_int8_l1_pct`, and the per-channel tile's `int8_wide_min_m` and
+`int8_u8_src`; `direct_store` and
+`bias_in_dequant` are older names, without the prefix. `int8_l2_pct`,
+`int8_kc`, `bias_in_dequant`, `cm_int8_l1_pct` and the per-channel tile's
+two keys apply to a per-channel call only: the planner drops them from the
+config of a call of another scheme (`native_config_for_scheme`), every s4
+call included. The INT4 tile reads the other keys too.
 
 ## Plan fields
 
 `int8_plan_fields.hpp`: `native_int8_plan_t` (`native_plan_t::int8`:
 `paired_wider`, the rows per call at both widths, the widths, the pass
-budget, the pass quads, the direct store, the bias placement, the scheme),
-at fixed offsets of the plan, which every plan carries. The tile's helpers
-(`native_int8_col_width`, `native_int8_call_rows`, `native_int8_pass_cols`,
-`kNativeInt8MaxCallCols`) are in `int8_tile_plan.hpp`.
+budget, the pass quads, the direct store, the bias placement, the scheme,
+and the per-channel tile's `wide_rows` and `src_u8`, which
+lie in the bytes the alignment left free, so the size
+and the offsets of the other fields stay), at fixed offsets of the plan,
+which every plan carries. The tile's helpers (`native_int8_col_width`,
+`native_int8_call_rows`, `native_int8_pass_cols`,
+`kNativeInt8MaxCallCols`; and of a plain per-channel tile, which may take
+wide calls, `native_int8_wide_col_width`, `native_int8_wide_call_rows` and
+`kNativeInt8WideCols`: the per-group, INT4, paired and tail tiles keep the
+first ones and their code) are in
+`int8_tile_plan.hpp`.
 
 ## Execution
 
 - `int8_call.hpp`, `int8_call.cpp`: the call's decision (`decide_int8_call`,
-  `check_int8_call`: the scheme, the groups, the order of the finish).
+  `check_int8_call`: the scheme, the groups, the order of the finish) and
+  its source (`prepare_int8_call`: the quantized or copied rows, and with
+  `u8_view` the s8 source rewritten as u8, `src_flipped`).
 - `int8_exec.hpp`: `native_int8_prepare`, once per call
-  (the call's operands, its group shifts and chunk claims, the bias in the
+  (the call's operands, with the u8 view of a plan of `src_u8` unless the
+  plan is one of the GEMV kernels, its group shifts and chunk claims, the
+  bias in the
   dequantization, the direct store), the rules the core asks
   (`native_int8_bias_in_dequant`, `native_int8_tile_alpha_beta`); the M = 1
   tiles of INT8 and INT4 are the core's GEMV driver's (`gemv_units_call`).
@@ -69,15 +103,27 @@ at fixed offsets of the plan, which every plan carries. The tile's helpers
   requantization of integer destinations (`ep.requant`). A change of where
   alpha and beta apply edits it too.
 - `int8_tile.hpp`, `int8_tile.cpp`, `int8_tile_internal.hpp`: the INT8 tile;
-  `int8_channel_tile.cpp` its per-channel tile; `int8_group_tile.cpp` its
+  `int8_channel_tile.cpp` its per-channel tile, with the wide calls;
+  `int8_group_tile.cpp` its
   per-group tile and the INT4 group tile (`compute_int4_group_tile`), which
   shares its finish, unit scales and column readers.
+- The kernels (`kernel/int8/native_int8_ukernel.*`): calls of one, two and
+  four vectors (`kNativeInt8WideNv`, at most 6 rows), each for a u8 and an
+  s8 source (`select_native_int8_ukernel`).
 
 ## Machine conditions
 
 A wide L3 domain (`c.machine.wide_domain`: the blocks rule's rows, the L1
 pass's bound), the threads of a domain (`c.dt`), the L1 and L2 bytes of the
-machine model.
+machine model, and `c.machine.int8_wide_dot`: INT8 dot products issue well
+beyond the rate of the other paths, faster than a call of 32 columns, which
+broadcasts or flips its source once per two of them, keeps up with (the
+rules of the per-channel tile's two fields). It is an item of the machine
+model (`UarchParams::int8_wide_dot`) that only the CPU's identity gives:
+detection sets it (`do_detect`, `common/cost_model.cpp`), and
+`int8_wide_dot=0|1` of `ZENDNNL_MATMUL_NATIVE_UARCH` or of a version 3
+tuning file's model sets it for any machine; no rate of the cost model
+moves with it.
 
 ## Tests and fixture
 
@@ -86,8 +132,17 @@ machine model.
 the call's decision in `gtests/test_quant_layout.cpp`, the cost terms and
 the cost model's search in
 `gtests/matmul_native/families/test_native_cost_model_int8.cpp`, the tile's
-helpers in `families/test_native_tuning_plan_int8.cpp`, the docs of its
+helpers and the rules of the per-channel tile's fields in
+`families/test_native_tuning_plan_int8.cpp`, the docs of its
 keys in `families/native_int8_key_docs.hpp`, its keys in
-`NativeConfigSchema.FamilyKeys*` (`test_native_family_keys.cpp`). The tuner's
+`NativeConfigSchema.FamilyKeys*` (`test_native_family_keys.cpp`). The shared
+tests that move with a field of the per-channel tile: the fields a test
+compares or prints (`families/native_int8_fields.hpp`, `plan_diff` of
+`native_tuning_plan_test_utils.hpp`), the settings that keep the bits
+(`kSameBitsSettings` of `test_native_tuning_exec.cpp`, the wide tiles of
+`test_native_brgemm_any_n.cpp`), and in `test_native_config.cpp` the
+key docs, the plan line (`kPlanLineFields`, `PlanLineFields`) and the schema
+dump (`int8_wide`, `uarch.int8_wide_dot`, the `flags` of the model's items).
+The tuner's
 module `tools/native_brgemm_tuning/plan/families/int8.py`, its tests
 `tests/families/test_int8.py` and its fixture `fixtures/plan_check_int8.json`.

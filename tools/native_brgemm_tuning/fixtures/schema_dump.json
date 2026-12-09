@@ -39,6 +39,7 @@
     "mem_cycles": 0,
     "stream_cycles": 0,
     "priced": false,
+    "int8_wide_dot": false,
     "accel": {"rate": {"int8": 0.0, "bf16": 0.0, "f16": 0.0, "f32": 0.0, "int4": 0.0, "fp8": 0.0, "fp4": 0.0, "scaled": 0.0}, "latency": 0, "drain": 0, "panel": 0, "session": 0, "smt_pct": 0, "priced": false}
   },
   "hw_match": {
@@ -136,7 +137,9 @@
     {"name": "cm_int4_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
     {"name": "gemv", "type": "bool", "default": true, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "gemv_blocks", "type": "int", "default": "auto", "auto": 0, "min": 1, "max": 4, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "pin"},
-    {"name": "gemv_one_thread_pct", "type": "int", "default": 25, "min": 0, "max": 1000, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"}
+    {"name": "gemv_one_thread_pct", "type": "int", "default": 25, "min": 0, "max": 1000, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"},
+    {"name": "int8_wide_min_m", "type": "int", "default": "int8_dot", "auto": -1, "min": -1, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_channel"], "families": ["int8", "int4"], "bits": "same", "kind": "param"},
+    {"name": "int8_u8_src", "type": "int", "default": "int8_dot", "auto": -1, "min": -1, "max": 1, "applies": "int8", "int8_schemes": ["per_channel"], "families": ["int8", "int4"], "bits": "same", "kind": "param"}
   ],
   "match_keys": {
     "m": "range",
@@ -211,19 +214,23 @@
     {"kind": "f16_ph", "nr": 64, "mr_mask": 4095, "max_mr": 12, "k_unit": 1, "int8_schemes": [], "engine": "vec", "tile_mt": 0, "tile_nt": 0},
     {"kind": "f16_ph", "nr": 128, "mr_mask": 4095, "max_mr": 12, "k_unit": 1, "int8_schemes": [], "engine": "vec", "tile_mt": 0, "tile_nt": 0}
   ],
+  "int8_wide": {
+    "cols": 64,
+    "max_mr": 6
+  },
   "tuning_file": {
     "format": "zendnnl-native-brgemm-tuning",
     "version": 2,
     "versions": [2, 3],
     "hardware_keys": ["vendor", "family", "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores", "smt", "l3_threads", "cores", "logical_cpus"],
     "isa": ["avx512f", "avx512bf16", "avx512vnni", "avx512fp16"],
-    "uarch_keys": {"paths": ["fp32", "bf16", "int8", "int4", "fp16", "f16_widen"], "path_fields": {"ipc": {"above": 0, "max": 64.0}, "lat": {"min": 1, "max": 64, "whole": true}, "chains": {"min": 1, "max": 64, "whole": true}}, "memory": {"mem_cycles": {"min": 1, "max": 1048576, "whole": true}, "stream_cycles": {"min": 1, "max": 1048576, "whole": true}}, "accel": {"ops": ["int8", "bf16", "f16", "f32", "int4", "fp8", "fp4", "scaled"], "rate": {"above": 0, "max": 64.0}, "terms": {"accel_lat": {"min": 1, "max": 64, "whole": true}, "accel_drain": {"min": 1, "max": 1048576, "whole": true}, "accel_panel": {"min": 1, "max": 1048576, "whole": true}, "accel_session": {"min": 1, "max": 1048576, "whole": true}, "accel_smt_pct": {"min": 1, "max": 100, "whole": true}}}, "hardware": ["vendor", "family", "model", "isa", "l3_cores", "l3_threads"]}
+    "uarch_keys": {"paths": ["fp32", "bf16", "int8", "int4", "fp16", "f16_widen"], "path_fields": {"ipc": {"above": 0, "max": 64.0}, "lat": {"min": 1, "max": 64, "whole": true}, "chains": {"min": 1, "max": 64, "whole": true}}, "memory": {"mem_cycles": {"min": 1, "max": 1048576, "whole": true}, "stream_cycles": {"min": 1, "max": 1048576, "whole": true}}, "flags": ["int8_wide_dot"], "accel": {"ops": ["int8", "bf16", "f16", "f32", "int4", "fp8", "fp4", "scaled"], "rate": {"above": 0, "max": 64.0}, "terms": {"accel_lat": {"min": 1, "max": 64, "whole": true}, "accel_drain": {"min": 1, "max": 1048576, "whole": true}, "accel_panel": {"min": 1, "max": 1048576, "whole": true}, "accel_session": {"min": 1, "max": 1048576, "whole": true}, "accel_smt_pct": {"min": 1, "max": 100, "whole": true}}}, "hardware": ["vendor", "family", "model", "isa", "l3_cores", "l3_threads"]}
   },
   "plan_line": [
     "M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
     "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal", "sb_blocks", "int8_rows", "int8_cw",
-    "int8_scheme", "direct", "wei", "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
-    "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"
+    "int8_wide", "int8_src", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget", "int8_pass",
+    "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"
   ],
   "plan_line_gemv": [
     "none", "bf16", "f32", "f16", "f16_ph", "s8", "s8_group", "s4"

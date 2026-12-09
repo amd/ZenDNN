@@ -116,6 +116,15 @@ struct UarchParams {
     /// SMT siblings share; 0 when unknown.  detect_uarch() leaves it 0: only
     /// the native BRGEMM plan reads it (native_plan_uarch).
     int physical_cores;
+    /// The CPU is one whose INT8 dot products (VPDPBUSD) were measured to
+    /// issue well beyond its other paths' rate, where a kernel that
+    /// broadcasts or flips its source once per two of them loses to the
+    /// rate of those.  Only the CPU's identity gives it: detect_uarch() sets
+    /// it for AMD family 1Ah models 50h-5Fh, and the item int8_wide_dot of
+    /// ZENDNNL_MATMUL_NATIVE_UARCH or of a tuning file's machine model for
+    /// any machine.  One reader: the native BRGEMM plan's machine traits
+    /// (native_machine_t::int8_wide_dot).
+    bool int8_wide_dot;
 
     UarchParams()
         : l1d_bytes(32768)
@@ -137,7 +146,8 @@ struct UarchParams {
         , dot_source(native_dot_source_t::class_default)
         , mem_cycles(0)
         , stream_cycles(0)
-        , physical_cores(0) {}
+        , physical_cores(0)
+        , int8_wide_dot(false) {}
 };
 
 /// Whether the cost model prices kernels at u.dot's dot products a cycle: a

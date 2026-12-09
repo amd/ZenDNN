@@ -42,6 +42,23 @@ inline bool is_default_native_bf16(const matmul_params &params) {
             && params.dtypes.wei == data_type_t::bf16 && native_bf16_isa();
 }
 
+inline bool is_default_native_int8(const matmul_params &params) {
+    if (params.dtypes.wei != data_type_t::s8 || !native_int8_isa())
+        return false;
+    // The per-channel native epilogue reaches s32 through f32. Keep an
+    // implicit raw call on the exact integer backend; an explicit native
+    // selection remains authoritative.
+    if (params.dtypes.dst == data_type_t::s32) return false;
+    if (params.dtypes.src == data_type_t::u8
+            || params.dtypes.src == data_type_t::s8)
+        return true;
+    return params.dynamic_quant
+            && (params.dtypes.src == data_type_t::bf16
+                    || params.dtypes.src == data_type_t::f32)
+            && (params.dtypes.compute == data_type_t::s8
+                    || params.dtypes.compute == data_type_t::u8);
+}
+
 inline packed_format effective_prepacked_format(
         const matmul_params &params, matmul_algo_t configured) {
     return resolve_runtime_packed_format(
@@ -49,7 +66,7 @@ inline packed_format effective_prepacked_format(
 }
 
 /// The native BRGEMM looks at a native-tagged prepack, an explicit native
-/// selection, or an otherwise-unset single BF16xBF16 call.
+/// selection, or an otherwise-unset single BF16xBF16 or supported INT8 call.
 inline bool native_brgemm_selected(const matmul_params &params) {
     if (params.mem_format_b == 'r') {
         const auto configured = static_cast<matmul_algo_t>(
@@ -72,11 +89,14 @@ inline bool native_brgemm_selected(const matmul_params &params) {
     if (params.lowoha_algo != matmul_algo_t::none)
         return is_native_brgemm_algo(params.lowoha_algo);
     if (is_native_brgemm_algo(process)) return true;
-    return process == matmul_algo_t::none && is_default_native_bf16(params);
+    return process == matmul_algo_t::none
+            && (is_default_native_bf16(params)
+                    || is_default_native_int8(params));
 }
 
 /// The native algorithm requested by this call. Explicit policy wins;
-/// otherwise an unset single BF16xBF16 call defaults to blocked native.
+/// otherwise an unset single BF16xBF16 or supported INT8 call defaults to
+/// blocked native.
 inline matmul_algo_t native_brgemm_requested_algo(
         const matmul_params &params, int batch_count) {
     if (params.mem_format_b == 'r') {
@@ -98,7 +118,9 @@ inline matmul_algo_t native_brgemm_requested_algo(
         const matmul_algo_t process = static_cast<matmul_algo_t>(
                 matmul_config_t::instance().get_algo());
         if (is_native_brgemm_algo(process)) return process;
-        if (process == matmul_algo_t::none && is_default_native_bf16(params))
+        if (process == matmul_algo_t::none
+                && (is_default_native_bf16(params)
+                        || is_default_native_int8(params)))
             return matmul_algo_t::native_brgemm_blocked;
     }
     return matmul_algo_t::none;
@@ -111,10 +133,11 @@ inline bool native_brgemm_requested(
 }
 
 /// The tiles of a batched call on raw weights run on the native BRGEMM: a
-/// call without lowoha_algo where ZENDNNL_BMM_ALGO names a native algorithm
-/// (3 or 6), or where it names none and the process names one for its
-/// single calls (ZENDNNL_MATMUL_ALGO=3 or 6), on a CPU with the instruction
-/// set every native kernel needs.  The batched layer (bmm) then partitions
+/// call without lowoha_algo where the BMM setting names a native algorithm
+/// (3 by default, or 6), or where it is explicitly unset and the process
+/// names one for its single calls (ZENDNNL_MATMUL_ALGO=3 or 6), on a CPU
+/// with the instruction set every native kernel needs. The batched layer
+/// (bmm) then partitions
 /// the call as it does for any kernel, and each tile is a call of the native
 /// BRGEMM (bmm_native_execute) on a weight packed for the call, under either
 /// algorithm: a batched call caches no layout.  A call that names an

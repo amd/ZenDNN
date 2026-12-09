@@ -107,8 +107,8 @@ const weight_t kWeights[] = {
 };
 
 /// The example machine's caches with L3 domains of domain cores; l3 false:
-/// no L3.
-nat::UarchParams machine(int domain, bool l3) {
+/// no L3; wide_dot: a CPU of UarchParams::int8_wide_dot.
+nat::UarchParams machine(int domain, bool l3, bool wide_dot = false) {
     nat::UarchParams u;
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
@@ -116,12 +116,17 @@ nat::UarchParams machine(int domain, bool l3) {
     u.l3_detected = l3;
     u.family_l3_cores = 1;
     u.l3_domain_cores = domain;
+    u.int8_wide_dot = wide_dot;
     return u;
 }
 
+// Both values of every condition of native_machine_t: the width of the L3
+// domain, with and without an L3, and the INT8 dot products of
+// int8_wide_dot on either domain.
 const nat::UarchParams kMachines[] = {machine(8, true),
         machine(2 * nat::kNativeWideDomainCores, true), machine(8, false),
-        machine(2 * nat::kNativeWideDomainCores, false)};
+        machine(2 * nat::kNativeWideDomainCores, false), machine(8, true, true),
+        machine(2 * nat::kNativeWideDomainCores, true, true)};
 
 nat::native_problem_t problem(
         const weight_t &w, int M, int N, int K, int threads) {

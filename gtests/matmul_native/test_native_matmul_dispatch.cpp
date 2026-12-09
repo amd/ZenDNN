@@ -740,4 +740,20 @@ TEST(NativeMatmulDispatch, BmmMinusOneMeansUnset) {
             [=] { return check(false, true); }, "unknown BMM remains invalid");
 }
 
+TEST(NativeMatmulDispatch, BmmDefaultsToBlockedNative) {
+    nt::expect_in_child(
+            {{"ZENDNNL_MATMUL_ALGO", nullptr}, {"ZENDNNL_BMM_ALGO", nullptr}},
+            [] {
+        matmul_config_t &cfg = matmul_config_t::instance();
+        const int32_t native
+                = static_cast<int32_t>(matmul_algo_t::native_brgemm_blocked);
+        if (cfg.get_algo() != static_cast<int32_t>(matmul_algo_t::none)
+                || cfg.get_bmm_algo() != native)
+            return 1;
+        return nat::native_bmm_environment_selected() == nat::native_base_isa()
+                ? 0
+                : 2;
+    }, "BMM defaults to native_brgemm_blocked");
+}
+
 } // namespace

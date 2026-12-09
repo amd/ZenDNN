@@ -32,6 +32,7 @@
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 
 /// Helpers shared by the matmul_native suites: operand generation, weights in
@@ -44,6 +45,18 @@ using zendnnl::common::matmul_algo_t;
 using zendnnl::memory::data_type_t;
 using zendnnl::memory::status_t;
 namespace mm = zendnnl::lowoha::matmul;
+
+/// The machine a test of worked plans starts from: this CPU's detected model
+/// (its ISA, which the kernels of the plans follow) without the items that
+/// only its identity gives (UarchParams::int8_wide_dot), so that the examples
+/// hold on every CPU.  The test sets the caches, the L3 domain and the items
+/// it is about.
+inline zendnnl::lowoha::matmul::native::UarchParams native_example_uarch() {
+    zendnnl::lowoha::matmul::native::UarchParams u
+            = zendnnl::lowoha::matmul::native::detect_uarch();
+    u.int8_wide_dot = false;
+    return u;
+}
 
 /// 64-byte aligned, zero-filled storage; copies share it.
 struct buffer_t {
@@ -196,8 +209,9 @@ private:
 };
 
 /// Scoped settings under which a CK-routable dense call reaches the custom
-/// kernel: ALGO unset, ZENDNNL_MATMUL_CUSTOM_KERNEL on, group custom kernel
-/// (and its INT8 path) on, grouped AUTO, N-tile strategy 2.
+/// kernel: AOCL-DLP blocked (so the implicit INT8 native default does not win),
+/// ZENDNNL_MATMUL_CUSTOM_KERNEL on, group custom kernel (and its INT8 path)
+/// on, grouped AUTO, N-tile strategy 2.
 class ck_route_pin_t {
 public:
     ck_route_pin_t();

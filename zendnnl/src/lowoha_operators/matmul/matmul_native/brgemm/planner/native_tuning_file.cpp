@@ -853,7 +853,10 @@ std::string model_item_error(const std::string &key) {
             : field == "chains" ? kNativeUarchMaxChains
                                 : 0;
     char text[160];
-    if (path && field == "ipc")
+    if (key == kNativeUarchInt8WideDotKey)
+        std::snprintf(text, sizeof(text), "%s.%s is not 0 or 1", kModelKey,
+                key.c_str());
+    else if (path && field == "ipc")
         std::snprintf(text, sizeof(text),
                 "%s.%s is not a number above 0 and at most %d", kModelKey,
                 key.c_str(), static_cast<int>(kNativeUarchMaxIpc));

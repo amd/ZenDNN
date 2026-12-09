@@ -57,8 +57,9 @@ inline bool is_aocl_prepacked_weight(const matmul_params &params) noexcept {
             && prepacked_weight_format(params) == packed_format::aocl_dlp;
 }
 
-/// A weight in the native BRGEMM layout. Automatic provenance resolves to
-/// native only for BF16 weights; explicit tags remain authoritative.
+/// A weight in the native BRGEMM layout. Automatic provenance resolves BF16
+/// and s8 weights to native when their execution ISA is available; explicit
+/// tags remain authoritative.
 inline bool is_native_prepacked_weight(const matmul_params &params) noexcept {
     return is_prepacked_weight(params) && params.reorder_format.valid()
             && prepacked_weight_format(params) == packed_format::native_brgemm;

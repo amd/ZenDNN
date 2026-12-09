@@ -409,7 +409,7 @@ algo_pin_t::~algo_pin_t() {
 }
 
 struct ck_route_pin_t::impl_t {
-    algo_pin_t algo {matmul_algo_t::none};
+    algo_pin_t algo {matmul_algo_t::aocl_dlp_blocked};
     bool route_prev = matmul_config_t::instance().get_custom_kernel_route();
     moe_test_utils::AlgoEnvGuard grouped_auto {0};
     moe_test_utils::CustomKernelOverride custom {true};

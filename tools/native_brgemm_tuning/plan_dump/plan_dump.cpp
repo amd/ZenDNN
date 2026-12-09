@@ -24,13 +24,16 @@
 // other than group scales only (s8); group and scale_bytes: the group size
 // along K and the bytes of one weight scale of a weight of group scales only
 // (s4), 0 for other weights; cores: the physical cores the process runs on,
-// UarchParams::physical_cores, 0 or absent where unknown). make_native_problem
-// builds the planner's problem of a call with a
+// UarchParams::physical_cores, 0 or absent where unknown), then the items of
+// the machine model the case sets, "name=value" each as
+// ZENDNNL_MATMUL_NATIVE_UARCH takes them (int8_wide_dot=1; none: the model's
+// defaults). make_native_problem builds the planner's problem of a call with a
 // bf16 source and dst (a float call: of the weight's type); a call over a
 // quantized weight quantizes its source. Prints per line the problem's N and
 // every plan field (the INT8 tile's for a quantized weight only, whose plans
 // are of the INT8 tile) with validate_native_plan's verdict (valid=0|1), "BADCFG
-// <why>" for a config the parser rejects, or "BADLINE". A config that names a
+// <why>" for a config the parser rejects, or "BADLINE" (a bad item of the
+// machine model among them). A config that names a
 // key of an M = 1 call adds the GEMV kernels of the call (none on the tiles),
 // whether it runs on the calling thread, and on the GEMV kernels its threads
 // and blocks per kernel call over the 32-column blocks of its N
@@ -39,7 +42,8 @@
 // is the class default (UarchParams), with the machine model of the version 3
 // tuning file ZENDNNL_MATMUL_NATIVE_TUNING_FILE names applied (read by the
 // library's loader, so it must bind to this CPU), then
-// ZENDNNL_MATMUL_NATIVE_UARCH's values over it (native_model_uarch).
+// ZENDNNL_MATMUL_NATIVE_UARCH's values over it (native_model_uarch), then the
+// caches and the L3 domain of the case and the items it sets.
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -83,16 +87,27 @@ bool scale_type(
     return false;
 }
 
-/// The case's physical cores, its optional last field, from is into cores:
-/// 0 when absent; false for a field that is not a count up to 2^20.
-bool read_cores(std::istringstream &is, int &cores) {
+/// The case's physical cores, its optional field after the columns, from is
+/// into cores, and the items of the machine model after it ("name=value"
+/// each) into items, comma separated: cores 0 when absent; false for a field
+/// that is neither an item nor a count up to 2^20.
+bool read_cores_and_items(
+        std::istringstream &is, int &cores, std::string &items) {
     std::string text;
     cores = 0;
-    if (!(is >> text)) return true;
-    char *end = nullptr;
-    const long v = std::strtol(text.c_str(), &end, 10);
-    if (*end != '\0' || v < 0 || v > (1 << 20)) return false;
-    cores = static_cast<int>(v);
+    items.clear();
+    bool first = true;
+    while (is >> text) {
+        if (first && text.find('=') == std::string::npos) {
+            char *end = nullptr;
+            const long v = std::strtol(text.c_str(), &end, 10);
+            if (*end != '\0' || v < 0 || v > (1 << 20)) return false;
+            cores = static_cast<int>(v);
+        } else {
+            items += (items.empty() ? "" : ",") + text;
+        }
+        first = false;
+    }
     return true;
 }
 
@@ -127,13 +142,15 @@ int main() {
         int l1d, l2, l3, family_l3, dom, N, K, M, threads, pack_nr, group,
                 scale_bytes;
         int cores = 0;
+        std::string items;
         const nat::native_format_desc_t *f = nullptr;
         data_type_t scale_dt = data_type_t::none;
         bool grouped = false;
         if (!(is >> cfg >> l1d >> l2 >> l3 >> family_l3 >> dom >> wei >> scheme
                     >> N >> K >> M >> threads >> pack_nr >> group
                     >> scale_bytes)
-                || !read_cores(is, cores) || (f = format_named(wei)) == nullptr
+                || !read_cores_and_items(is, cores, items)
+                || (f = format_named(wei)) == nullptr
                 || (scheme != "per_channel" && scheme != "per_group")
                 || ((grouped = (nat::native_type_bit(f->wei_dt)
                                        & nat::kNativeGroupedTypes)
@@ -161,6 +178,10 @@ int main() {
         u.l3_domain_cores = dom;
         u.physical_cores = cores;
         u.avx512f = u.avx512bf16 = u.avx512vnni = true;
+        if (!items.empty() && !nat::apply_native_uarch(u, items, why)) {
+            std::printf("BADLINE\n");
+            continue;
+        }
         const bool int8 = f->quantized();
         nat::GemmDescriptor desc;
         desc.M = M;
@@ -201,12 +222,13 @@ int main() {
                                 q, packed, l2, t, 1));
             }
         }
-        char tile[160] = "";
+        char tile[224] = "";
         if (int8)
             std::snprintf(tile, sizeof(tile),
-                    " rows=%d/%d cw=%d budget=%lld quads=%d direct=%d "
-                    "dequant_bias=%d scheme=%s",
+                    " rows=%d/%d cw=%d wide=%d u8=%d budget=%lld quads=%d "
+                    "direct=%d dequant_bias=%d scheme=%s",
                     q.int8.rows_nv1, q.int8.rows_nv2, q.int8.cw_mask,
+                    static_cast<int>(q.int8.wide_rows), q.int8.src_u8 ? 1 : 0,
                     static_cast<long long>(q.int8.pass_budget),
                     q.int8.pass_quads, q.int8.direct_store ? 1 : 0,
                     q.int8.bias_in_dequant ? 1 : 0,

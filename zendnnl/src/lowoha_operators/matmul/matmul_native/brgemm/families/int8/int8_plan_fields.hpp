@@ -33,9 +33,21 @@ struct native_int8_plan_t {
     /// The tiles pair a gated call's halves at a width above the plan's
     /// (native_paired_plan): the plan's INT8 K pass is one call's.
     bool paired_wider = false;
+    // The two fields of the per-channel tile below lie in the bytes the
+    // alignment leaves free after paired_wider and cw_mask, so the struct
+    // keeps its size and the offsets of its other fields.
+    /// > 0: the calls of a plain per-channel tile of kNativeInt8WideCols
+    /// columns or more take that many columns, two pack blocks under one
+    /// broadcast of each source quad, and at most this many rows
+    /// (int8_wide_min_m).
+    uint8_t wide_rows = 0;
     int rows_nv1 = 12; ///< rows per INT8 call at NR 16
     int rows_nv2 = 12; ///< at NR 32
     uint8_t cw_mask = kNativeInt8CwAll;
+    /// The per-channel tiles of an s8 source read it as the call rewrites it,
+    /// each byte s8 + 128, on the kernels of a u8 source (int8_u8_src);
+    /// permission: the call needs an s8 source on the tiles.
+    bool src_u8 = false;
     /// Bytes for one pass's B slab and one call's A rows.
     int64_t pass_budget = 0;
     int pass_quads = 0; ///< > 0: quads per pass, replacing the rule

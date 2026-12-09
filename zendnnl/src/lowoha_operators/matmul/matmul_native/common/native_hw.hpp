@@ -236,6 +236,10 @@ inline constexpr int kNativeUarchMaxCycles = 1 << 20;
 inline constexpr const char *kNativeUarchMemoryKeys[]
         = {"mem_cycles", "stream_cycles"};
 
+/// The item of UarchParams::int8_wide_dot, 0 or 1: no rate of the cost
+/// model, so it leaves the source of the model's rates as it is.
+inline constexpr const char *kNativeUarchInt8WideDotKey = "int8_wide_dot";
+
 /// The accel terms of a machine model (native_accel_terms_t), items of
 /// their own name: "accel_<op>_rate" for an op of kNativeAccelOpNames, then
 /// the latency, drain, panel, session and SMT share, each "accel_" and the
@@ -258,9 +262,10 @@ static_assert(
 /// accumulators, 1 to 64) for a path of kNativeDotPathNames, and
 /// "mem_cycles=n" and "stream_cycles=n" (the memory terms, 1 to 2^20), to u;
 /// the accel items (kNativeUarchAccelKeys) to accel; comma separated.  With
-/// an item of u, dot_source becomes set, so the cost model prices with the
-/// result (native_dot_prices); accel items alone leave u as it is.  On a bad
-/// item returns false with why and leaves u and accel unchanged.
+/// such an item of u, dot_source becomes set, so the cost model prices with
+/// the result (native_dot_prices); accel items alone leave u as it is.
+/// "int8_wide_dot=0|1" sets UarchParams::int8_wide_dot and nothing else.  On
+/// a bad item returns false with why and leaves u and accel unchanged.
 bool apply_native_uarch(UarchParams &u, native_accel_terms_t &accel,
         std::string_view text, std::string &why);
 

@@ -39,6 +39,24 @@ inline int native_int8_col_width(const native_plan_t &p, int remaining) {
 inline int native_int8_call_rows(const native_plan_t &p, int nv) {
     return nv == 2 ? p.int8.rows_nv2 : p.int8.rows_nv1;
 }
+/// The columns of a wide per-channel call (native_int8_plan_t::wide_rows):
+/// two pack blocks under one broadcast of each source quad.
+inline constexpr int kNativeInt8WideCols = 2 * kNativeInt8MaxCallCols;
+/// The widest call of a plain per-channel tile within remaining columns: a
+/// wide call's where the plan takes them, else native_int8_col_width.  A
+/// tile that takes no wide call (a paired or a tail tile, and the tiles of
+/// the other routes) takes native_int8_col_width.
+inline int native_int8_wide_col_width(const native_plan_t &p, int remaining) {
+    if (p.int8.wide_rows > 0 && remaining >= kNativeInt8WideCols)
+        return kNativeInt8WideCols;
+    return native_int8_col_width(p, remaining);
+}
+/// Rows per call of such a tile at NR = 16 * nv: nv 4, a wide call's; nv 1
+/// or 2, native_int8_call_rows.
+inline int native_int8_wide_call_rows(const native_plan_t &p, int nv) {
+    if (nv == kNativeInt8WideCols / 16) return p.int8.wide_rows;
+    return native_int8_call_rows(p, nv);
+}
 /// Columns of one K pass of an INT8 tile of p: its call width, or the
 /// tile's for a tile of several slabs, whose calls take each row call in
 /// turn, paired or not, unless the pairing widened the plan's tiles

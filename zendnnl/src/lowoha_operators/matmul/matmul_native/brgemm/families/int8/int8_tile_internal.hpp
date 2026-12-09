@@ -135,6 +135,17 @@ inline const int32_t *col_sums_apart(
     return buf;
 }
 
+/// The column sums of the two adjacent blocks of a wide call from weight
+/// column p0, a block's first, into buf.
+inline const int32_t *col_sums_of_blocks(
+        const native_weight_view_t &w, int p0, int32_t *buf) {
+    const int block = kNativeInt8MaxCallCols;
+    std::copy(w.col_sum(p0), w.col_sum(p0) + block, buf);
+    std::copy(
+            w.col_sum(p0 + block), w.col_sum(p0 + block) + block, buf + block);
+    return buf;
+}
+
 /// The weight columns of the second 16 columns of the call of nv vectors at
 /// column t of the tile of pack columns n0 .. n0 + nr: the next 16 columns
 /// of the block, or on a paired view the up run (native_weight_view_t).

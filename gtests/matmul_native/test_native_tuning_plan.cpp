@@ -69,7 +69,7 @@ using namespace native_brgemm_test::tuning_plan;
 // 16 columns of a decode slice, the row split of one block, the BF16 L2 K
 // pass, the INT8 pass budget and the L3 row-group test.
 TEST(NativeTuningPlan, RulesOffWorkedExamples) {
-    nat::UarchParams u = nat::detect_uarch();
+    nat::UarchParams u = native_brgemm_test::native_example_uarch();
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
     u.l3_domain_bytes = 32 << 20;
@@ -126,7 +126,7 @@ TEST(NativeTuningPlan, RulesOffWorkedExamples) {
 // the blocks rule takes one, the unit is nb wide.  1 MiB of L2 and 32 MiB
 // of L3 per 8 cores, at 32 threads.
 TEST(NativeTuningPlan, NbSizesTheBlocksUnit) {
-    nat::UarchParams u = nat::detect_uarch();
+    nat::UarchParams u = native_brgemm_test::native_example_uarch();
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
     u.l3_domain_bytes = 32 << 20;
@@ -429,7 +429,7 @@ INSTANTIATE_TEST_SUITE_P(NativeTuning, NativeTuningPlanHierarchy,
 nat::native_hw_t topology(
         int l3_threads, int smt, int l3_mib, int family_l3_cores) {
     nat::native_hw_t hw;
-    hw.uarch = nat::detect_uarch();
+    hw.uarch = native_brgemm_test::native_example_uarch();
     hw.uarch.l2_bytes = 1 << 20;
     hw.uarch.l3_domain_bytes = l3_mib << 20;
     hw.uarch.family_l3_cores = family_l3_cores;

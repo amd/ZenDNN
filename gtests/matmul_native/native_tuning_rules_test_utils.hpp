@@ -128,9 +128,10 @@ inline bool has_isa() {
 }
 
 /// A cache hierarchy of 48 KiB L1, 1 MiB L2 and l3_mib MiB of L3 shared by
-/// domain cores.
+/// domain cores, of a machine without the items of a CPU's identity
+/// (native_example_uarch).
 inline nat::UarchParams caches(int l3_mib, int domain) {
-    nat::UarchParams u = nat::detect_uarch();
+    nat::UarchParams u = native_brgemm_test::native_example_uarch();
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
     u.l3_domain_bytes = l3_mib << 20;

@@ -116,7 +116,7 @@ void compute_channel_tile(const native_plan_t &plan,
     alignas(64) float scale_buf[kNativeMaxTileCols];
     alignas(64) float bias_buf[kNativeMaxTileCols];
     alignas(64) int32_t sum_buf[kNativeMaxTileCols];
-    alignas(64) float ones[kMaxTileNr];
+    alignas(64) float ones[kNativeInt8WideCols];
     alignas(64) int32_t zp[kMaxTileMr];
     alignas(64) float src_scale[kMaxTileMr];
     // What each of the calls that take a row call in turn reads.
@@ -126,7 +126,7 @@ void compute_channel_tile(const native_plan_t &plan,
         const float *col_scale, *bias;
         const int32_t *col_sum;
         const int8_t *b0;
-        size_t b_second;
+        size_t b_second, b_next;
     } calls[kMaxTileCalls];
 
     native_int8_ukernel_args_t args;
@@ -136,7 +136,7 @@ void compute_channel_tile(const native_plan_t &plan,
     args.zp = zp;
     args.src_scale = src_scale;
     if (reference_order) {
-        std::fill(ones, ones + kMaxTileNr, 1.0f);
+        std::fill(ones, ones + kNativeInt8WideCols, 1.0f);
         args.wei_scale = ones;
     }
     args.wide_zp = call.wide_zp && !reference_order;
@@ -146,12 +146,24 @@ void compute_channel_tile(const native_plan_t &plan,
         args.dst_bf16 = out->bf16;
     }
 
-    const int in_turn = native_int8_calls_in_turn(
-            plan, nr, native_int8_col_width(plan, nr), Tail);
+    // A wide call takes two whole adjacent blocks of a plain tile below the
+    // weight's N under one broadcast of each source quad; any other tile
+    // takes calls inside one block.
+    const bool wide = !Tail && !w.paired && plan.int8.wide_rows > 0
+            && w.pack_nr == kNativeInt8MaxCallCols;
+    const auto col_width = [&plan, wide_calls = wide](int remaining) {
+        return !Tail && wide_calls ? native_int8_wide_col_width(plan, remaining)
+                                   : native_int8_col_width(plan, remaining);
+    };
+    // The kernels of a u8 source read an s8 one the call rewrote as s8 + 128.
+    const bool kernel_signed = call.src_signed && !call.src_flipped;
+    const int in_turn
+            = native_int8_calls_in_turn(plan, nr, col_width(nr), Tail);
     for (int c = 0; c < nr;) {
-        const int cw = native_int8_col_width(plan, nr - c);
-        assert(cw <= kMaxTileNr);
+        const int cw = col_width(nr - c);
+        assert(cw <= kNativeInt8WideCols);
         const int nv = cw / 16;
+        const bool wide_call = cw == kNativeInt8WideCols;
         // The calls from c that take each row call in turn.
         for (int j = 0; j < in_turn; ++j) {
             call_t &k = calls[j];
@@ -188,13 +200,19 @@ void compute_channel_tile(const native_plan_t &plan,
             else
                 k.bias = column_values(
                         call.bias, call.bias_dt, 1, k.p0, cw, bias);
+            // The column sums of a block follow it: those of the two blocks
+            // of a wide call are copied side by side.
             k.col_sum = k.apart
                     ? col_sums_apart(w, k.p0, k.p1, sum_buf + j * cw)
-                    : w.col_sum(k.p0);
+                    : wide_call ? col_sums_of_blocks(w, k.p0, sum_buf + j * cw)
+                                : w.col_sum(k.p0);
             k.b_second = k.apart ? w.column_distance(k.p0, k.p1) : 64;
+            k.b_next = wide_call
+                    ? w.column_distance(k.p0, k.p0 + kNativeInt8MaxCallCols)
+                    : 0;
             k.b0 = reinterpret_cast<const int8_t *>(w.column(k.p0));
         }
-        const int max_mr = native_int8_call_rows(plan, nv);
+        const int max_mr = native_int8_wide_call_rows(plan, nv);
         assert(max_mr >= 1 && max_mr <= kMaxTileMr);
         // Summed: C holds the sums of all of K, which one pass of no K quads
         // adds and finishes.
@@ -231,6 +249,7 @@ void compute_channel_tile(const native_plan_t &plan,
                     args.bias = k.bias;
                     args.col_sum = k.col_sum;
                     args.b_second = k.b_second;
+                    args.b_next = k.b_next;
                     args.B = k.b0 + static_cast<size_t>(kq) * args.b_stride;
                     args.C = C + static_cast<size_t>(i) * ldc + cj;
                     args.partial = summed || pass < w.k_groups
@@ -241,8 +260,8 @@ void compute_channel_tile(const native_plan_t &plan,
                                 + (static_cast<size_t>(m0 + i) * out->ldc + n0
                                           + cj)
                                         * out_esz;
-                    select_native_int8_ukernel(
-                            format, rows, nv, call.src_signed)(args);
+                    select_native_int8_ukernel(format, rows, nv, kernel_signed)(
+                            args);
                     if (reference_order && args.last_pass && k.apart) {
                         finish_in_reference_order<Tail>(call, m0 + i, rows,
                                 k.p0, 16, 16, k.col_sum, k.col_scale, args.C,

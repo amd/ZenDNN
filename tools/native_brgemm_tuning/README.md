@@ -140,11 +140,19 @@ The checks that hold the families apart:
    6, priced;
    `--uarch int8_ipc=4,int8_lat=4,mem_cycles=1500` sets paths and terms as
    `ZENDNNL_MATMUL_NATIVE_UARCH` does (`fma_ports=N` sets every path's ipc).
+   `uarch.int8_wide_dot` says whether the machine is one the planner gives
+   the per-channel INT8 plans of wide calls: an item of the machine model
+   that the CPU's identity sets and no rate moves (`--uarch int8_wide_dot=1`
+   plans as on one, as `ZENDNNL_MATMUL_NATIVE_UARCH` and a version 3 file's
+   `uarch` block do).
    The built-in plan is the rules at their keys' defaults
    (the makespan grid, the BF16 and INT8 L1-sized K passes, in a single row
    block of up to `decode_m` rows by the weight's fit in L3 (INT8 where an
-   L3 domain holds at most 16 cores), at decode of a
-   share of L1 by the weight against the L2 of the threads, column groups by
+   L3 domain holds at most 16 cores; elsewhere in a plan of wide calls,
+   passes of a slab of an eighth of L2), at decode of a
+   share of L1 by the weight against the L2 of the threads, the per-channel
+   INT8 tile's wide calls, u8 view of an s8 source and requests of later
+   blocks (see The per-channel INT8 tile), column groups by
    memory traffic, BF16 rows per call for aliasing source rows, BF16 tiles of
    several slabs at narrow N, the blocks schedule where one L3 domain's share
    of the source fits its L3, the batches of an s4 tile's groups in L1 at
@@ -158,7 +166,9 @@ The checks that hold the families apart:
    where an L3 domain holds more than 16 cores.
    Each rule's switch defaults to 1 (on), and setting it to 0 leaves the rule
    out. A key whose auto value is a legal setting (`row_unit` 12,
-   `int4_l1_pct` -1, `l1_pct` -1, `int8_blocks_min_m` -1, `cm_tall_pct` -1,
+   `int4_l1_pct` -1, `l1_pct` -1, `int8_blocks_min_m` -1, `int8_wide_min_m`
+   -1, `int8_u8_src` -1,
+   `cm_tall_pct` -1,
    `cm_mem_cycles` 0, `cm_stream_cycles` -1, `cm_fma_pipes` 0) set to it is
    the same as left unset, so a candidate never sets it so. The tuner's
    built-in plan has every key at the default of the schema it is given; a
@@ -207,7 +217,11 @@ The checks that hold the families apart:
    them (an older build: BF16 only), slabs of 32 columns, the widest call
    of every kernel kind but F16_PH, whose widest call is its tile of 64
    and whose 128 is two of those; the built-in plan takes them for BF16
-   (`bf16_narrow_n`) and F16_PH 64 only, so only a pin reaches the others.
+   (`bf16_narrow_n`) and F16_PH 64 only, and for per-channel INT8 64 where
+   its wide calls apply, so only a pin reaches the others. A per-channel
+   INT8 problem also takes the keys of its tile: wide calls off and on
+   (`int8_wide_min_m` 0 and 1), and the u8 view of an s8 source off and on
+   (`int8_u8_src`).
    The schedules take
    `schedule=blocks` and units of 64, 128 and 256 columns (`nb`, the N
    block, a pin of that schedule: the unit takes `nb` / `nr` column tiles,
@@ -241,7 +255,9 @@ The checks that hold the families apart:
    or replaced, and the logged plan is compared with the tuner's plan model
    (the line's plan fields: `nr`, `mb`, `kc` and the F16 call's `kernels`,
    `tiles`, `threads`, the schedule, `mr`, `row_unit`, `traversal`, the INT8
-   rows, widths and K pass, an s4 call's `int8_scheme`, `gs` and
+   rows, widths and K pass, a per-channel call's `int8_wide` (the rows of
+   its wide calls) and `int8_src=u8`, each
+   printed when the plan has it, an s4 call's `int8_scheme`, `gs` and
    `pass_budget`; a gated call over halves names the width its tiles paired
    them at, `pairing=` (or `staged`), and runs the paired plan: the check
    expects that width to be the one the model pairs them at, and the paired
@@ -409,6 +425,52 @@ The checks that hold the families apart:
    `rules+table` or `rules`), their config as the call applies it (`cfg=`),
    the plan's fields, and whether that is the built-in plan;
    `tune.py verify` checks them (see Validating a table).
+
+## The per-channel INT8 tile
+
+The tile of an s8 weight with per-channel scales (a bf16 source quantized
+per token in the call, or an s8 or u8 source) has two settings beside its
+rows, widths and K pass. Each is a key with a rule at -1, none changes the
+bits, and the plan line names what a call took:
+
+| Key | What it sets | -1 |
+|---|---|---|
+| `int8_wide_min_m` | Rows from which the plan takes tiles of 64 columns whose calls span two pack blocks of 32 under one broadcast of each source quad, at most 6 rows a call (an N of whole such tiles, not a gated call). A call of 32 columns broadcasts each quad for half as many dot products. 0: none. | 32 on a CPU of `uarch.int8_wide_dot` (a call of at most `l1_pass_max_mb` rows only where the wide tiles lengthen the busiest thread's share of the columns by at most an eighth), none elsewhere |
+| `int8_u8_src` | 1: the call rewrites an s8 source once as s8 + 128 and the tiles run the kernels of a u8 source, which do not flip every broadcast. 0: never. | on a CPU of `uarch.int8_wide_dot`: from 64 rows, where the call's products (M * N * K) are at least 30 Mi per thread |
+
+A CPU is one of `uarch.int8_wide_dot` by its identity: it issues INT8 dot
+products faster than a call of 32 columns, which broadcasts or flips its
+source once per two of them, keeps up with. The item `int8_wide_dot=0|1` of
+the machine model (`ZENDNNL_MATMUL_NATIVE_UARCH`, `--uarch`, a version 3
+file's `uarch` block) sets it for any machine and leaves the model's rates
+as they are. The keys give such plans to
+any machine: with `W` for
+`int8_wide_min_m=32`, `m=64-:int8_u8_src=1,W;W` as
+`ZENDNNL_MATMUL_NATIVE_CONFIG` (the first clause whose filters hold applies)
+is the rule set of such a CPU for a call whose products pay for the view and
+whose threads take its wide tiles evenly (a key takes the wide tiles at any
+column count and the view at any size of call; the filters `n=` and `k=`
+narrow a clause), and a campaign that names the keys (`--keys
+int8_wide_min_m,int8_u8_src,int8_kc,nr`)
+finds what a new machine takes.
+
+Another machine takes neither by the rules: its built-in plans are
+those of a build before these settings, as are those of a call of fewer than
+32 rows on every machine.
+
+On the 32-core-L3-domain machine type the time of a call of 8 to 128 rows
+depends on the path its binary is launched from, with the same plan: one
+build, launched from five paths, ran single shapes 10 to 25 percent slower
+from one of them than from the others at 24 and 28 rows, and its wide calls
+15 to 35 percent slower at 48 to 128 rows; the build before these settings
+alike from other paths (its BF16 calls of 28 to 32 rows up to twice as
+slow). From 256 rows the launches agree within a few percent. A first row
+call that requested the lines ahead of its own reads did not change that
+(2 to 4 percent faster at 24 rows, 2 to 3 percent slower at 28), and is not
+part of these settings; nor is a u8 view below 64 rows (1 to 4 percent
+faster from most paths, 8 to 26 percent slower from others). A campaign
+there should repeat a candidate from several launch paths before it keeps a
+gain at these sizes.
 
 ## Machine ceilings, headroom and calibration
 
@@ -857,8 +919,9 @@ plan lines for its cases among those `tests/plan_cases.py` draws (random
 problems of every weight type, machines and configs, with pins, tiles of 16
 to 128 columns of every type among them, the rule switches, constants, the
 cost model's inputs and the blocks schedule, s4 group sizes and one group over
-K, widths that are not whole 32-column blocks, per-group INT8 calls and
-machines without an L3; a case without a config plans with the build's
+K, widths that are not whole 32-column blocks, per-group INT8 calls,
+machines without an L3 and machines of `int8_wide_dot`; a case without a
+config plans with the build's
 defaults, a fraction sets every rule switch to 0 and another sets cost-model
 inputs), in the order of the draw. Each fixture records those counts of its
 cases and the kernel kinds of the machine its plans came from, which the test
@@ -877,6 +940,11 @@ of their own family. A key a family adds to the cases later (its
 `CASE_KEYS` entry without a place in the draw) draws from the family's own
 stream, for the cases of the family and of the families that build on it, so
 that the cases of the other families, and their fixtures, stay as they are.
+An item of the machine model that a family's rules read (its module's
+`CASE_MODEL`: `int8_wide_dot` of the INT8 module) is set by the cases of
+that family, and of the families that build on it, after the columns of
+their lines (`int8_wide_dot=1`), drawn from the same stream: the lines of
+the other families' cases stay as they are.
 `plan_cases.py isolation [--base REF]` lists what a change made of the
 fixtures (against the commit where `HEAD` left `REF`, `origin/main` by
 default, with the uncommitted and untracked files of the whole repository,
@@ -897,9 +965,9 @@ every module the cases and the mirror load. The PR CI's tuner step runs the
 command against the base it tests the change on (`origin/<base branch>`).
 The library's side of the
 key isolation is `NativeConfigSchema.FamilyKeys*` (the CI's tuner step and
-the native gtests), on the library's plans of every weight type on three
-machines (the example caches with L3 domains of 8 cores, a wide domain, no
-L3).
+the native gtests), on the library's plans of every weight type on the
+example caches with L3 domains of 8 cores and a wide domain, each with and
+without an L3 and, with one, with the INT8 dot products of `int8_wide_dot`.
 
 `test_source_rules.py` reads the library's sources (`matmul_native`) and
 checks the rules its family modules keep: the keys of a family's table
@@ -962,7 +1030,8 @@ differences are listed, field by field, and the mirror has to follow the
 library first. It prints which family fixtures it rewrote. Run on the
 build the fixtures came from, it reproduces every fixture byte for byte.
 A larger check, on one machine description
-(`--machine l1d,l2,l3,family_l3,dom`):
+(`--machine l1d,l2,l3,family_l3,dom`, then any items of the machine model,
+`,int8_wide_dot=1`):
 
     tools/native_brgemm_tuning/plan_dump/build.sh <worktree> /tmp/plan_dump [build dir]
     P=tools/native_brgemm_tuning/tests/plan_cases.py
@@ -974,8 +1043,9 @@ The cases of other L3 domains (`--domains`: machines of L3 domains of 4, 6, 7
 and 12 cores at teams of whole domains, one thread either side of them, primes
 and any team up to 256, half of those from M 2 with one or two of the values
 the search derives on the case's team and domain for `col_groups`,
-`threads_cap`, `domain_threads` and `mb`) are in no fixture; CI compares them
-against its build's plan dump, as here:
+`threads_cap`, `domain_threads` and `mb`; the items of the machine model drawn
+as in the other sets) are in no fixture; CI compares them against its build's
+plan dump, as here:
 
     python3 $P cases --domains | /tmp/plan_dump > /tmp/domains.txt
     python3 $P compare /tmp/domains.txt --domains --schema schema.json

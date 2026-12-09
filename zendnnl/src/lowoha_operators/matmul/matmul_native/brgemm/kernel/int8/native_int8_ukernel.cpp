@@ -38,6 +38,24 @@ namespace {
 
 constexpr int kMaxMr = 12;
 
+/// Rows of the kernels of kNativeInt8WideNv vectors.
+constexpr int kMaxWideMr = 6;
+
+/// Bytes from quad kq of a tile's first 16 columns to that of its v-th 16:
+/// v * b_second up to two vectors; of four, the second pair b_next after the
+/// first.
+template <int NV>
+ZENDNNL_ALWAYS_INLINE inline size_t b_vector_at(
+        int v, size_t b_second, size_t b_next) {
+    if constexpr (NV <= 2) {
+        (void)b_next;
+        return static_cast<size_t>(v) * b_second;
+    } else {
+        return static_cast<size_t>(v >> 1) * b_next
+                + static_cast<size_t>(v & 1) * b_second;
+    }
+}
+
 // Pins a row's accumulators in registers at the end of each row: without
 // it the scheduler hoists the next rows' broadcasts and the large tiles
 // spill their accumulators.
@@ -97,9 +115,9 @@ void native_int8_ukernel(const native_int8_ukernel_args_t &p) {
     const size_t lda = static_cast<size_t>(p.lda);
     const size_t b_stride = static_cast<size_t>(p.b_stride);
     const size_t b_second = p.b_second;
+    const size_t b_next = p.b_next;
     const int k_quads = p.k_quads;
     const int k_main = k_quads - k_quads % kSets;
-
     int kq = 0;
     for (; kq < k_main; kq += kSets) {
         ZENDNNL_NATIVE_INT8_UNROLL(4)
@@ -109,7 +127,8 @@ void native_int8_ukernel(const native_int8_ukernel_args_t &p) {
             __m512i bv[NV];
             ZENDNNL_NATIVE_INT8_UNROLL(4)
             for (int v = 0; v < NV; ++v)
-                bv[v] = _mm512_loadu_si512(bq + v * b_second);
+                bv[v] = _mm512_loadu_si512(
+                        bq + b_vector_at<NV>(v, b_second, b_next));
             ZENDNNL_NATIVE_INT8_UNROLL(12)
             for (int m = 0; m < MR; ++m) {
                 uint32_t quad;
@@ -130,7 +149,8 @@ void native_int8_ukernel(const native_int8_ukernel_args_t &p) {
         __m512i bv[NV];
         ZENDNNL_NATIVE_INT8_UNROLL(4)
         for (int v = 0; v < NV; ++v)
-            bv[v] = _mm512_loadu_si512(bq + v * b_second);
+            bv[v] = _mm512_loadu_si512(
+                    bq + b_vector_at<NV>(v, b_second, b_next));
         ZENDNNL_NATIVE_INT8_UNROLL(12)
         for (int m = 0; m < MR; ++m) {
             uint32_t quad;
@@ -218,14 +238,14 @@ constexpr std::array<native_int8_ukernel_fn_t, sizeof...(I)> make_table(
     return {{&native_int8_ukernel<I + 1, NV, Signed>...}};
 }
 
-constexpr auto kNv1
-        = make_table<1, false>(std::make_integer_sequence<int, kMaxMr> {});
-constexpr auto kNv1Signed
-        = make_table<1, true>(std::make_integer_sequence<int, kMaxMr> {});
-constexpr auto kNv2
-        = make_table<2, false>(std::make_integer_sequence<int, kMaxMr> {});
-constexpr auto kNv2Signed
-        = make_table<2, true>(std::make_integer_sequence<int, kMaxMr> {});
+/// The kernels of NV vectors by row count, 1 .. Rows, for each source sign.
+template <int NV, int Rows>
+struct int8_kernels_t {
+    using table_t = std::array<native_int8_ukernel_fn_t, Rows>;
+    static constexpr table_t kTable[2] = {
+            make_table<NV, false>(std::make_integer_sequence<int, Rows> {}),
+            make_table<NV, true>(std::make_integer_sequence<int, Rows> {})};
+};
 
 /// Rows of the group kernel per width.  At two vectors the 4 * MR int32 and
 /// f32 accumulators, two B or weight-scale vectors, the broadcast and the
@@ -564,6 +584,7 @@ bool channel_kernels_take(native_format_t format) {
 } // namespace
 
 int native_int8_ukernel_max_mr(int nv) {
+    if (nv == kNativeInt8WideNv) return kMaxWideMr;
     return nv == 1 || nv == 2 ? kMaxMr : 0;
 }
 
@@ -572,8 +593,11 @@ native_int8_ukernel_fn_t select_native_int8_ukernel(
     if (!channel_kernels_take(format) || mr < 1
             || mr > native_int8_ukernel_max_mr(nv))
         return nullptr;
-    if (nv == 1) return (src_signed ? kNv1Signed : kNv1)[mr - 1];
-    return (src_signed ? kNv2Signed : kNv2)[mr - 1];
+    if (nv == 1) return int8_kernels_t<1, kMaxMr>::kTable[src_signed][mr - 1];
+    if (nv == kNativeInt8WideNv)
+        return int8_kernels_t<kNativeInt8WideNv, kMaxWideMr>::kTable[src_signed]
+                                                                    [mr - 1];
+    return int8_kernels_t<2, kMaxMr>::kTable[src_signed][mr - 1];
 }
 
 int native_int8_group_ukernel_max_mr(int nv) {

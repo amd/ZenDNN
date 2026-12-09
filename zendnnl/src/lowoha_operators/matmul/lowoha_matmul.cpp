@@ -1049,43 +1049,44 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     const size_t out_type_size = size_of(exec_params.dtypes.dst);
 
     const int batch_count = call.batch_count;
-    // With no process algorithm, BF16's implicit default is native BRGEMM,
-    // while an explicit per-call choice may still select AOCL/oneDNN on the
-    // same raw tensor. Keep the explicit non-native reader out of place and
-    // hold the shared raw-read lock for its whole call. A concurrent backend
-    // may build an out-of-place layout, but cannot publish an in-place image
-    // until this reader has finished.
+    // With no process algorithm, supported BF16 and INT8 calls implicitly
+    // default to native BRGEMM, while an explicit per-call choice may still
+    // select AOCL/oneDNN on the same raw tensor. Keep the explicit non-native
+    // reader out of place and hold the shared raw-read lock for its whole
+    // call. A concurrent backend may build an out-of-place layout, but cannot
+    // publish an in-place image until this reader has finished.
     const matmul_algo_t process_algo = static_cast<matmul_algo_t>(
             matmul_config_t::instance().get_algo());
-    const bool explicit_non_native_raw_bf16 = batch_count == 1
+    const bool explicit_non_native_raw_default = batch_count == 1
             && exec_params.mem_format_b == 'n'
-            && exec_params.dtypes.src == data_type_t::bf16
-            && exec_params.dtypes.wei == data_type_t::bf16
+            && (native::is_default_native_bf16(exec_params)
+                    || native::is_default_native_int8(exec_params))
             && process_algo == matmul_algo_t::none
             && exec_params.lowoha_algo != matmul_algo_t::none
             && !native::is_native_brgemm_algo(exec_params.lowoha_algo)
             && exec_params.packing.pack_format_b == 0;
-    if (explicit_non_native_raw_bf16
+    if (explicit_non_native_raw_default
             && effective_weight_cache_type(exec_params.weight_cache_type)
                     == 2) {
         exec_params.weight_cache_type = 1;
         apilog_verbose(
-                "[MATMUL.BF16 SHARED RAW] capped weight cache at 1 so "
+                "[MATMUL.NATIVE DEFAULT SHARED RAW] capped weight cache at 1 "
+                "so "
                 "implicit native and explicit non-native calls can reuse the "
                 "same raw weight safely");
     }
     weight_raw_read_guard explicit_backend_raw_read(
-            explicit_non_native_raw_bf16);
-    if (explicit_non_native_raw_bf16) {
+            explicit_non_native_raw_default);
+    if (explicit_non_native_raw_default) {
         const size_t raw_bytes = native::native_raw_weight_bytes(
-                data_type_t::bf16, K, N, ldb, transB);
+                exec_params.dtypes.wei, K, N, ldb, transB);
         const size_t owned
                 = std::max(raw_bytes, exec_params.wei_buffer_capacity_bytes);
         if (native::native_weight_packed_in_place(weight, owned)) {
             log_error(
-                    "matmul_direct: explicit non-native BF16 call cannot read "
-                    "a raw weight after the implicit native route rewrote it "
-                    "in place");
+                    "matmul_direct: explicit non-native call cannot read a raw "
+                    "weight after the implicit native route rewrote it in "
+                    "place");
             return status_t::failure;
         }
     }

@@ -80,7 +80,8 @@ constexpr const char *packed_format_name(packed_format format) noexcept {
  * object. Dimensions, strides, quantization, threading and capacity stay in
  * their existing reorder/MatMul parameters rather than being duplicated here.
  * For any, supported ZENDNNL_MATMUL_ALGO values select the matching
- * format; otherwise BF16 resolves native and all other weight dtypes AOCL-DLP.
+ * format; otherwise BF16 and s8 resolve native and all other weight dtypes
+ * resolve AOCL-DLP. Runtime resolution ISA-gates the two native defaults.
  */
 struct reorder_format_tag {
     packed_format format = packed_format::any;
@@ -97,8 +98,10 @@ struct reorder_format_tag {
 constexpr packed_format resolve_packed_format(
         packed_format format, common::data_type_t wei_dtype) noexcept {
     if (format != packed_format::any) return format;
-    return wei_dtype == common::data_type_t::bf16 ? packed_format::native_brgemm
-                                                  : packed_format::aocl_dlp;
+    return wei_dtype == common::data_type_t::bf16
+                    || wei_dtype == common::data_type_t::s8
+            ? packed_format::native_brgemm
+            : packed_format::aocl_dlp;
 }
 
 constexpr packed_format resolve_packed_format(

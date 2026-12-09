@@ -1016,7 +1016,9 @@ TEST(NativeBrgemmAnyNPlan, WideTilesMatchTheReference) {
     const struct {
         const char *pin;
         int nr;
-    } pins[] = {{"nr=64", 64},
+    } pins[] = {{"nr=64", 64}, {"nr=64,int8_wide_min_m=1,int8_u8_src=1", 64},
+            {"nr=64,int8_wide_min_m=1", 64},
+            {"nr=128,int8_wide_min_m=1,int8_mr=5,int8_kc=64,mb=24", 128},
             {"nr=128,int8_cw=16,int8_mr=5,mr=7,kc=64,int8_kc=64,mb=24", 128},
             {"nr=128,schedule=blocks,nb=256,direct_store=0,bias_in_dequant=0",
                     128}};

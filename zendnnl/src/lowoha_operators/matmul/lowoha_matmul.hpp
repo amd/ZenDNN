@@ -110,12 +110,12 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  *       cached AOCL-DLP image. Native BMM selection is otherwise terminal.
  *
  * @note The tiles of a batched call without @c lowoha_algo run on the
- *       native BRGEMM under ZENDNNL_BMM_ALGO=3 or 6, and with no batched
- *       algorithm set under ZENDNNL_MATMUL_ALGO=3 or 6: the batched layer
- *       partitions the call as for any kernel, and each of its Batch_B
- *       weights is packed into the native layout once for the call
- *       (nothing is cached, no buffer of the caller is written, under
- *       either ID).  The result has the bits of one native BRGEMM call per
+ *       native BRGEMM by default (ZENDNNL_BMM_ALGO defaults to 3), or under
+ *       explicit ZENDNNL_BMM_ALGO=3 or 6. The batched layer partitions the
+ *       call as for any kernel, and each of its Batch_B weights is packed
+ *       into the native layout once for the call (nothing is cached, no
+ *       buffer of the caller is written, under either ID). The result has
+ *       the bits of one native BRGEMM call per
  *       matrix, and the tiles take every form a single call on the native
  *       BRGEMM takes (an f16 destination or bias on a CPU without
  *       AVX512-FP16 included). A call that quantizes the bf16 / f32
@@ -131,9 +131,9 @@ void matmul_execute(const char layout, const bool transA, const bool transB,
  *       tiles over them where they lie in a process that names a native
  *       algorithm for its single or its batched calls
  *       (ZENDNNL_MATMUL_ALGO or ZENDNNL_BMM_ALGO of 3 or 6), whatever the
- *       other names.  In a process that names none, such a call keeps the
- *       route it had: a prepack the batch shares is converted for AOCL-DLP
- *       and several prepacks are refused.
+ *       other names. With BMM explicitly set to a non-native algorithm,
+ *       such a call keeps the route it had: a prepack the batch shares is
+ *       converted for AOCL-DLP and several prepacks are refused.
  *
  * @warning A weight buffer rewritten in place by process-wide
  *       native_brgemm_blocked may thereafter be read only by matmul_direct

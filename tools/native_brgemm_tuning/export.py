@@ -76,8 +76,8 @@ from .plan import gemv_schedule
 from .problems import MClass, Problem, class_of, rule_features
 from .results import measured_texts, summarize, utc_now
 from .rules import OPS, eval_rules
-from .schema import (HW_KEYS, ISA_ORDER, MODEL_ACCEL_TERMS, MODEL_KEYS, MODEL_MAX_CHAINS, MODEL_MAX_CYCLES,
-                     MODEL_MAX_IPC, MODEL_MAX_LAT, MODEL_MEMORY_KEYS, Schema, SchemaError, Uarch)
+from .schema import (HW_KEYS, ISA_ORDER, MODEL_ACCEL_TERMS, MODEL_FLAG_KEYS, MODEL_KEYS, MODEL_MAX_CHAINS,
+                     MODEL_MAX_CYCLES, MODEL_MAX_IPC, MODEL_MAX_LAT, MODEL_MEMORY_KEYS, Schema, SchemaError, Uarch)
 
 FORMAT = "zendnnl-native-brgemm-tuning"
 # A file without a machine model, and one with the model of one CPU.
@@ -167,6 +167,8 @@ def model_items(block: Any) -> str:
                 raise SchemaError(k)
             Uarch(family_l3_cores=None).with_overrides(item)
         except SchemaError:
+            if k in MODEL_FLAG_KEYS:
+                raise ValueError("%s.%s is not 0 or 1" % (MODEL_KEY, k)) from None
             if k in MODEL_MEMORY_KEYS or k in MODEL_ACCEL_TERMS:
                 raise ValueError("%s.%s is not a whole number in 1..%d" % (
                     MODEL_KEY, k, MODEL_ACCEL_TERMS.get(k, MODEL_MAX_CYCLES))) from None

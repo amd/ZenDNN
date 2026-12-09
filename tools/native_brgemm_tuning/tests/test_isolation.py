@@ -184,9 +184,22 @@ class TestCaseIsolation(unittest.TestCase):
 
     def test_a_key_a_family_adds_reaches_the_families_that_build_on_it(self):
         # A key the INT8 module adds without a place reaches the cases of INT8 and of INT4 (which builds on INT8),
-        # each from its own family's stream; every other family's case stays.
+        # each from its own family's stream; every other family's case stays.  The module's keys without a place
+        # (the per-channel tile's wide calls, u8 view and requests) and the items of the machine model its cases
+        # set draw from that stream too, after the keys of the shared draw, which stay as they are in every case.
         int8 = plan_cases.FAMILY_MODULE["int8"]
         added = dict(int8.CASE_KEYS, rule=int8.CASE_KEYS["rule"] + ((None, "int8_added_pct", ["1", "2"]),))
+        own = {k for entries in added.values() for place, k, _ in entries if place is None}
+        self.assertGreater(len(own), 1)
+
+        def parts(cfg):
+            """(the settings of the shared draw, those of the family's own stream) of a case's config."""
+            items = [] if cfg == "-" else cfg.split(",")
+            shared = [kv for kv in items if kv.partition("=")[0] not in own]
+            # The keys of the family's stream come after those of the shared draw.
+            self.assertEqual(items[:len(shared)], shared, cfg)
+            return shared, items[len(shared):]
+
         before = plan_cases.cases(plan_cases.SEED, 4000)
         plan_cases._draw.cache_clear()
         try:
@@ -200,15 +213,72 @@ class TestCaseIsolation(unittest.TestCase):
             if family not in drew:
                 self.assertEqual(a, b)
                 continue
-            self.assertEqual(a._replace(cfg=""), b._replace(cfg=""))
-            # A case whose shared draw set no key ("-") may take the added key alone.
-            kept = "" if a.cfg == "-" else a.cfg
-            self.assertTrue(b.cfg == a.cfg or b.cfg.startswith(kept), (a.cfg, b.cfg))
-            extra = "" if b.cfg == a.cfg else b.cfg[len(kept):].lstrip(",")
-            self.assertTrue(all(kv.startswith("int8_added_pct=") for kv in extra.split(",") if kv), extra)
-            drew[family] += bool(extra)
+            self.assertEqual(a._replace(cfg="", model=()), b._replace(cfg="", model=()))
+            # A case whose shared draw set no key ("-") may take the keys of the family's stream alone.
+            (shared_a, own_a), (shared_b, own_b) = parts(a.cfg), parts(b.cfg)
+            self.assertEqual(shared_a, shared_b, (a.cfg, b.cfg))
+            self.assertFalse(any(kv.startswith("int8_added_pct=") for kv in own_a), a.cfg)
+            drew[family] += any(kv.startswith("int8_added_pct=") for kv in own_b)
         self.assertGreater(drew["int8"], 0)
         self.assertGreater(drew["int4"], 0)
+
+
+    def test_the_items_of_the_machine_model_a_familys_cases_set(self):
+        # The INT8 module's rules read int8_wide_dot: the cases of INT8, and of INT4, which builds on it, set the
+        # item after the columns of their lines, drawn from their family's own stream; the lines of the other
+        # families' cases have the columns alone.
+        self.assertEqual(plan_cases.model_items("int8"), plan_cases.FAMILY_MODULE["int8"].CASE_MODEL)
+        self.assertEqual(plan_cases.model_items("int4"), plan_cases.FAMILY_MODULE["int8"].CASE_MODEL)
+        self.assertEqual([plan_cases.model_items(f) for f in ("bf16", "f32", "f16")], [(), (), ()])
+        self.assertEqual([item for item, _, _ in plan_cases.model_items("int8")], ["int8_wide_dot"])
+        set_it = {"int8": 0, "int4": 0}
+        for nb in (False, True):
+            cs = plan_cases.cases(plan_cases.NB_SEED if nb else plan_cases.SEED, 3000, nb=nb)
+            for c in cs:
+                family = plan_cases.family_of(c.dtype)
+                columns = c.line().split()
+                self.assertEqual(columns[15:], list(c.model))
+                if family not in set_it:
+                    self.assertEqual((c.model, len(columns)), ((), 15), c.line())
+                    self.assertFalse(c.uarch().int8_wide_dot)
+                    continue
+                self.assertIn(c.model, ((), ("int8_wide_dot=1",)), c.line())
+                self.assertEqual(c.uarch().int8_wide_dot, bool(c.model))
+                # The compute model's values of a dump (--uarch) come before the case's own.
+                self.assertEqual(c.uarch("int8_wide_dot=1,int8_ipc=3").int8_wide_dot, True)
+                self.assertEqual(c.uarch("int8_wide_dot=0").int8_wide_dot, bool(c.model))
+                set_it[family] += bool(c.model)
+            share = plan_cases.FAMILY_MODULE["int8"].CASE_MODEL[0][1]
+            for family, n in set_it.items():
+                total = len(plan_cases.family_cases(cs, family))
+                self.assertTrue(share - 8 < 100.0 * n / total < share + 8, (family, n, total))
+            set_it = dict.fromkeys(set_it, 0)
+        # A module without the items draws none: without the INT8 module's, every line has the columns alone, and
+        # the cases of the other families, with the columns of every case but its config, stay as they are.
+        before = plan_cases.cases(plan_cases.SEED, 3000)
+        plan_cases._draw.cache_clear()
+        try:
+            with unittest.mock.patch.object(plan_cases.FAMILY_MODULE["int8"], "CASE_MODEL", ()):
+                after = plan_cases.cases(plan_cases.SEED, 3000)
+        finally:
+            plan_cases._draw.cache_clear()
+        self.assertTrue(all(c.model == () for c in after))
+        for a, b in zip(before, after):
+            if plan_cases.family_of(a.dtype) in set_it:
+                self.assertEqual(a._replace(cfg="", model=()), b._replace(cfg=""))
+            else:
+                self.assertEqual(a, b)
+        # A machine given to every case (--machine) fixes its items too.
+        m = plan_cases.parse_machine("49152,1048576,134217728,8,32,int8_wide_dot=1")
+        self.assertEqual(m, (49152, 1048576, 134217728, 8, 32, ("int8_wide_dot=1",)))
+        self.assertEqual(plan_cases.parse_machine("49152,1048576,33554432,8,8")[5], ())
+        fixed = plan_cases.cases(plan_cases.SEED, 200, machine=m)
+        self.assertTrue(all(c.model == ("int8_wide_dot=1",) and c.uarch().int8_wide_dot and c.dom == 32
+                            for c in fixed))
+        for bad in ("49152,1048576,33554432,8", "49152,1048576,33554432,8,8,1", "1,2,3,4,5,int8_wide_dot=2",
+                    "1,2,3,4,5,no_item=1", "a,2,3,4,5"):
+            with self.assertRaises(ValueError):
+                plan_cases.parse_machine(bad)
 
 
 class TestFixtureIsolation(unittest.TestCase):

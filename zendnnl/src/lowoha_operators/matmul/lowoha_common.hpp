@@ -329,10 +329,11 @@ struct matmul_params {
     ///<         NOT implied by 'r' alone — it is described by
     ///<         @c reorder_format. Packing provenance is independent of
     ///<         @c lowoha_algo execution policy. The `any` format defaults
-    ///<         bf16 weights to native BRGEMM and all other dtypes to AOCL-DLP.
-    ///<         Native-packed A16W4 WOQ derives cached AOCL-DLP. Grouped BF16
-    ///<         derives cached custom-kernel weights when eligible and cached
-    ///<         AOCL-DLP otherwise. Other direct/BMM native refusals fail closed.
+    ///<         bf16 and s8 weights to native BRGEMM when their execution ISA
+    ///<         is available and all other dtypes to AOCL-DLP. Native-packed
+    ///<         A16W4 WOQ derives cached AOCL-DLP. Grouped BF16 and INT8 derive
+    ///<         cached custom-kernel weights when eligible and cached AOCL-DLP
+    ///<         otherwise. Other direct/BMM native refusals fail closed.
     ///<         The prepack must also have used matching K / N / ldb / dtypes
     ///<         / transposed / quantization metadata.
     char mem_format_b;
@@ -440,7 +441,8 @@ struct matmul_params {
     bool wei_is_column_tile = false;
 
     /// Physical layout when mem_format_b == 'r'. The `any` default mirrors
-    /// reorder_direct: BF16 resolves native, every other weight dtype AOCL.
+    /// reorder_direct: BF16 and s8 resolve native when their execution ISA is
+    /// available; every other weight dtype resolves AOCL.
     /// Kept at the tail so format provenance does not move existing offsets.
     reorder_format_tag reorder_format {};
 };

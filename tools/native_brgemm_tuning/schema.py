@@ -101,8 +101,11 @@ MODEL_ACCEL_KEYS = tuple("accel_%s_rate" % o for o in ACCEL_OPS) + tuple(MODEL_A
 # The schema dump's names of the other terms in uarch.accel (beside its rate per op), by item.
 DUMP_ACCEL_TERMS = {"accel_lat": "latency", "accel_drain": "drain", "accel_panel": "panel",
                     "accel_session": "session", "accel_smt_pct": "smt_pct"}
+# The items of the machine's identity (kNativeUarchInt8WideDotKey), 0 or 1 each: no rate of the cost model, so
+# one leaves the source of the model's rates as it is.
+MODEL_FLAG_KEYS = ("int8_wide_dot",)
 MODEL_KEYS = (tuple("%s_%s" % (p, f) for p in DOT_PATHS for f in MODEL_PATH_FIELDS) + MODEL_MEMORY_KEYS
-              + MODEL_ACCEL_KEYS)
+              + MODEL_FLAG_KEYS + MODEL_ACCEL_KEYS)
 # Version 2 hardware keys, in the order the loader checks them.
 HW_KEYS = ("vendor", "family", "model", "stepping", "isa", "l1d_kib", "l2_kib", "l3_kib", "l3_cores", "smt",
            "l3_threads", "cores", "logical_cpus")
@@ -582,7 +585,8 @@ class Uarch:
                  dot: Optional[Dict[str, Dot]] = None, dot_source: str = "default",
                  mem_cycles: int = 0, stream_cycles: int = 0, accel: Optional[Dict[str, float]] = None,
                  cpuset_cpus: int = 0, place_cores: Sequence[int] = (), domain_assumed: bool = False,
-                 cpuset_cores: int = 0, set_domain: int = 0, machine_cores: int = 0, machine_domain: int = 0):
+                 cpuset_cores: int = 0, set_domain: int = 0, machine_cores: int = 0, machine_domain: int = 0,
+                 int8_wide_dot: bool = False):
         self.l1d_bytes = l1d_bytes
         self.l2_bytes = l2_bytes
         self.l3_bytes = l3_bytes
@@ -622,6 +626,10 @@ class Uarch:
         self.set_domain = set_domain
         self.machine_cores = machine_cores
         self.machine_domain = machine_domain
+        # UarchParams::int8_wide_dot: the CPU is one whose INT8 dot products were measured to issue well
+        # beyond its other paths' rate, by its identity or the item of that name (MODEL_FLAG_KEYS); the plan
+        # reads it as a machine condition (plan.Machine.int8_wide_dot).
+        self.int8_wide_dot = bool(int8_wide_dot)
 
     @property
     def priced(self) -> bool:
@@ -663,6 +671,7 @@ class Uarch:
         elif d.get("fma_ports") is not None:
             u.dot = {p: v._replace(ipc=float(u.fma_ports)) for p, v in DEFAULT_DOT.items()}
             u.dot_source = "fma_ports"
+        u.int8_wide_dot = bool(d.get("int8_wide_dot"))
         # The accel terms the model's items set (uarch.accel); a zero term is one no item set.
         accel = d.get("accel")
         if isinstance(accel, dict):
@@ -684,15 +693,16 @@ class Uarch:
 
     def with_overrides(self, text: str) -> "Uarch":
         """A copy with "field=value,..." applied (e.g. "family_l3_cores=8"), the machine model's
-        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n", "stream_cycles=n" and the accel terms (MODEL_ACCEL_KEYS) as
-        ZENDNNL_MATMUL_NATIVE_UARCH takes them, and fma_ports, which sets every path's ipc.  As
-        the library, it refuses an empty item, a space inside an item and a number that is not
+        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n", "stream_cycles=n", the items of the machine's identity
+        (MODEL_FLAG_KEYS, "int8_wide_dot=0|1", which leave the source of the rates as it is) and the accel terms
+        (MODEL_ACCEL_KEYS) as ZENDNNL_MATMUL_NATIVE_UARCH takes them, and fma_ports, which sets every path's
+        ipc.  As the library, it refuses an empty item, a space inside an item and a number that is not
         finite or out of its range."""
         u = Uarch(**{k: getattr(self, k) for k in self.FIELDS}, dot=self.dot, dot_source=self.dot_source,
                   mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles, accel=self.accel,
                   cpuset_cpus=self.cpuset_cpus, place_cores=self.place_cores, domain_assumed=self.domain_assumed,
                   cpuset_cores=self.cpuset_cores, set_domain=self.set_domain, machine_cores=self.machine_cores,
-                  machine_domain=self.machine_domain)
+                  machine_domain=self.machine_domain, int8_wide_dot=self.int8_wide_dot)
         dot_set = False
         for item in [t.strip(" \t") for t in text.split(",")] if text.strip() else []:
             k, eq, v = item.partition("=")
@@ -730,6 +740,12 @@ class Uarch:
                     setattr(u, k, int(value))
                     u.dot_source = "env"
                     continue
+                if eq and k in MODEL_FLAG_KEYS:
+                    value = _uarch_number(v)
+                    if value not in (0, 1):
+                        raise ValueError(item)
+                    setattr(u, k, value == 1)
+                    continue
                 if not eq or k not in self.FIELDS:
                     raise ValueError(item)
                 setattr(u, k, int(v))
@@ -745,8 +761,9 @@ class Uarch:
                     u.dot_source = "fma_ports"
             except (ValueError, OverflowError):
                 raise SchemaError("bad uarch override %r (fields: %s, <path>_ipc, <path>_lat, mem_cycles, "
-                                  "stream_cycles, accel_<op>_rate, %s; paths: %s; ops: %s)"
-                                  % (item, ", ".join(self.FIELDS), ", ".join(MODEL_ACCEL_TERMS), ", ".join(DOT_PATHS),
+                                  "stream_cycles, %s, accel_<op>_rate, %s; paths: %s; ops: %s)"
+                                  % (item, ", ".join(self.FIELDS), ", ".join(MODEL_FLAG_KEYS),
+                                     ", ".join(MODEL_ACCEL_TERMS), ", ".join(DOT_PATHS),
                                      ", ".join(ACCEL_OPS))) from None
         if dot_set:
             u.fma_ports = max(1, int(math.floor(u.dot_of("bf16").ipc + 0.5)))
@@ -765,6 +782,7 @@ class Uarch:
         d["mem_cycles"] = self.mem_cycles
         d["stream_cycles"] = self.stream_cycles
         d["priced"] = self.priced
+        d["int8_wide_dot"] = self.int8_wide_dot
         d["accel"] = dict({"rate": {o: float(self.accel.get("accel_%s_rate" % o, 0.0)) for o in ACCEL_OPS}},
                           **{name: int(self.accel.get(k, 0)) for k, name in DUMP_ACCEL_TERMS.items()},
                           priced=self.accel_priced)
@@ -793,6 +811,11 @@ class Schema:
         self.features = [f["name"] if isinstance(f, dict) else str(f) for f in feats]
         kernels = doc.get("kernels") or doc.get("registry") or doc.get("kernel_caps") or []
         self.kernels = [KernelCaps(d) for d in kernels]
+        # The wide calls of the per-channel INT8 tile (kNativeInt8WideCols, the rows of the kernels of that
+        # width); none in a dump of a build without them.
+        wide = doc.get("int8_wide") or {}
+        self.int8_wide_cols = int(wide.get("cols") or 0)
+        self.int8_wide_max_mr = int(wide.get("max_mr") or 0)
         tables = _descriptions(doc)
         self.formats = {f.name: f for f in map(Format, tables["formats"])}
         self.families = {f.name: f for f in map(Family, tables["families"])}

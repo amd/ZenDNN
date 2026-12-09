@@ -588,8 +588,9 @@ ZENDNNL_ALWAYS_INLINE inline native_source_t classify_source(
     }
     // AOCL-DLP and oneDNN record caller buffers they rewrote at WC=2. Their
     // images are not raw native input. This also closes the legacy-image case
-    // for BF16's new implicit native default; explicit non-native BF16 calls
-    // are kept out of place so they cannot create a new conflicting image.
+    // for the implicit BF16 and INT8 native defaults; explicit non-native
+    // calls on those weights are kept out of place so they cannot create a
+    // new conflicting image.
     if (weights_rewritten_in_place(weight)) {
         return refuse(
                 "a buffer another backend rewrote in place", status_t::failure);
@@ -672,16 +673,18 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
                 = effective_weight_cache_type(params.weight_cache_type);
         ref.weight_cache_mode = mode == 2 && !process_blocked ? 1 : mode;
     }
-    // The implicit BF16 default races legacy AOCL/oneDNN WC=2 publication
-    // unless their image check and this native raw read share one lease. Keep
-    // the lease narrowly on that out-of-place path: process-native WC=1 may
-    // wait on a same-buffer native WC=2 pack, whose exclusive publication
-    // would otherwise deadlock behind this shared lease.
+    // The implicit BF16 and INT8 defaults race legacy AOCL/oneDNN WC=2
+    // publication unless their image check and this native raw read share one
+    // lease. Keep the lease narrowly on that out-of-place path:
+    // process-native WC=1 may wait on a same-buffer native WC=2 pack, whose
+    // exclusive publication would otherwise deadlock behind this shared
+    // lease.
     const bool hold_raw_against_backend_rewrite = params.mem_format_b == 'n'
             && params.packing.pack_format_b == 0 && batch_count == 1
             && params.lowoha_algo == matmul_algo_t::none
             && process_algo == matmul_algo_t::none
-            && is_default_native_bf16(params);
+            && (is_default_native_bf16(params)
+                    || is_default_native_int8(params));
     weight_raw_read_guard backend_raw_read(hold_raw_against_backend_rewrite);
     const native_source_t source
             = classify_source(params, weight, K, N, ldb, transB, batch_count,

@@ -121,6 +121,46 @@ ZENDNNL_NOINLINE void copy_rows(const void *src, int lds, bool trans, int M,
     });
 }
 
+/// d[k] = s[k] with its top bit flipped (s8 + 128 as u8), k < n; d may be s.
+ZENDNNL_TARGET("avx512f")
+void flip_bytes(const uint8_t *s, uint8_t *d, int n) {
+    const __m512i flip = _mm512_set1_epi32(static_cast<int32_t>(0x80808080u));
+    int k = 0;
+    const int vector_end = int8_full_vector_bytes(n);
+    for (; k < vector_end; k += 64)
+        _mm512_storeu_si512(
+                d + k, _mm512_xor_si512(_mm512_loadu_si512(s + k), flip));
+    for (; k < n; ++k)
+        d[k] = static_cast<uint8_t>(s[k] ^ 0x80u);
+}
+
+/// The first K bytes of each of the M rows at rows, ld apart, with their top
+/// bit flipped, written to the rows at out, ld_out apart (rows itself to
+/// flip in place); the bytes K .. ld_out of a row of out other than rows
+/// are zeroed.  On nt threads when M * K >= par_min, in blocks of at most
+/// max_block rows, a block a thread where M has that many: the pass is one
+/// read and one write of each byte, which a thread a block finishes in the
+/// time the region takes to open.  Out of line, as copy_rows.
+ZENDNNL_NOINLINE void flip_rows(const uint8_t *rows, int ld, int M, int K,
+        uint8_t *out, int ld_out, int nt, int max_block, int64_t par_min) {
+    const size_t ls = static_cast<size_t>(ld);
+    const size_t lo = static_cast<size_t>(ld_out);
+    const bool in_place = out == rows;
+    const bool parallel = static_cast<int64_t>(M) * K >= par_min;
+    const int block = parallel
+            ? std::max(1, std::min(max_block, ceil_div(M, std::max(1, nt))))
+            : max_block;
+    const int m_blocks = ceil_div(M, block);
+    native_for(m_blocks, nt, parallel, [=](int mb) {
+        const int m0 = mb * block;
+        const int m_end = m0 + std::min(block, M - m0);
+        for (int m = m0; m < m_end; ++m) {
+            flip_bytes(rows + m * ls, out + m * lo, K);
+            if (!in_place) std::fill(out + m * lo + K, out + (m + 1) * lo, 0);
+        }
+    });
+}
+
 /// shift[g] = -(1 << bits) times the sum of the s8 values of group g of one
 /// row: groups groups of group_bytes bytes (a multiple of 4) from row.
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vnni")
@@ -161,7 +201,8 @@ void row_group_shifts(const uint8_t *row, int groups, int group_bytes, int bits,
         const uint8_t *p = row + static_cast<size_t>(g) * group_bytes;
         __m512i acc = _mm512_setzero_si512();
         int k = 0;
-        for (; k + 64 <= group_bytes; k += 64)
+        const int vector_end = int8_full_vector_bytes(group_bytes);
+        for (; k < vector_end; k += 64)
             acc = _mm512_dpbusd_epi32(acc, ones, _mm512_loadu_si512(p + k));
         if (k < group_bytes)
             acc = _mm512_dpbusd_epi32(acc, ones,
@@ -600,7 +641,8 @@ void copy_int8_source(const void *src, int lds, bool trans, int M, int K,
 status_t prepare_int8_call(const GemmDescriptor &desc,
         const matmul_params &params, const native_int8_decision_t &decision,
         native_route_t route, const void *src, int copy_block,
-        int64_t copy_par_min, native_int8_call_t &call, const char **why) {
+        int64_t copy_par_min, native_int8_call_t &call, const char **why,
+        bool u8_view) {
     const int M = desc.M;
     const int K = desc.K;
     if (M <= 0 || K <= 0 || src == nullptr || desc.lda < (desc.transA ? M : K))
@@ -614,6 +656,7 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
     call.A = nullptr;
     call.lda = 0;
     call.src_signed = false;
+    call.src_flipped = false;
     call.src_zp = nullptr;
     call.src_zp_stride = 0;
     call.bias = nullptr;
@@ -740,6 +783,31 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
         call.wide_zp = correction_k <= kMaxSafeInt8AccumK
                 && !zero_points_fit(
                         call.src_zp, n, call.src_signed, correction_k);
+    }
+    // The per-channel tile reads an s8 source as s8 + 128: the kernels of a
+    // u8 source read the bytes the call rewrites so once, where those of an
+    // s8 one flip every broadcast.  The bytes K .. k_pad of a row are zero
+    // against zero weight bytes, as either value.  A zero-point term the
+    // wide kernel computes adds the 128 only for a signed source, so this
+    // rewrite, which that kernel then reads unsigned, stays off there.  The
+    // narrow term already carries the 128 in zp.
+    if (u8_view && call.src_signed && !call.wide_zp
+            && native_of_class<native_route_class_t::channel>(route)) {
+        const bool owned = call.A == call.a_buf.data()
+                || call.A
+                        == static_cast<const uint8_t *>(call.src_buffers.rows);
+        if (owned) {
+            uint8_t *rows = const_cast<uint8_t *>(call.A);
+            flip_rows(rows, call.lda, M, k_pad, rows, call.lda, nt, copy_block,
+                    copy_par_min);
+        } else {
+            call.a_buf.resize(static_cast<size_t>(M) * k_pad);
+            flip_rows(call.A, call.lda, M, k_pad, call.a_buf.data(), k_pad, nt,
+                    copy_block, copy_par_min);
+            call.A = call.a_buf.data();
+            call.lda = k_pad;
+        }
+        call.src_flipped = true;
     }
 
     const auto &wei_scale = qp.wei_scale;

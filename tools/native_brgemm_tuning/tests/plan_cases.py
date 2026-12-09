@@ -25,7 +25,9 @@ scale_bytes: those of a weight of group scales only (s4), 0 otherwise; cores: th
 physical cores the process runs on, 0 or absent where unknown, which only the cases of
 the cores draw set: CORES_COUNT cases after the main draw in the cases and compare
 commands of the main draw, which the fixtures leave out, the fixture command dropping
-them from the end of such a dump), builds the
+them from the end of such a dump), then the items of the machine model the case sets,
+"name=value" each as ZENDNNL_MATMUL_NATIVE_UARCH takes them (none: the model's
+defaults), builds the
 problem of that call with make_native_problem (N not a multiple of 32 is
 planned at its padded width) and prints, per line, the problem's N and the
 plan of heuristic_plan(p, uarch, apply_native_config({},
@@ -33,7 +35,11 @@ parse_native_config(cfg))) with validate_native_plan's verdict, as plan_line()
 writes it, or "BADCFG ..." for a config the parser rejects.  A case without a
 config plans with the library's defaults, those of its schema (--schema); a
 fraction of the cases sets every rule switch to 0, and another every cost-model
-input.  --machine fixes the machine of every case.  The kernels of an f16 call
+input.  --machine fixes the machine of every case.  An item of the machine
+model that a family's rules read (its module's CASE_MODEL: int8_wide_dot of
+the INT8 module) is drawn for the cases of that family, and of the families
+that build on it, from the family's own stream, so that the cases of the
+other families stay as they are.  The kernels of an f16 call
 follow the registry, so the dump and the schema come from machines of one ISA.
 Each family of weight types has a fixture, fixtures/plan_check_<family>.json
 (FAMILIES: the kernels of the format's first route, an f16 weight's F16 and
@@ -58,8 +64,10 @@ kernels' plans: one set per f16 kernel family.
 seed and count): machines of L3 domains of 4, 6, 7 and 12 cores at teams of
 whole domains, one thread either side of them, primes and any team up to 256,
 half of those from M 2 with one or two of the values the search derives there
-(col_groups, threads_cap, domain_threads, mb: value_choices).  No fixture holds
-them: compare them against a plan dump of the library.
+(col_groups, threads_cap, domain_threads, mb: value_choices).  Their cases
+draw the items of the machine model as the other sets do, each family's from
+its own stream.  No fixture holds them: compare them against a plan dump of
+the library.
 
 The keys the cases set and their values are the generic ones here and each
 family's in its module (CASE_KEYS), each with its place in the draw; a key a
@@ -149,6 +157,15 @@ def added_keys(family: str) -> Dict[str, Tuple[Tuple[str, List[str]], ...]]:
             out[table] = out.get(table, ()) + tuple((key, values) for place, key, values in entries
                                                     if place is None)
     return out
+
+
+def model_items(family: str) -> Tuple[Tuple[str, int, List[str]], ...]:
+    """The items of the machine model the cases of family draw, (item, percent of the cases that set it, values
+    in the grammar of ZENDNNL_MATMUL_NATIVE_UARCH) each: those of its module (CASE_MODEL), then of the families it
+    builds on (BUILDS_ON).  A case of the family draws them from the family's own stream (family_seed), after its
+    keys without a place, so that no other family's cases change."""
+    return tuple(e for owner in (family,) + tuple(FAMILY_MODULE[family].BUILDS_ON)
+                 for e in getattr(FAMILY_MODULE[owner], "CASE_MODEL", ()))
 
 
 def family_seed(seed: int, family: str) -> int:
@@ -257,6 +274,8 @@ class Case(NamedTuple):
     group: int
     scale_bytes: int
     cores: int = 0
+    # The items of the machine model the case sets, "name=value" each (none: the model's defaults).
+    model: Tuple[str, ...] = ()
 
     def settings(self) -> Dict[str, str]:
         return dict(item.partition("=")[::2] for item in self.cfg.split(","))
@@ -272,7 +291,7 @@ class Case(NamedTuple):
 
     def line(self) -> str:
         line = "%s %d %d %d %d %d %s %s %d %d %d %d %d %d %d" % self[:15]
-        return line + (" %d" % self.cores if self.cores > 0 else "")
+        return " ".join((line + (" %d" % self.cores if self.cores > 0 else ""),) + self.model)
 
     def problem(self) -> Problem:
         fmt = FORMATS[self.dtype]
@@ -282,9 +301,16 @@ class Case(NamedTuple):
         return Problem(self.dtype, self.m, self.n, self.k, threads=self.threads, pack_nr=self.pack_nr,
                        int8_scheme=self.scheme if fmt["quantized"] else "per_channel")
 
-    def uarch(self) -> schema_mod.Uarch:
-        return schema_mod.Uarch(l1d_bytes=self.l1d, l2_bytes=self.l2, l3_bytes=self.l3,
-                                family_l3_cores=self.family_l3, l3_domain_cores=self.dom, physical_cores=self.cores)
+    def uarch(self, model: str = "") -> schema_mod.Uarch:
+        """The machine of the case: its caches, L3 domain and physical cores over the compute model's values
+        model (as ZENDNNL_MATMUL_NATIVE_UARCH gave them to the dump), then the items the case sets, as the dump
+        applies them."""
+        u = schema_mod.Uarch(l1d_bytes=self.l1d, l2_bytes=self.l2, l3_bytes=self.l3,
+                             family_l3_cores=self.family_l3, l3_domain_cores=self.dom, physical_cores=self.cores)
+        for items in (model, ",".join(self.model)):
+            if items:
+                u = u.with_overrides(items)
+        return u
 
 
 def random_config(rng: Rng, m: int, nb: bool = False, family: str = "", own: Optional[Rng] = None) -> str:
@@ -348,10 +374,12 @@ def random_dtype(rng: Rng) -> str:
     return DTYPE_SHARES[0][0]
 
 
-def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = None, nb: bool = False,
+def random_case(rng: Rng, machine: Optional[Tuple[Any, ...]] = None, nb: bool = False,
                 streams: Optional[Dict[str, Rng]] = None) -> Case:
     """A case of the shared draw rng; streams: each family's own stream (family_seed), which only the keys a
-    family added later draw from."""
+    family added later and the items of the machine model its cases set (model_items) draw from.  machine
+    (parse_machine) fixes the caches, the L3 domain and those items; one whose items are None fixes the caches and
+    the L3 domain alone, and the case draws its items."""
     if rng.percent(30):
         n, k = rng.choice(LAYERS)
         m = rng.choice(LAYER_MS) if rng.percent(70) else rng.randint(1, 4096)
@@ -385,21 +413,29 @@ def random_case(rng: Rng, machine: Optional[Tuple[int, int, int, int, int]] = No
     l3 = rng.choice([16 << 20, 32 << 20, 128 << 20]) if rng.percent(95) else 0
     family_l3 = rng.choice([1, 8])
     dom = rng.choice([0, 8, 16, 32])
-    if machine is not None:
-        l1d, l2, l3, family_l3, dom = machine
     family = family_of(dtype)
     own = streams.get(family) if streams is not None else None
-    return Case(random_config(rng, m, nb, family, own), l1d, l2, l3, family_l3, dom, dtype, scheme, n, k, m, threads,
-                pack, group, scale_bytes)
+    cfg = random_config(rng, m, nb, family, own)
+    model: Tuple[str, ...] = ()
+    items: Optional[Tuple[str, ...]] = None
+    if machine is not None:
+        l1d, l2, l3, family_l3, dom, items = machine
+    if items is not None:
+        model = items
+    elif own is not None:
+        model = tuple("%s=%s" % (item, own.choice(values)) for item, pct, values in model_items(family)
+                      if own.percent(pct))
+    return Case(cfg, l1d, l2, l3, family_l3, dom, dtype, scheme, n, k, m, threads, pack, group, scale_bytes,
+                model=model)
 
 
 def cases(seed: int = SEED, count: int = COUNT,
-          machine: Optional[Tuple[int, int, int, int, int]] = None, nb: bool = False) -> List[Case]:
+          machine: Optional[Tuple[Any, ...]] = None, nb: bool = False) -> List[Case]:
     return list(_draw(seed, count, machine, nb))
 
 
 @functools.lru_cache(maxsize=8)
-def _draw(seed: int, count: int, machine: Optional[Tuple[int, int, int, int, int]], nb: bool) -> Tuple[Case, ...]:
+def _draw(seed: int, count: int, machine: Optional[Tuple[Any, ...]], nb: bool) -> Tuple[Case, ...]:
     rng = Rng(seed)
     streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
     return tuple(random_case(rng, machine, nb, streams) for _ in range(count))
@@ -456,9 +492,11 @@ def searched_config(c: Case, rng: Rng, schema: Any) -> Case:
 
 def domain_cases(seed: int = DOMAINS_SEED, count: int = DOMAINS_COUNT) -> List[Case]:
     """Cases of machines of L3 domains of DOMAINS cores (those of cases() have 8, 16 or 32, or the family's), each
-    at a team of whole domains or one thread either side of them, a prime, or any team up to 256; the problem and
-    config of each are drawn as cases() draws them, and then in a share of them (searched_config, from a stream of
-    its own, on the fixture's schema) the values the search derives on the case's team and domain."""
+    at a team of whole domains or one thread either side of them, a prime, or any team up to 256; the problem,
+    the config and the items of the machine model of each are drawn as cases() draws them (the items from the
+    family's own stream: the machine of a case fixes its caches and L3 domain alone), and then in a share of them
+    (searched_config, from a stream of its own, on the fixture's schema) the values the search derives on the
+    case's team and domain."""
     rng = Rng(seed)
     streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
     searched = Rng(family_seed(seed, "search"))
@@ -467,7 +505,8 @@ def domain_cases(seed: int = DOMAINS_SEED, count: int = DOMAINS_COUNT) -> List[C
     for _ in range(count):
         dom = rng.choice(DOMAINS)
         machine = (rng.choice([32768, 49152]), rng.choice([512 << 10, 1 << 20, 2 << 20]),
-                   rng.choice([16 << 20, 32 << 20, 128 << 20]) if rng.percent(95) else 0, rng.choice([1, 8]), dom)
+                   rng.choice([16 << 20, 32 << 20, 128 << 20]) if rng.percent(95) else 0, rng.choice([1, 8]), dom,
+                   None)
         team = rng.choice([dom * rng.randint(1, 16) + rng.choice([-1, 0, 1]), rng.choice(PRIMES),
                            rng.randint(1, 256)])
         out.append(searched_config(random_case(rng, machine, False, streams)._replace(threads=max(1, team)),
@@ -490,12 +529,20 @@ def fixture_path(family: str, directory: str = FIXTURES) -> str:
     return os.path.join(directory, "plan_check_%s.json" % family)
 
 
-def parse_machine(text: str) -> Tuple[int, int, int, int, int]:
-    """"l1d,l2,l3,family_l3,dom" in bytes and cores, e.g. 49152,1048576,33554432,8,8."""
-    v = [int(x) for x in text.split(",")]
-    if len(v) != 5:
-        raise ValueError("a machine is l1d,l2,l3,family_l3,dom: %r" % text)
-    return v[0], v[1], v[2], v[3], v[4]
+def parse_machine(text: str) -> Tuple[Any, ...]:
+    """"l1d,l2,l3,family_l3,dom[,item=value...]" in bytes and cores, then the items of the machine model every
+    case sets, e.g. 49152,1048576,33554432,8,8 or 49152,1048576,134217728,8,32,int8_wide_dot=1: (l1d, l2, l3,
+    family_l3, dom, the items)."""
+    parts = text.split(",")
+    try:
+        v = [int(x) for x in parts[:5]]
+        items = tuple(parts[5:])
+        if len(v) != 5 or not all("=" in item for item in items):
+            raise ValueError(text)
+        schema_mod.Uarch(family_l3_cores=None).with_overrides(",".join(items))
+    except (ValueError, schema_mod.SchemaError):
+        raise ValueError("a machine is l1d,l2,l3,family_l3,dom[,item=value...]: %r" % text) from None
+    return v[0], v[1], v[2], v[3], v[4], items
 
 
 def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = True) -> str:
@@ -503,9 +550,11 @@ def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = Tru
     only; with m1 (a config that names a key of an M = 1 call) the GEMV kernels of the call, whether it runs on
     the calling thread and on the GEMV kernels its threads and blocks per kernel call.  Without sb (a build
     before the superblocks, whose dump has no sb_blocks) the line has no sb_blocks."""
-    int8 = (" rows=%d/%d cw=%d budget=%d quads=%d direct=%d dequant_bias=%d scheme=%s" % (
-        q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_pass_budget, q.int8_pass_quads, q.int8_direct_store,
-        q.int8_bias_in_dequant, q.int8_scheme) if p.int8 else "")
+    int8 = (" rows=%d/%d cw=%d wide=%d u8=%d budget=%d quads=%d direct=%d dequant_bias=%d "
+            "scheme=%s" % (
+                q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_wide_rows, q.int8_src_u8,
+                q.int8_pass_budget, q.int8_pass_quads, q.int8_direct_store,
+                q.int8_bias_in_dequant, q.int8_scheme) if p.int8 else "")
     line = ("n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s threads=%d col_groups=%d unit_tiles=%d "
             "domain_threads=%d row_unit=%d traversal=%s%s scratch=%d%s copy_block=%d copy_par_min=%d valid=%d" % (
                 p.plan_n, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc, q.kind, q.threads, q.col_groups,
@@ -526,7 +575,7 @@ def tuner_line(c: Case, schema: Any, model: str = "") -> str:
     except ValueError:
         return "BADCFG"
     p = c.problem()
-    u = c.uarch().with_overrides(model) if model else c.uarch()
+    u = c.uarch(model)
     q = heuristic_plan(p, u, params_from_config(cfg, schema), schema)
     return plan_line(p, q, validate_plan(q, p, schema) is None, any(k in cfg for k, _ in GEMV_KEYS),
                      any_team_build(schema))
@@ -750,7 +799,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         COUNT, NB_COUNT, DOMAINS_COUNT))
     ap.add_argument("--chunk", type=int, default=CHUNK)
     ap.add_argument("--schema", help="schema of the library (default: the fixture)")
-    ap.add_argument("--machine", help="l1d,l2,l3,family_l3,dom of every case (default: drawn per case)")
+    ap.add_argument("--machine", help="l1d,l2,l3,family_l3,dom[,item=value...] of every case: the caches, the L3 "
+                    "domain and the items of the machine model (default: drawn per case)")
     ap.add_argument("--uarch", default="", help="compare: the compute model of every case, as the dump's "
                     "ZENDNNL_MATMUL_NATIVE_UARCH (default: the class default)")
     ap.add_argument("--out", help="fixture: the directory of the fixtures (default: fixtures/)")

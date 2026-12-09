@@ -54,9 +54,9 @@ void channel_row_passes(const native_plan_t &q, const native_problem_t &p,
 bool native_int8_tile_terms(const native_plan_t &q, const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &hp,
         const native_tile_inputs_t &in, native_tile_terms_t &t) {
-    t.slab_cols = native_int8_col_width(q, q.nr);
+    t.slab_cols = native_int8_wide_col_width(q, q.nr);
     t.pass_cols = native_int8_pass_cols(q);
-    t.mr = native_int8_call_rows(q, t.slab_cols / kVectorCols);
+    t.mr = native_int8_wide_call_rows(q, t.slab_cols / kVectorCols);
     if (t.mr < 1) return false;
     t.l2_share = static_cast<double>(uarch.l2_bytes) * hp.int8.l2_pct / 100.0;
     t.kernel_sets = &native_int8_kernel_sets;

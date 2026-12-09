@@ -26,17 +26,6 @@ namespace lowoha {
 namespace matmul {
 namespace grp_machine {
 
-namespace {
-
-/// Where the u8-source kernels were measured to pay before the rates were:
-/// AMD family 1Ah models 50h-5Fh.
-bool u8_src_paid_on(const native::native_hw_t &hw) {
-    return hw.vendor == "AuthenticAMD" && hw.family == 0x1A && hw.model >= 0x50
-            && hw.model <= 0x5F;
-}
-
-} // namespace
-
 int dot_rates_t::chains(const dot_path p) const {
     const dot_rate &r = rate(p);
     return std::max(1, static_cast<int>(std::ceil(r.ipc * r.latency - 1e-9)));
@@ -64,7 +53,7 @@ dot_rates_t make_dot_rates(const native::native_hw_t &hw,
             = std::max(d.rate(dot_path::bf16).ipc, d.rate(dot_path::fp32).ipc);
     d.u8_src_pays = measured
             ? others > 0 && d.rate(dot_path::int8).ipc > 1.5 * others
-            : u8_src_paid_on(hw);
+            : hw.uarch.int8_wide_dot;
     return d;
 }
 

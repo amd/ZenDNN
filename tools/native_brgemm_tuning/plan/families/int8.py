@@ -15,11 +15,14 @@
 # ******************************************************************************
 """The INT8 family: the INT8 tile of s8 weights, of per-channel (the channel class) and per-group (the group
 class) scales.  The helpers of the INT8 tile's fields, which every plan carries (int8_col_width, int8_call_rows,
-int8_pass_cols, int8_pass_quads, cw_mask); its schedule terms (the blocks schedule of the slice from
-int8_blocks_min_m rows), its fields (the INT8 form of the L1 pass, the copy threshold), its model plan (row groups,
-blocks of three calls), its checks (the tile's misfit), its terms of the cost model (with the accumulator sets of
-its kernels and the K passes of a channel tile by its rows), its fields of the plan line and its part of a plan's
-signature (the K passes of the calls a tile takes in turn).  The int4 family builds on them."""
+int8_pass_cols, int8_pass_quads, cw_mask, and int8_wide_col_width and int8_wide_call_rows of a plain per-channel
+tile, which may take wide calls); its widest tile (64 columns of a per-channel plan of wide calls, from
+int8_wide_min_m rows), its schedule terms (the blocks schedule of the slice from int8_blocks_min_m rows), its
+fields (the per-channel tile's wide calls, u8 view of an s8 source, the INT8 form of the L1 pass, the copy
+threshold), its model plan (row groups, blocks of three calls), its checks (the tile's
+misfit), its terms of the cost model (with the accumulator sets of its kernels and the K passes of a channel tile
+by its rows), its fields of the plan line and its part of a plan's signature (the K passes of the calls a tile
+takes in turn and the source its tiles read).  The int4 family builds on them."""
 
 from math import gcd
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,14 +32,15 @@ from ...cost import SLAB_COLS, TileInputs, TileTerms, ceil_div
 from ...problems import Problem
 from ...schema import route_scheme
 from ..core import (MAX_CALL_ROWS, MAX_TILE_COLS, FamilyPlan, Plan, PlanCtx, ScheduleTerms, fit_pass_k,
-                    gain_bound_cycles, groups_traffic_holds, l1_pass_pct, l1_pass_rows, row_groups_split,
-                    rules_plan, short_tall_pass, validate_plan)
+                    gain_bound_cycles, groups_traffic_holds, l1_pass_pct, l1_pass_rows, pack_tile_cols,
+                    row_groups_split, rules_plan, short_tall_pass, validate_plan)
 
 KEYS = ("int8_mr", "int8_cw", "int8_l2_pct", "int8_kc", "direct_store", "bias_in_dequant", "int8_copy_par_min",
-        "int8_blocks_min_m", "cm_int8_l1_pct")
-AUTO = ("int8_kc", "int8_blocks_min_m")
+        "int8_blocks_min_m", "cm_int8_l1_pct", "int8_wide_min_m", "int8_u8_src")
+AUTO = ("int8_kc", "int8_blocks_min_m", "int8_wide_min_m", "int8_u8_src")
 SWITCHES = ()
-RULE_OFF: Dict[str, Any] = {}
+# A build without the keys of the wide calls or the u8 view has none of them.
+RULE_OFF: Dict[str, Any] = {"int8_wide_min_m": 0, "int8_u8_src": 0}
 BUILDS_ON = ()
 
 CW_BITS = {16: 1, 32: 2}
@@ -45,6 +49,20 @@ VECTOR_COLS = 16
 # kInt8BlocksMinM: the rows from which an INT8 plan at int8_blocks_min_m -1 takes the blocks schedule where
 # the tile's B slab over all of K fills L1 and the L3 domain is not wide; half as many rows more otherwise.
 BLOCKS_MIN_M = 2048
+# The columns of a wide per-channel call, two pack blocks (kNativeInt8WideCols), and its vectors
+# (kNativeInt8WideNv).
+WIDE_COLS = 2 * MAX_TILE_COLS
+WIDE_NV = WIDE_COLS // VECTOR_COLS
+# The rows from which the per-channel plans take wide calls at int8_wide_min_m -1 on a machine of int8_wide_dot
+# (kInt8WideMinM), the share of the busiest worker with wide tiles over its share with tiles of 32 columns up to
+# which the rule takes the wide tiles of a call of at most l1_pass_max_mb rows (kInt8WideUnevenNum over
+# kInt8WideUnevenDen, wide_tiles_even), the rows from which their tiles read an s8 source as u8 at int8_u8_src -1
+# there (kInt8U8SrcMinM) and the products of the call per thread from which they do (kInt8U8SrcMinWork);
+# another machine takes none of them by the rules.
+WIDE_MIN_M = 32
+WIDE_UNEVEN_NUM, WIDE_UNEVEN_DEN = 9, 8
+U8_SRC_MIN_M = 64
+U8_SRC_MIN_WORK = 30 << 20
 
 
 def cw_mask(widths: List[int]) -> int:
@@ -65,6 +83,15 @@ def int8_col_width(q: Any, remaining: int) -> int:
     return 16
 
 
+def int8_wide_col_width(q: Any, remaining: int) -> int:
+    """native_int8_wide_col_width: the widest call of a plain per-channel tile within remaining columns, a wide
+    call's where the plan takes them, else int8_col_width (which a paired or a tail tile, and the tiles of the
+    other routes, take)."""
+    if q.int8_wide_rows > 0 and remaining >= WIDE_COLS:
+        return WIDE_COLS
+    return int8_col_width(q, remaining)
+
+
 def int8_pass_cols(q: Any) -> int:
     """native_int8_pass_cols: the columns of one K pass of an INT8 tile, its call width or, for
     a tile of several slabs, whose calls take each row call in turn, paired or not, the tile's,
@@ -75,6 +102,14 @@ def int8_pass_cols(q: Any) -> int:
 def int8_call_rows(q: Any, nv: int) -> int:
     """native_int8_call_rows."""
     return q.int8_rows_nv2 if nv == 2 else q.int8_rows_nv1
+
+
+def int8_wide_call_rows(q: Any, nv: int) -> int:
+    """native_int8_wide_call_rows: the rows of a call of nv vectors of a tile that may take wide calls: WIDE_NV,
+    a wide call's; 1 or 2, int8_call_rows."""
+    if nv == WIDE_NV:
+        return q.int8_wide_rows
+    return int8_call_rows(q, nv)
 
 
 def int8_pass_quads(q: Any, k_quads: int, cw: int, rows: int, max_mr: int) -> int:
@@ -94,6 +129,45 @@ def int8_kernel_sets(mr: int, nv: int) -> int:
     """native_int8_kernel_sets: the independent accumulator sets of an INT8 or INT4 kernel of mr
     rows and nv vectors, over which it splits K."""
     return 4 if mr * nv <= 2 else (2 if mr * nv <= 4 else 1)
+
+
+def wide_min_m(c: PlanCtx) -> int:
+    """wide_min_m (int8_plan.cpp): the rows from which the per-channel INT8 plans of the context's call take
+    tiles of WIDE_COLS columns and wide calls (int8_wide_min_m, at -1 WIDE_MIN_M on a machine of int8_wide_dot),
+    or 0 for none: a plain call (not a gated one) over blocks of 32 columns and an N of whole such tiles, whose
+    int8_cw allows calls of a whole block, on a build with the kernels of that width."""
+    p = c.p
+    if (c.route.cls != "channel" or p.epilogue == "gated" or p.pack_nr != MAX_TILE_COLS
+            or p.plan_n % WIDE_COLS or 32 not in c.hp["int8_cw"] or c.schema.int8_wide_max_mr < 1):
+        return 0
+    if c.hp["int8_wide_min_m"] >= 0:
+        return c.hp["int8_wide_min_m"]
+    return WIDE_MIN_M if c.machine.int8_wide_dot else 0
+
+
+def wide_tiles_even(n: int, threads: int) -> bool:
+    """wide_tiles_even: whether threads workers that take whole column tiles take the columns of n in tiles of
+    WIDE_COLS columns about as evenly as in tiles of half as many: the busiest at most WIDE_UNEVEN_NUM /
+    WIDE_UNEVEN_DEN times the columns."""
+    wide, workers = n // WIDE_COLS, max(1, threads)
+    return 2 * ceil_div(wide, workers) * WIDE_UNEVEN_DEN <= ceil_div(2 * wide, workers) * WIDE_UNEVEN_NUM
+
+
+def wide_tiles(c: PlanCtx) -> bool:
+    """wide_tiles: whether the per-channel INT8 plans of the context's call take those tiles: from wide_min_m
+    rows; by the rule (int8_wide_min_m -1) a call of at most l1_pass_max_mb rows only where the call's threads
+    take the wide tiles of its N evenly."""
+    min_m = wide_min_m(c)
+    if min_m <= 0 or c.p.m < min_m:
+        return False
+    return (c.hp["int8_wide_min_m"] >= 0 or c.p.m > c.hp["l1_pass_max_mb"]
+            or wide_tiles_even(c.p.plan_n, c.threads))
+
+
+def tile_cols(c: PlanCtx) -> int:
+    """native_int8_tile_cols: the widest tile of an INT8 plan without a pinned nr: WIDE_COLS columns of a
+    per-channel plan of wide calls (wide_tiles), else the core's pack_tile_cols."""
+    return WIDE_COLS if wide_tiles(c) else pack_tile_cols(c)
 
 
 def schedule_terms(c: PlanCtx, q: Plan) -> ScheduleTerms:
@@ -126,19 +200,33 @@ def int8_plan_defaults(c: PlanCtx, q: Plan) -> None:
 
 
 def fields(c: PlanCtx, q: Plan) -> None:
-    """native_int8_fields: the INT8 form of the L1 pass, at the tile's pass width and rows per call;
-    equal passes in whole quads, a taller single row block's only where the L3 domain is not wide.  Only
-    the per-channel tile reads it.  The copy threshold of the INT8 tile."""
+    """native_int8_fields: the fields of the per-channel tile: the rows of the wide calls of a plan of tiles of
+    WIDE_COLS columns or more (int8_mr, at most the kernels of that width), the u8 view of an s8 source and
+    by the rule on a machine of int8_wide_dot alone and by the key on any.  The INT8 form of the L1 pass, at
+    the tile's pass width and rows per call; equal passes in whole quads, a taller single row block's only
+    where the L3 domain is not wide.  Only the per-channel tile reads it.  The copy threshold of the INT8 tile."""
     p, uarch, hp = c.p, c.uarch, c.hp
     k = p.k
-    if c.route.cls != "group" and hp["int8_kc"] == 0 and c.on.l1_pass and q.nr > 0:
-        cw = int8_col_width(q, q.nr)
-        rows = int8_call_rows(q, cw // 16)
+    channel = c.route.cls == "channel"
+    q.int8_wide_rows = (min(hp["int8_mr"], c.schema.int8_wide_max_mr)
+                        if q.nr >= WIDE_COLS and wide_tiles(c) else 0)
+    if channel:
+        wide_dot = c.machine.int8_wide_dot
+        pays = p.m * p.plan_n * k >= U8_SRC_MIN_WORK * max(1, c.threads)
+        q.int8_src_u8 = (hp["int8_u8_src"] > 0
+                         or (hp["int8_u8_src"] < 0 and p.m >= U8_SRC_MIN_M and wide_dot and pays))
+    if channel and hp["int8_kc"] == 0 and c.on.l1_pass and q.nr > 0:
+        cw = int8_wide_col_width(q, q.nr)
+        rows = int8_wide_call_rows(q, cw // 16)
+        tall = q.mb > hp["l1_pass_max_mb"]
         if (l1_pass_rows(q, hp, rows, q.mb, c.single_block)
-                and (q.mb <= hp["l1_pass_max_mb"] or not c.machine.wide_domain)):
+                and (not tall or not c.machine.wide_domain)):
             pass_cols = int8_pass_cols(q)
             per_k = pass_cols + rows
-            fit = fit_pass_k(p, uarch, q.threads, c.dt, q.mb, c.esz, pass_cols) if q.mb > hp["l1_pass_max_mb"] else 0
+            if not tall:
+                fit = 0
+            else:
+                fit = fit_pass_k(p, uarch, q.threads, c.dt, q.mb, c.esz, pass_cols)
             pct = l1_pass_pct(c, q, pass_cols, "int8_fit")
             l1 = fit if fit > 0 else uarch.l1d_bytes * pct // 100 // per_k
             quads = max(hp["min_pass_k"], min(l1, q.int8_pass_budget // per_k)) // 4
@@ -155,8 +243,8 @@ def model_plan(c: PlanCtx, q: Plan) -> Plan:
     p, uarch, hp, schema = c.p, c.uarch, c.hp, c.schema
     if not cm.cost_int8(p, schema) or q.nr < MAX_TILE_COLS or q.n_tiles < q.threads:
         return q
-    cw = int8_col_width(q, q.nr)
-    rows = int8_call_rows(q, cw // 16)
+    cw = int8_wide_col_width(q, q.nr)
+    rows = int8_wide_call_rows(q, cw // 16)
     if rows < 1 or hp["int8_mr"] < MAX_CALL_ROWS or q.m_blocks != 1:
         return q
     k = p.k
@@ -210,6 +298,11 @@ def int8_tile_misfit(q: Plan, p: Problem, schema: Any, no_kernel: str) -> Option
             return no_kernel % (r, width)
     if q.int8_pass_quads < 0 or q.int8_pass_budget < 0:
         return "int8_pass_quads or int8_pass_budget is negative"
+    # Wide calls and the u8 view of an s8 source are the per-channel tile's, on the WIDE_COLS kernels.
+    if (q.int8_wide_rows > 0 or q.int8_src_u8) and route.cls != "channel":
+        return "wide calls or the u8 source view outside a per-channel plan"
+    if q.int8_wide_rows > schema.int8_wide_max_mr:
+        return "no INT8 kernel of 64 columns for the rows of a wide call"
     return None
 
 
@@ -232,8 +325,8 @@ def tile_terms(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any, inpu
     a step at the latency over the accumulator sets of the INT8 kernels (int8_kernel_sets); the group class's
     groups of the weight and the L1 fit of the calls' columns and rows over all of K, the channel class's K
     passes by the rows of each tile (channel_row_passes)."""
-    slab_cols = int8_col_width(q, q.nr)
-    mr = int8_call_rows(q, slab_cols // VECTOR_COLS)
+    slab_cols = int8_wide_col_width(q, q.nr)
+    mr = int8_wide_call_rows(q, slab_cols // VECTOR_COLS)
     if mr < 1:
         return None
     pass_cols = int8_pass_cols(q)
@@ -257,17 +350,23 @@ def int8_plan_line_head(q: Plan, p: Problem, out: Dict[str, str]) -> None:
 
 
 def plan_line_tile(q: Plan, p: Problem, out: Dict[str, str]) -> None:
-    """native_int8_plan_line_tile: the common fields and, per channel, the K pass of the tile."""
+    """native_int8_plan_line_tile: the common fields and, per channel, the rows of the plan's wide calls and
+    the u8 view of an s8 source (each where the plan has it), then the K pass of the tile."""
     int8_plan_line_head(q, p, out)
     if p.int8_scheme == "per_channel":
+        if q.int8_wide_rows > 0:
+            out["int8_wide"] = str(q.int8_wide_rows)
+        if q.int8_src_u8:
+            out["int8_src"] = "u8"
         out["int8_pass"] = str(q.int8_pass_quads) if q.int8_pass_quads > 0 else "rule"
 
 
 def int8_widths(q: Plan) -> List[int]:
-    """The INT8 call widths of one nr-wide tile, left to right."""
+    """The INT8 call widths of one nr-wide tile, left to right (a gated call's plan, whose tiles pair, has no
+    wide calls)."""
     out, rem = [], q.nr
     while rem > 0:
-        w = int8_col_width(q, rem)
+        w = int8_wide_col_width(q, rem)
         out.append(w)
         rem -= w
     return out
@@ -289,10 +388,13 @@ def int8_turn_runs(q: Plan, p: Problem, paired: bool) -> List[Tuple[int, int, in
         return n0 // 2 + t if t < half else p.n // 2 + n0 // 2 + t - half
 
     def runs(n0: int, nr: int, tail: bool) -> List[Tuple[int, int, int]]:
-        calls = 1 if tail or q.paired_wider or nr <= cm.SLAB_COLS["int8"] else nr // int8_col_width(q, nr)
+        # A wide call takes two whole adjacent blocks of a plain tile below the weight's N; a paired or a tail
+        # tile takes calls inside one block.
+        width = int8_col_width if tail or paired else int8_wide_col_width
+        calls = 1 if tail or q.paired_wider or nr <= cm.SLAB_COLS["int8"] else nr // width(q, nr)
         out, c = [], 0
         while c < nr:
-            cw = int8_col_width(q, nr - c)
+            cw = width(q, nr - c)
             cols = 0
             for t in range(c, c + calls * cw, cw):
                 p0 = col(n0, nr, t)
@@ -315,16 +417,16 @@ def signature(q: Plan, p: Problem, paired: bool, row_groups: bool) -> List[Any]:
     """The INT8 tile's part of a plan's signature (effective_signature): its call widths and the rows of each
     width's calls it takes; the K passes of a per-channel tile (its pin, the budget of row groups of several
     calls, else the quads of each run of calls in turn of each row block, int8_turn_runs), the batch budget
-    of a group tile past one row call; the order of the calls of a tile once a call takes more than one row
-    call or K pass, the direct store and the bias of the dequantization where the epilogue reads them, and
-    the source copy."""
+    of a group tile past one row call; of a per-channel tile the u8 view of an s8 source; the order of the
+    calls of a tile once a call takes more than one row call or K pass, the direct store and the bias of the
+    dequantization where the epilogue reads them, and the source copy."""
     widths = int8_widths(q)
     runs = int8_turn_runs(q, p, paired)
     used = sorted({w for w, _, _ in runs})
     rows_max = p.m if row_groups else q.mb
-    sig: List[Any] = [tuple(widths), tuple(min(int8_call_rows(q, w // 16), rows_max) for w in used)]
+    sig: List[Any] = [tuple(widths), tuple(min(int8_wide_call_rows(q, w // 16), rows_max) for w in used)]
     k_quads = ceil_div(p.k, 4)
-    multi_call = any(rows_max > int8_call_rows(q, w // 16) for w in used)
+    multi_call = any(rows_max > int8_wide_call_rows(q, w // 16) for w in used)
     if p.int8_scheme == "per_channel":
         if q.int8_pass_quads > 0:
             sig.append(("quads", min(q.int8_pass_quads, k_quads)))
@@ -333,11 +435,15 @@ def signature(q: Plan, p: Problem, paired: bool, row_groups: bool) -> List[Any]:
         else:
             last = p.m - (q.m_blocks - 1) * q.mb
             sig.append(("passes",) + tuple(
-                int8_pass_quads(q, k_quads, cols, r, int8_call_rows(q, w // 16))
+                int8_pass_quads(q, k_quads, cols, r, int8_wide_call_rows(q, w // 16))
                 for w, _, cols in runs for r in sorted({q.mb, last})))
     else:
         # The group tiles batch their groups by the pass budget only past one row call.
         sig.append(("budget", q.int8_pass_budget) if multi_call else ("whole",))
+    if p.int8_scheme == "per_channel" and not q.gemv:
+        # The tiles read an s8 source as u8 (a u8 source is read as it is).
+        if q.int8_src_u8 and p.src != "u8":
+            sig.append(("u8",))
     if multi_call or (p.int8_scheme == "per_channel" and 0 < q.int8_pass_quads < k_quads):
         sig.append(("in_turn",) + tuple(calls for _, calls, _ in runs))
     if p.epilogue == "store" and p.dst in ("bf16", "f32", "f16"):
@@ -352,7 +458,7 @@ def features(q: Plan, p: Problem) -> Dict[str, float]:
     """The INT8 tile's part of a plan's features (plan_features): its K passes of int8_pass_quads, its calls a
     tile over its call widths at their rows, its pass budget."""
     k_passes = ceil_div(ceil_div(p.k, 4), q.int8_pass_quads) if q.int8_pass_quads > 0 else 1
-    calls = sum(ceil_div(min(q.mb, p.m), max(1, int8_call_rows(q, w // 16))) for w in int8_widths(q))
+    calls = sum(ceil_div(min(q.mb, p.m), max(1, int8_wide_call_rows(q, w // 16))) for w in int8_widths(q))
     return {"k_passes": float(k_passes), "calls_per_tile": float(calls), "pass_budget": float(q.int8_pass_budget)}
 
 
@@ -361,20 +467,32 @@ def int8_kc_values(p: Problem, schema: Any) -> List[int]:
 
 
 # The values the search tries for the keys: lists, or rules of the problem.  The blocks rule takes calls
-# from int8_blocks_min_m 1 at every M.
+# from int8_blocks_min_m 1 at every M.  The wide calls and the u8 view: off and on at every M; the requests of
+# later blocks: none, and from fewer and more row calls than the rule's.
 SEARCH_VALUES: Dict[str, Any] = {
     "int8_mr": [4, 6, 8], "int8_cw": [[32, 16], [16]], "int8_l2_pct": [25, 100, 200], "int8_kc": int8_kc_values,
     "direct_store": [False], "bias_in_dequant": [False], "int8_copy_par_min": [0, 1 << 40],
     "int8_blocks_min_m": [1], "cm_int8_l1_pct": [50, 100],
+    "int8_wide_min_m": [0, 1], "int8_u8_src": [0, 1],
 }
 
+# The keys of the wide calls, the u8 view and the requests came after the draw's places were given: they take
+# no place and draw from the family's own stream.
 CASE_KEYS = {"rule": ((17, "int8_blocks_min_m", ["1", "1024", "3072", "8192"]),),
              "cost": ((22, "cm_int8_l1_pct", ["0", "50", "100", "200"]),),
              "pin": ((17, "int8_mr", ["1", "5", "12"]), (18, "int8_cw", ["16", "32/16"]),
-                     (19, "int8_l2_pct", ["1", "50", "1000"]), (20, "int8_kc", ["4", "64", "1024"]))}
+                     (19, "int8_l2_pct", ["1", "50", "1000"]), (20, "int8_kc", ["4", "64", "1024"]),
+                     (None, "int8_wide_min_m", ["-1", "0", "1", "32", "100", "4096"]),
+                     (None, "int8_u8_src", ["-1", "0", "1"]))}
+
+# The items of the machine model its rules read (Machine.int8_wide_dot), which the cases of the family and of the
+# families that build on it set: (item, percent of the cases that set it, values as ZENDNNL_MATMUL_NATIVE_UARCH
+# takes them), drawn from the family's own stream after its keys without a place.  A case that sets none plans on
+# the model's default, a machine without the item.
+CASE_MODEL = (("int8_wide_dot", 33, ["1"]),)
 
 # The plan-line fields its hooks write besides the core's (LOG_PLAN_FIELDS).
-LOG_FIELDS = ("int8_rows", "int8_cw", "int8_scheme", "int8_pass")
+LOG_FIELDS = ("int8_rows", "int8_cw", "int8_wide", "int8_src", "int8_scheme", "int8_pass")
 
 
 def int8_tile_family_plan() -> FamilyPlan:
@@ -384,5 +502,5 @@ def int8_tile_family_plan() -> FamilyPlan:
                       tile_terms=tile_terms, signature=signature, features=features)
 
 
-PLANS = {"int8": int8_tile_family_plan()._replace(fields=fields, model_plan=model_plan, validate=validate,
-                                                  plan_line_tile=plan_line_tile)}
+PLANS = {"int8": int8_tile_family_plan()._replace(tile_cols=tile_cols, fields=fields, model_plan=model_plan,
+                                                  validate=validate, plan_line_tile=plan_line_tile)}

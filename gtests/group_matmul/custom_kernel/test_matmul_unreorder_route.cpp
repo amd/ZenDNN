@@ -1581,6 +1581,11 @@ void run_multi_expert_prepacked_int8(bool heterogeneous_k,
     if (!ck::avx512vnni_available()) {
         GTEST_SKIP() << "AVX-512 VNNI custom kernel is unavailable";
     }
+    RouteConfigGuard route_config;
+    if (format == zendnnl::lowoha::packed_format::any) {
+        matmul_config_t::instance().set_algo(
+                static_cast<int32_t>(matmul_algo_t::none));
+    }
 
     constexpr int E = 3, rows = 4, N = 256, threads = 4;
     const std::vector<int> M {0, rows, rows};
@@ -1608,7 +1613,9 @@ void run_multi_expert_prepacked_int8(bool heterogeneous_k,
                 ? matmul_algo_t::moe_custom_kernel
                 : format == zendnnl::lowoha::packed_format::native_brgemm
                 ? matmul_algo_t::native_brgemm_blocked
-                : matmul_algo_t::aocl_dlp_blocked;
+                : format == zendnnl::lowoha::packed_format::aocl_dlp
+                ? matmul_algo_t::aocl_dlp_blocked
+                : matmul_algo_t::none;
         params[e].weight_cache_type = 1;
         params[e].num_threads = threads;
         params[e].quant_params.src_scale.dt = data_type_t::f32;
@@ -1671,7 +1678,6 @@ void run_multi_expert_prepacked_int8(bool heterogeneous_k,
     const std::vector<const void *> bias(E, nullptr);
     const std::vector<bool> weights_const(E, true);
 
-    RouteConfigGuard route_config;
     WeightCacheGuard cache_mode(1);
     mt::AlgoEnvGuard algo3(3);
     mt::CustomKernelOverride custom_on(custom_enabled);
@@ -1699,6 +1705,23 @@ void run_multi_expert_prepacked_int8(bool heterogeneous_k,
         } else {
             EXPECT_NE(std::string(mode).find("custom"), std::string::npos)
                     << mode;
+        }
+    }
+    if (custom_enabled
+            && (format == zendnnl::lowoha::packed_format::native_brgemm
+                    || format == zendnnl::lowoha::packed_format::any)) {
+        for (int e = 0; e < E; ++e) {
+            if (M[e] <= 0) continue;
+            std::shared_ptr<void> derived;
+            bool hit = false;
+            ASSERT_EQ(
+                    matmul::get_or_cache_native_ck_weight_int8(packed[e].get(),
+                            K[e], N, K[e],
+                            /*transB=*/true, threads, ck::plan_pack_nr(K[e], N),
+                            /*interleave_split_halves=*/false, derived, &hit,
+                            /*weight_cache_mode=*/1),
+                    status_t::success);
+            EXPECT_TRUE(hit) << "expert=" << e;
         }
     }
 
@@ -1749,11 +1772,22 @@ TEST(TestMatmulUnreorderRoute, NativePackedInt8ConvertsToCk) {
             zendnnl::lowoha::packed_format::native_brgemm);
 }
 
+TEST(TestMatmulUnreorderRoute, AnyInt8InputTagConvertsToCk) {
+    run_multi_expert_prepacked_int8(
+            /*heterogeneous_k=*/false, zendnnl::lowoha::packed_format::any);
+}
+
 TEST(TestMatmulUnreorderRoute,
         NativePackedInt8KeepsMainFallbackWhenCkDisabled) {
     run_multi_expert_prepacked_int8(
             /*heterogeneous_k=*/false,
             zendnnl::lowoha::packed_format::native_brgemm,
+            /*custom_enabled=*/false);
+}
+
+TEST(TestMatmulUnreorderRoute, AnyInt8InputTagKeepsMainFallbackWhenCkDisabled) {
+    run_multi_expert_prepacked_int8(
+            /*heterogeneous_k=*/false, zendnnl::lowoha::packed_format::any,
             /*custom_enabled=*/false);
 }
 

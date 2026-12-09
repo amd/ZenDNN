@@ -107,12 +107,16 @@ bool native_base_isa();
 /// native requests remain explicit and may report isa_unsupported instead.
 bool native_bf16_isa();
 
-/// Resolve an input tag to the physical producer/consumer format. Only the
-/// implicit BF16 dtype default is ISA-gated; concrete tags and an explicit
-/// process algorithm remain authoritative and may later report ISA failure.
+/// Whether this host can execute the implicit INT8 native default.
+bool native_int8_isa();
+
+/// Resolve an input tag to the physical producer/consumer format. The
+/// implicit BF16 and s8 dtype defaults are ISA-gated; concrete tags and an
+/// explicit process algorithm remain authoritative and may later report ISA
+/// failure.
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo,
-        bool native_bf16_available);
+        bool native_bf16_available, bool native_int8_available);
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo);
 

@@ -181,6 +181,8 @@ inline const char *plan_diff(
     if (a.int8.rows_nv1 != b.int8.rows_nv1) return "int8_rows_nv1";
     if (a.int8.rows_nv2 != b.int8.rows_nv2) return "int8_rows_nv2";
     if (a.int8.cw_mask != b.int8.cw_mask) return "int8_cw_mask";
+    if (a.int8.wide_rows != b.int8.wide_rows) return "int8_wide_rows";
+    if (a.int8.src_u8 != b.int8.src_u8) return "int8_src_u8";
     if (a.int8.pass_budget != b.int8.pass_budget) return "int8_pass_budget";
     if (a.int8.pass_quads != b.int8.pass_quads) return "int8_pass_quads";
     if (a.int8.direct_store != b.int8.direct_store) return "int8_direct_store";

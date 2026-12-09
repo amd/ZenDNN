@@ -23,6 +23,7 @@
 #include <string>
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
@@ -45,6 +46,80 @@ namespace {
 /// otherwise.
 constexpr int kInt8BlocksMinM = 2048;
 
+/// The rows from which the per-channel INT8 plans take wide calls at
+/// int8_wide_min_m -1 on a machine of int8_wide_dot: below 32 rows, the
+/// calls of 32 columns ran as fast or faster.
+constexpr int kInt8WideMinM = 32;
+
+/// The share of the busiest worker with wide tiles over its share with
+/// tiles of 32 columns, as kInt8WideUnevenNum / kInt8WideUnevenDen, up to
+/// which that rule takes the wide tiles of a call of at most l1_pass_max_mb
+/// rows: one row block, whose workers take whole column tiles, and one that
+/// takes no K passes its later calls request (native_int8_fields).  Past an
+/// eighth more (44, 72, 80 or 104 wide tiles on 32 threads) the wide calls
+/// ran as fast as the calls of 32 columns or slower there, with the weights
+/// in memory and in the cache; counts within it (560 wide tiles) and calls
+/// of more rows ran faster wide.
+constexpr int kInt8WideUnevenNum = 9;
+constexpr int kInt8WideUnevenDen = 8;
+
+/// The rows from which the per-channel tiles read an s8 source as u8 at
+/// int8_u8_src -1 on such a machine: from there the rewrite of the source
+/// cost less than the flips of the broadcasts, in wide calls and in calls
+/// of 32 columns.  From 24 to 63 rows the view ran 1 to 4 percent faster
+/// from most paths a build was launched from and 8 to 26 percent slower
+/// from others, on the calls of the widest weights.
+constexpr int kInt8U8SrcMinM = 64;
+
+/// The products of the call (M * N * K) per thread from which they do.  The
+/// rewrite is one more pass over the source, on the team where the source
+/// is that large: a time that does not shrink with N, where the flips it
+/// saves are one per broadcast, N / 32 or N / 64 of them a source quad.
+/// Below this bound the rewrite cost more than the flips where the weights
+/// lay in the cache (up to a third of the time of a call of a few columns);
+/// from it the view ran as fast or faster both there and with the weights
+/// in memory.
+constexpr int64_t kInt8U8SrcMinWork = int64_t {30} << 20;
+
+/// The rows from which the per-channel INT8 plans of the context's call take
+/// tiles of kNativeInt8WideCols columns and wide calls (native_int8_tile_
+/// cols), or 0 for none.
+int wide_min_m(const native_plan_ctx_t &c) {
+    const native_problem_t &p = c.p;
+    if (c.rd.cls != native_route_class_t::channel
+            || p.epilogue == native_epilogue_class_t::gated
+            || p.pack_nr != kNativeMaxCallCols || p.N % kNativeInt8WideCols != 0
+            || (c.hp.int8.cw_mask & kNativeInt8Cw32) == 0
+            || native_int8_ukernel_max_mr(kNativeInt8WideNv) < 1)
+        return 0;
+    if (c.hp.int8.wide_min_m >= 0) return c.hp.int8.wide_min_m;
+    return c.machine.int8_wide_dot ? kInt8WideMinM : 0;
+}
+
+/// Whether threads workers that take whole column tiles take the columns of
+/// N in tiles of kNativeInt8WideCols columns about as evenly as in tiles of
+/// half as many: the busiest takes ceil(tiles / threads) tiles of either,
+/// at most kInt8WideUnevenNum / kInt8WideUnevenDen times the columns.
+bool wide_tiles_even(int N, int threads) {
+    const int64_t wide = N / kNativeInt8WideCols;
+    const int64_t workers = std::max(1, threads);
+    const int64_t most_wide = (wide + workers - 1) / workers;
+    const int64_t most_narrow = (2 * wide + workers - 1) / workers;
+    return 2 * most_wide * kInt8WideUnevenDen
+            <= most_narrow * kInt8WideUnevenNum;
+}
+
+/// Whether the per-channel INT8 plans of the context's call take those
+/// tiles: from wide_min_m rows; by the rule (int8_wide_min_m -1) a call of
+/// at most l1_pass_max_mb rows only where the call's threads take the wide
+/// tiles of its N evenly.
+bool wide_tiles(const native_plan_ctx_t &c) {
+    const int min_m = wide_min_m(c);
+    if (min_m <= 0 || c.p.M < min_m) return false;
+    return c.hp.int8.wide_min_m >= 0 || c.p.M > c.hp.l1_pass_max_mb
+            || wide_tiles_even(c.p.N, c.threads);
+}
+
 /// The widths of an INT8 width mask, widest first.
 const char *cw_text(uint8_t mask) {
     static const char *const kText[] = {"-", "16", "32", "32/16"};
@@ -52,6 +127,10 @@ const char *cw_text(uint8_t mask) {
 }
 
 } // namespace
+
+int native_int8_tile_cols(const native_plan_ctx_t &c) {
+    return wide_tiles(c) ? kNativeInt8WideCols : native_pack_tile_cols(c);
+}
 
 native_schedule_terms_t native_int8_schedule_terms(
         const native_plan_ctx_t &c, const native_plan_t &q) {
@@ -89,22 +168,42 @@ void native_int8_fields(const native_plan_ctx_t &c, native_plan_t &q) {
     const int K = p.K;
     const int esz = c.esz;
     const int dt = c.dt;
+    const bool channel = c.rd.cls == native_route_class_t::channel;
+    // The calls of the tiles of kNativeInt8WideCols columns or more of a
+    // plan of wide calls take the rows of the kernels of that width.
+    q.int8.wide_rows = q.nr >= kNativeInt8WideCols && wide_tiles(c)
+            ? static_cast<uint8_t>(std::min(hp.int8.mr,
+                      native_int8_ukernel_max_mr(kNativeInt8WideNv)))
+            : uint8_t {0};
+    // The per-channel tiles read an s8 source as u8: by the rule on a
+    // machine of wide dots alone, by the key on any.
+    if (channel) {
+        const bool wide_dot = c.machine.int8_wide_dot;
+        // M * N * K >= kInt8U8SrcMinWork * threads, with no product an
+        // int64 cannot hold.
+        const int64_t per_k = (kInt8U8SrcMinWork * std::max(1, c.threads)
+                                      + std::max(1, K) - 1)
+                / std::max(1, K);
+        const bool pays = static_cast<int64_t>(p.M) * p.N >= per_k;
+        q.int8.src_u8 = hp.int8.u8_src > 0
+                || (hp.int8.u8_src < 0 && p.M >= kInt8U8SrcMinM && wide_dot
+                        && pays);
+    }
     // The INT8 form of the L1 pass, at the tile's pass width and rows per
     // call; equal passes in whole quads, a taller single row block's only
-    // where an L3 domain holds at most kNativeWideDomainCores cores.  Only the
-    // per-channel tile reads it.
-    if (c.rd.cls == native_route_class_t::channel && hp.int8.kc == 0
-            && c.on.l1_pass && q.nr > 0) {
-        const int cw = native_int8_col_width(q, q.nr);
-        const int rows = native_int8_call_rows(q, cw / 16);
+    // where an L3 domain holds at most kNativeWideDomainCores cores.  Only
+    // the per-channel tile reads it.
+    if (channel && hp.int8.kc == 0 && c.on.l1_pass && q.nr > 0) {
+        const int cw = native_int8_wide_col_width(q, q.nr);
+        const int rows = native_int8_wide_call_rows(q, cw / 16);
+        const bool tall = q.mb > hp.l1_pass_max_mb;
         if (native_l1_pass_rows(q, hp, rows, q.mb)
-                && (q.mb <= hp.l1_pass_max_mb || !c.machine.wide_domain)) {
+                && (!tall || !c.machine.wide_domain)) {
             const int pass_cols = native_int8_pass_cols(q);
             const int64_t per_k = static_cast<int64_t>(pass_cols) + rows;
-            const int64_t fit = q.mb > hp.l1_pass_max_mb
-                    ? native_fit_pass_k(
-                              p, uarch, q.threads, dt, q.mb, esz, pass_cols)
-                    : 0;
+            const int64_t fit = tall ? native_fit_pass_k(p, uarch, q.threads,
+                                               dt, q.mb, esz, pass_cols)
+                                     : 0;
             const int pct = native_l1_pass_pct(
                     c, q, pass_cols, native_l1_rule_t::int8_fit);
             const int64_t l1 = fit > 0
@@ -134,8 +233,8 @@ native_plan_t native_int8_model_plan(
     if (!native_plan_cost_int8(p) || q.nr < kNativeMaxCallCols
             || q.n_tiles < q.threads)
         return q;
-    const int cw = native_int8_col_width(q, q.nr);
-    const int rows = native_int8_call_rows(q, cw / 16);
+    const int cw = native_int8_wide_col_width(q, q.nr);
+    const int rows = native_int8_wide_call_rows(q, cw / 16);
     if (rows < 1 || hp.int8.mr < kNativeMaxCallRows || q.m_blocks != 1)
         return q;
     // Two row groups of half an even team each where they divide the column
@@ -208,6 +307,19 @@ const char *native_int8_tile_misfit(const native_plan_t &q,
     }
     if (q.int8.pass_quads < 0 || q.int8.pass_budget < 0)
         return "int8_pass_quads or int8_pass_budget is negative";
+    // Wide calls and the u8 view of an s8 source are the per-channel tile's,
+    // on the kernels of kNativeInt8WideNv vectors.
+    if ((q.int8.wide_rows > 0 || q.int8.src_u8)
+            && rd.cls != native_route_class_t::channel)
+        return "wide calls or the u8 source view outside a per-channel plan";
+    if (q.int8.wide_rows > 0
+            && (select_native_int8_ukernel(
+                        rd.format, q.int8.wide_rows, kNativeInt8WideNv, false)
+                            == nullptr
+                    || select_native_int8_ukernel(rd.format, q.int8.wide_rows,
+                               kNativeInt8WideNv, true)
+                            == nullptr))
+        return "no INT8 kernel of 64 columns for the rows of a wide call";
     return nullptr;
 }
 
@@ -234,6 +346,15 @@ void native_int8_plan_line_tile(
         const native_plan_line_t &l, const native_plan_t &q, std::string &out) {
     native_int8_plan_line_head(l, q, out);
     if (l.decision.scheme != native_int8_scheme_t::per_channel) return;
+    // A plan of wide calls names their rows; one whose tiles read an s8
+    // source as u8 says so: the tiles' fields, as the K pass, also of a call
+    // on the GEMV kernels.
+    char field[kNativePlanLineFieldChars];
+    if (q.int8.wide_rows > 0) {
+        std::snprintf(field, sizeof(field), " int8_wide=%d", q.int8.wide_rows);
+        out += field;
+    }
+    if (q.int8.src_u8) out += " int8_src=u8";
     // "rule" or an int: a sign, up to 10 digits and the NUL.
     constexpr int kPassChars = std::numeric_limits<int>::digits10 + 3;
     char pass[kPassChars] = "rule";

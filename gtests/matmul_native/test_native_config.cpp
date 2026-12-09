@@ -39,6 +39,7 @@
 
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
@@ -505,15 +506,18 @@ TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
             // -1: col_groups by the schedule, cm_tall_pct by the L3 domain,
             // cm_stream_cycles by the machine model (0 is a rate), int4_l1_pct
             // and l1_pct by the L2 of the plan's threads, int8_blocks_min_m by
-            // the tile's slab and the L3 domain; row_unit 12: the rules' unit,
-            // which the cost model's row groups of short calls replace by
-            // cm_short_rows.
+            // the tile's slab and the L3 domain, int8_wide_min_m and
+            // int8_u8_src by the machine's INT8 dot rate; row_unit 12: the
+            // rules' unit, which the cost model's row groups of short calls
+            // replace by cm_short_rows.
             const std::string name = k.name;
             const int64_t auto_value = name == "row_unit" ? 12
                     : name == "col_groups" || name == "cm_tall_pct"
                             || name == "cm_stream_cycles"
                             || name == "int4_l1_pct" || name == "l1_pct"
                             || name == "int8_blocks_min_m"
+                            || name == "int8_wide_min_m"
+                            || name == "int8_u8_src"
                     ? -1
                     : 0;
             EXPECT_EQ(v, auto_value) << k.name;
@@ -783,7 +787,7 @@ TEST(NativeConfigValidate, KPassesOfAPlanEndAtK) {
 
 TEST(NativeConfigValidate, RejectsEachRule) {
     if (!has_isa()) GTEST_SKIP() << "the CPU lacks AVX512-BF16 or AVX512-VNNI";
-    const UarchParams &u = detect_uarch();
+    const UarchParams u = native_brgemm_test::native_example_uarch();
     const native_problem_t bp = problem(256, 4096, 4096, true, 24);
     const native_plan_t b = heuristic_plan(bp, u, heuristic_params_t {});
     ASSERT_EQ(validate_native_plan(b, bp), nullptr);
@@ -3268,10 +3272,10 @@ nlohmann::ordered_json key_json(const native_config_key_t &k) {
 const char *const kPlanLineFields[] = {"M", "N", "K", "pack_nr", "nr", "mb",
         "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
         "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-        "sb_blocks", "int8_rows", "int8_cw", "int8_scheme", "direct", "wei",
-        "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
-        "source", "cfg", "team", "padded_n", "pairing", "gemv_threads",
-        "gemv_blocks"};
+        "sb_blocks", "int8_rows", "int8_cw", "int8_wide", "int8_src",
+        "int8_scheme", "direct", "wei", "gs", "order", "pass_budget",
+        "int8_pass", "dequant_bias", "copy_block", "source", "cfg", "team",
+        "padded_n", "pairing", "gemv_threads", "gemv_blocks"};
 
 /// The values of the plan line's gemv field: the GEMV kernels an M = 1 call
 /// runs on, by its type, and none for a call on the tiles.
@@ -3351,7 +3355,8 @@ nlohmann::ordered_json schema_json() {
             {"dot_source",
                     kNativeDotSourceNames[static_cast<int>(u.dot_source)]},
             {"mem_cycles", u.mem_cycles}, {"stream_cycles", u.stream_cycles},
-            {"priced", native_dot_prices(u)}};
+            {"priced", native_dot_prices(u)},
+            {"int8_wide_dot", u.int8_wide_dot}};
     const native_accel_terms_t &a = native_plan_accel();
     nlohmann::ordered_json accel_rate = nlohmann::ordered_json::object();
     for (int i = 0; i < kNativeAccelOps; ++i)
@@ -3467,10 +3472,16 @@ nlohmann::ordered_json schema_json() {
                 {"engine", kNativeEngineNames[static_cast<int>(c.engine)]},
                 {"tile_mt", c.tile_mt}, {"tile_nt", c.tile_nt}});
     doc["kernels"] = kernels;
+    // The wide calls of the per-channel INT8 tile: their columns, two pack
+    // blocks under one broadcast of each source quad, and the rows of the
+    // kernels of that width.
+    doc["int8_wide"] = {{"cols", kNativeInt8WideCols},
+            {"max_mr", native_int8_ukernel_max_mr(kNativeInt8WideNv)}};
     // The items of a version 3 file's uarch block: per path its fields, then
-    // the memory terms, which a file gives both of, the accel terms (a rate
-    // per op, "accel_<op>_rate", and the other terms) and the hardware keys
-    // the model binds to.
+    // the memory terms, which a file gives both of, the items of the
+    // machine's identity (0 or 1 each), the accel terms (a rate per op,
+    // "accel_<op>_rate", and the other terms) and the hardware keys the
+    // model binds to.
     const nlohmann::ordered_json cycles
             = {{"min", 1}, {"max", kNativeUarchMaxCycles}, {"whole", true}};
     nlohmann::ordered_json memory = nlohmann::ordered_json::object();
@@ -3499,7 +3510,9 @@ nlohmann::ordered_json schema_json() {
                             {"chains",
                                     {{"min", 1}, {"max", kNativeUarchMaxChains},
                                             {"whole", true}}}}},
-            {"memory", memory}, {"accel", accel_items},
+            {"memory", memory},
+            {"flags", std::vector<std::string> {kNativeUarchInt8WideDotKey}},
+            {"accel", accel_items},
             {"hardware",
                     std::vector<std::string>(
                             std::begin(kNativeModelHardwareKeys),
@@ -3742,6 +3755,22 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(key("int8_blocks_min_m").value("auto", json()), -1);
     EXPECT_EQ(key("int8_blocks_min_m").value("min", json()), -1);
     EXPECT_EQ(key("int8_blocks_min_m").value("bits", json()), "same");
+    // The wide calls of the per-channel tile and its u8 view of an s8 source
+    // follow the machine's INT8 dot rate. Neither changes the bits.
+    for (const char *name : {"int8_wide_min_m", "int8_u8_src"}) {
+        EXPECT_EQ(key(name).value("default", json()), "int8_dot") << name;
+        EXPECT_EQ(key(name).value("auto", json()), -1) << name;
+        EXPECT_EQ(key(name).value("min", json()), -1) << name;
+        EXPECT_EQ(key(name).value("applies", json()), "int8") << name;
+        EXPECT_EQ(key(name).value("kind", json()), "param") << name;
+        EXPECT_EQ(key(name).value("bits", json()), "same") << name;
+    }
+    EXPECT_EQ(key("int8_u8_src").value("max", json()), 1);
+    EXPECT_EQ(doc.at("int8_wide").at("cols"), kNativeInt8WideCols);
+    EXPECT_EQ(doc.at("int8_wide").at("max_mr"),
+            native_int8_ukernel_max_mr(kNativeInt8WideNv));
+    EXPECT_EQ(doc.at("uarch").at("int8_wide_dot"),
+            native_plan_uarch().int8_wide_dot);
     // The cost model's inputs and its row-group bounds apply to BF16 and
     // per-channel INT8 plans, its stream rules to BF16 and its INT8 rule to
     // INT8; the dot products a cycle default to the machine model's
@@ -3777,7 +3806,9 @@ TEST(NativeConfigSchema, SchemaDump) {
         EXPECT_EQ(key(name).value("kind", json()), "param") << name;
     }
     // The INT8 schemes a key applies to: the per-group tile reads neither
-    // the K pass nor the bias placement; the cost model's switch, margin and
+    // the K pass nor the bias placement, and takes neither wide calls nor
+    // the u8 view of an s8 source; the cost
+    // model's switch, margin and
     // the inputs of its price apply to both (it prices the per-group tile of
     // an s4 weight), its row-group bounds and INT8 rule to per-channel calls
     // and its s4 row blocks to per-group calls.
@@ -3785,6 +3816,7 @@ TEST(NativeConfigSchema, SchemaDump) {
     for (const json &e : k) {
         const std::string name = e.at("name");
         const bool per_channel = name == "int8_kc" || name == "int8_l2_pct"
+                || name == "int8_wide_min_m" || name == "int8_u8_src"
                 || name == "bias_in_dequant" || name == "min_pass_k"
                 || name == "l1_pass" || name == "l1_pct"
                 || name == "l1_pass_max_mb" || name == "cm_reuse_pct"
@@ -3996,6 +4028,16 @@ TEST(NativeConfigSchema, SchemaDump) {
         EXPECT_FALSE(takes(it.key(), hi + 1));
         EXPECT_FALSE(takes(it.key(), lo + 0.5));
     }
+    // The items of the machine's identity: 0 or 1 each.
+    EXPECT_EQ(uk.at("flags"), json::array({"int8_wide_dot"}));
+    for (const json &flag : uk.at("flags")) {
+        const std::string key = flag.get<std::string>();
+        EXPECT_TRUE(takes(key, 0));
+        EXPECT_TRUE(takes(key, 1));
+        EXPECT_FALSE(takes(key, -1));
+        EXPECT_FALSE(takes(key, 2));
+        EXPECT_FALSE(takes(key, 0.5));
+    }
     // The accel items: a rate per op above 0 and at most its max, then the
     // other terms, whole numbers in their ranges.
     const json &accel = uk.at("accel");
@@ -4038,7 +4080,8 @@ TEST(NativeConfigSchema, PlanLineFields) {
             {{"ZENDNNL_API_LOG_LEVEL", "4"},
                     {"ZENDNNL_MATMUL_NATIVE_CONFIG",
                             "m=3:schedule=blocks;m=1,n=96:gemv_blocks=1;"
-                            "m=200:schedule=slice,sb_kib=1"}},
+                            "m=200:schedule=slice,sb_kib=1;"
+                            "m=24:nr=64,int8_wide_min_m=1,int8_u8_src=1"}},
             [] {
         const line_call_t calls[] = {
                 {"bf16, padded columns", data_type_t::bf16, 8, 40, 64},
@@ -4047,6 +4090,8 @@ TEST(NativeConfigSchema, PlanLineFields) {
                 {"bf16, gated", data_type_t::bf16, 8, 128, 64, 0, false,
                         mm::matmul_gated_act_t::silu_and_mul},
                 {"s8, per column", data_type_t::s8, 8, 64, 64},
+                {"s8, per column, wide calls of a u8 view", data_type_t::s8, 24,
+                        128, 64},
                 {"s8, per group", data_type_t::s8, 8, 64, 128, 4, true},
                 {"s4", data_type_t::s4, 8, 64, 128, 2},
                 {"f16", data_type_t::f16, 8, 64, 64},
@@ -4148,8 +4193,8 @@ TEST(NativeConfigSchema, TheTunerFollowsThePlanner) {
             = ": tools/native_brgemm_tuning does not follow the "
               "planner (refresh_fixtures.sh, then its tests)";
     for (const char *member : {"format", "version", "match_keys", "features",
-                 "rule_ops", "formats", "families", "tuning_file", "plan_line",
-                 "plan_line_gemv"})
+                 "rule_ops", "formats", "families", "int8_wide", "tuning_file",
+                 "plan_line", "plan_line_gemv"})
         EXPECT_EQ(tuner.value(member, json()), live.at(member))
                 << member << fix;
     const json &keys = live.at("keys");

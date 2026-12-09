@@ -726,7 +726,8 @@ TEST_P(NativeBrgemmInt8PerGroup, MatchesReferenceOrder) {
         EXPECT_EQ(bad, 0u) << "elements outside the f64 bound";
     }
 
-    // The default route sym-quantizes a per-token or per-group source scale
+    // The implicit INT8 route (native where its ISA is available, otherwise
+    // the legacy default) sym-quantizes a per-token or per-group source scale
     // of more than one element, with one type for both scales, and its GEMM
     // takes alpha and beta as integers; a process-wide algorithm replaces it.
     if (src_scale_count(c) == 1 || c.src_scale_dt != c.wei_scale_dt
@@ -742,8 +743,7 @@ TEST_P(NativeBrgemmInt8PerGroup, MatchesReferenceOrder) {
     dc.params.weight_cache_type = 0;
     {
         const nt::algo_pin_t unset(matmul_algo_t::none);
-        ASSERT_FALSE(nt::native_selected(dc.params))
-                << "the default route is native";
+        ASSERT_EQ(nt::native_selected(dc.params), nat::native_int8_isa());
         ASSERT_EQ(nt::run_matmul(dc), status_t::success) << "default route";
     }
     const bool f32 = c.dst == kF32;

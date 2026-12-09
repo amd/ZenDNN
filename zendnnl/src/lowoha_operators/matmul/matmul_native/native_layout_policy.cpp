@@ -62,9 +62,13 @@ bool native_bf16_isa() {
     return native_base_isa() && detect_uarch().avx512bf16;
 }
 
+bool native_int8_isa() {
+    return native_base_isa() && detect_uarch().avx512vnni;
+}
+
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo,
-        bool native_bf16_available) {
+        bool native_bf16_available, bool native_int8_available) {
     packed_format resolved
             = resolve_packed_format(tag, wei_dtype, configured_algo);
     const bool implicit_dtype_default = tag.format == packed_format::any
@@ -73,13 +77,16 @@ packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
     if (implicit_dtype_default && wei_dtype == data_type_t::bf16
             && !native_bf16_available)
         resolved = packed_format::aocl_dlp;
+    if (implicit_dtype_default && wei_dtype == data_type_t::s8
+            && !native_int8_available)
+        resolved = packed_format::aocl_dlp;
     return resolved;
 }
 
 packed_format resolve_runtime_packed_format(const reorder_format_tag &tag,
         data_type_t wei_dtype, common::matmul_algo_t configured_algo) {
-    return resolve_runtime_packed_format(
-            tag, wei_dtype, configured_algo, native_bf16_isa());
+    return resolve_runtime_packed_format(tag, wei_dtype, configured_algo,
+            native_bf16_isa(), native_int8_isa());
 }
 
 native_layout_decision_t decide_native_layout(const native_layout_query_t &q) {

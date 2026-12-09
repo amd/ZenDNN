@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -348,16 +349,18 @@ nat::GemmDescriptor make_desc(int M, int N, int K, int lda, bool transA,
 }
 
 /// check_int8_call, then prepare_int8_call with the copy sizes of
-/// int8_plan(), on decide_int8_call's decision, as the looper does.
+/// int8_plan(), on decide_int8_call's decision, as the looper does; with
+/// u8_view, as it does for a plan whose tiles read an s8 source as u8.
 status_t prepare(const nat::GemmDescriptor &desc, const matmul_params &params,
-        const void *src, nat::native_int8_call_t &call) {
+        const void *src, nat::native_int8_call_t &call, bool u8_view = false) {
     const nat::native_int8_decision_t d
             = nat::decide_int8_call(desc, params, nullptr);
     const status_t st = nat::check_int8_call(desc, params, d);
     if (st != status_t::success) return st;
     return nat::prepare_int8_call(desc, params, d,
             native_brgemm_test::int8_route_of(desc, params, d), src,
-            int8_plan().copy_block, int8_plan().copy_par_min, call);
+            int8_plan().copy_block, int8_plan().copy_par_min, call, nullptr,
+            u8_view);
 }
 
 /// Gives call the bias (of type bias_dt) the way native_brgemm_execute does
@@ -557,6 +560,43 @@ std::vector<StaticCase> static_cases() {
         v.push_back(c);
     }
     return v;
+}
+
+TEST(NativeBrgemmInt8SourceCopy, VectorEndIsSafeAtTheNativeKLimit) {
+    constexpr int kMaxS8K = std::numeric_limits<int32_t>::max() / 4 * 4;
+    static_assert(kMaxS8K == 2147483644);
+    EXPECT_EQ(nat::int8_full_vector_bytes(2147483584), 2147483584);
+    EXPECT_EQ(nat::int8_full_vector_bytes(kMaxS8K), 2147483584);
+    EXPECT_EQ(kMaxS8K - nat::int8_full_vector_bytes(kMaxS8K), 60);
+}
+
+TEST(NativeBrgemmInt8Default, UnscaledS32KeepsExactIntegerBits) {
+    NATIVE_BRGEMM_INT8_SKIP_IF_NO_VNNI();
+    constexpr int M = 2, N = 32, K = 1024;
+    constexpr int32_t expected = 33161985;
+    std::vector<uint8_t> src(static_cast<size_t>(M) * K, 255);
+    std::vector<int8_t> weight(static_cast<size_t>(K) * N, 127);
+    for (int n = 0; n < N; ++n)
+        weight[n] = 126;
+    std::vector<int32_t> dst(static_cast<size_t>(M) * N, 0);
+
+    native_brgemm_test::call_t call;
+    call.M = M;
+    call.N = N;
+    call.K = K;
+    call.src = src.data();
+    call.wei = weight.data();
+    call.dst = dst.data();
+    call.params.dtypes.src = data_type_t::u8;
+    call.params.dtypes.wei = data_type_t::s8;
+    call.params.dtypes.dst = data_type_t::s32;
+
+    const native_brgemm_test::algo_pin_t pin(
+            zendnnl::common::matmul_algo_t::none);
+    EXPECT_FALSE(native_brgemm_test::native_selected(call.params));
+    ASSERT_EQ(native_brgemm_test::run_matmul(call), status_t::success);
+    for (const int32_t value : dst)
+        EXPECT_EQ(value, expected);
 }
 
 class NativeBrgemmInt8Static : public ::testing::TestWithParam<StaticCase> {};
@@ -937,28 +977,304 @@ TEST(NativeBrgemmInt8Tile, AlphaBetaFollowReferenceOrder) {
 }
 
 TEST(NativeBrgemmInt8Tile, KernelTable) {
-    for (int nv : {1, 2}) {
+    const nat::native_format_t s8 = nat::native_format_t::s8;
+    for (int nv : {1, 2, nat::kNativeInt8WideNv}) {
+        // The kernels of four vectors keep their accumulators, the weight
+        // vectors and the broadcast in the 32 registers at up to 6 rows.
         const int max_mr = nat::native_int8_ukernel_max_mr(nv);
-        EXPECT_GE(max_mr, 6);
+        EXPECT_EQ(max_mr, nv == nat::kNativeInt8WideNv ? 6 : 12);
         for (bool sgn : {false, true}) {
-            EXPECT_EQ(nat::select_native_int8_ukernel(
-                              nat::native_format_t::s8, 0, nv, sgn),
+            EXPECT_EQ(nat::select_native_int8_ukernel(s8, 0, nv, sgn), nullptr);
+            EXPECT_EQ(nat::select_native_int8_ukernel(s8, max_mr + 1, nv, sgn),
                     nullptr);
-            EXPECT_EQ(nat::select_native_int8_ukernel(
-                              nat::native_format_t::s8, max_mr + 1, nv, sgn),
-                    nullptr);
-            for (int mr = 1; mr <= max_mr; ++mr)
-                EXPECT_NE(nat::select_native_int8_ukernel(
-                                  nat::native_format_t::s8, mr, nv, sgn),
-                        nullptr);
+            for (int mr = 1; mr <= max_mr; ++mr) {
+                const nat::native_int8_ukernel_fn_t fn
+                        = nat::select_native_int8_ukernel(s8, mr, nv, sgn);
+                EXPECT_NE(fn, nullptr);
+                EXPECT_NE(
+                        fn, nat::select_native_int8_ukernel(s8, mr, nv, !sgn));
+            }
         }
     }
-    for (int nv : {3, 4}) {
+    for (int nv : {0, 3, 5, 8}) {
         EXPECT_EQ(nat::native_int8_ukernel_max_mr(nv), 0);
-        EXPECT_EQ(nat::select_native_int8_ukernel(
-                          nat::native_format_t::s8, 1, nv, false),
-                nullptr);
+        EXPECT_EQ(nat::select_native_int8_ukernel(s8, 1, nv, false), nullptr);
     }
+}
+
+// A wide call, 64 columns of two adjacent blocks under one broadcast of each
+// source quad, gives the bits of the two calls of 32 columns of its blocks:
+// for every row count, either source, with and without a bias, over all of K
+// and in passes of partial sums.
+TEST(NativeBrgemmInt8Tile, WideKernelSumsAsTheCallsOfItsBlocks) {
+    NATIVE_BRGEMM_INT8_SKIP_IF_NO_VNNI();
+    constexpr int kN = nat::kNativeInt8WideCols, kRows = 6, kLdaPad = 12;
+    const nat::native_format_t s8 = nat::native_format_t::s8;
+    ASSERT_EQ(nat::native_int8_ukernel_max_mr(nat::kNativeInt8WideNv), kRows);
+    for (const int K : {4, 28, 260, 1024}) {
+        std::mt19937 rng(static_cast<uint32_t>(K));
+        CkWeight w = make_weight(K, kN, 32, true, false, rng);
+        const nat::native_weight_view_t &view = w.view;
+        const int quads = view.k_groups;
+        const int lda = K + kLdaPad;
+        std::vector<uint8_t> a(static_cast<size_t>(kRows) * lda);
+        std::uniform_int_distribution<int> byte(0, 255);
+        for (auto &b : a)
+            b = static_cast<uint8_t>(byte(rng));
+        const std::vector<float> wei_scale
+                = random_floats(kN, 0.001f, 0.05f, rng);
+        const std::vector<float> bias = random_floats(kN, -2.0f, 2.0f, rng);
+        const std::vector<float> src_scale
+                = random_floats(kRows, 0.001f, 0.05f, rng);
+        int32_t zp[kRows];
+        for (int32_t &z : zp)
+            z = byte(rng);
+        int32_t sums[kN];
+        std::copy(view.col_sum(0), view.col_sum(0) + 32, sums);
+        std::copy(view.col_sum(32), view.col_sum(32) + 32, sums + 32);
+        const int8_t *const b0
+                = reinterpret_cast<const int8_t *>(view.column(0));
+        const size_t next = view.column_distance(0, 32);
+        for (int mr = 1; mr <= kRows; ++mr)
+            for (const bool sgn : {false, true})
+                for (const bool has_bias : {false, true})
+                    for (const int passes : {1, 3}) {
+                        if (passes > quads) continue;
+                        nat::native_int8_ukernel_args_t args;
+                        args.A = a.data();
+                        args.lda = lda;
+                        args.b_stride = view.group_stride();
+                        args.zp = zp;
+                        args.src_scale = src_scale.data();
+                        args.ldc = kN;
+                        std::vector<float> wide(
+                                static_cast<size_t>(mr) * kN, -1.0f);
+                        std::vector<float> blocks = wide;
+                        for (int pass = 0; pass < passes; ++pass) {
+                            const int k0 = quads * pass / passes;
+                            args.k_quads = quads * (pass + 1) / passes - k0;
+                            args.first_pass = pass == 0;
+                            args.last_pass = pass + 1 == passes;
+                            args.A = a.data() + static_cast<size_t>(k0) * 4;
+                            // The wide call, whose second block lies
+                            // next after its first.
+                            args.B = b0
+                                    + static_cast<size_t>(k0) * args.b_stride;
+                            args.b_next = next;
+                            args.col_sum = sums;
+                            args.wei_scale = wei_scale.data();
+                            args.bias = has_bias ? bias.data() : nullptr;
+                            args.C = wide.data();
+                            args.partial = passes > 1
+                                    ? reinterpret_cast<int32_t *>(args.C)
+                                    : nullptr;
+                            nat::select_native_int8_ukernel(
+                                    s8, mr, nat::kNativeInt8WideNv, sgn)(args);
+                            // The calls of its two blocks.
+                            args.b_next = 0;
+                            for (int b = 0; b < 2; ++b) {
+                                args.B = reinterpret_cast<const int8_t *>(
+                                                 view.column(32 * b))
+                                        + static_cast<size_t>(k0)
+                                                * args.b_stride;
+                                args.col_sum = view.col_sum(32 * b);
+                                args.wei_scale = wei_scale.data() + 32 * b;
+                                args.bias = has_bias ? bias.data() + 32 * b
+                                                     : nullptr;
+                                args.C = blocks.data() + 32 * b;
+                                args.partial = passes > 1
+                                        ? reinterpret_cast<int32_t *>(args.C)
+                                        : nullptr;
+                                nat::select_native_int8_ukernel(s8, mr, 2, sgn)(
+                                        args);
+                            }
+                        }
+                        EXPECT_TRUE(same_bits(wide, blocks, kN))
+                                << "K " << K << " rows " << mr << " signed "
+                                << sgn << " bias " << has_bias << " passes "
+                                << passes;
+                    }
+    }
+}
+
+/// compute_int8_tile over all of M x N under plan, in tiles of mb rows by nr
+/// columns, column tile by column tile.
+std::vector<float> run_plan(const nat::native_plan_t &plan,
+        const nat::native_int8_call_t &call,
+        const nat::native_weight_view_t &view, int M, int mb, int nr) {
+    const int N = view.N;
+    std::vector<float> out(static_cast<size_t>(M) * N, -1.0f);
+    std::vector<float> scratch(static_cast<size_t>(mb) * nr);
+    for (int n0 = 0; n0 < N; n0 += nr)
+        for (int m0 = 0; m0 < M; m0 += mb) {
+            const int rows = std::min(mb, M - m0);
+            nat::compute_int8_tile(plan, call, view, m0, rows, n0, nr,
+                    scratch.data(), nr, nullptr);
+            for (int r = 0; r < rows; ++r)
+                std::memcpy(out.data() + static_cast<size_t>(m0 + r) * N + n0,
+                        scratch.data() + static_cast<size_t>(r) * nr,
+                        sizeof(float) * nr);
+        }
+    return out;
+}
+
+// The tiles of a plan of wide calls and of the u8 view of an s8 source give
+// the bits of the built-in plan's tiles
+// (and of the integer reference): for tiles of 64 and 128 columns, every
+// row count of the wide kernels, K passes, row blocks of one call and of
+// several, either source and a bias in the dequantization.
+TEST(NativeBrgemmInt8Tile, WideCallsAndTheU8ViewKeepTheBits) {
+    NATIVE_BRGEMM_INT8_SKIP_IF_NO_VNNI();
+    struct shape_t {
+        int M, N, K;
+    };
+    size_t runs = 0;
+    for (const shape_t &sh : {shape_t {37, 192, 1028}, shape_t {7, 128, 64},
+                 shape_t {64, 256, 260}, shape_t {13, 64, 4}})
+        for (const bool sgn : {true, false}) {
+            const int M = sh.M, N = sh.N, K = sh.K;
+            std::mt19937 rng(static_cast<uint32_t>(M * 131 + N + K + sgn));
+            CkWeight w = make_weight(K, N, 32, true, false, rng);
+            std::vector<uint8_t> src(static_cast<size_t>(M) * K);
+            std::vector<int> a(src.size());
+            std::uniform_int_distribution<int> byte(0, 255);
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<uint8_t>(byte(rng));
+                a[i] = sgn ? static_cast<int>(static_cast<int8_t>(src[i]))
+                           : static_cast<int>(src[i]);
+            }
+            const std::vector<uint8_t> given = src;
+            matmul_params params;
+            params.dtypes.src = sgn ? data_type_t::s8 : data_type_t::u8;
+            params.dtypes.wei = data_type_t::s8;
+            params.dtypes.dst = data_type_t::f32;
+            params.dtypes.bias = data_type_t::f32;
+            auto &qp = params.quant_params;
+            Dequant d;
+            QuantValues src_scale, wei_scale, bias;
+            qp.src_scale.buff = src_scale.store(
+                    random_floats(M, 0.001f, 0.05f, rng), data_type_t::f32);
+            qp.src_scale.dt = data_type_t::f32;
+            qp.src_scale.dims = {M, 1};
+            d.src_scale = src_scale.rounded.data();
+            d.src_scale_stride = 1;
+            ZpValues zp;
+            if (!sgn) {
+                qp.src_zp.buff = zp.store({117}, data_type_t::s32);
+                qp.src_zp.dt = data_type_t::s32;
+                qp.src_zp.dims = {1, 1};
+                d.zp = zp.logical.data();
+            }
+            qp.wei_scale.buff = wei_scale.store(
+                    random_floats(N, 0.001f, 0.05f, rng), data_type_t::bf16);
+            qp.wei_scale.dt = data_type_t::bf16;
+            qp.wei_scale.dims = {1, N};
+            d.wei_scale = wei_scale.rounded.data();
+            d.wei_scale_stride = 1;
+            const void *bias_ptr = bias.store(
+                    random_floats(N, -2.0f, 2.0f, rng), data_type_t::f32);
+            d.bias = bias.rounded.data();
+
+            const auto desc = make_desc(
+                    M, N, K, K, false, params.dtypes.src, data_type_t::f32, 1);
+            nat::native_int8_call_t plain, view;
+            ASSERT_EQ(prepare(desc, params, src.data(), plain),
+                    status_t::success);
+            ASSERT_EQ(prepare(desc, params, src.data(), view, true),
+                    status_t::success);
+            ASSERT_TRUE(
+                    take_bias(desc, params, bias_ptr, data_type_t::f32, plain));
+            ASSERT_TRUE(
+                    take_bias(desc, params, bias_ptr, data_type_t::f32, view));
+            // Only an s8 source has a u8 view; the caller's bytes stay.
+            EXPECT_FALSE(plain.src_flipped);
+            EXPECT_EQ(view.src_flipped, sgn);
+            EXPECT_EQ(src, given);
+
+            const auto base = run_tiles(plain, w.view, M, 24, 32, 1);
+            EXPECT_TRUE(same_bits(base, reference(a, M, K, w, sgn, d), N));
+            for (const int nr : {64, 128}) {
+                if (N % nr != 0) continue;
+                for (const int wide_rows : {0, 1, 4, 6})
+                    for (const int quads : {0, 1, 5})
+                        for (const int mb : {5, 24, M})
+                            for (const bool flipped : {false, true}) {
+                                nat::native_plan_t plan = int8_plan();
+                                plan.nr = nr;
+                                plan.mb = mb;
+                                plan.m_blocks = (M + mb - 1) / mb;
+                                plan.n_tiles = N / nr;
+                                plan.threads = 1;
+                                plan.int8.wide_rows
+                                        = static_cast<uint8_t>(wide_rows);
+                                plan.int8.pass_quads = quads;
+                                const auto got
+                                        = run_plan(plan, flipped ? view : plain,
+                                                w.view, M, mb, nr);
+                                ++runs;
+                                EXPECT_TRUE(same_bits(got, base, N))
+                                        << "M " << M << " N " << N << " K " << K
+                                        << " signed " << sgn << " nr " << nr
+                                        << " wide rows " << wide_rows
+                                        << " quads " << quads << " mb " << mb
+                                        << " u8 view " << flipped;
+                            }
+            }
+        }
+    EXPECT_GT(runs, 0u);
+}
+
+// An s8 source whose zero-point term needs the wide kernel is not rewritten
+// as u8.  That kernel adds the 128 only while the source stays signed; the
+// rewrite would drop it.  A zero point the narrow term holds still takes
+// the rewrite, and either way the view has the bits of the signed call.
+TEST(NativeBrgemmInt8Tile, U8ViewKeepsAWideZeroPointSigned) {
+    NATIVE_BRGEMM_INT8_SKIP_IF_NO_VNNI();
+    const int M = 32, N = 64, K = 4096;
+    std::mt19937 rng(966);
+    CkWeight w = make_weight(K, N, 32, true, false, rng);
+    std::vector<uint8_t> src(static_cast<size_t>(M) * K);
+    std::vector<int> a(src.size());
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>(byte(rng));
+        a[i] = static_cast<int>(static_cast<int8_t>(src[i]));
+    }
+    matmul_params params;
+    params.dtypes.src = data_type_t::s8;
+    params.dtypes.wei = data_type_t::s8;
+    params.dtypes.dst = data_type_t::f32;
+    auto &qp = params.quant_params;
+    QuantValues src_scale, wei_scale;
+    qp.src_scale.buff
+            = src_scale.store(std::vector<float>(M, 0.01f), data_type_t::f32);
+    qp.src_scale.dt = data_type_t::f32;
+    qp.src_scale.dims = {M, 1};
+    qp.wei_scale.buff
+            = wei_scale.store(std::vector<float>(N, 0.01f), data_type_t::f32);
+    qp.wei_scale.dt = data_type_t::f32;
+    qp.wei_scale.dims = {1, N};
+    const auto desc = make_desc(
+            M, N, K, K, false, data_type_t::s8, data_type_t::f32, 1);
+    const auto check = [&](int32_t z, bool wide) {
+        SCOPED_TRACE(z);
+        ZpValues zp;
+        qp.src_zp.buff = zp.store({z}, data_type_t::s32);
+        qp.src_zp.dt = data_type_t::s32;
+        qp.src_zp.dims = {1, 1};
+        nat::native_int8_call_t plain, view;
+        ASSERT_EQ(prepare(desc, params, src.data(), plain), status_t::success);
+        ASSERT_EQ(prepare(desc, params, src.data(), view, true),
+                status_t::success);
+        EXPECT_EQ(plain.wide_zp, wide);
+        EXPECT_EQ(view.wide_zp, wide);
+        EXPECT_FALSE(plain.src_flipped);
+        EXPECT_EQ(view.src_flipped, !wide);
+        const auto got = run_tiles(view, w.view, M, M, 32, 1);
+        EXPECT_TRUE(same_bits(got, run_tiles(plain, w.view, M, M, 32, 1), N));
+    };
+    check(117, false);
+    check(20000, true);
 }
 
 // ── Against the custom-kernel INT8 microkernel on the same operands ───────
@@ -1370,6 +1686,125 @@ DynamicSetup make_dynamic(int M, int K, int N, bool asym, std::mt19937 &rng) {
     s.zp.assign(M, 0);
     s.wei_scale = random_floats(N, 0.001f, 0.05f, rng);
     return s;
+}
+
+// The u8 view of an s8 source: prepare_int8_call rewrites each byte of the
+// source of a per-channel call as s8 + 128, once: in place where the call
+// owns the bytes (a source it quantized to s8, or copied to pad K or to
+// make it row-major), else in a copy, the caller's bytes as they were; the
+// zero bytes that pad K become 128, which is zero against the zero weight
+// bytes there.  A u8 source, one the call quantizes to u8 and a per-group
+// call have none.
+TEST(NativeBrgemmInt8Dynamic, U8ViewRewritesAnS8SourceOnce) {
+    NATIVE_BRGEMM_INT8_SKIP_IF_NO_VNNI();
+    const int N = 64;
+    // A source the caller gives.
+    for (const bool sgn : {true, false})
+        for (const int K : {64, 61})
+            for (const bool transA : {false, true})
+                for (const int M : {1, 5, 70}) {
+                    std::mt19937 rng(static_cast<uint32_t>(
+                            K * 7 + M + (transA ? 1000 : 0)));
+                    const int lda = (transA ? M : K) + 3;
+                    std::vector<uint8_t> src(
+                            static_cast<size_t>(transA ? K : M) * lda);
+                    std::uniform_int_distribution<int> byte(0, 255);
+                    for (auto &b : src)
+                        b = static_cast<uint8_t>(byte(rng));
+                    const std::vector<uint8_t> given = src;
+                    matmul_params params;
+                    params.dtypes.src = sgn ? data_type_t::s8 : data_type_t::u8;
+                    params.dtypes.wei = data_type_t::s8;
+                    params.dtypes.dst = data_type_t::f32;
+                    const auto desc = make_desc(M, N, K, lda, transA,
+                            params.dtypes.src, data_type_t::f32, 4);
+                    nat::native_int8_call_t plain, view;
+                    ASSERT_EQ(prepare(desc, params, src.data(), plain),
+                            status_t::success);
+                    ASSERT_EQ(prepare(desc, params, src.data(), view, true),
+                            status_t::success);
+                    const int k_pad = (K + 3) / 4 * 4;
+                    EXPECT_EQ(src, given);
+                    EXPECT_FALSE(plain.src_flipped);
+                    EXPECT_EQ(view.src_flipped, sgn);
+                    EXPECT_EQ(view.src_signed, sgn);
+                    if (!sgn) {
+                        // Read as the call without the view reads it.
+                        EXPECT_EQ(view.lda, plain.lda);
+                        EXPECT_EQ(view.A == src.data(), plain.A == src.data());
+                        continue;
+                    }
+                    EXPECT_NE(view.A, src.data());
+                    EXPECT_EQ(view.lda, k_pad);
+                    size_t bad = 0;
+                    for (int m = 0; m < M; ++m)
+                        for (int k = 0; k < k_pad; ++k)
+                            bad += view.A[static_cast<size_t>(m) * view.lda + k]
+                                    != (plain.A[static_cast<size_t>(m)
+                                                        * plain.lda
+                                                + k]
+                                            ^ 0x80);
+                    EXPECT_EQ(bad, 0u)
+                            << "K " << K << " M " << M << " transA " << transA;
+                }
+    // A source the call quantizes: to s8 flipped in place, to u8 left.
+    for (const bool asym : {false, true})
+        for (const int K : {100, 61}) {
+            const int M = 21;
+            std::mt19937 rng(asym ? 5 : 6);
+            DynamicSetup a = make_dynamic(M, K, N, asym, rng);
+            DynamicSetup b = a;
+            nat::native_int8_call_t plain, view;
+            const auto desc = make_desc(
+                    M, N, K, K, false, data_type_t::bf16, data_type_t::f32, 4);
+            ASSERT_EQ(prepare(desc, a.params(N), a.src.data(), plain),
+                    status_t::success);
+            ASSERT_EQ(prepare(desc, b.params(N), b.src.data(), view, true),
+                    status_t::success);
+            EXPECT_EQ(view.src_flipped, !asym);
+            EXPECT_EQ(view.lda, plain.lda);
+            EXPECT_EQ(a.scale, b.scale);
+            if (!asym && K % 4 == 0) {
+                EXPECT_EQ(view.A,
+                        static_cast<const uint8_t *>(view.src_buffers.rows));
+            }
+            const int k_pad = (K + 3) / 4 * 4;
+            size_t bad = 0;
+            for (int m = 0; m < M; ++m)
+                for (int k = 0; k < k_pad; ++k)
+                    bad += view.A[static_cast<size_t>(m) * view.lda + k]
+                            != (plain.A[static_cast<size_t>(m) * plain.lda + k]
+                                    ^ (asym ? 0x00 : 0x80));
+            EXPECT_EQ(bad, 0u) << "K " << K << " asym " << asym;
+        }
+    // A per-group call reads its s8 source as it is.
+    {
+        const int M = 9, K = 128, G = 4;
+        std::mt19937 rng(11);
+        std::vector<int8_t> src(static_cast<size_t>(M) * K);
+        std::uniform_int_distribution<int> byte(-128, 127);
+        for (auto &b : src)
+            b = static_cast<int8_t>(byte(rng));
+        const std::vector<float> wei_scale
+                = random_floats(static_cast<size_t>(G) * N, 0.001f, 0.05f, rng);
+        matmul_params params;
+        params.dtypes.src = data_type_t::s8;
+        params.dtypes.wei = data_type_t::s8;
+        params.dtypes.dst = data_type_t::f32;
+        params.quant_params.wei_scale.buff = wei_scale.data();
+        params.quant_params.wei_scale.dt = data_type_t::f32;
+        params.quant_params.wei_scale.dims = {G, N};
+        const auto desc = make_desc(
+                M, N, K, K, false, data_type_t::s8, data_type_t::f32, 4);
+        nat::native_int8_shift_store_t store;
+        nat::native_int8_call_t call;
+        call.shift_store = &store;
+        ASSERT_EQ(prepare(desc, params, src.data(), call, true),
+                status_t::success);
+        EXPECT_EQ(call.scheme, nat::native_int8_scheme_t::per_group);
+        EXPECT_FALSE(call.src_flipped);
+        EXPECT_EQ(call.A, reinterpret_cast<const uint8_t *>(src.data()));
+    }
 }
 
 // With f32 source scales a transposed source is made row-major first and

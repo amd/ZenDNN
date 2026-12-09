@@ -201,6 +201,11 @@ class Plan:
     int8_rows_nv1: int = 12
     int8_rows_nv2: int = 12
     int8_cw_mask: int = 3
+    # > 0: the calls of a plain per-channel tile of 64 columns or more take 64 columns, two pack blocks under
+    # one broadcast of each source quad, and at most this many rows (int8_wide_min_m).
+    int8_wide_rows: int = 0
+    # The per-channel tiles of an s8 source read it as the call rewrites it, each byte s8 + 128 (int8_u8_src).
+    int8_src_u8: bool = False
     int8_pass_budget: int = 0
     int8_pass_quads: int = 0
     int8_direct_store: bool = True
@@ -265,15 +270,19 @@ def rule_switches(hp: Dict[str, Any]) -> Rules:
 
 class Machine(NamedTuple):
     """native_machine_t: the machine conditions the rules read, from the machine model only: whether an L3
-    domain (cost.domain_cores) holds more than WIDE_DOMAIN_CORES cores, and the physical cores
-    (plan_l2_caches)."""
+    domain (cost.domain_cores) holds more than WIDE_DOMAIN_CORES cores, the physical cores
+    (plan_l2_caches), and whether INT8 dot products issue well beyond the rate of the other paths
+    (Uarch.int8_wide_dot, of the CPU's identity or the model's item; False for a machine of a dump without
+    it)."""
 
     wide_domain: bool
     physical_cores: int
+    int8_wide_dot: bool = False
 
 
 def machine(uarch: Any) -> Machine:
-    return Machine(cm.domain_cores(uarch) > WIDE_DOMAIN_CORES, uarch.physical_cores)
+    return Machine(cm.domain_cores(uarch) > WIDE_DOMAIN_CORES, uarch.physical_cores,
+                   bool(getattr(uarch, "int8_wide_dot", False)))
 
 
 def team_fills_domains(threads: int, dt: int) -> bool:
@@ -1745,7 +1754,8 @@ def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
         "col_groups": float(q.col_groups), "unit_tiles": float(q.unit_tiles),
         "n_inner": float(q.traversal == "n_inner"),
         "row_unit": float(q.row_unit), "calls_per_tile": part["calls_per_tile"],
-        "int8_cw_mask": float(q.int8_cw_mask), "direct": float(q.int8_direct_store),
+        "int8_cw_mask": float(q.int8_cw_mask), "int8_wide_rows": float(q.int8_wide_rows),
+        "int8_src_u8": float(q.int8_src_u8), "direct": float(q.int8_direct_store),
         "pass_budget": part["pass_budget"],
         "copy_block": float(q.copy_block), "copy_parallel": float(p.m * p.k >= q.copy_par_min),
         "gemv": float(q.gemv), "gemv_threads": float(q.gemv_threads), "gemv_blocks": float(q.gemv_call_blocks),
@@ -1759,15 +1769,15 @@ def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
 CORE_LOG_FIELDS = ("nr", "mb", "kc", "tiles", "threads", "col_groups", "unit_tiles", "nb", "domain_threads", "gemv",
                    "gemv_threads", "gemv_blocks", "mr", "row_unit", "traversal", "sb_blocks", "copy_block")
 # Fields the line prints only for some plans, and their value when it does not.
-LOG_OPTIONAL_FIELDS = {"unit_tiles": "0", "sb_blocks": "0"}
+LOG_OPTIONAL_FIELDS = {"unit_tiles": "0", "sb_blocks": "0", "int8_wide": "0", "int8_src": "s8"}
 # Every field the line prints: the call, the plan, the call's choices that are not
 # plan fields (gemv, direct, dequant_bias, wei, order, team, padded_n, pairing,
 # gemv_threads, gemv_blocks), its provenance (source, cfg) and transA.
 LOG_LINE_FIELDS = ("M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups",
                    "unit_tiles", "nb", "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-                   "sb_blocks", "int8_rows", "int8_cw", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget",
-                   "int8_pass", "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing",
-                   "gemv_threads", "gemv_blocks")
+                   "sb_blocks", "int8_rows", "int8_cw", "int8_wide", "int8_src", "int8_scheme",
+                   "direct", "wei", "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
+                   "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks")
 
 
 def _gemv_kinds() -> Tuple[str, ...]:

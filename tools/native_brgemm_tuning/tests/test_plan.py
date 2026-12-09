@@ -1189,7 +1189,12 @@ class TestLibraryPlans(unittest.TestCase):
                             ("prime", lambda t, d: t in plan_cases.PRIMES and t > 2),
                             ("over 128", lambda t, d: t > 128)):
             self.assertGreater(sum(holds(t, d) for t, d in teams), 10, kind)
-        self.assertEqual({len(c.line().split()) for c in cs}, {15})
+        # A case line is its 15 columns, then the items of the machine model the case sets: drawn as the other
+        # sets draw them, for a share of the cases of the families whose rules read one (the INT8 module's
+        # int8_wide_dot, which the INT4 cases read too) and for no other.
+        self.assertEqual({len(c.line().split()) - len(c.model) for c in cs}, {15})
+        self.assertEqual({plan_cases.family_of(c.dtype) for c in cs if c.model}, {"int8", "int4"})
+        self.assertEqual({c.model for c in cs if c.model}, {("int8_wide_dot=1",)})
         lines = [plan_cases.tuner_line(c, SCHEMA) for c in cs]
         self.assertGreater(sum(x.endswith("valid=1") for x in lines), len(cs) // 2)
 

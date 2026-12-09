@@ -139,6 +139,11 @@ static UarchParams do_detect() {
     else
         p.family_l3_cores = 1;
 
+    // The CPUs whose INT8 dot products were measured to issue well beyond
+    // the rate of their other paths (UarchParams::int8_wide_dot).
+    p.int8_wide_dot = ext_vendor && id.family == 0x1A && id.model >= 0x50
+            && id.model <= 0x5F;
+
     return p;
 }
 

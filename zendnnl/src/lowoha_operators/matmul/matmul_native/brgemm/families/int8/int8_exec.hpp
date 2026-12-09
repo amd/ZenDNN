@@ -58,7 +58,9 @@ ZENDNNL_ALWAYS_INLINE inline bool native_int8_tile_alpha_beta(
 /// shifts and chunk claims each in shift_store when it is given and that
 /// part fits it, the bias in the dequantization with bias_in_dequant
 /// (native_int8_bias_in_dequant), and, when the epilogue is left with only
-/// the store, the direct store.
+/// the store, the direct store.  The tiles of a plan of src_u8 read an s8
+/// source as the call rewrites it (prepare_int8_call's u8_view); a plan of
+/// the GEMV kernels, which read an s8 source as it is, does not.
 ZENDNNL_ALWAYS_INLINE inline status_t native_int8_prepare(
         const native_execute_call_t &c, const native_int8_decision_t &decision,
         const native_plan_t &p, bool bias_in_dequant,
@@ -67,7 +69,8 @@ ZENDNNL_ALWAYS_INLINE inline status_t native_int8_prepare(
     const GemmDescriptor &desc = c.desc;
     op.call.shift_store = shift_store;
     const status_t st = prepare_int8_call(desc, c.params, decision, p.route,
-            c.src, p.copy_block, p.copy_par_min, op.call, why);
+            c.src, p.copy_block, p.copy_par_min, op.call, why,
+            p.int8.src_u8 && !p.gemv);
     if (st != status_t::success) return st;
     if (desc.beta != 0.0f) {
         op.call.dst = c.dst;

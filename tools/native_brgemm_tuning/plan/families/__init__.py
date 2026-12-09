@@ -22,7 +22,9 @@ SWITCHES its rule switches, RULE_OFF the value that leaves out the rule of a bui
 values the search tries for its keys (SEARCH_VALUES: a list, or a rule of the problem and the schema) and the
 keys the cases of tests/plan_cases.py set (CASE_KEYS: by table of the draw, "rule", "cost" or "pin", entries of
 (place in the draw, key, values in the override grammar); a key added later takes the place None and draws
-from the family's own stream, which no other family's cases read).
+from the family's own stream, which no other family's cases read).  A module whose rules read an item of the
+machine model also gives the items its cases set (CASE_MODEL: (item, percent of the cases, values), drawn from
+the same stream).
 """
 
 from . import bf16, f16, f32, int4, int8

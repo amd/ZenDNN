@@ -125,8 +125,8 @@ struct matmul_params {
   matmul_quantization_params_t quant_params; // Quantization parameters
   char mem_format_a;                         // Memory format for A ('n'=non-reordered, 'r'=reordered)
   char mem_format_b;                         // 'n'=raw, 'r'=caller-prepacked
-  reorder_format_tag reorder_format;         // 'r' layout; any => BF16 native, every other dtype AOCL
-  matmul_algo_t lowoha_algo;                 // Per-call execution override; unset defaults BF16×BF16 to native
+  reorder_format_tag reorder_format;         // 'r' layout; any => BF16/S8 native, every other dtype AOCL
+  matmul_algo_t lowoha_algo;                 // Per-call override; unset defaults supported BF16/INT8 to native
   int32_t num_threads;                       // Number of threads (0 = auto)
   std::string plugin_op;                     // Plugin op name
   bool dynamic_quant;                        // Enable dynamic quantization of source (default: false)
@@ -1296,26 +1296,27 @@ The same algorithms can be selected by either the `matmul_algo_t` enum value (in
 | `11`                  | `moe_custom_kernel`  | Group matmul's MoE custom kernel. A weight packed for it (`reorder_direct` with `prepack.format_tag.format = packed_format::moe_custom_kernel`) is read only by group matmul's custom-kernel route: a single call on such a weight returns `status_t::failure`, and a single call on any other weight runs on AOCL-DLP |
 
 > **Note:** When `params.lowoha_algo` and the runtime setting are unset,
-> single BF16×BF16 MatMul defaults to `native_brgemm_blocked` when the host
-> supports the native BF16 execution ISA; otherwise it retains the AOCL
-> main-flow selection. Every other dtype and raw batched MatMul retain the
-> normal main-flow selection.
+> supported single BF16×BF16 and INT8 MatMul calls default to
+> `native_brgemm_blocked` when the host supports their native execution ISA;
+> otherwise they retain the AOCL main-flow selection. Raw batched MatMul
+> defaults to `native_brgemm_blocked`.
 
 ### Native BRGEMM
 
 A call asks for cached native BRGEMM with `params.lowoha_algo =
 matmul_algo_t::native_brgemm_blocked`, with `ZENDNNL_MATMUL_ALGO=3`, or by
-leaving both unset on a single BF16×BF16 call. This implicit default applies
-only to BF16; explicit algorithm selections keep their existing precedence.
+leaving both unset on a supported single BF16×BF16 or INT8 call. Explicit
+algorithm selections keep their existing precedence.
 A selected dense GGML Q4_0 or Q4_K call is normalized through its unpack cache
 before entering the same native S4 path as raw W4A8; Q4_K additionally applies
 its F32 affine offset in both GEMV and tile kernels. ID 6 (`native_brgemm`) is
-the transient/nonblocked route. Raw batched calls retain their prior selection,
+the transient/nonblocked route. Raw batched calls default to blocked native,
 while native-prepacked batches follow their format tag.
 
-`reorder_direct` uses `packed_format::any` by default: BF16 weights resolve to
-native BRGEMM when the host can execute it and to AOCL-DLP otherwise, while
-every other dtype resolves to AOCL-DLP and retains main-flow behavior. Explicit
+`reorder_direct` uses `packed_format::any` by default: BF16 and s8 weights
+resolve to native BRGEMM when the host can execute their kernels and to
+AOCL-DLP otherwise, while every other dtype resolves to AOCL-DLP and retains
+main-flow behavior. Explicit
 `prepack.format_tag` format selection and `lowoha_algo` execution overrides
 remain available.
 
@@ -1333,9 +1334,9 @@ In short, under `ZENDNNL_MATMUL_ALGO=3` (the lists below give every form):
 | bf16, DA8W8 (u8 / s8 sources, given or quantized from bf16 / f32), DA8W4 (s8 sources over symmetric s4 weights with `{G, N}` scales), dense GGML Q4_0/Q4_K with Q4_K's F32 affine offset, f32 and f16 single row-major calls on raw or caller-prepacked native weights, AOCL-DLP blocked prepacks of bf16 × bf16 or static u8 × s8 calls (in a build with AOCL-DLP, with no DLP M hint) or images of the native BRGEMM, any M, N and K within the bounds above, with the post-ops, gated activations, biases, alpha and beta of `matmul_direct`; batched calls of the non-GGML types on raw weights or native prepacks (see [Batched calls](#batched-calls)) | the native BRGEMM |
 | raw-weight single calls the native BRGEMM safely hands back; GGML packed weights other than the supported dense Q4_0/Q4_K forms; an s8 weight's zero point of one value over a static u8 / s8 source; explicitly tagged AOCL-DLP prepacks and other non-native formats | the API-selected backend; an explicit AOCL format/algo pair stays on AOCL-DLP and outranks `ZENDNNL_MATMUL_ALGO=3` |
 | caller-owned native S4/U4 prepack with BF16 source (A16W4 WOQ) | cached native→AOCL-DLP conversion, then AOCL-DLP |
-| grouped BF16 MatMul on caller-owned native prepacks | cached native→custom-kernel conversion only when every active expert and the complete epilogue are CK-eligible; cached native→AOCL-DLP conversion otherwise |
-| grouped non-BF16 MatMul | existing grouped routing and fallback behavior remains unchanged |
-| every other direct/BMM caller-owned native prepack the native BRGEMM declines | hard failure with destination and packed weight untouched |
+| grouped BF16 or INT8 MatMul on caller-owned native prepacks | unreorder to temporary plain weights, then cached native→custom-kernel conversion when every active expert and the complete epilogue are CK-eligible; cached native→AOCL-DLP conversion otherwise |
+| grouped non-BF16/non-INT8 MatMul | existing grouped routing and fallback behavior remains unchanged |
+| every other direct/BMM caller-owned native prepack the native BRGEMM declines | `unimplemented` with destination and packed weight untouched |
 | the forms the default route computes wrongly or has no kernel for (W8A16, W4A16 with f16 weight scales, a column-major call on a constant weight or with integer operands, a reordered source, mixed float types, `gelu_tanh_and_mul`, the other forms listed below) | keep the native BRGEMM's error, dst untouched |
 
 #### Batched calls
@@ -1344,8 +1345,8 @@ The batched layer (`bmm`) partitions a batched call for whatever kernel runs its
 
 | | |
 |---|---|
-| Selected | for a call without `lowoha_algo`: with `ZENDNNL_BMM_ALGO=3` or `6`, under any `ZENDNNL_MATMUL_ALGO`; or with no `ZENDNNL_BMM_ALGO` under `ZENDNNL_MATMUL_ALGO=3` or `6`; on a CPU with AVX-512 F, BW, VL and DQ and FMA |
-| Not selected | a process that names no native algorithm; another `ZENDNNL_BMM_ALGO`; or a call that names a non-native algorithm. A raw batched call that names a native single-call ID uses these tiles when the environment selects native BMM, and otherwise keeps the named call's existing refusal |
+| Selected | by default for a call without `lowoha_algo`; explicitly with `ZENDNNL_BMM_ALGO=3` or `6`; or with `ZENDNNL_BMM_ALGO=-1` under `ZENDNNL_MATMUL_ALGO=3` or `6`; on a CPU with AVX-512 F, BW, VL and DQ and FMA |
+| Not selected | another `ZENDNNL_BMM_ALGO`; `ZENDNNL_BMM_ALGO=-1` without a native MatMul algorithm; or a call that names a non-native algorithm. A raw batched call that names a native single-call ID uses these tiles when native BMM is selected, and otherwise keeps the named call's existing refusal |
 | Weights | the `Batch_B` raw matrices lie `[K, N]` `ldb` apart, or `[N, K]` with `transB`, `batch_stride_wei` elements apart (by default a matrix apart). A thread packs the weight of the matrix it is on into the native layout, in a pack of its own, once for the rows of that matrix in its share (a matrix two shares cut is packed by both threads), and its tiles read it there; a weight the batch shares is packed once for the call, and a few large weights (fewer matrices than threads, each of 1 MiB or more in the layout) are packed before the tiles, part by part by the threads of the call; the shares of a call that packs its weights before the tiles in a region of its threads run in a region of the same team, so that the runtime does not resize its team inside the call where the shares are fewer than its threads. No weight layout is cached and no caller buffer is written. The packs of a call come from a process-wide reusable arena pool, in one lease: idle arenas retain at most 256 MiB total and `clear_matmul_weight_caches()` frees them; a clear while a call holds an arena leaves that call valid and prevents the arena from returning afterward. A pack starts 128 bytes into a page: the kernel calls of a tile read it block by block, and where a block is a whole number of pages (32 bf16 columns by a K that is a multiple of 64) each call starts at the same place in a page, which the 128-byte lead keeps off the ends of one. Nothing is packed where the kernels read the raw weights in place: the plain BF16/F32 decode and narrow-N calls, and an f32 call whose threads prepare one call (above) that only stores its sums to an f32 destination (alpha 1, beta 0, no bias, no post-op) in one pass over K, on weights that lie `[K, N]`, when it has more rows than one share of a thread |
 | Served | the calls a single call on a native prepack serves: bf16, f32, f16 and s8 weights (with u8 / s8 sources, scales and zero points given), row-major, with the bias, alpha, beta and post-ops of such a call, a sum post-op included, into every destination type of such a call (an f16 destination or bias on a CPU without AVX512-FP16 too). A source scale of one value per row, or per row and group (`{M, 1}`, `{M, G}`), scales the rows of every matrix of the batch, and each tile takes those of its rows. A binary post-op operand is a scalar, a row of N values, or a matrix of M rows for the call (`{M, N}`) or for each batch (`{batch, M, N}`) |
 | Quantized source | a call that quantizes a bf16 / f32 source over s8 weights (`dynamic_quant` to s8, or to u8 with a zero point): the source of the whole batch is quantized once, as for any kernel, and the tiles run on the quantized rows with the scales and zero point it made. Raw and native-prepacked weights take the same path; distinct prepacks keep their explicit stride |

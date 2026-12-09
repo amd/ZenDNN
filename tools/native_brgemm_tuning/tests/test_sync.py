@@ -179,6 +179,20 @@ class TestNamesAndFeatures(unittest.TestCase):
                     self.assertFalse(takes(k, v), (k, v))
                     with self.assertRaises(ValueError):
                         E.model_items(dict(memory, **{k: v}))
+            # The items of the machine's identity: 0 or 1 each, which leave the source of the rates as it is.
+            self.assertEqual(uk.get("flags"), list(S.MODEL_FLAG_KEYS), s.source)
+            for k in uk["flags"]:
+                for v in (0, 1):
+                    self.assertTrue(takes(k, v), (k, v))
+                    self.assertIn("%s=%d" % (k, v), E.model_items(dict(memory, **{k: v})))
+                    u = S.Uarch(family_l3_cores=None).with_overrides("%s=%d" % (k, v))
+                    self.assertEqual((getattr(u, k), u.dot_source, u.priced), (v == 1, "default", False), (k, v))
+                for v in (-1, 2, 0.5):
+                    self.assertFalse(takes(k, v), (k, v))
+                    with self.assertRaisesRegex(ValueError, "uarch.%s is not 0 or 1" % k):
+                        E.model_items(dict(memory, **{k: v}))
+                with self.assertRaisesRegex(ValueError, "uarch.%s is not 0 or 1" % k):
+                    E.model_items(dict(memory, **{k: True}))
             # The accel items: a rate per op (accel_<op>_rate) and the other terms of the accel engine.
             accel = uk.get("accel", {})
             self.assertEqual(accel.get("ops"), list(S.ACCEL_OPS), s.source)

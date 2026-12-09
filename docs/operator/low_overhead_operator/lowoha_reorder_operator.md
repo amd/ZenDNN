@@ -455,8 +455,8 @@ bytes; `matmul_algo_t` still selects execution for raw weights.
 
 | `prepack.format_tag.format` | Supported weights | Consumer |
 |---|---|---|
-| `packed_format::any` | **Default.** bf16 → native BRGEMM when its execution ISA is available, otherwise AOCL-DLP; every other dtype → AOCL-DLP | Resolved internally by `weight_prepack_size` / `reorder_direct`; the tag remains unchanged |
-| `packed_format::native_brgemm` | bf16, f16, f32, s8, s4, storage-only u4 | Native BRGEMM directly. A16W4 WOQ derives cached AOCL-DLP. Grouped BF16 derives cached CK when eligible and cached AOCL-DLP otherwise. Other direct/BMM refusals fail closed. |
+| `packed_format::any` | **Default.** bf16 and s8 → native BRGEMM when their execution ISA is available, otherwise AOCL-DLP; every other dtype → AOCL-DLP | Resolved internally by `weight_prepack_size` / `reorder_direct`; the tag remains unchanged |
+| `packed_format::native_brgemm` | bf16, f16, f32, s8, s4, storage-only u4 | Native BRGEMM directly. A16W4 WOQ derives cached AOCL-DLP. Grouped BF16 and INT8 unreorder to temporary plain weights and derive cached CK when eligible, or cached AOCL-DLP otherwise. Other direct/BMM refusals fail closed with `unimplemented`. |
 | `packed_format::aocl_dlp` | f32, bf16, f16, s8, s4, u4 | AOCL-DLP blocked kernel |
 | `packed_format::moe_custom_kernel` | bf16, f16, s8 | Group-matmul ALGO-3 custom kernel |
 | `packed_format::moe_custom_kernel_split_halves` | bf16, f16, s8 | Group-matmul ALGO-3 custom kernel for a `[gate \| up]` producer used by fused SiLU/GELU |
@@ -474,8 +474,9 @@ AOCL-DLP for WOQ; U4 never executes on a native kernel.
 1. Construct the input `reorder_format_tag` to use for both APIs. It contains
    only `format`, whose default is `any`. `ZENDNNL_MATMUL_ALGO` values
    `aocl_dlp_blocked`, `native_brgemm_blocked`, and `moe_custom_kernel` select
-   the matching format; otherwise BF16 resolves native when its execution ISA
-   is available and AOCL on other hosts; all other dtypes resolve AOCL.
+   the matching format; otherwise BF16 and s8 resolve native when their
+   execution ISA is available and AOCL on other hosts; all other dtypes
+   resolve AOCL.
    Dimensions, threading and CK packing inputs remain in
    `reorder_params_t::prepack`; they are not duplicated in the tag.
 2. Assign that tag to `rp.prepack.format_tag` and call
@@ -509,9 +510,9 @@ rebuilt with the same ZenDNN headers.
 - Pass the same input `format_tag` to prepack and
   `matmul_params::reorder_format`; physical bytes are never inferred from
   `lowoha_algo`.
-- The `any` default resolves BF16 weights to native BRGEMM when supported by
-  the host ISA (AOCL-DLP otherwise), and every non-BF16 dtype to the prior
-  AOCL-DLP flow.
+- The `any` default resolves BF16 and s8 weights to native BRGEMM when
+  supported by the host ISA (AOCL-DLP otherwise), and every other dtype to
+  the prior AOCL-DLP flow.
 
 ```cpp
 struct prepack_params_t {
@@ -816,8 +817,8 @@ A single CK prepack op covers one weight; prepacking a **group** of experts is d
 
 ### Native BRGEMM Prepack
 
-`packed_format::any` resolves BF16 weights to native BRGEMM when the native
-BF16 execution ISA is available and to AOCL-DLP otherwise.
+`packed_format::any` resolves BF16 and s8 weights to native BRGEMM when their
+native execution ISA is available and to AOCL-DLP otherwise.
 `packed_format::native_brgemm` explicitly selects the same layout for another
 supported dtype, independently of `ZENDNNL_MATMUL_ALGO`. Columns go in blocks
 of 32; a weight whose N is not a multiple of 32 is padded with zero columns.

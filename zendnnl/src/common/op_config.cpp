@@ -24,10 +24,15 @@ namespace common {
 
 using namespace zendnnl::error_handling;
 
+namespace {
+constexpr int32_t kDefaultBmmAlgo
+        = static_cast<int32_t>(matmul_algo_t::native_brgemm_blocked);
+}
+
 void matmul_config_t::set_default_config() {
     // Set default configuration for matmul
     int32_t matmul_algo = static_cast<int32_t>(matmul_algo_t::none);
-    int32_t bmm_algo = static_cast<int32_t>(matmul_algo_t::none);
+    int32_t bmm_algo = kDefaultBmmAlgo;
     set_algo(matmul_algo);
     set_bmm_algo(bmm_algo);
     set_weight_cache(2);
@@ -47,7 +52,7 @@ status_t matmul_config_t::set_user_config(json config_json) {
     if (runtime_variables_json.empty()) { return status_t::failure; }
     // get matmul_algo
     int32_t matmul_algo = static_cast<int32_t>(matmul_algo_t::none);
-    int32_t bmm_algo = static_cast<int32_t>(matmul_algo_t::none);
+    int32_t bmm_algo = kDefaultBmmAlgo;
     int32_t matmul_weight_cache = 2;
     int32_t matmul_otf_bpack_json = 0;
     bool zp_comp_cache_enabled = true; // Default enabled
@@ -237,7 +242,7 @@ void matmul_config_t::set_env_config() {
     }
     set_algo(matmul_algo);
     char *bmm_algo_env = std::getenv("ZENDNNL_BMM_ALGO");
-    int32_t bmm_algo = static_cast<int32_t>(matmul_algo_t::none);
+    int32_t bmm_algo = kDefaultBmmAlgo;
     if (bmm_algo_env) {
         std::string bmm_algoStr(bmm_algo_env);
         std::transform(bmm_algoStr.begin(), bmm_algoStr.end(),

@@ -51,7 +51,7 @@ using zendnnl::memory::data_type_t;
 /// cores, and the class default's model, which does not price kernels by
 /// path (native_dot_prices) and has no memory terms of its own.
 inline nat::UarchParams caches(int l3_mib, int domain) {
-    nat::UarchParams u = nat::detect_uarch();
+    nat::UarchParams u = native_brgemm_test::native_example_uarch();
     u.l1d_bytes = 48 << 10;
     u.l2_bytes = 1 << 20;
     u.l3_domain_bytes = l3_mib << 20;

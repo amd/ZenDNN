@@ -92,7 +92,7 @@ header. A null member takes the core's step.
 | `tall_cols` | the width from which a call takes `tall_rows` rows | 0: `tile_rows` at every width | the float families: `kNativeMaxCallCols` |
 | `alias_rows` | fewer rows per call for source rows a multiple of 4 KiB apart (`bf16_alias`) | false | bf16, f32, f16_ph |
 | `rows_reasons` | why `validate_native_plan` turns away a plan of the family's rows calls: no kernel for a row count, the K pass, the K block | none: the family of every route of rows calls gives them (checked at compile time) | bf16, f32, f16, f16_ph |
-| `tile_cols` | the widest tile of a plan without a pinned `nr` | the pack width, at most `kNativeMaxCallCols` (`native_pack_tile_cols`) | f16_ph |
+| `tile_cols` | the widest tile of a plan without a pinned `nr` | the pack width, at most `kNativeMaxCallCols` (`native_pack_tile_cols`) | f16_ph; int8 (`native_int8_tile_cols`) |
 | `k_passes` | the K passes of rows calls without a pinned `kc` | `native_rows_k_passes` at every M | bf16 |
 | `schedule_terms` | the terms of the automatic schedule | `native_rows_schedule_terms` | bf16; int8 and int4 (`native_int8_schedule_terms`) |
 | `schedule` | the family's rules after the blocks rule, and whether the narrow blocks follow | `native_narrow_blocks` | bf16 |
@@ -156,7 +156,8 @@ each compute path, the memory terms), and `c.machine`
 (`planner/native_machine.hpp`, `native_machine_t` from the model: a domain
 wider than `kNativeWideDomainCores` cores, the physical cores the process
 runs on, whose L2 caches `native_plan_l2_caches` counts for the plan's
-workers, the first threads of the team), with
+workers, the first threads of the team, and INT8 dot products issued well
+beyond the rate of the other paths, `int8_wide_dot`), with
 `native_team_fills_domains(threads, dt)`; a team of more threads than
 those cores plans as a
 `domain_threads` pin of `native_team_domain_threads`, which maps its
@@ -197,7 +198,10 @@ matching of a tuning file's hardware block
 `native_plan_uarch`, the planner's model of the machine. An item only the
 identity can give is set in `do_detect` (`common/cost_model.cpp`, whose
 `detect_uarch()` group matmul reads too), documented with its one
-reader. A setting for one machine type belongs in its tuning file.
+reader: `UarchParams::int8_wide_dot` (the item `int8_wide_dot=0|1`, which
+leaves the source of the model's rates as it is), read by
+`native_machine_t::int8_wide_dot` for the rules of the per-channel INT8
+tile. A setting for one machine type belongs in its tuning file.
 
 The core commit of a further model item touches: the `UarchParams` member
 and its constructor, `do_detect`, `native_machine_t` and `native_machine()`;
@@ -458,14 +462,9 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
    that); a machine trait also adds its machines to `kMachines` of
    `test_native_family_keys.cpp` (both values of every condition). A different
    result of a core helper changes the plans of every family and is
-   reviewed as such. On the execution side, an INT8 change of the kind of
-   the requests of later blocks still edits the core: the block function's
-   signature (`unit_block_t` takes the unit's fields), the prepare call in
-   `run_tiles` (each prepare has its own arguments), `int8_block` and the
-   INT8 part of `native_paired_plan`; a core commit gives them the module's
-   shape first, with instruction counts. The family's commit then touches
-   its module, its kernels, its module of the tuner, its fixture, its tests
-   and its README only.
+   reviewed as such. The family's commit then touches its module, its
+   kernels, its module of the tuner, its fixture, its tests and its README
+   only.
 
 ## Recipe: a further data type
 

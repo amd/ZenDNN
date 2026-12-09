@@ -53,6 +53,27 @@ struct native_int8_params_t {
     /// call takes where the cost model gives a single INT8 row block of three
     /// calls those rows; 0: no such rule.
     int cm_l1_pct = 0;
+    /// int8_wide_min_m: rows from which a per-channel INT8 plan (not of a
+    /// gated call) over an N of whole tiles of 64 columns takes them, their
+    /// calls 64 columns wide: two pack blocks of 32 under one broadcast of
+    /// each source quad, at most 6 rows a call (int8_mr), where a call of 32
+    /// columns broadcasts each quad for half as many dot products.  A pinned
+    /// nr below 64 and an int8_cw without 32 keep the calls inside one block;
+    /// tiles of 128 take two such calls in turn.  0: none; -1: 32 where the machine
+    /// issues INT8 dot products faster than the calls of 32 columns keep up
+    /// with (native_machine_t::int8_wide_dot), a call of at most
+    /// l1_pass_max_mb rows only where the wide tiles lengthen the busiest
+    /// thread's share of the columns by at most an eighth; none elsewhere.
+    int wide_min_m = -1;
+    /// int8_u8_src: 1: the per-channel tiles read an s8 source as the call
+    /// rewrites it once, each byte s8 + 128, on the kernels of a u8 source,
+    /// where the kernels of an s8 one flip every broadcast; the bytes are
+    /// flipped in place where the call owns them (a source it quantized or
+    /// copied), else in a copy.  Not for a call on the GEMV kernels.  0:
+    /// never; -1: on the machines of int8_wide_min_m -1 from 64 rows, where
+    /// the call's products (M * N * K) are at least 30 Mi per thread (the
+    /// rewrite is one more pass over the source); never elsewhere.
+    int u8_src = -1;
 };
 
 /// What a source sets of native_int8_params_t (native_config_t::int8).
@@ -63,6 +84,7 @@ struct native_int8_config_t {
     std::optional<bool> direct_store, bias_in_dequant;
     std::optional<int64_t> copy_par_min;
     std::optional<int> blocks_min_m, cm_l1_pct;
+    std::optional<int> wide_min_m, u8_src;
 };
 
 /// The keys of the INT8 tile.
@@ -89,6 +111,14 @@ inline constexpr native_key_entry_t kNativeInt8Keys[] = {
                         kNativeKeyBig30, 1, false}},
         {75,
                 {"cm_int8_l1_pct", native_key_type_t::int32, 0, 1000, 1, false,
+                        kNativeKeyPerChannel}},
+        // The per-channel tile's wide calls and u8 view of an s8 source;
+        // -1: each by its rule.
+        {80,
+                {"int8_wide_min_m", native_key_type_t::int32, -1,
+                        kNativeKeyBig30, 1, false, kNativeKeyPerChannel}},
+        {81,
+                {"int8_u8_src", native_key_type_t::int32, -1, 1, 1, false,
                         kNativeKeyPerChannel}},
 };
 
