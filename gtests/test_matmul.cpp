@@ -3636,9 +3636,14 @@ TEST(MatmulSumPostOp, Int8OnEveryKernel) {
             {data_type_t::s32, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0,
                     1.0f},
             {data_type_t::f32, 0.5f, 0.0f, 0, 1.0f}};
-    std::vector<matmul_algo_t> kernels {matmul_algo_t::reference,
-            matmul_algo_t::aocl_dlp, matmul_algo_t::aocl_dlp_blocked};
-    if (ZENDNNL_DEPENDS_ONEDNN) kernels.push_back(matmul_algo_t::onednn);
+    std::vector<matmul_algo_t> kernels {
+            matmul_algo_t::reference,
+            matmul_algo_t::aocl_dlp,
+            matmul_algo_t::aocl_dlp_blocked,
+#if ZENDNNL_DEPENDS_ONEDNN
+            matmul_algo_t::onednn,
+#endif
+    };
     std::vector<uint8_t> src(M * K);
     std::vector<int8_t> wei(K * N);
     for (size_t i = 0; i < src.size(); ++i)

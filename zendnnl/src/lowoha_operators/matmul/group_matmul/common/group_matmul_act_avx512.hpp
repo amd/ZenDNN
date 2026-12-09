@@ -142,7 +142,7 @@ static inline __m512 f16x16_to_f32(__m256i f16) {
 /// The explicit `_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC`
 /// immediate pins round-to-nearest-even independent of the runtime
 /// MXCSR mode, matching `float16_t::cvt_f32_to_f16_vec` in
-/// `common/float16.cpp`.
+/// `common/float16.hpp`.
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,fma")
 static inline __m256i f32_to_f16x16(__m512 f32) {
     return _mm512_cvtps_ph(f32, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);

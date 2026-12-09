@@ -233,15 +233,17 @@ inline bool conv16_layout(int64_t tap_stride, int64_t dim_stride, int64_t nt) {
 }
 
 // One channel of the conv in scalar arithmetic: bias + sum_j wt[j][c] *
-// tap(j) + wt[nt][c] * x, then the activation and rounding.
+// tap(j) + wt[nt][c] * x, then the activation and rounding. The explicit
+// fmas give the bits of conv16 whatever the compiler contracts, so decode and
+// verify agree on every layout.
 template <data_type_t SRC, typename Tap>
 inline float conv1(const float (*wt)[kConvBlock], const float *bias, int64_t c,
         int64_t nt, Tap tap, float x, const gdn_params &p) {
     float acc = bias[c];
     for (int64_t j = 0; j < nt; ++j) {
-        acc += wt[j][c] * tap(j);
+        acc = std::fma(wt[j][c], tap(j), acc);
     }
-    acc += wt[nt][c] * x;
+    acc = std::fma(wt[nt][c], x, acc);
     if (p.silu) { acc = silu_f32(acc); }
     return p.round_conv_out ? round_to(acc, SRC) : acc;
 }

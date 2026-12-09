@@ -55,10 +55,13 @@ struct bf16_micro {
         const __m512i idx = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27,
                 11, 26, 10, 25, 9, 24, 8, 23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18,
                 2, 17, 1, 16, 0);
-        const __m256i lo = (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(src));
-        const __m256i hi
-                = (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(src + ld));
-        const __m512i v = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+        // Convert both rows in one op. Clang 18 cannot select the 256-bit
+        // insert that joined two separately converted halves in optimized
+        // builds.
+        const __m512 r0 = _mm512_loadu_ps(src);
+        const __m512 r1 = _mm512_loadu_ps(src + ld);
+        // Upper 256 bits take r1, lower 256 bits take r0.
+        const __m512i v = (__m512i)_mm512_cvtne2ps_pbh(r1, r0);
         _mm512_storeu_si512(dst, _mm512_permutexvar_epi16(idx, v));
     }
 };

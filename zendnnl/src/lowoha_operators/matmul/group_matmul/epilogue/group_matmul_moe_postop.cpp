@@ -408,7 +408,7 @@ void moe_weighted_reduce_f16_item(const group_matmul_moe_postop_params *postop,
     // `_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC` immediate pins
     // round-to-nearest-even independent of the runtime MXCSR mode,
     // matching the rounding semantics of `float16_t::f32_to_f16_val`
-    // (and `cvt_f32_to_f16_vec`) in common/float16.cpp.
+    // (and `cvt_f32_to_f16_vec`) in common/float16.hpp.
     //
     // Saturation note: `vcvtps2ph` saturates inputs outside F16's
     // ±65504 normal range to ±inf.  This is the documented IEEE 754

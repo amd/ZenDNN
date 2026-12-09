@@ -330,7 +330,15 @@ public:
    * @param hi Lanes 16..31 as float32.
    * @return The 32 converted float16 lanes as a __m512h.
    */
-    static __m512h cvt_f32_to_f16_vec(__m512 lo, __m512 hi);
+    ZENDNNL_INLINE_TARGET("avx512f,avx512vl,avx512bw,avx512fp16")
+    static __m512h cvt_f32_to_f16_vec(__m512 lo, __m512 hi) {
+        __m256i h_lo = _mm512_cvtps_ph(
+                lo, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256i h_hi = _mm512_cvtps_ph(
+                hi, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        return (__m512h)_mm512_inserti64x4(
+                _mm512_castsi256_si512(h_lo), h_hi, 1);
+    }
 
     /**
    * @brief Convert a __m512h to 32 float32 lanes split as two __m512.
@@ -338,7 +346,13 @@ public:
    * @param lo  [out] Lanes 0..15 widened to float32.
    * @param hi  [out] Lanes 16..31 widened to float32.
    */
-    static void cvt_f16_to_f32_vec(__m512h val, __m512 &lo, __m512 &hi);
+    ZENDNNL_INLINE_TARGET("avx512f,avx512vl,avx512bw,avx512fp16")
+    static void cvt_f16_to_f32_vec(__m512h val, __m512 &lo, __m512 &hi) {
+        __m256i lo_half = _mm512_castsi512_si256((__m512i)val);
+        __m256i hi_half = _mm512_extracti64x4_epi64((__m512i)val, 1);
+        lo = _mm512_cvtph_ps(lo_half);
+        hi = _mm512_cvtph_ps(hi_half);
+    }
 #endif
 
 private:

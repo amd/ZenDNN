@@ -466,7 +466,9 @@ std::vector<int> native_team_place_cores(
         const std::string &root) {
     if (bind == native_place_bind_t::none) return {};
     std::vector<int> cores = native_place_cores(places, root);
-    if (bind == native_place_bind_t::primary && !cores.empty()) cores.resize(1);
+    // erase, not resize(1): GCC 15 -O2 flags the resize with -Warray-bounds.
+    if (bind == native_place_bind_t::primary && !cores.empty())
+        cores.erase(cores.begin() + 1, cores.end());
     return cores;
 }
 

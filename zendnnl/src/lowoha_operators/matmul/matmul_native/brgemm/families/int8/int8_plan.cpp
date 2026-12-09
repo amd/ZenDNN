@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
@@ -233,7 +234,9 @@ void native_int8_plan_line_tile(
         const native_plan_line_t &l, const native_plan_t &q, std::string &out) {
     native_int8_plan_line_head(l, q, out);
     if (l.decision.scheme != native_int8_scheme_t::per_channel) return;
-    char pass[kNativePlanLineFieldChars] = "rule";
+    // "rule" or an int: a sign, up to 10 digits and the NUL.
+    constexpr int kPassChars = std::numeric_limits<int>::digits10 + 3;
+    char pass[kPassChars] = "rule";
     if (q.int8.pass_quads > 0)
         std::snprintf(pass, sizeof(pass), "%d", q.int8.pass_quads);
     char text[kNativePlanLineFieldChars];
