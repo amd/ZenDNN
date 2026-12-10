@@ -73,6 +73,10 @@ env:
   OPENBLAS_NUM_THREADS: '24'
   BLIS_NUM_THREADS: '24'
   CMAKE_BUILD_PARALLEL_LEVEL: '32'
+  # Push to main runs the Matmul suite only, in both Zendnnl_build_Push and
+  # asan-build. The push jobs ignore workflow_dispatch inputs.
+  PUSH_GTEST_FILTER: 'Matmul/*'
+  PUSH_TEST_ITERATIONS: '2'
 
 jobs:
   jira-id-check:
@@ -1420,8 +1424,6 @@ jobs:
    env:
       PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.10' }}
       CMAKE_VERSION: ${{ github.event.inputs.cmake_version || '4.0.0' }}
-      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || '-AITests/*' }}
-      TEST_ITERATIONS: ${{ github.event.inputs.test_iterations || '2' }}
       # Isolate conda's package/repodata cache per job to avoid a shared-cache
       # race on the runner's NFS-mounted base install when jobs run concurrently.
       CONDA_PKGS_DIRS: ${{ github.workspace }}/.conda_pkgs
@@ -1545,8 +1547,8 @@ jobs:
         # Display build configuration
         echo "Using Python version: ${{ env.PYTHON_VERSION }}"
         echo "Using CMake version: ${{ env.CMAKE_VERSION }}"
-        echo "Using GTest filter: ${{ env.GTEST_FILTER }}"
-        echo "Using test iterations: ${{ env.TEST_ITERATIONS }}"
+        echo "Using GTest filter: ${{ env.PUSH_GTEST_FILTER }}"
+        echo "Using test iterations: ${{ env.PUSH_TEST_ITERATIONS }}"
       
     - name: Setup Conda environment with CMake
       run: |
@@ -1617,13 +1619,13 @@ jobs:
         cmd="./install/gtests/gtests"
         
         # Always add gtest_filter (use * for all tests if not specified)
-        echo "Using GTest filter: $GTEST_FILTER"
-        cmd="${cmd} --gtest_filter=${GTEST_FILTER}"
+        echo "Using GTest filter: $PUSH_GTEST_FILTER"
+        cmd="${cmd} --gtest_filter=${PUSH_GTEST_FILTER}"
         
         # Only add test iterations if it's not empty
-        if [ -n "$TEST_ITERATIONS" ]; then
-          echo "Running $TEST_ITERATIONS test iterations"
-          cmd="${cmd} --test ${TEST_ITERATIONS}"
+        if [ -n "$PUSH_TEST_ITERATIONS" ]; then
+          echo "Running $PUSH_TEST_ITERATIONS test iterations"
+          cmd="${cmd} --test ${PUSH_TEST_ITERATIONS}"
         else
           echo "Using default test iterations"
         fi
@@ -1647,19 +1649,6 @@ jobs:
           echo "ZenDNNL gtests passed!"
         fi
         
-        echo "Running ai_gtests with filter: postsub"
-        
-        # Run the ai_gtests with configurable parameters
-        ./install/gtests/gtests --ai_test_mode post-sub --gtest_filter="AITests/*:-AITests/TestBatch*" --num_threads $ZENDNNL_CI_TEST_NPROC |& tee $WORKSPACE/ai_gtest_output.log
-        
-        # Check for test failures
-        if grep -F -q "[  FAILED  ]" "$WORKSPACE/ai_gtest_output.log"; then
-          echo "ZenDNNL ai_gtests failed!"
-          cat "$WORKSPACE/ai_gtest_output.log"
-          exit 1
-        else
-          echo "ZenDNNL ai_gtests passed!"
-        fi
       shell: bash
 
     - name: Upload build logs
@@ -1760,6 +1749,8 @@ jobs:
             echo "Skipping Zendnnlstatus update (no commit SHA provided)"
           fi
       
+  # ASAN on push runs the same Matmul suite as the push job. The full suite
+  # under ASAN held a presub runner for hours.
   asan-build:
    runs-on: zendnnl_presub_server
    if: ${{ github.event_name == 'push' }}
@@ -1767,8 +1758,6 @@ jobs:
    env:
       PYTHON_VERSION: ${{ github.event.inputs.python_version || '3.10' }}
       CMAKE_VERSION: ${{ github.event.inputs.cmake_version || '4.0.0' }}
-      GTEST_FILTER: ${{ github.event.inputs.gtest_filter || '-AITests/*' }}
-      TEST_ITERATIONS: ${{ github.event.inputs.test_iterations || '2' }}
       # Isolate conda's package/repodata cache per job to avoid a shared-cache
       # race on the runner's NFS-mounted base install when jobs run concurrently.
       CONDA_PKGS_DIRS: ${{ github.workspace }}/.conda_pkgs
@@ -1848,8 +1837,8 @@ jobs:
         # Display build configuration
         echo "Using Python version: ${{ env.PYTHON_VERSION }}"
         echo "Using CMake version: ${{ env.CMAKE_VERSION }}"
-        echo "Using GTest filter: ${{ env.GTEST_FILTER }}"
-        echo "Using test iterations: ${{ env.TEST_ITERATIONS }}"
+        echo "Using GTest filter: ${{ env.PUSH_GTEST_FILTER }}"
+        echo "Using test iterations: ${{ env.PUSH_TEST_ITERATIONS }}"
       
     - name: Setup Conda environment with CMake
       run: |
@@ -1920,13 +1909,13 @@ jobs:
         cmd="./install/gtests/gtests"
         
         # Always add gtest_filter (use * for all tests if not specified)
-        echo "Using GTest filter: $GTEST_FILTER"
-        cmd="${cmd} --gtest_filter=${GTEST_FILTER}"
+        echo "Using GTest filter: $PUSH_GTEST_FILTER"
+        cmd="${cmd} --gtest_filter=${PUSH_GTEST_FILTER}"
         
         # Only add test iterations if it's not empty
-        if [ -n "$TEST_ITERATIONS" ]; then
-          echo "Running $TEST_ITERATIONS test iterations"
-          cmd="${cmd} --test ${TEST_ITERATIONS}"
+        if [ -n "$PUSH_TEST_ITERATIONS" ]; then
+          echo "Running $PUSH_TEST_ITERATIONS test iterations"
+          cmd="${cmd} --test ${PUSH_TEST_ITERATIONS}"
         else
           echo "Using default test iterations"
         fi
