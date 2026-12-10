@@ -409,19 +409,21 @@ algo_pin_t::~algo_pin_t() {
 }
 
 struct ck_route_pin_t::impl_t {
-    algo_pin_t algo {matmul_algo_t::aocl_dlp_blocked};
+    algo_pin_t algo;
     bool route_prev = matmul_config_t::instance().get_custom_kernel_route();
     moe_test_utils::AlgoEnvGuard grouped_auto {0};
     moe_test_utils::CustomKernelOverride custom {true};
     moe_test_utils::CustomKernelInt8Override custom_int8 {true};
     moe_test_utils::NTileStrategyOverride n_tile {2};
-    impl_t() { matmul_config_t::instance().set_custom_kernel_route(true); }
+    explicit impl_t(matmul_algo_t selected_algo) : algo(selected_algo) {
+        matmul_config_t::instance().set_custom_kernel_route(true);
+    }
     ~impl_t() {
         matmul_config_t::instance().set_custom_kernel_route(route_prev);
     }
 };
 
-ck_route_pin_t::ck_route_pin_t() : impl_(new impl_t) {}
+ck_route_pin_t::ck_route_pin_t(matmul_algo_t algo) : impl_(new impl_t(algo)) {}
 ck_route_pin_t::~ck_route_pin_t() = default;
 
 bool default_route_reachable() {

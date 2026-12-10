@@ -1415,7 +1415,8 @@ TEST_P(NativeBrgemmInt4Calls, MatchTheirOrder) {
     kc.params.num_threads = 0;
     ::reset_grp_matmul_caches();
     {
-        nt::ck_route_pin_t route;
+        // Keep CK eligible without replacing the implicit native default.
+        nt::ck_route_pin_t route {matmul_algo_t::none};
         nt::ck_engagement_t engagement;
         ASSERT_EQ(nt::run_matmul(kc), status_t::success) << "automatic route";
         EXPECT_FALSE(engagement.engaged())

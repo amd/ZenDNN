@@ -208,13 +208,16 @@ private:
     int32_t prev_;
 };
 
-/// Scoped settings under which a CK-routable dense call reaches the custom
-/// kernel: AOCL-DLP blocked (so the implicit INT8 native default does not win),
-/// ZENDNNL_MATMUL_CUSTOM_KERNEL on, group custom kernel (and its INT8 path)
-/// on, grouped AUTO, N-tile strategy 2.
+/// Scoped settings under which a CK-routable dense call can reach the custom
+/// kernel: `algo` (AOCL-DLP blocked by default, so an implicit native default
+/// does not win), ZENDNNL_MATMUL_CUSTOM_KERNEL on, group custom kernel (and
+/// its INT8 path) on, grouped AUTO, N-tile strategy 2. Pass `none` when a test
+/// needs CK eligible behind the implicit native route and is checking which
+/// route wins.
 class ck_route_pin_t {
 public:
-    ck_route_pin_t();
+    explicit ck_route_pin_t(
+            matmul_algo_t algo = matmul_algo_t::aocl_dlp_blocked);
     ~ck_route_pin_t();
     ck_route_pin_t(const ck_route_pin_t &) = delete;
     ck_route_pin_t &operator=(const ck_route_pin_t &) = delete;
