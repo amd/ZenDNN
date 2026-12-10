@@ -59,6 +59,12 @@ struct ConvConfig {
     /// depthwise=1: one group per input channel, of OC / IC outputs.
     int64_t groups = 1;
     bool depthwise = false;
+    /// wcache=0|1|2: the calls' weight_cache_type; -1 keeps conv_params'.
+    int wcache = -1;
+    /// inplace=1: the filter in a buffer that holds its packed layout, which
+    /// the calls state (wei_buffer_capacity_bytes), so that weight cache
+    /// mode 2 rewrites it in place.
+    bool inplace = false;
     std::string dt = "u8s8u8", post = "relu", algo, layout = "oihw";
     int threads = 0, iters = 100, warmup = 20;
 
@@ -337,9 +343,15 @@ void parse_file(std::ifstream &in, std::vector<ConvConfig> &configs,
                     c.groups = to_int(value);
                 else if (key == "depthwise" && (value == "0" || value == "1"))
                     c.depthwise = value == "1";
+                else if (key == "wcache"
+                        && (value == "0" || value == "1" || value == "2"))
+                    c.wcache = static_cast<int>(to_int(value));
+                else if (key == "inplace" && (value == "0" || value == "1"))
+                    c.inplace = value == "1";
                 else
                     throw std::invalid_argument("unknown field '" + f[i]
-                            + "' (dil=D[:D], groups=G, depthwise=0|1)");
+                            + "' (dil=D[:D], groups=G, depthwise=0|1, "
+                              "wcache=0|1|2, inplace=0|1)");
             }
             if (o.size() > 7)
                 throw std::invalid_argument(
@@ -475,10 +487,29 @@ ConvResult run_one(
         po.po_type = post_op_type_t::relu;
         p.postop_.push_back(po);
     }
+    if (c.wcache >= 0) p.weight_cache_type = c.wcache;
+    // inplace: the filter copied into a buffer that holds its packed layout,
+    // at the filter's offset.
+    const size_t wide_bytes = c.inplace
+            ? std::max(filter.bytes,
+                      zendnnl::lowoha::conv::conv_native_packed_bytes(p))
+            : 0;
+    buffer wide(wide_bytes, "CONV_BENCH_OFFSET_WEI");
+    const void *wei = filter.data();
+    if (c.inplace) {
+        if (!wide.p) {
+            testlog_error(
+                    "conv: cannot allocate the filter buffer of ", c.name);
+            return r;
+        }
+        std::memcpy(wide.data(), filter.data(), filter.bytes);
+        p.wei_buffer_capacity_bytes = wide_bytes;
+        wei = wide.data();
+    }
     const auto call = [&]() {
         conv_params q = p;
-        return zendnnl::lowoha::conv::conv_direct(input.data(), filter.data(),
-                bias.data(), output.data(), true, q);
+        return zendnnl::lowoha::conv::conv_direct(
+                input.data(), wei, bias.data(), output.data(), true, q);
     };
     // A call asked of the native convolution that it declines runs on
     // another algorithm: its plan line says why (an empty one: no native
@@ -572,7 +603,10 @@ std::vector<std::string> row(const ConvConfig &c, const ConvResult &r) {
             c.dt, c.post,
             (c.algo.empty() ? std::string("env") : c.algo)
                     + (r.declined.empty() ? "" : "(declined)"),
-            c.layout, std::to_string(c.threads), std::to_string(c.iters),
+            c.layout + (c.inplace ? "+inplace" : "")
+                    + (c.wcache >= 0 ? "+wcache" + std::to_string(c.wcache)
+                                     : ""),
+            std::to_string(c.threads), std::to_string(c.iters),
             r.ok ? a.str() : "fail", r.ok ? m.str() : "fail",
             r.ok ? g.str() : "fail"};
 }

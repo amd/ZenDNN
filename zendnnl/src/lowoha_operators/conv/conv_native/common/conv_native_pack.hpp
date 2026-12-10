@@ -17,8 +17,10 @@
 #ifndef LOWOHA_CONV_NATIVE_PACK_HPP
 #define LOWOHA_CONV_NATIVE_PACK_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 #include "lowoha_operators/conv/conv_native/common/conv_native_format.hpp"
 #include "lowoha_operators/conv/lowoha_conv_common.hpp"
 
@@ -54,6 +56,18 @@ struct conv_packed_view_t {
 void conv_pack_filter(const void *filter, conv_weight_layout_t layout,
         const conv_pack_geom_t &g, void *dst, int threads);
 
+/// The header conv_pack_filter writes for g, its origin and digest 0.
+conv_pack_header_t conv_pack_header(const conv_pack_geom_t &g);
+
+/// The bytes of g's raw filter: its elements, of its format's type.
+int64_t conv_filter_bytes(const conv_pack_geom_t &g);
+
+/// The raw filter of view, in layout (hwio, oihw or ohwi), into filter's
+/// conv_filter_bytes(view.g) bytes: every element conv_pack_filter packed,
+/// unpacked by up to threads threads.
+void conv_unpack_filter(const conv_packed_view_t &view,
+        conv_weight_layout_t layout, void *filter, int threads);
+
 /// The view of packed, a filter conv_pack_filter wrote, when its header
 /// matches family and the dims; false otherwise.
 bool conv_packed_view(const void *packed, conv_family_t family, int64_t ic,
@@ -82,8 +96,52 @@ std::shared_ptr<conv_packed_buffer_t> conv_alloc_packed(
 std::shared_ptr<const conv_packed_buffer_t> conv_cached_pack(const void *filter,
         conv_weight_layout_t layout, const conv_pack_geom_t &g, int threads);
 
+/// The cached packed filter conv_cached_pack would find, without packing
+/// one: nullptr on a miss.
+std::shared_ptr<const conv_packed_buffer_t> conv_cached_find(const void *filter,
+        conv_weight_layout_t layout, const conv_pack_geom_t &g);
+
+/// Drops the cached packed filters whose raw bytes overlap [filter, filter +
+/// bytes), the buffer a rewrite in place writes (conv_native_inplace.hpp).
+void conv_cached_pack_forget(const void *filter, int64_t bytes);
+
+/// The raw filter, in layout, rebuilt out of the image a rewrite in place
+/// wrote at image (view its blocks), for the other algorithms' calls on a
+/// constant filter: kept, and found again by the image's address, the
+/// layout, the dims and the image's digest. nullptr when the buffer cannot
+/// be allocated, when 1024 copies or 2 GiB of them are kept (logged once),
+/// or when a clear runs, or took the copies, while this one was rebuilt:
+/// the call then rebuilds its own. A copy stays at its address until
+/// clear_conv_onednn_weight_caches frees it: the oneDNN convolution keeps
+/// its reorders of a constant filter by its address.
+std::shared_ptr<const void> conv_cached_unpack(const void *image,
+        const conv_packed_view_t &view, conv_weight_layout_t layout,
+        int threads);
+
+/// Stops finding the raw filters kept for the image at image, which a
+/// rewrite is replacing; they stay allocated until
+/// clear_conv_onednn_weight_caches.
+void conv_cached_unpack_retire(const void *image);
+
+/// Takes every raw filter conv_cached_unpack kept, found or retired: no
+/// later call finds them, and the calls reading them hold their own
+/// references. clear_conv_onednn_weight_caches frees them once those calls
+/// are done and oneDNN's reorders of them are gone. Each take begins a
+/// clear, which conv_cached_unpack_end_clear ends: until every clear begun
+/// has ended, no rebuilt filter is kept.
+std::vector<std::shared_ptr<const void>> conv_cached_unpack_take();
+
+/// Ends one clear that conv_cached_unpack_take began: called once per take,
+/// as a clear that never ends keeps the cache from keeping any copy.
+void conv_cached_unpack_end_clear();
+
+/// The raw filters conv_cached_unpack finds, which only tests read.
+size_t conv_cached_unpacks();
+
 /// Drops every cached packed filter, and has every thread release the
 /// buffers it keeps between calls at its next call (conv_native_clear_count).
+/// A filter's buffer rewritten in place keeps its image, which serves its
+/// calls as before.
 void conv_native_cache_clear();
 
 /// The number of conv_native_cache_clear calls so far: a buffer kept by a

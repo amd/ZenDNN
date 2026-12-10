@@ -15,6 +15,10 @@
 # *******************************************************************************/
 
 #include "lowoha_conv.hpp"
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <vector>
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_pack.hpp"
 #include "lowoha_operators/conv/conv_native/native_conv.hpp"
@@ -40,6 +44,72 @@ uint64_t conv_onednn_refusals() {
 }
 #endif
 
+namespace {
+
+/// The algorithms other than the native one, on the raw filter
+/// native_raw_filter gave.
+status_t other_kernels(const void *input, const void *filter, const void *bias,
+        void *output, const bool weights_const, conv_params &params,
+        bool rebuilt_filter = false) {
+    // The other kernels take the u8 or s8 input an f32 one quantizes to, on
+    // a copy of params: the caller's keep describing its f32 input.
+    if (conv_quantizes_input(params)) {
+        const conv_dims_t &d = params.dims;
+        auto *buf = static_cast<uint8_t *>(native::conv_kept_buffer(
+                native::conv_kept_t::wrapper_quantized_input,
+                static_cast<size_t>(
+                        d.batch * d.in_height * d.in_width * d.in_channels)));
+        if (buf == nullptr) {
+            log_error("Conv: cannot allocate the quantized input");
+            return status_t::failure;
+        }
+        conv_params quantized = params;
+        const void *q = conv_quantize_input(input, quantized, buf);
+        return other_kernels(q, filter, bias, output, weights_const, quantized,
+                rebuilt_filter);
+    }
+
+#if ZENDNNL_DEPENDS_ONEDNN
+    // Handle OneDNN implementation (when available)
+    if (params.algo == conv_algo_t::onednn
+            || params.algo == conv_algo_t::onednn_blocked) {
+        log_info("Using OneDNN kernel for Conv");
+        status_t status = conv_onednn_wrapper(input, filter, bias, output,
+                weights_const, params, rebuilt_filter);
+        if (status == status_t::success) ++t_onednn_runs;
+        if (status == status_t::unimplemented) ++t_onednn_refusals;
+        if (status != status_t::success) {
+            if (status != status_t::unimplemented) {
+                log_error("Conv: OneDNN kernel execution failed");
+            }
+            // Fallback to reference implementation
+            log_info("Conv: Falling back to reference implementation");
+            return conv_reference_wrapper(
+                    input, filter, bias, output, weights_const, params);
+        }
+        return status;
+    }
+#else
+    if (params.algo == conv_algo_t::reference) {
+        log_info("Using Reference kernel for Conv");
+        status_t status = conv_reference_wrapper(
+                input, filter, bias, output, weights_const, params);
+        if (status != status_t::success) {
+            log_error("Conv: Reference kernel execution failed");
+        }
+        return status;
+    }
+#endif
+
+    // If we reach here, no backend was explicitly selected or available
+    // Use reference as universal fallback
+    log_info("Conv: Using reference implementation as fallback");
+    return conv_reference_wrapper(
+            input, filter, bias, output, weights_const, params);
+}
+
+} // namespace
+
 status_t conv_kernel_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
         conv_params &params) {
@@ -61,61 +131,19 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
 #endif
     }
 
-    // The other kernels take the u8 or s8 input an f32 one quantizes to, on
-    // a copy of params: the caller's keep describing its f32 input.
-    if (conv_quantizes_input(params)) {
-        const conv_dims_t &d = params.dims;
-        auto *buf = static_cast<uint8_t *>(native::conv_kept_buffer(
-                native::conv_kept_t::wrapper_quantized_input,
-                static_cast<size_t>(
-                        d.batch * d.in_height * d.in_width * d.in_channels)));
-        if (buf == nullptr) {
-            log_error("Conv: cannot allocate the quantized input");
-            return status_t::failure;
-        }
-        conv_params quantized = params;
-        const void *q = conv_quantize_input(input, quantized, buf);
-        return conv_kernel_wrapper(
-                q, filter, bias, output, is_weights_const, quantized);
-    }
-
-#if ZENDNNL_DEPENDS_ONEDNN
-    // Handle OneDNN implementation (when available)
-    if (params.algo == conv_algo_t::onednn
-            || params.algo == conv_algo_t::onednn_blocked) {
-        log_info("Using OneDNN kernel for Conv");
-        status_t status = conv_onednn_wrapper(
-                input, filter, bias, output, is_weights_const, params);
-        if (status == status_t::success) ++t_onednn_runs;
-        if (status == status_t::unimplemented) ++t_onednn_refusals;
-        if (status != status_t::success) {
-            if (status != status_t::unimplemented) {
-                log_error("Conv: OneDNN kernel execution failed");
-            }
-            // Fallback to reference implementation
-            log_info("Conv: Falling back to reference implementation");
-            return conv_reference_wrapper(
-                    input, filter, bias, output, is_weights_const, params);
-        }
-        return status;
-    }
-#else
-    if (params.algo == conv_algo_t::reference) {
-        log_info("Using Reference kernel for Conv");
-        status_t status = conv_reference_wrapper(
-                input, filter, bias, output, is_weights_const, params);
-        if (status != status_t::success) {
-            log_error("Conv: Reference kernel execution failed");
-        }
-        return status;
-    }
-#endif
-
-    // If we reach here, no backend was explicitly selected or available
-    // Use reference as universal fallback
-    log_info("Conv: Using reference implementation as fallback");
-    return conv_reference_wrapper(
-            input, filter, bias, output, is_weights_const, params);
+    // The other kernels read the raw filter: a filter's buffer that a native
+    // call rewrote in place gives them its raw filter rebuilt out of the
+    // image, and a raw filter's bytes are held from such a rewrite while
+    // they read them. A constant filter, and the raw filter rebuilt out of
+    // its image, are cached at the call's weight cache mode.
+    const bool keep
+            = is_weights_const && conv_effective_weight_cache_type(params) >= 1;
+    native::conv_raw_filter_t raw;
+    const status_t got = native::native_raw_filter(params, filter, keep, raw);
+    if (got != status_t::success) return got;
+    return other_kernels(input, raw.filter, bias, output,
+            keep && (!raw.rebuilt || raw.kept != nullptr), params,
+            raw.kept != nullptr);
 }
 
 status_t conv_direct(const void *input, const void *filter, const void *bias,
@@ -310,6 +338,21 @@ void clear_conv_native_weight_caches() {
 }
 
 void clear_conv_onednn_weight_caches() {
+    // The raw filters kept for the other algorithms leave their cache first,
+    // and are freed only once no call reads them and oneDNN's reorders of
+    // them, keyed by their addresses, are gone: a call that took one before
+    // this may still reorder it.
+    const std::vector<std::shared_ptr<const void>> kept
+            = native::conv_cached_unpack_take();
+    // Until oneDNN's reorders are gone, the filters rebuilt meanwhile are
+    // not kept either.
+    struct end_clear_t {
+        ~end_clear_t() { native::conv_cached_unpack_end_clear(); }
+    } end_clear;
+    for (const std::shared_ptr<const void> &k : kept)
+        while (k.use_count() > 1)
+            std::this_thread::yield();
+    std::atomic_thread_fence(std::memory_order_acquire);
 #if ZENDNNL_DEPENDS_ONEDNN
     clear_onednn_conv_caches();
 #endif

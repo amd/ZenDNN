@@ -19,7 +19,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
+#include "lowoha_operators/conv/conv_native/common/conv_native_inplace.hpp"
 #include "lowoha_operators/conv/lowoha_conv_common.hpp"
 
 namespace zendnnl {
@@ -52,6 +55,29 @@ status_t native_prepack(
 
 /// Drops every cached packed filter (clear_conv_native_weight_caches).
 void native_cache_clear();
+
+/// The raw filter another algorithm reads for a call: the caller's own,
+/// held from rewrites in place while this lives, or, where a native call
+/// rewrote the filter's buffer in place, the raw filter rebuilt out of its
+/// image: kept for the buffer (kept), or for this call alone (owned).
+struct conv_raw_filter_t {
+    const void *filter = nullptr;
+    bool rebuilt = false;
+    std::optional<conv_raw_hold_t> hold;
+    std::shared_ptr<const void> kept;
+    struct free_t {
+        void operator()(void *p) const;
+    };
+    std::unique_ptr<void, free_t> owned;
+};
+
+/// The raw filter of params at filter for another algorithm (raw.filter);
+/// with keep (a constant filter at weight cache mode 1 or 2), one rebuilt
+/// out of an image written in place is kept (conv_cached_unpack). Failure,
+/// logged, where its bytes lie in an image other than its own or hold a
+/// damaged image, or where the rebuilt filter's buffer cannot be allocated.
+status_t native_raw_filter(const conv_params &params, const void *filter,
+        bool keep, conv_raw_filter_t &raw);
 
 } // namespace native
 } // namespace conv

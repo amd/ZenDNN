@@ -74,15 +74,19 @@ bool reorderAndCacheWeights(const Key_conv &key, dnnl::memory &src_weights_mem,
  * @param output           Output tensor [N, H_out, W_out, C_out]
  * @param is_weights_const Flag indicating if weights are constant (enables caching)
  * @param params           Convolution parameters
+ * @param rebuilt_filter   The filter is a raw filter rebuilt out of a filter
+ *                         packed in place, kept at its address (Key_conv)
  *
  * @return status_t::success on successful execution, status_t::failure otherwise
  */
 status_t conv_onednn_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
-        conv_params &params);
+        conv_params &params, bool rebuilt_filter = false);
 
 /// Drops the reordered constant filters and the primitives the oneDNN
-/// convolution keeps (clear_conv_onednn_weight_caches).
+/// convolution keeps (clear_conv_onednn_weight_caches), and frees the
+/// calling thread's scratchpad for their runs (another thread's goes at its
+/// end).
 void clear_onednn_conv_caches();
 
 #endif // ZENDNNL_DEPENDS_ONEDNN

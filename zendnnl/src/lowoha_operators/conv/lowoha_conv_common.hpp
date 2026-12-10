@@ -230,6 +230,28 @@ struct conv_params {
     int32_t num_threads; ///< Threads of the call (0: OpenMP's max threads)
 
     /**
+     * @brief The call's weight cache mode, capped by ZENDNNL_CONV_WEIGHT_CACHE
+     *
+     * The lower of the two applies to a constant filter (is_weights_const):
+     * 0 packs or reorders it for the call; 1 keeps its packed or reordered
+     * copy out of place; 2 (the default) lets the native convolution rewrite
+     * the filter's own buffer in place to its packed layout when
+     * wei_buffer_capacity_bytes holds the layout, else keeps the copy out of
+     * place. The buffer must then be writable and read by the library only:
+     * pass 1 for a read-only buffer or one the framework also reads.
+     */
+    int32_t weight_cache_type;
+    /**
+     * @brief The bytes writable at the filter, for a rewrite in place
+     *
+     * 0 stands for the filter's own bytes, which no packed layout fits:
+     * conv_native_packed_bytes() tells the bytes a buffer needs. They are
+     * the call's own: a capacity that overlaps another filter's buffer is
+     * undefined.
+     */
+    size_t wei_buffer_capacity_bytes;
+
+    /**
      * @brief Default constructor
      */
     conv_params()
@@ -248,7 +270,9 @@ struct conv_params {
         , postop_()
         , weight_layout(conv_weight_layout_t::hwio)
         , quant()
-        , num_threads(0) {
+        , num_threads(0)
+        , weight_cache_type(2)
+        , wei_buffer_capacity_bytes(0) {
         std::strncpy(data_format, "NHWC", 8);
     }
 };

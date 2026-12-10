@@ -51,6 +51,11 @@ struct Key_conv {
     // OneDNN's chosen blocking format (captures algorithm + layout)
     size_t blocking_hash = 0;
 
+    // A raw filter the library rebuilt out of a filter packed in place, its
+    // own buffer until the clear: not a caller's filter freed at the address
+    // before, whose reorder the cache may still hold.
+    bool rebuilt = false;
+
     // Default constructor
     Key_conv() = default;
 
@@ -62,7 +67,8 @@ struct Key_conv {
                 && filter_height == other.filter_height
                 && filter_width == other.filter_width && dtype == other.dtype
                 && layout == other.layout
-                && blocking_hash == other.blocking_hash;
+                && blocking_hash == other.blocking_hash
+                && rebuilt == other.rebuilt;
     }
 };
 
@@ -84,6 +90,7 @@ struct hash<zendnnl::lowoha::conv::Key_conv> {
         seed = zendnnl::common::hash_combine(seed, key.dtype);
         seed = zendnnl::common::hash_combine(seed, key.layout);
         seed = zendnnl::common::hash_combine(seed, key.blocking_hash);
+        seed = zendnnl::common::hash_combine(seed, key.rebuilt);
         return seed;
     }
 };

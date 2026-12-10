@@ -5,7 +5,9 @@
 
 A line is: name, n, ic, ih, iw, oc, kh, kw, sh, sw, ph, pw [, dt, post, algo, layout, threads,
 iters, warmup] [, key=value ...] (benchdnn/doc/conv.md): ph is P or T:B, pw P or L:R, and the
-key=value fields (dil=D[:D], groups=G, depthwise=0|1) go anywhere after the twelfth.
+key=value fields (dil=D[:D], groups=G, depthwise=0|1, wcache=0|1|2, inplace=0|1) go anywhere
+after the twelfth. wcache and inplace, how the calls hold the filter, leave the workload as it is:
+a line keeps them, the key and the match do not take them.
 """
 import re
 import sys
@@ -110,6 +112,10 @@ class Problem:
     dw: int = 1
     groups: int = 1
     depthwise: bool = False
+    # The calls' weight cache type (0, 1 or 2); None for the library's.
+    wcache: object = None
+    # The filter in a buffer that holds its packed layout, which the calls state.
+    inplace: bool = False
     algo: str = ""
     layout: str = "oihw"
     # The line's own threads field (0: OpenMP's); None for none.
@@ -141,6 +147,10 @@ class Problem:
             fields.append(f"groups={self.groups}")
         if self.depthwise:
             fields.append("depthwise=1")
+        if self.wcache is not None:
+            fields.append(f"wcache={self.wcache}")
+        if self.inplace:
+            fields.append("inplace=1")
         return ", ".join(str(x) for x in fields)
 
     def match(self, threads):
@@ -182,8 +192,13 @@ def parse_line(line):
             p.groups = _int(value)
         elif key == "depthwise" and value in ("0", "1"):
             p.depthwise = value == "1"
+        elif key == "wcache" and value in ("0", "1", "2"):
+            p.wcache = int(value)
+        elif key == "inplace" and value in ("0", "1"):
+            p.inplace = value == "1"
         else:
-            raise ValueError(f"{p.name}: unknown field '{x}' (dil=D[:D], groups=G, depthwise=0|1)")
+            raise ValueError(f"{p.name}: unknown field '{x}' (dil=D[:D], groups=G, depthwise=0|1, "
+                             "wcache=0|1|2, inplace=0|1)")
     if len(opt) > 7:
         raise ValueError(f"{p.name}: more than 7 fields after pw (dt, post, algo, layout, "
                          "threads, iters, warmup_iters)")

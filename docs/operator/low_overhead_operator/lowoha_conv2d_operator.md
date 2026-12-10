@@ -90,6 +90,10 @@ struct conv_params {
   conv_weight_layout_t weight_layout;     // The filter's layout (default: hwio)
   conv_quantization_params_t quant;       // INT8 quantization (u8 or s8 input)
   int32_t num_threads;                    // Threads of the call (0: OpenMP's max threads)
+  int32_t weight_cache_type;              // The call's weight cache mode, 0, 1 or 2
+                                          // (default: 2), capped by ZENDNNL_CONV_WEIGHT_CACHE
+  size_t wei_buffer_capacity_bytes;       // Bytes writable at the filter for a rewrite in
+                                          // place (default: 0, the filter's own bytes)
 };
 ```
 
@@ -687,20 +691,98 @@ returns `status_t::unimplemented`.
 
 - **Filter.** Packed per block of 32 output channels: one segment of [K / v][32][v] per filter
   position (v = 2 for bf16, 4 for s8), or per filter row when few input channels fold the row into
-  K (a 3-channel stem); an s8 segment ends in its 32 int32 column sums. A constant filter
-  (`is_weights_const`) is packed once and cached by its address, filter layout, data types and
-  dims (up to 1024 filters or 2 GiB of packs, then the cache starts over), unless
-  `ZENDNNL_CONV_WEIGHT_CACHE=0` or the global kill switch (`ZENDNNL_CACHE_OFF=1`, JSON
-  `global_cache_off`) turns the cache off: then every call packs its filter. The cache finds a
-  pack again while 8 words of 8 bytes, sampled evenly over the filter, hash as they did when it
-  was packed: a filter whose other bytes change at the same address keeps its old pack, so after
-  changing a constant filter in place call `clear_conv_native_weight_caches()`, or pass
-  `is_weights_const = false` for a filter that changes. A call running during the clear keeps the
-  pack it took. Each calling thread also keeps, for its next calls, the largest staged input
+  K (a 3-channel stem); an s8 segment ends in its 32 int32 column sums. A filter is packed for
+  the call, packed once and cached out of place, or packed once in its own buffer (in place),
+  by the call's weight cache mode: the lower of `ZENDNNL_CONV_WEIGHT_CACHE` (default 2) and
+  `params.weight_cache_type` (default 2), and 0 for a filter that is not constant
+  (`is_weights_const = false`) or under the global kill switch (`ZENDNNL_CACHE_OFF=1`, JSON
+  `global_cache_off`):
+  - **0** packs the filter for every call.
+  - **1** caches the pack out of place, by the filter's address, layout, data types and dims (up
+    to 1024 filters or 2 GiB of packs, then the cache starts over). The cache finds a pack again
+    while 8 words of 8 bytes, sampled evenly over the filter, hash as they did when it was
+    packed: a filter whose other bytes change at the same address keeps its old pack, so after
+    changing a constant filter in place call `clear_conv_native_weight_caches()`, or pass
+    `is_weights_const = false` for a filter that changes. A call running during the clear keeps
+    the pack it took.
+  - **2** rewrites the filter's own buffer to the packed layout, an *image*, when the buffer
+    holds it: `params.wei_buffer_capacity_bytes` at least `conv_native_packed_bytes(params)` (the
+    raw filter at its start), at a 64-byte aligned address, for a raw filter of at least 64 bytes
+    (the image's header) that does not start with the image's magic bytes (a call reading the
+    buffer while it is rewritten would take those for a written image's); else as 1. Since a
+    packed filter is larger than its raw one (the header, padded channels, the column sums), a
+    call with the default capacity (0, the filter's own bytes) never rewrites. The image holds
+    the packed filter `conv_native_prepack` writes, its header marked as written in place with a
+    digest of its header's other fields and of its first and last lines. From
+    that call on, every call that reads the buffer as the same
+    filter reads the image, at every mode and whatever capacity it states; the oneDNN and
+    reference algorithms (a call the native convolution declines, or another `algo`) read the
+    raw filter rebuilt out of it: for a constant filter at mode 1 or 2, rebuilt once and kept
+    at its address until `clear_conv_onednn_weight_caches()`, which frees it once the calls
+    reading it are done (oneDNN keeps its reorder of it by that address), else for that call; up
+    to 1024 rebuilt filters (or 2 GiB) are kept, and the calls past them rebuild their own (one
+    warning line). The buffer must be writable and read by the
+    library only: pass `weight_cache_type = 1` for a read-only buffer (a read-only mmap of a
+    checkpoint) or one the framework also reads, saves or shares. The capacity a call states is
+    its own memory, as with matmul's in-place mode: one that overlaps another filter's buffer, or
+    a filter that starts inside another call's capacity, is undefined. The first rewrite of a process
+    logs one warning line. A process records up to 16384 images; the filters past them are
+    packed out of place, with one warning line.
+  - **The image's buffer.** Raw weights copied back over it (the same or new ones) are packed
+    again at the next call, unless they start with the magic's bytes: those read as the image,
+    damaged, and fail their calls (below). The raw filter rebuilt from the image before, for
+    the other algorithms, stays allocated with oneDNN's reorder of it until
+    `clear_conv_onednn_weight_caches()`: a framework that reloads such a buffer often calls the
+    clear after its reloads. A call whose image no longer holds its digest (its first or last
+    line changed, or its header's dims or origin changed, the dims to others of the same packed
+    size), whose header
+    names its filter but whose origin and digest are
+    neither a prepacked filter's (both 0) nor an image's, or, where a rewrite wrote an image,
+    whose bytes start with the magic but whose header names no packed filter of the call
+    (another filter's, or its own header changed), fails, on every algorithm and whatever
+    capacity it states; a change between the two lines it checks is not found, as with the
+    out-of-place cache's samples. A call that states a smaller buffer than the image reads past
+    its raw bytes only when the image's record shows it there (its sampled words in those bytes
+    hold, the header's first among them); an image of other dims there, or one whose words in
+    those bytes changed, fails the call. The record shows the image's words, not the buffer's
+    size: as with matmul's in-place mode, a rewritten buffer is the library's, and a call on
+    its address reused for fewer bytes that copy the image's first bytes (a clone of the raw
+    filter's view of the buffer, say) is undefined. Where no rewrite wrote an image, a header of the call's
+    filter in its raw bytes (the fields that name the filter) fails such a call too: that of a
+    prepacked filter, or of an image copied there, which the call cannot read past its raw
+    bytes; stating the buffer's capacity reads it. A raw filter of under 64 bytes holds no
+    header: its bytes are raw. The image's header records the raw layout it was packed from: a
+    call, or a `conv_native_prepack`, that describes the buffer in another raw layout fails,
+    as a call of other dims does (the two layouts read the raw bytes as other weights), unless
+    the two put the filter's elements in the same order (OIHW and OHWI of a 1×1 filter), while
+    a call of the native layout reads the image whatever layout it came from. A grouped or
+    depthwise call, or one of no packed layout, on a buffer where a rewrite wrote an image
+    fails: no such call reads a packed filter. Elsewhere, bytes
+    that start with the magic without a header of the call's filter are a raw filter's, which
+    may start with the magic's bytes. A raw filter that starts inside an image, or runs into
+    one, whose sampled words its bytes still hold, fails its call. A call's buffer is its own:
+    a record of an image over its raw filter whose sampled words the filter does not hold
+    (written over, or the memory reused) is forgotten, and a call that rewrites the buffer also
+    forgets a record seen only in the capacity past the raw filter.
+    `clear_conv_native_weight_caches()` leaves images, which serve their calls as before. Calls on one buffer at once rewrite it
+    once. A rewrite waits for the calls already reading the raw filter's bytes (to pack them, to
+    look them up in the out-of-place cache, or on another algorithm), and the calls that start
+    reading them after it wait for it; before its image is visible, it drops the caches'
+    copies of every filter whose bytes the image overlaps. `conv_native_prepack` of a raw filter
+    that a call rewrites in place meanwhile packs the raw bytes before the rewrite, or copies the
+    image after it.
+  - A filter `conv_native_prepack` packed, passed in a raw layout with its capacity stated, is
+    read as the packed filter it is; with no capacity stated, its calls fail (above). A natively packed filter (`weight_layout = native`) is
+    checked as such a call checks it: an image by its digest, a prepacked filter by its header.
+
+  Each calling thread also keeps, for its next calls, the largest staged input
   (N × staged rows × staged columns × padded channels × the element size) and quantized f32 input
   (one byte per input element) it has used; one past 256 MiB is freed by the thread's next call
   that needs less. The clear has every thread release them at its next call, and a thread's exit
-  frees them. Grouped and depthwise filters are not packed. A caller can pack a filter ahead of
+  frees them. The oneDNN convolution's runs also keep one scratchpad per calling thread, as large
+  as the largest a run on it took: `clear_conv_onednn_weight_caches()` frees the calling
+  thread's, and another thread's is freed when that thread ends. Grouped and depthwise filters
+  are not packed. A caller can pack a filter ahead of
   time and pass the pack with `weight_layout = native`:
 
   ```cpp
@@ -760,6 +842,20 @@ conv_native_prepack(filter, packed.data(), params);   // once, at load time
 params.weight_layout = conv_weight_layout_t::native;
 params.algo = conv_algo_t::native_direct;
 conv_direct(input, packed.data(), bias, output, true, params);
+```
+
+Packed on the fly instead, in the filter's own buffer: the framework gives the raw filter a buffer
+that holds its packed layout, and the first call rewrites it in place (weight cache mode 2):
+
+```cpp
+const size_t raw_bytes = C_out * C_in * KH * KW;    // s8, oihw
+const size_t capacity = std::max(raw_bytes, conv_native_packed_bytes(params));
+uint8_t *buffer = static_cast<uint8_t *>(std::aligned_alloc(64, (capacity + 63) / 64 * 64));
+std::memcpy(buffer, filter, raw_bytes);               // the raw filter at its start
+params.weight_layout = conv_weight_layout_t::oihw;
+params.wei_buffer_capacity_bytes = capacity;
+conv_direct(input, buffer, bias, output, true, params);  // packs it in place, once
+conv_direct(input, buffer, bias, output, true, params);  // reads the packed filter
 ```
 
 ## Backend Selection

@@ -22,6 +22,7 @@
 #include <omp.h>
 #include <vector>
 #include "common/bfloat16.hpp"
+#include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_epilogue.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_families.hpp"
@@ -186,28 +187,104 @@ conv_problem_t make_problem(const conv_params &params, conv_family_t family,
     return p;
 }
 
-/// The packed filter of the call: params' prepacked buffer, the cache's
-/// (constant filter, conv_weight_cache_enabled) or a pack of its own; view
-/// points into it.
+constexpr const char *kDamagedImage
+        = "conv native: the filter's buffer holds a packed filter the call "
+          "cannot read (another filter's, one overwritten in part, one packed "
+          "from another raw layout, or one past the buffer the call states): "
+          "give it its raw filter again, describe it in the layout it was "
+          "packed from, or state the buffer's capacity";
+
+/// The bytes of params' filter in its raw layout: dense, grouped ([G][KH]
+/// [KW][IC / G][OC / G]) or depthwise ([KH][KW][IC][OC / IC]).
+int64_t raw_filter_bytes(const conv_params &params) {
+    const conv_dims_t &d = params.dims;
+    const int64_t groups = params.depthwise.is_depthwise
+            ? static_cast<int64_t>(d.in_channels)
+            : std::max<int64_t>(params.depthwise.groups, 1);
+    return static_cast<int64_t>(d.filter_height) * d.filter_width
+            * (static_cast<int64_t>(d.in_channels) / groups) * d.out_channels
+            * static_cast<int64_t>(common::size_of(params.dtypes.filter));
+}
+
+/// The packed filter of a call on a natively packed filter (weight_layout
+/// native): a prepacked filter, or an image a call wrote in place, read by
+/// its digest as in a raw layout. Out of line, off the raw filters' path.
+ZENDNNL_NOINLINE status_t acquire_native_layout(const void *filter,
+        const conv_pack_geom_t &g, conv_packed_view_t &view) {
+    if (conv_image_at(filter, static_cast<size_t>(g.total_bytes()), g,
+                conv_weight_layout_t::native, view)
+            != conv_image_t::image) {
+        log_error(
+                "conv native: the filter is not a packed filter of the "
+                "call's types and dims, or its packed lines changed");
+        return status_t::failure;
+    }
+    return status_t::success;
+}
+
+/// The packed filter of the call: params' prepacked buffer; an image a call
+/// wrote in the filter's own buffer (conv_native_inplace.hpp), which serves
+/// every later call on it at every mode; the filter rewritten in place to
+/// its image (a constant filter at weight cache mode 2 whose buffer,
+/// wei_buffer_capacity_bytes, holds the image); the cache's (a constant
+/// filter at mode 1, or at 2 where the buffer does not hold the image); or a
+/// pack of its own. view points into it.
 status_t acquire_filter(const void *filter, bool is_weights_const,
         const conv_params &params, const conv_pack_geom_t &g, int threads,
         conv_packed_view_t &view,
         std::shared_ptr<const conv_packed_buffer_t> &held) {
-    const conv_dims_t &d = params.dims;
-    if (params.weight_layout == conv_weight_layout_t::native) {
-        if (!conv_packed_view(filter, g.family,
-                    static_cast<int64_t>(d.in_channels),
-                    static_cast<int64_t>(d.out_channels),
-                    static_cast<int64_t>(d.filter_height),
-                    static_cast<int64_t>(d.filter_width), view)) {
-            log_error(
-                    "conv native: the filter is not a packed filter of the "
-                    "call's types and dims");
+    if (params.weight_layout == conv_weight_layout_t::native)
+        return acquire_native_layout(filter, g, view);
+    const int64_t raw = conv_filter_bytes(g);
+    const size_t buffer = std::max(
+            static_cast<size_t>(raw), params.wei_buffer_capacity_bytes);
+    const bool holds_image = buffer >= static_cast<size_t>(g.total_bytes());
+    const int32_t mode
+            = is_weights_const ? conv_effective_weight_cache_type(params) : 0;
+    // A cached copy: its lookup reads sampled raw words, under a raw read
+    // that keeps a rewrite off them. A rewrite drops the filter's copies, so
+    // one found is the raw filter's; for a buffer that cannot hold an image,
+    // it is looked for before the records are.
+    const auto cached = [&] {
+        const conv_raw_read_t read(filter, raw);
+        held = conv_cached_find(filter, params.weight_layout, g);
+        if (held == nullptr) return false;
+        view.g = g;
+        view.base = held->data + kConvPackHeaderBytes;
+        return true;
+    };
+    if (mode >= 1 && !holds_image && cached()) return status_t::success;
+    switch (conv_image_at(filter, buffer, g, params.weight_layout, view)) {
+        case conv_image_t::image: return status_t::success;
+        case conv_image_t::damaged:
+            log_error(kDamagedImage);
             return status_t::failure;
-        }
-        return status_t::success;
+        case conv_image_t::raw: break;
     }
-    if (is_weights_const && conv_weight_cache_enabled()) {
+    if (mode >= 2 && holds_image) {
+        switch (conv_rewrite_in_place(const_cast<void *>(filter),
+                params.weight_layout, g, threads, view)) {
+            case conv_rewrite_t::written:
+            case conv_rewrite_t::found: return status_t::success;
+            case conv_rewrite_t::refused: return status_t::failure;
+            case conv_rewrite_t::none: break;
+        }
+    }
+    if (mode >= 1 && holds_image && cached()) return status_t::success;
+    // The raw bytes, held from rewrites while they are packed.
+    conv_raw_hold_t hold(filter, raw, buffer, &g, params.weight_layout);
+    switch (hold.state()) {
+        case conv_image_t::image: view = hold.view(); return status_t::success;
+        case conv_image_t::damaged:
+            log_error(kDamagedImage);
+            return status_t::failure;
+        case conv_image_t::raw: break;
+    }
+    if (hold.refusal() != nullptr) {
+        log_error("conv native: ", hold.refusal());
+        return status_t::failure;
+    }
+    if (mode >= 1) {
         held = conv_cached_pack(filter, params.weight_layout, g, threads);
     } else {
         std::shared_ptr<conv_packed_buffer_t> buf = conv_alloc_packed(g);
@@ -398,12 +475,123 @@ status_t native_prepack(
         return status_t::failure;
     const int threads = params.num_threads > 0 ? params.num_threads
                                                : effective_num_threads();
+    // The raw bytes, held from a rewrite in place while they are packed; a
+    // rewrite that came first left its image, copied as a prepacked filter.
+    const int64_t bytes = conv_filter_bytes(g);
+    const size_t buffer = std::max(
+            static_cast<size_t>(bytes), params.wei_buffer_capacity_bytes);
+    conv_raw_hold_t hold(filter, bytes, buffer, &g, params.weight_layout);
+    switch (hold.state()) {
+        case conv_image_t::image: {
+            std::memcpy(dst, filter, static_cast<size_t>(g.total_bytes()));
+            conv_pack_header_t h;
+            std::memcpy(&h, dst, sizeof(h));
+            h.origin = 0;
+            h.digest = 0;
+            std::memcpy(dst, &h, sizeof(h));
+            return status_t::success;
+        }
+        case conv_image_t::damaged:
+            log_error(kDamagedImage);
+            return status_t::failure;
+        case conv_image_t::raw: break;
+    }
+    if (hold.refusal() != nullptr) {
+        log_error("conv native: ", hold.refusal());
+        return status_t::failure;
+    }
     conv_pack_filter(filter, params.weight_layout, g, dst, threads);
     return status_t::success;
 }
 
 void native_cache_clear() {
     conv_native_cache_clear();
+}
+
+void conv_raw_filter_t::free_t::operator()(void *p) const {
+    zendnnl_aligned_free(p);
+}
+
+status_t native_raw_filter(const conv_params &params, const void *filter,
+        bool keep, conv_raw_filter_t &raw) {
+    raw.filter = filter;
+    conv_family_t family;
+    conv_pack_geom_t g;
+    const conv_dims_t &d = params.dims;
+    if (filter == nullptr
+            || params.weight_layout == conv_weight_layout_t::native)
+        return status_t::success;
+    // No call rewrites a grouped filter, or one of no packed layout, in
+    // place: its bytes are held from the rewrites of other calls' buffers,
+    // and a packed filter in them is not its own.
+    if (params.depthwise.groups != 1 || params.depthwise.is_depthwise
+            || !family_of(params, family)
+            || !conv_pack_geom(family, static_cast<int64_t>(d.in_channels),
+                    static_cast<int64_t>(d.out_channels),
+                    static_cast<int64_t>(d.filter_height),
+                    static_cast<int64_t>(d.filter_width), g)) {
+        const int64_t bytes = raw_filter_bytes(params);
+        raw.hold.emplace(filter, bytes, static_cast<size_t>(bytes), nullptr,
+                params.weight_layout);
+        if (raw.hold->state() == conv_image_t::damaged) {
+            log_error(kDamagedImage);
+            return status_t::failure;
+        }
+        if (raw.hold->refusal() != nullptr) {
+            log_error("conv: ", raw.hold->refusal());
+            return status_t::failure;
+        }
+        return status_t::success;
+    }
+    const int64_t bytes = conv_filter_bytes(g);
+    const size_t buffer = std::max(
+            static_cast<size_t>(bytes), params.wei_buffer_capacity_bytes);
+    conv_packed_view_t view;
+    conv_image_t at
+            = conv_image_at(filter, buffer, g, params.weight_layout, view);
+    if (at == conv_image_t::raw) {
+        raw.hold.emplace(filter, bytes, buffer, &g, params.weight_layout);
+        if (raw.hold->refusal() != nullptr) {
+            log_error("conv: ", raw.hold->refusal());
+            return status_t::failure;
+        }
+        at = raw.hold->state();
+        if (at == conv_image_t::raw) return status_t::success;
+        view = raw.hold->view();
+        raw.hold.reset();
+    }
+    if (at == conv_image_t::damaged) {
+        log_error(kDamagedImage);
+        return status_t::failure;
+    }
+    const int threads = params.num_threads > 0 ? params.num_threads
+                                               : effective_num_threads();
+    raw.rebuilt = true;
+    // An image written in place has a digest, which tells a later one at
+    // the address apart; one conv_native_prepack wrote is rebuilt per call.
+    conv_pack_header_t h;
+    std::memcpy(&h, filter, sizeof(h));
+    conv_weight_layout_t from;
+    if (keep && conv_inplace_origin_of(h.origin, from)) {
+        raw.kept = conv_cached_unpack(
+                filter, view, params.weight_layout, threads);
+        if (raw.kept != nullptr) {
+            raw.filter = raw.kept.get();
+            return status_t::success;
+        }
+    }
+    void *buf = zendnnl_aligned_alloc(
+            64, static_cast<size_t>((bytes + 63) / 64 * 64));
+    if (buf == nullptr) {
+        log_error(
+                "conv: cannot allocate the raw filter rebuilt from a "
+                "filter packed in place");
+        return status_t::failure;
+    }
+    raw.owned.reset(buf);
+    conv_unpack_filter(view, params.weight_layout, buf, threads);
+    raw.filter = buf;
+    return status_t::success;
 }
 
 } // namespace native

@@ -39,7 +39,12 @@ namespace conv {
  *                         depthwise [KH][KW][C_in][multiplier], hwio only
  * @param bias             Optional bias [C_out]
  * @param output           Output tensor [N, H_out, W_out, C_out]
- * @param is_weights_const Flag indicating if weights are constant (enables caching)
+ * @param is_weights_const Flag indicating if weights are constant (enables
+ *                         caching, at params.weight_cache_type capped by
+ *                         ZENDNNL_CONV_WEIGHT_CACHE: at 2, a filter whose
+ *                         buffer holds its packed layout,
+ *                         params.wei_buffer_capacity_bytes, is rewritten in
+ *                         place by the native direct convolution)
  * @param params           Convolution parameters
  *
  * @return status_t::success; status_t::failure for an invalid call or a
@@ -104,11 +109,19 @@ ZENDNNL_API void clear_conv_native_weight_caches();
 
 /**
  * @brief Drops the oneDNN convolution's reordered constant filters and its
- * primitives
+ * primitives, and the raw filters rebuilt out of filters packed in place
  *
  * A constant filter (`is_weights_const`) is reordered once and found again
  * by its address and description: call this after changing one in place. A
- * call running meanwhile keeps what it took. No-op when ZenDNNL is built
+ * call running meanwhile keeps what it took. The raw filter that the other
+ * algorithms read for a constant filter whose buffer a native call packed
+ * in place (weight cache mode 1 or 2) is rebuilt once and kept at its
+ * address until this call, which oneDNN's reorder of it is keyed by: this
+ * call waits for the calls still reading such a filter, then drops
+ * oneDNN's reorders and frees the filters. oneDNN's runs also keep one
+ * scratchpad per calling thread, as large as the largest a run on it took:
+ * this call frees the calling thread's, and another thread's is freed when
+ * that thread ends. The oneDNN part is a no-op when ZenDNNL is built
  * without oneDNN (`ZENDNNL_DEPENDS_ONEDNN=0`).
  */
 ZENDNNL_API void clear_conv_onednn_weight_caches();

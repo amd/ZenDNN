@@ -20,8 +20,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <sstream>
+#include <vector>
 #include "common/bfloat16.hpp"
+#include "common/zendnnl_compat.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_cache_key.hpp"
@@ -117,10 +120,14 @@ bool to_dnnl(data_type_t t, dt &out) {
     }
 }
 
-/// A primitive descriptor and its primitive, built once per configuration.
+/// A primitive descriptor and its primitive, built once per configuration
+/// in the user scratchpad mode, and the scratchpad its runs take (0 bytes:
+/// none).
 struct onednn_conv_entry {
     dnnl::convolution_forward::primitive_desc pd;
     dnnl::convolution_forward prim;
+    dnnl::memory::desc scratchpad_md;
+    size_t scratchpad_bytes = 0;
 };
 
 /// The bit pattern of f, for keys that tell every float apart.
@@ -129,6 +136,9 @@ uint32_t bits_of(float f) {
     std::memcpy(&u, &f, sizeof(u));
     return u;
 }
+
+/// The configurations whose primitives are kept at once.
+constexpr size_t kMaxPrimitives = 4096;
 
 struct primitive_cache_t {
     std::mutex m;
@@ -152,7 +162,7 @@ std::shared_ptr<onednn_conv_entry> cached_primitive(const std::string &key,
     std::shared_ptr<onednn_conv_entry> e = make();
     std::lock_guard<std::mutex> lock(c.m);
     // A cap that keeps a model's convolutions and drops the rest of a sweep.
-    if (c.entries.size() >= 4096) { c.entries.clear(); }
+    if (c.entries.size() >= kMaxPrimitives) { c.entries.clear(); }
     c.entries.emplace(key, e);
     return e;
 }
@@ -165,11 +175,72 @@ const dnnl::engine &conv_engine() {
     return *eng;
 }
 
+/// Set on a thread once the thread's end freed its scratchpad.
+thread_local bool t_scratchpad_freed = false;
+
+/// The calling thread's scratchpad for the cached primitives' runs: one
+/// buffer, grown to the largest a run on the thread takes, which no run on
+/// another thread shares, with a memory object over it per scratchpad size
+/// (a scratchpad's descriptor is its bytes), for up to as many sizes as the
+/// primitives' cache keeps, then from none again.
+class thread_scratchpad_t {
+public:
+    thread_scratchpad_t() = default;
+    thread_scratchpad_t(const thread_scratchpad_t &) = delete;
+    thread_scratchpad_t &operator=(const thread_scratchpad_t &) = delete;
+    ~thread_scratchpad_t() {
+        release();
+        t_scratchpad_freed = true;
+    }
+
+    /// The scratchpad of md, of bytes bytes.
+    dnnl::memory get(const dnnl::memory::desc &md, size_t bytes,
+            const dnnl::engine &eng) {
+        if (bytes > bytes_) {
+            release();
+            buf_ = zendnnl_aligned_alloc(
+                    kAlign, (bytes + kAlign - 1) / kAlign * kAlign);
+            if (buf_ == nullptr) throw std::bad_alloc();
+            bytes_ = bytes;
+        }
+        auto it = by_size_.find(bytes);
+        if (it == by_size_.end()) {
+            if (by_size_.size() >= kMaxPrimitives) by_size_.clear();
+            it = by_size_.emplace(bytes, dnnl::memory(md, eng, buf_)).first;
+        }
+        return it->second;
+    }
+
+    void release() {
+        by_size_.clear();
+        zendnnl_aligned_free(buf_);
+        buf_ = nullptr;
+        bytes_ = 0;
+    }
+
+    /// The bytes the buffer holds for runs (0: none).
+    size_t bytes() const { return bytes_; }
+
+private:
+    static constexpr size_t kAlign = 4096;
+    void *buf_ = nullptr;
+    size_t bytes_ = 0;
+    std::unordered_map<size_t, dnnl::memory> by_size_;
+};
+
+/// The calling thread's scratchpad, or nullptr once the thread's end freed
+/// it: a run from an exit handler then takes its own.
+thread_scratchpad_t *thread_scratchpad() {
+    if (t_scratchpad_freed) return nullptr;
+    thread_local thread_scratchpad_t t;
+    return &t;
+}
+
 } // namespace
 
 status_t conv_onednn_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
-        conv_params &params) {
+        conv_params &params, bool rebuilt_filter) {
     try {
         const conv_dims_t &dims = params.dims;
         const conv_data_types &dtypes = params.dtypes;
@@ -395,6 +466,11 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
             post_op_index++;
         }
         if (pops.len() > 0) { conv_attr.set_post_ops(pops); }
+        // The library's scratchpad of a primitive is its own or its
+        // creating thread's (oneDNN's build and implementation decide),
+        // which runs on other threads, or two at once, cannot share: a run
+        // passes its thread's (thread_scratchpad).
+        conv_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
         const conv_quantization_params_t &q = params.quant;
         const bool wei_per_oc = int8
@@ -437,8 +513,12 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
                               dnnl::algorithm::convolution_direct, src_md,
                               weights_md, dst_md, strides, dilations, padding_l,
                               padding_r, conv_attr);
-            return std::make_shared<onednn_conv_entry>(
-                    onednn_conv_entry {pd, dnnl::convolution_forward(pd)});
+            auto e = std::make_shared<onednn_conv_entry>();
+            e->pd = pd;
+            e->prim = dnnl::convolution_forward(pd);
+            e->scratchpad_md = pd.scratchpad_desc();
+            e->scratchpad_bytes = e->scratchpad_md.get_size();
+            return e;
         });
         const auto &conv_pd = entry->pd;
 
@@ -481,6 +561,7 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
                                                   : 3;
         cache_key.layout = static_cast<uint32_t>(params.weight_layout);
         cache_key.blocking_hash = hash_blocking_desc(conv_pd.weights_desc());
+        cache_key.rebuilt = rebuilt_filter;
 
         // Reorder weights from their layout into the primitive's
         const int64_t filt_w = static_cast<int64_t>(dims.filter_width);
@@ -602,6 +683,13 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
             }
         }
 
+        if (entry->scratchpad_bytes > 0) {
+            thread_scratchpad_t *sp = thread_scratchpad();
+            conv_args.insert({DNNL_ARG_SCRATCHPAD,
+                    sp != nullptr ? sp->get(entry->scratchpad_md,
+                                            entry->scratchpad_bytes, eng)
+                                  : dnnl::memory(entry->scratchpad_md, eng)});
+        }
         entry->prim.execute(strm, conv_args);
         strm.wait();
 
@@ -623,16 +711,24 @@ void clear_onednn_conv_caches() {
         std::lock_guard<std::mutex> lock(wc.m);
         wc.cache.clear();
     }
-    primitive_cache_t &c = primitive_cache();
-    std::lock_guard<std::mutex> lock(c.m);
-    c.entries.clear();
+    {
+        primitive_cache_t &c = primitive_cache();
+        std::lock_guard<std::mutex> lock(c.m);
+        c.entries.clear();
+    }
+    if (thread_scratchpad_t *sp = thread_scratchpad()) sp->release();
+}
+
+size_t conv_onednn_thread_scratchpad_bytes() {
+    const thread_scratchpad_t *sp = thread_scratchpad();
+    return sp != nullptr ? sp->bytes() : 0;
 }
 
 #else
 
 status_t conv_onednn_wrapper(const void *input, const void *filter,
         const void *bias, void *output, const bool is_weights_const,
-        conv_params &params) {
+        conv_params &params, bool rebuilt_filter) {
     log_error(
             "Conv: OneDNN backend not available (ZENDNNL_DEPENDS_ONEDNN not "
             "defined)");

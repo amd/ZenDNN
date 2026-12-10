@@ -29,8 +29,11 @@ conv_native/
     conv_native_families.hpp  families, engines, routes, their rows and bases, input
                               preparations, panels
     conv_native_format.hpp    formats and their blocks, the packed geometry and header
-    conv_native_pack.*        the packer (a writer per format), the filter cache, the buffers
-                              a thread keeps between calls
+    conv_native_pack.*        the packer (a writer per format) and its inverse, the filter
+                              cache, the buffers a thread keeps between calls
+    conv_native_inplace.*     images: filters rewritten in place in their own buffers
+                              (weight cache mode 2), their records and the raw reads held
+                              from rewrites
     conv_native_epilogue.*,
     conv_native_fused.hpp     the epilogue, and the fused chain the kernels finish with
   kernel/

@@ -15,8 +15,10 @@
 # *******************************************************************************/
 
 #include "lowoha_conv_utils.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include "common/bfloat16.hpp"
 #include "common/config_params.hpp"
@@ -429,23 +431,35 @@ conv_algo_t conv_configured_algo() {
     }
 }
 
-bool conv_weight_cache_enabled() {
-    static const bool enabled = []() {
-        if (zendnnl::common::is_global_cache_off()) return false;
-        bool on = true;
+int32_t conv_weight_cache_mode() {
+    static const int32_t mode = []() {
+        if (zendnnl::common::is_global_cache_off()) return 0;
+        int32_t m = 2;
         if (const char *env = std::getenv("ZENDNNL_CONV_WEIGHT_CACHE")) {
-            bool parsed = on;
-            if (zendnnl::common::parse_cache_bool(env, parsed))
-                on = parsed;
+            bool on = false;
+            if (std::strcmp(env, "2") == 0)
+                m = 2;
+            else if (zendnnl::common::parse_cache_bool(env, on))
+                m = on ? 1 : 0;
             else
                 apilog_warning("Unrecognized ZENDNNL_CONV_WEIGHT_CACHE value '",
                         env,
-                        "'; expected 0/1, false/true, off/on or no/yes. "
-                        "Keeping local cache default.");
+                        "'; expected 0 (disabled), 1 (out of place) or 2 (in "
+                        "place), or false/true, off/on or no/yes for 0/1. "
+                        "Keeping the default, 2.");
         }
-        return on;
+        return m;
     }();
-    return enabled;
+    return mode;
+}
+
+bool conv_weight_cache_enabled() {
+    return conv_weight_cache_mode() >= 1;
+}
+
+int32_t conv_effective_weight_cache_type(const conv_params &params) {
+    return std::max(
+            0, std::min(conv_weight_cache_mode(), params.weight_cache_type));
 }
 
 } // namespace conv

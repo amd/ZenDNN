@@ -21,6 +21,7 @@ set(lowoha_conv_sources
   reference_kernel.cpp
   conv_native/native_conv.cpp
   conv_native/common/conv_native_epilogue.cpp
+  conv_native/common/conv_native_inplace.cpp
   conv_native/common/conv_native_pack.cpp
   conv_native/kernel/conv_native_kernels.cpp
   conv_native/looper/conv_native_looper.cpp
@@ -41,6 +42,7 @@ set(lowoha_conv_private_headers
   conv_native/common/conv_native_families.hpp
   conv_native/common/conv_native_format.hpp
   conv_native/common/conv_native_fused.hpp
+  conv_native/common/conv_native_inplace.hpp
   conv_native/common/conv_native_pack.hpp
   conv_native/families/bf16/bf16_call.hpp
   conv_native/families/bf16/bf16_exec.hpp

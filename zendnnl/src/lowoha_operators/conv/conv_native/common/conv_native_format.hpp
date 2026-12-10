@@ -47,6 +47,8 @@ inline constexpr int64_t kConvGroupBytes = 128;
 inline constexpr int64_t kConvPackHeaderBytes = 64;
 inline constexpr uint32_t kConvPackMagic = 0x564e435a; // "ZCNV"
 inline constexpr uint32_t kConvPackVersion = 1;
+/// The header's origin of an image written in place (conv_pack_header_t).
+inline constexpr uint32_t kConvPackInPlace = 1;
 
 // The formats of a packed filter, described as the native BRGEMM describes
 // its weights' (matmul_native/common/native_block.hpp): how a block's words
@@ -234,8 +236,16 @@ struct conv_pack_header_t {
     /// a build before the field, whose blocks are of the format its family
     /// had then (conv_packed_before_the_field_as).
     uint32_t format;
-    uint32_t reserved32;
-    int64_t reserved;
+    /// kConvPackInPlace, with the raw layout it was packed from, in an image
+    /// a call wrote over the raw filter in the filter's own buffer
+    /// (conv_inplace_origin in conv_native_inplace.hpp); 0 in a filter that
+    /// conv_native_prepack packed, or a build before the field.
+    uint32_t origin;
+    /// An image's digest of its header's other fields, and of its first and
+    /// last lines after the header
+    /// (image_digest in conv_native_inplace.cpp), which every call that
+    /// reads it checks; 0 in the others.
+    uint64_t digest;
 };
 static_assert(sizeof(conv_pack_header_t) == kConvPackHeaderBytes,
         "the header fills the bytes before the first block");

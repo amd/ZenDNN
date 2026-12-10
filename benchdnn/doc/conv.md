@@ -57,6 +57,8 @@ order:
 | `dil=D` or `dil=DH:DW` | Dilation; 1 (the default) is a dense filter. |
 | `groups=G` | A grouped convolution: G groups of `ic / G` input and `oc / G` output channels; G divides `ic` and `oc`. The filter is `[G][KH][KW][IC / G][OC / G]`. |
 | `depthwise=1` | A depthwise convolution: one group per input channel, of `oc / ic` outputs (`oc` a multiple of `ic`). The filter is `[KH][KW][IC][OC / IC]`. |
+| `wcache=W` | The calls' `conv_params::weight_cache_type`, 0, 1 or 2, capped by `ZENDNNL_CONV_WEIGHT_CACHE`; unset, conv_params' default (2). The row's `layout` reads `+wcacheW`. |
+| `inplace=1` | The filter in a buffer that holds its native packed layout (`conv_native_packed_bytes`), which the calls state in `conv_params::wei_buffer_capacity_bytes`: at weight cache mode 2 the native convolution's first call (a warm-up one) rewrites it in place, and the timed calls read it there. The row's `layout` reads `+inplace`. |
 
 A grouped or depthwise filter takes the `hwio` layout only, which is its
 default. The output is `oh = (ih + T + B - (kh - 1) * DH - 1) / sh + 1`

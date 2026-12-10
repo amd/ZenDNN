@@ -143,14 +143,32 @@ conv_algo_t conv_configured_algo();
  */
 uint64_t conv_onednn_runs();
 uint64_t conv_onednn_refusals();
+
+/// The bytes of the calling thread's scratchpad for the oneDNN runs (0:
+/// none, or freed).
+size_t conv_onednn_thread_scratchpad_bytes();
 #endif
 
 /**
+ * @brief ZENDNNL_CONV_WEIGHT_CACHE's mode, read once: 0 (disabled), 1 (a
+ * constant filter's reordered or packed copy kept out of place) or 2 (the
+ * default: as 1, and the native convolution may rewrite the filter's own
+ * buffer in place to its packed layout); 0 under the global kill switch
+ * (ZENDNNL_CACHE_OFF or JSON global_cache_off)
+ */
+int32_t conv_weight_cache_mode();
+
+/**
  * @brief Whether a constant filter's reordered or packed copy may be kept
- * between calls: false under the global kill switch (ZENDNNL_CACHE_OFF or
- * JSON global_cache_off) or ZENDNNL_CONV_WEIGHT_CACHE=0, read once
+ * between calls: conv_weight_cache_mode() of 1 or 2
  */
 bool conv_weight_cache_enabled();
+
+/**
+ * @brief The weight cache mode of a call: the lower of
+ * conv_weight_cache_mode() and params.weight_cache_type, at least 0
+ */
+int32_t conv_effective_weight_cache_type(const conv_params &params);
 
 } // namespace conv
 } // namespace lowoha

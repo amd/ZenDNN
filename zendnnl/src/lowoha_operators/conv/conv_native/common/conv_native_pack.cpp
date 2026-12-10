@@ -23,9 +23,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <omp.h>
+#include <tuple>
 #include <utility>
+#include <vector>
+#include "common/logging.hpp"
 #include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include <unordered_map>
@@ -173,6 +177,49 @@ constexpr std::array<pack_writer_t, sizeof...(I)> pack_writers(
 constexpr std::array<pack_writer_t, std::size(kConvFormats)> kPackWriters
         = pack_writers(std::make_index_sequence<std::size(kConvFormats)>());
 
+/// Reads g's blocks of format F at base back into filter, in layout: the
+/// elements pack_blocks wrote, each from its place in its segment.
+template <conv_format_t F>
+void unpack_blocks(const uint8_t *base, conv_weight_layout_t layout,
+        const conv_pack_geom_t &g, void *filter, int threads) {
+    using T = typename format_elem<F>::type;
+    T *w = static_cast<T *>(filter);
+    const int v = g.vnni;
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int64_t b = 0; b < g.blocks; ++b) {
+        const uint8_t *block = base + b * g.block_bytes;
+        for (int64_t t = 0; t < g.taps; ++t) {
+            const T *seg = reinterpret_cast<const T *>(block + t * g.tap_bytes);
+            for (int64_t q = 0; q < g.k_groups; ++q) {
+                for (int64_t n = 0; n < kConvBlockN; ++n) {
+                    const int64_t oc = b * kConvBlockN + n;
+                    if (oc >= g.oc) break;
+                    for (int j = 0; j < v; ++j) {
+                        int64_t kh, kw, ic;
+                        tap_position(g, t, q * v + j, kh, kw, ic);
+                        if (ic < g.ic && kw < g.kw)
+                            w[filter_index(layout, g, kh, kw, ic, oc)]
+                                    = seg[(q * kConvBlockN + n) * v + j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+using unpack_reader_t = void (*)(const uint8_t *, conv_weight_layout_t,
+        const conv_pack_geom_t &, void *, int);
+
+template <size_t... I>
+constexpr std::array<unpack_reader_t, sizeof...(I)> unpack_readers(
+        std::index_sequence<I...>) {
+    return {&unpack_blocks<static_cast<conv_format_t>(I)>...};
+}
+
+/// The reader of each format, indexed by conv_format_t.
+constexpr std::array<unpack_reader_t, std::size(kConvFormats)> kUnpackReaders
+        = unpack_readers(std::make_index_sequence<std::size(kConvFormats)>());
+
 int64_t filter_bytes(const conv_pack_geom_t &g) {
     return g.ic * g.oc * g.kh * g.kw * conv_format(g.format).elem_bytes;
 }
@@ -311,9 +358,7 @@ bool conv_pack_geom(conv_family_t family, int64_t ic, int64_t oc, int64_t kh,
             <= std::numeric_limits<int64_t>::max() - kConvPackHeaderBytes;
 }
 
-void conv_pack_filter(const void *filter, conv_weight_layout_t layout,
-        const conv_pack_geom_t &g, void *dst, int threads) {
-    auto *out = static_cast<uint8_t *>(dst);
+conv_pack_header_t conv_pack_header(const conv_pack_geom_t &g) {
     conv_pack_header_t h {};
     h.magic = kConvPackMagic;
     h.version = kConvPackVersion;
@@ -324,10 +369,28 @@ void conv_pack_filter(const void *filter, conv_weight_layout_t layout,
     h.kh = g.kh;
     h.kw = g.kw;
     h.format = 1 + static_cast<uint32_t>(g.format);
+    return h;
+}
+
+void conv_pack_filter(const void *filter, conv_weight_layout_t layout,
+        const conv_pack_geom_t &g, void *dst, int threads) {
+    auto *out = static_cast<uint8_t *>(dst);
+    const conv_pack_header_t h = conv_pack_header(g);
     std::memcpy(out, &h, sizeof(h));
     if (threads < 1) threads = 1;
     kPackWriters[static_cast<size_t>(g.format)](
             filter, layout, g, out + kConvPackHeaderBytes, threads);
+}
+
+int64_t conv_filter_bytes(const conv_pack_geom_t &g) {
+    return filter_bytes(g);
+}
+
+void conv_unpack_filter(const conv_packed_view_t &view,
+        conv_weight_layout_t layout, void *filter, int threads) {
+    if (threads < 1) threads = 1;
+    kUnpackReaders[static_cast<size_t>(view.g.format)](
+            view.base, layout, view.g, filter, threads);
 }
 
 bool conv_packed_view(const void *packed, conv_family_t family, int64_t ic,
@@ -401,6 +464,170 @@ std::shared_ptr<const conv_packed_buffer_t> conv_cached_pack(const void *filter,
     s.entries.emplace(key, cache_entry_t {print, buf});
     s.bytes += g.total_bytes();
     return buf;
+}
+
+std::shared_ptr<const conv_packed_buffer_t> conv_cached_find(const void *filter,
+        conv_weight_layout_t layout, const conv_pack_geom_t &g) {
+    const cache_key_t key {filter, static_cast<uint8_t>(layout),
+            static_cast<uint8_t>(g.family), g.ic, g.oc, g.kh, g.kw};
+    cache_state_t &s = cache_state();
+    cache_entry_t found;
+    {
+        std::lock_guard<std::mutex> lock(s.m);
+        auto it = s.entries.find(key);
+        if (it == s.entries.end()) return nullptr;
+        found = it->second;
+    }
+    // The filter's words are sampled only for a key found, off the lock: a
+    // call of these dims read them at the address before (a rewrite over
+    // them drops the copy, and the caller's raw read holds one off), where
+    // those of a call of other dims may run past the buffer.
+    if (found.print != fingerprint(filter, filter_bytes(g))) return nullptr;
+    return std::move(found.packed);
+}
+
+void conv_cached_pack_forget(const void *filter, int64_t bytes) {
+    const auto lo = reinterpret_cast<uintptr_t>(filter);
+    const uintptr_t hi
+            = lo + static_cast<uintptr_t>(std::max<int64_t>(bytes, 0));
+    cache_state_t &s = cache_state();
+    std::lock_guard<std::mutex> lock(s.m);
+    for (auto it = s.entries.begin(); it != s.entries.end();) {
+        const auto at = reinterpret_cast<uintptr_t>(it->first.filter);
+        const conv_pack_geom_t &g = it->second.packed->g;
+        if (at < hi && lo < at + static_cast<uintptr_t>(filter_bytes(g))) {
+            s.bytes -= g.total_bytes();
+            it = s.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+namespace {
+
+struct unpack_key_t {
+    const void *image;
+    uint8_t layout, family;
+    int64_t ic, oc, kh, kw;
+    uint64_t digest;
+    bool operator<(const unpack_key_t &o) const {
+        return std::tie(image, layout, family, ic, oc, kh, kw, digest)
+                < std::tie(o.image, o.layout, o.family, o.ic, o.oc, o.kh, o.kw,
+                        o.digest);
+    }
+};
+
+struct unpack_state_t {
+    std::mutex m;
+    std::map<unpack_key_t, std::shared_ptr<const void>> entries;
+    std::vector<std::shared_ptr<const void>> retired;
+    int64_t bytes = 0; ///< the raw bytes of the entries and the retired
+    uint64_t generation = 0; ///< the takes so far (the clears')
+    int clears = 0; ///< the clears that took the copies and have not ended
+};
+
+std::atomic<bool> g_unpacks_full_warned {false};
+
+// Never destroyed, as the packed filters' cache.
+unpack_state_t &unpack_state() {
+    static auto *s = new unpack_state_t;
+    return *s;
+}
+
+} // namespace
+
+std::shared_ptr<const void> conv_cached_unpack(const void *image,
+        const conv_packed_view_t &view, conv_weight_layout_t layout,
+        int threads) {
+    conv_pack_header_t h;
+    std::memcpy(&h, image, sizeof(h));
+    const conv_pack_geom_t &g = view.g;
+    const unpack_key_t key {image, static_cast<uint8_t>(layout),
+            static_cast<uint8_t>(g.family), g.ic, g.oc, g.kh, g.kw, h.digest};
+    unpack_state_t &s = unpack_state();
+    const int64_t bytes = filter_bytes(g);
+    // Copies stay until the clear, so past these a call rebuilds its own.
+    const auto full = [&] {
+        if (static_cast<int64_t>(s.entries.size() + s.retired.size())
+                        < kMaxCachedFilters
+                && s.bytes + bytes <= kMaxCachedBytes)
+            return false;
+        if (!g_unpacks_full_warned.exchange(true))
+            apilog_warning("conv: ", kMaxCachedFilters,
+                    " raw filters rebuilt out of filters packed in place (or "
+                    "2 GiB) are kept for the other algorithms: the further "
+                    "ones are rebuilt per call until "
+                    "clear_conv_onednn_weight_caches().");
+        return true;
+    };
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(s.m);
+        auto it = s.entries.find(key);
+        if (it != s.entries.end()) return it->second;
+        // A clear running keeps no copy: the call rebuilds its own, once.
+        if (s.clears > 0 || full()) return nullptr;
+        generation = s.generation;
+    }
+    void *p = zendnnl_aligned_alloc(
+            64, static_cast<size_t>((bytes + 63) / 64 * 64));
+    if (p == nullptr) return nullptr;
+    std::shared_ptr<void> raw(p, [](void *q) { zendnnl_aligned_free(q); });
+    conv_unpack_filter(view, layout, raw.get(), threads);
+    std::lock_guard<std::mutex> lock(s.m);
+    // A call that rebuilt the same filter meanwhile kept its copy first.
+    auto it = s.entries.find(key);
+    if (it != s.entries.end()) return it->second;
+    // A clear that took the copies meanwhile, or runs now, is not to leave
+    // this one, rebuilt before it returned, kept with oneDNN's reorder of it.
+    if (s.generation != generation || s.clears > 0 || full()) return nullptr;
+    s.bytes += bytes;
+    return s.entries.emplace(key, std::move(raw)).first->second;
+}
+
+void conv_cached_unpack_retire(const void *image) {
+    unpack_state_t &s = unpack_state();
+    std::lock_guard<std::mutex> lock(s.m);
+    for (auto it = s.entries.begin(); it != s.entries.end();) {
+        if (it->first.image == image) {
+            s.retired.push_back(std::move(it->second));
+            it = s.entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::vector<std::shared_ptr<const void>> conv_cached_unpack_take() {
+    unpack_state_t &s = unpack_state();
+    std::lock_guard<std::mutex> lock(s.m);
+    // Room for every copy before any moves: one freed here would leave
+    // oneDNN's reorder of it at an address the allocator gives again.
+    std::vector<std::shared_ptr<const void>> taken;
+    taken.reserve(s.retired.size() + s.entries.size());
+    for (auto &copy : s.retired)
+        taken.push_back(std::move(copy));
+    s.retired.clear();
+    for (auto &entry : s.entries)
+        taken.push_back(std::move(entry.second));
+    s.entries.clear();
+    s.bytes = 0;
+    ++s.generation;
+    ++s.clears;
+    return taken;
+}
+
+void conv_cached_unpack_end_clear() {
+    unpack_state_t &s = unpack_state();
+    std::lock_guard<std::mutex> lock(s.m);
+    --s.clears;
+}
+
+size_t conv_cached_unpacks() {
+    unpack_state_t &s = unpack_state();
+    std::lock_guard<std::mutex> lock(s.m);
+    return s.entries.size();
 }
 
 void conv_native_cache_clear() {

@@ -56,9 +56,26 @@ class TestProblems(unittest.TestCase):
         self.assertFalse(flat.padded)
         self.assertEqual(flat.line().split(", ")[10:12], ["0", "0"])
 
+    def test_weight_cache_fields_are_kept_and_leave_the_workload(self):
+        base = "w_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu"
+        p = problems.parse_line(base + ", inplace=1, wcache=1")
+        self.assertEqual((p.wcache, p.inplace), (1, True))
+        again = problems.parse_line(p.line())
+        self.assertEqual((again.wcache, again.inplace), (1, True))
+        self.assertIn("wcache=1", p.line())
+        self.assertIn("inplace=1", p.line())
+        plain = problems.parse_line(base)
+        self.assertEqual((plain.wcache, plain.inplace), (None, False))
+        self.assertNotIn("wcache", plain.line())
+        self.assertNotIn("inplace", plain.line())
+        self.assertEqual(p.key(), plain.key())
+        self.assertEqual(p.match(32), plain.match(32))
+
     def test_unknown_fields_and_bad_pads_are_refused(self):
         for line in ("x_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, stride=2",
                      "x_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, depthwise=2",
+                     "x_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, wcache=3",
+                     "x_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1, 1, u8s8u8, relu, inplace=2",
                      "x_x1, 1, 64, 56, 56, 64, 3, 3, 1, 1, 1x2, 1, u8s8u8, relu"):
             with self.assertRaises(ValueError, msg=line):
                 problems.parse_line(line)
