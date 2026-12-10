@@ -24,6 +24,7 @@
 #include <iterator>
 
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
+#include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 
 namespace zendnnl {
 namespace lowoha {

@@ -77,41 +77,6 @@ inline __m512 native_scales_as_f32(const char *p, native_scale_t s) {
             _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)), s);
 }
 
-/// The kernels' reading of the layout's words of a format of decode D
-/// (native_format_desc_t::decode): the decode of 64 loaded bytes with a
-/// constant the kernel broadcasts once and holds in a register over its K
-/// loop.
-template <native_decode_t D>
-struct native_decode;
-
-/// Each byte the weight plus 128: the unsigned operand of a dot product with
-/// an s8 source.
-template <>
-struct native_decode<native_decode_t::byte_offset> {
-    /// The constant of bytes, in 32-bit lanes.
-    static constexpr int32_t kFlip = static_cast<int32_t>(0x80808080u);
-    ZENDNNL_INLINE_TARGET("avx512f")
-    static __m512i bytes(__m512i bits, __m512i flip) {
-        return _mm512_xor_si512(bits, flip);
-    }
-};
-
-/// The low (High false) or the high nibble plane, each nibble a weight plus
-/// 8 as the pack stored it.
-template <>
-struct native_decode<native_decode_t::nibble_offset> {
-    /// The constant of plane, in bytes.
-    static constexpr char kLow = 0x0F;
-    template <bool High>
-    ZENDNNL_INLINE_TARGET("avx512f,avx512bw")
-    static __m512i plane(__m512i bits, __m512i low) {
-        // No byte shift exists: the bits a 16-bit shift brings in from the
-        // next byte are masked off.
-        return High ? _mm512_and_si512(_mm512_srli_epi16(bits, 4), low)
-                    : _mm512_and_si512(bits, low);
-    }
-};
-
 /// The decode of format F's kernels.
 template <native_format_t F>
 using native_decode_of = native_decode<native_format(F).decode>;
@@ -120,5 +85,10 @@ using native_decode_of = native_decode<native_format(F).decode>;
 } // namespace matmul
 } // namespace lowoha
 } // namespace zendnnl
+
+// The modules' decodes, defined after the scale loaders: the kernels'
+// objects keep the order of their functions, and so their code keeps its
+// placement, which alone moves the kernels' timing.
+#include "lowoha_operators/matmul/matmul_native/formats/native_decodes.hpp"
 
 #endif // MATMUL_NATIVE_BRGEMM_KERNEL_NATIVE_DECODE_HPP

@@ -5,8 +5,9 @@ families (`brgemm/kernel/f16/`): F16, whose source rows the call widens to
 f32, and F16_PH, over the f16 source rows, where the build and the kernel
 registry have them (`native_problem_t::route` takes F16_PH then, else F16).
 The M = 1 kernels are in `kernel/gemv/native_gemv_float.cpp` (F16) and
-`kernel/gemv/native_gemv_f16_ph.cpp` (F16_PH). How the core calls a module,
-and the recipe of an optimization: `matmul_native/README.md`.
+`kernel/gemv/native_gemv_f16_ph.cpp` (F16_PH). The weight's format is its
+module in `formats/f16/`. How the core calls a module, and the recipe of an
+optimization: `matmul_native/README.md`.
 
 ## Planning
 

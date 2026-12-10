@@ -325,6 +325,31 @@ class TestFixtureIsolation(unittest.TestCase):
         self.assertEqual(breaks([fields, self.fixture("int8"), self.fixture("int4")]), [])
         self.assertEqual(breaks([fields, self.fixture("int8"), self.fixture("bf16")]), ["bf16"])
 
+    def test_the_format_modules(self):
+        # A weight format's module (its descriptor and decode) is a file of the family that plans the format, so
+        # its change rewrites that family's fixture and those of the families that build on it; the registry, the
+        # header of the decodes and the decode they specialize are the core's, and the modules' README a document.
+        breaks = plan_cases.isolation_breaks
+        planned = {"bf16": "bf16", "f32": "f32", "f16": "f16", "s8": "int8", "s4": "int4"}
+        for fmt, family in planned.items():
+            path = self.M + "formats/%s/%s_format.hpp" % (fmt, fmt)
+            self.assertEqual(plan_cases.changed_parts([path]), (False, [family], []), path)
+        s4 = self.M + "formats/s4/s4_format.hpp"
+        self.assertEqual(breaks([s4, self.fixture("int4")]), [])
+        self.assertEqual(breaks([s4, self.fixture("bf16")]), ["bf16"])
+        self.assertEqual(breaks([self.M + "formats/s4/s4_decode.hpp", self.fixture("int4"), self.fixture("int8")]),
+                         ["int8"])
+        self.assertEqual(breaks([self.M + "formats/s8/s8_decode.hpp", self.fixture("int8"), self.fixture("int4")]),
+                         [])
+        every = [self.fixture(f) for f in plan_cases.FAMILIES]
+        for core in (self.M + "formats/native_formats.hpp", self.M + "formats/native_decodes.hpp",
+                     self.M + "brgemm/kernel/native_decode.hpp", self.M + "common/native_format_desc.hpp",
+                     self.M + "formats/CMakeLists.txt"):
+            self.assertEqual(plan_cases.changed_parts([core]), (True, [], []), core)
+            self.assertEqual(breaks([core] + every), [], core)
+        self.assertEqual(plan_cases.changed_parts([self.M + "formats/README.md"]), (False, [], []))
+        self.assertEqual(breaks([self.M + "formats/README.md", self.fixture("int4")]), ["int4"])
+
     def test_only_the_plans_of_the_int8_tile_print_its_fields(self):
         # A field of the INT8 tile is on the dump's lines of s8 and s4 plans only, so that it reaches the fixtures
         # of the families of the INT8 tile only.
@@ -338,7 +363,8 @@ class TestFixtureIsolation(unittest.TestCase):
         self.assertEqual(seen, {"bf16", "f32", "f16", "s8", "s4"})
 
     def test_the_schema_fixture_by_its_content(self):
-        # A change of the schema fixture is a family's where it adds, removes or changes keys of the family alone;
+        # A change of the schema fixture is a family's where it adds, removes or changes keys of the family, or
+        # changes the entry of a format it plans but for its routes and the fields the shared draw reads, alone;
         # any other change, or one whose texts are not known, is the core's.
         with open(os.path.join(os.path.dirname(plan_cases.__file__), "..", "fixtures", "schema_dump.json"),
                   encoding="utf-8") as f:
@@ -356,6 +382,9 @@ class TestFixtureIsolation(unittest.TestCase):
         def drop(d, name):
             d["keys"] = [k for k in d["keys"] if k["name"] != name]
 
+        def entry(d, name):
+            return next(f for f in d["formats"] if f["name"] == name)
+
         schema = plan_cases.SCHEMA_FIXTURE
         paths = [schema, self.fixture("bf16"), self.fixture("int8")]
         bf16_key = (text, changed(lambda d: key(d, "bf16_narrow_n").update(max=2)))
@@ -365,8 +394,14 @@ class TestFixtureIsolation(unittest.TestCase):
         added = (changed(lambda d: drop(d, "int8_kc")), text)
         self.assertEqual(plan_cases.schema_parts(*added), (False, ["int8"]))
         self.assertEqual(plan_cases.isolation_breaks(paths + [self.fixture("int4")], added), ["bf16"])
+        s4_entry = (text, changed(lambda d: entry(d, "s4").update(scale_bytes=[4])))
+        self.assertEqual(plan_cases.schema_parts(*s4_entry), (False, ["int4"]))
+        self.assertEqual(plan_cases.isolation_breaks(paths, s4_entry), ["bf16", "int8"])
+        self.assertEqual(plan_cases.isolation_breaks([schema, self.fixture("int4")], s4_entry), [])
         for core in (changed(lambda d: key(d, "nr").update(max=64)), changed(lambda d: d["uarch"].clear()),
-                     changed(lambda d: d["keys"].reverse()), "not json"):
+                     changed(lambda d: d["keys"].reverse()), changed(lambda d: d["formats"].reverse()),
+                     changed(lambda d: entry(d, "s4")["routes"][0].update(family="int8")),
+                     changed(lambda d: entry(d, "s4").update(grouped=False)), "not json"):
             self.assertEqual(plan_cases.schema_parts(text, core)[0], True)
             self.assertEqual(plan_cases.isolation_breaks(paths, (text, core)), [])
         self.assertEqual(plan_cases.isolation_breaks(paths), [])
@@ -434,10 +469,13 @@ class TestFixtureIsolation(unittest.TestCase):
                 todo += [p for p in places if os.path.isfile(p)][:1]
         reached = sorted(os.path.relpath(f, repo).replace(os.sep, "/") for f in seen)
         self.assertIn(self.M + "brgemm/looper/native_family_traits.hpp", reached)
+        self.assertIn(self.M + "formats/native_formats.hpp", reached)
+        self.assertIn(self.M + "formats/s4/s4_format.hpp", reached)
         self.assertEqual([f for f in reached if f.startswith(self.M) and not kept(f)], [])
 
     def test_the_files_of_the_families(self):
-        # Every family has its files: its module of the tuner and the files of its kernels in the repository.
+        # Every family has its files: its module of the tuner and the files of its kernels and of its weight
+        # format's module in the repository; every format module is the files of one family.
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         if not os.path.isdir(os.path.join(repo, self.M)):
             self.skipTest("the tuner outside its repository")
@@ -445,9 +483,16 @@ class TestFixtureIsolation(unittest.TestCase):
         for family, paths in plan_cases.FAMILY_FILES.items():
             self.assertIn(self.T + "plan/families/%s.py" % family, paths)
             for path in paths:
-                if "/kernel/" in path or path.startswith(self.T):
+                if "/kernel/" in path or "/formats/" in path or path.startswith(self.T):
                     where, prefix = os.path.split(os.path.join(repo, path))
                     self.assertTrue(any(name.startswith(prefix) for name in os.listdir(where)), path)
+        formats = os.path.join(repo, self.M, "formats")
+        modules = sorted(d for d in os.listdir(formats) if os.path.isdir(os.path.join(formats, d)))
+        self.assertIn("s4", modules)
+        for module in modules:
+            folder = self.M + "formats/%s/" % module
+            owners = [f for f, paths in plan_cases.FAMILY_FILES.items() if folder in paths]
+            self.assertEqual(len(owners), 1, "%s is the files of one family: %s" % (folder, owners))
 
     @unittest.skipUnless(shutil.which("git"), "no git")
     def test_the_command(self):

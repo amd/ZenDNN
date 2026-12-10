@@ -44,13 +44,17 @@ The planner's data-type modules (`matmul_native/brgemm/families/<type>/`,
 see `matmul_native/README.md`) each have a module here, a plan fixture and
 tests, so a change of one family's rules rewrites its own files only:
 
-| Family | Weights | Library module | Tuner module | Fixture | Tests |
-|---|---|---|---|---|---|
-| bf16 | bf16 | `families/bf16/` | `plan/families/bf16.py` | `fixtures/plan_check_bf16.json` | `tests/families/test_bf16.py` |
-| f32 | f32 | `families/f32/` | `plan/families/f32.py` | `fixtures/plan_check_f32.json` | `tests/families/test_f32.py` |
-| f16 | f16, on the F16 or the F16_PH kernels | `families/f16/` | `plan/families/f16.py` | `fixtures/plan_check_f16.json` | `tests/families/test_f16.py` |
-| int8 | s8, per channel and per group | `families/int8/` | `plan/families/int8.py` | `fixtures/plan_check_int8.json` | `tests/families/test_int8.py` |
-| int4 | s4, in groups along K or of one group; on the INT8 tile (`BUILDS_ON` int8) | `families/int4/` | `plan/families/int4.py` | `fixtures/plan_check_int4.json` | `tests/families/test_int4.py` |
+| Family | Weights | Library module | Format module | Tuner module | Fixture | Tests |
+|---|---|---|---|---|---|---|
+| bf16 | bf16 | `families/bf16/` | `formats/bf16/` | `plan/families/bf16.py` | `fixtures/plan_check_bf16.json` | `tests/families/test_bf16.py` |
+| f32 | f32 | `families/f32/` | `formats/f32/` | `plan/families/f32.py` | `fixtures/plan_check_f32.json` | `tests/families/test_f32.py` |
+| f16 | f16, on the F16 or the F16_PH kernels | `families/f16/` | `formats/f16/` | `plan/families/f16.py` | `fixtures/plan_check_f16.json` | `tests/families/test_f16.py` |
+| int8 | s8, per channel and per group | `families/int8/` | `formats/s8/` | `plan/families/int8.py` | `fixtures/plan_check_int8.json` | `tests/families/test_int8.py` |
+| int4 | s4, in groups along K or of one group; on the INT8 tile (`BUILDS_ON` int8) | `families/int4/` | `formats/s4/` | `plan/families/int4.py` | `fixtures/plan_check_int4.json` | `tests/families/test_int4.py` |
+
+The format module (`matmul_native/formats/<fmt>/`: the weight format's
+descriptor and decode, see its README) is a file of the family that plans
+the format.
 
 A family module holds its rows of `FAMILY` (`PLANS`: the data members and
 the hooks of its rows of the library's `kNativeFamilyPlans`, each hook a
@@ -70,8 +74,9 @@ keys and tile it reads), the keys of its table in the library's order
 place in the draw, or `None` for an entry that draws from the family's own
 stream) and the plan-line fields its hooks write (`LOG_FIELDS`, compared
 with the line). `tests/plan_cases.py` holds `FAMILIES` and `FAMILY_FILES`, the
-files of each family in the repository (its library module, its kernels and
-its module here), which the fixture isolation reads. The commands are
+files of each family in the repository (its library module, the module of
+its weight format, its kernels and its module here), which the fixture
+isolation reads. The commands are
 `tune.py` and its subcommands, `export.py`, `op_perf.py`,
 `refresh_fixtures.sh` (which writes every family's fixture) and
 `plan_cases.py cases | compare | fixture | isolation` (see Tests).
@@ -93,9 +98,12 @@ The checks that hold the families apart:
   every planning and cost TU and of no other file, only planning code
   reaches the family table, no code reads the CPU identity outside its
   detection and tuning-file matching, no object a
-  header declares `extern const` is defined `constexpr`, the `KEYS` of each
-  module here are its library table's and the family key tests take every
-  table; each check also runs on a planted violation.
+  header declares `extern const` is defined `constexpr`, every file outside
+  the weight formats' modules (`formats/`) and `common/native_format*.hpp`
+  names formats exactly as often as its entry in the baseline
+  (`FORMAT_NAME_BASELINE`; the rule in Tests below),
+  the `KEYS` of each module here are its library table's and the family key
+  tests take every table; each check also runs on a planted violation.
 - `plan_cases.py isolation [--base REF]` on a change: no family's fixture
   changed unless a file of that family, of a family it builds on or of the
   core did. The PR CI's tuner step runs it against the base it tests the
@@ -950,18 +958,26 @@ fixtures (against the commit where `HEAD` left `REF`, `origin/main` by
 default, with the uncommitted and untracked files of the whole repository,
 from any directory of it, and a moved file by both its paths): it fails when
 a family's fixture changed although no file of that family (`FAMILY_FILES`:
-its planning module, kernels and module of the tuner), of a family it builds
-on or of the core changed. The core is what plans read (`CORE_FILES`): the
-planner, the kernels and their registry, the shared code, the headers the
-planning code includes and the build files of the library, and the tuner's
-modules the cases and the plan mirror load, the plan dump and the refresh; a
-change to any other file (the execution, the tuner's commands, backends, A/B
-gate, tests and tuning files) changes no plan. A change of
+its planning module, the module of its weight format (`formats/<fmt>/`),
+kernels and module of the tuner), of a family it builds on or of the core
+changed. The core is what plans read (`CORE_FILES`): the planner, the
+kernels and their registry, the shared code, the registry of the weight
+formats and the header of their decodes (`formats/native_formats.hpp`,
+`formats/native_decodes.hpp`), the headers the planning code
+includes and the build files of the library, and the tuner's modules the
+cases and the plan mirror load, the plan dump and the refresh; a change to
+any other file (the execution, the tuner's commands, backends, A/B gate,
+tests and tuning files) changes no plan. A change of
 `fixtures/schema_dump.json` counts for the families whose keys it adds,
-removes or changes alone, any other change of it for the core. A failure of
+removes or changes, or whose formats' entries it changes (their routes and
+the fields the shared case draw reads, `grouped` and `quantized`, kept),
+alone, any other change of it for the core. A failure of
 git ends the command with git's message and exit code 2. The tests check
-its rule, and that the core holds every file the planning code includes and
-every module the cases and the mirror load. The PR CI's tuner step runs the
+its rule (a change of a format's module rewrites the fixtures of its family
+and of the families that build on it only), that every file the planning
+code includes is the core's or a family's, the format modules among them,
+that every format module is the files of one family, and that the core
+holds every module the cases and the mirror load. The PR CI's tuner step runs the
 command against the base it tests the change on (`origin/<base branch>`).
 The library's side of the
 key isolation is `NativeConfigSchema.FamilyKeys*` (the CI's tuner step and
@@ -992,8 +1008,20 @@ no code reads the CPU identity (vendor, family, model, stepping, the
 identification instruction) but the functions that detect it, the files
 that detect the machine (its caches, topology and instruction sets) and
 the tuning file's matching; no object a header declares `extern const` is
-defined `constexpr`. Each check also runs on the
-sources with a planted violation, which it must find.
+defined `constexpr`; every file outside the modules of the weight formats
+and their registry (`formats/`) and `common/native_format*.hpp` names
+formats (`native_format_t::<fmt>`; `count`, which is no format, comments and
+strings aside) exactly as often as its entry in `FORMAT_NAME_BASELINE`: the
+names those files hold, the code of one format outside its module that the
+later work on the formats moves into the modules or replaces by the
+descriptors' properties (a decode, `native_decode_t::<kind>`, is such a
+property, which code may read). The rule counts the ids of formats, not the
+tests of a weight's data type, which phase 3 takes out of the INT8 tile,
+call and M = 1 kernels. A new file or a higher count fails, with a message
+that points at the format modules and the descriptors' properties; a lower
+count fails too, asking for the lower entry, so the baseline always counts
+the names left and a name removed cannot be spent again. Each check also
+runs on the sources with a planted violation, which it must find.
 
 When the planner, its keys or its defaults change, refresh the fixtures
 from the new build, with the plans of a machine of the ISA of its

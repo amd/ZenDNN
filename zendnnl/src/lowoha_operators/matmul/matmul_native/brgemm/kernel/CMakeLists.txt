@@ -9,6 +9,7 @@ set(sources
     native_kernel_registry.cpp)
 
 set(headers
+    native_decode.hpp
     native_kernel_registry.hpp)
 
 if(ZENDNNL_LIB_BUILD_ARCHIVE)

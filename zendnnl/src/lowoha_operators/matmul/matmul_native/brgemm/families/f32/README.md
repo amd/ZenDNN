@@ -2,8 +2,9 @@
 
 The calls over an f32 weight and an f32 source, on the FP32 kernels
 (`brgemm/kernel/fp32/`, the M = 1 kernels in
-`kernel/gemv/native_gemv_float.cpp`). How the core calls a module, and the
-recipe of an optimization: `matmul_native/README.md`.
+`kernel/gemv/native_gemv_float.cpp`). The weight's format is its module in
+`formats/f32/`. How the core calls a module, and the recipe of an
+optimization: `matmul_native/README.md`.
 
 ## Planning, keys, cost terms and plan fields
 

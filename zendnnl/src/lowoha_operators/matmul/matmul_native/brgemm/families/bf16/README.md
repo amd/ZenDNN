@@ -2,8 +2,9 @@
 
 The calls over a bf16 weight and a bf16 source, on the BF16 kernels
 (`brgemm/kernel/bf16/`, the M = 1 kernels in
-`kernel/gemv/native_gemv_bf16.cpp`). How the core calls a module, and the
-recipe of an optimization: `matmul_native/README.md`.
+`kernel/gemv/native_gemv_bf16.cpp`). The weight's format is its module in
+`formats/bf16/`. How the core calls a module, and the recipe of an
+optimization: `matmul_native/README.md`.
 
 ## Planning
 

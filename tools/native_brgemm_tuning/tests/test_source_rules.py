@@ -17,8 +17,9 @@
 the family's prefix, the numerics header is the last include of every planning and cost TU and of no other file, only
 planning code reaches the family table, only the looper's TU compiles the families' per-call code and the core's, no
 code reads a CPU identity outside its detection and tuning-file matching, no object a header declares extern const is
-defined constexpr, the family key tests are of a suite the PR CI's tuner step takes, and every test file of
-matmul_native is in its build file. Each check is also run on a planted violation."""
+defined constexpr, every file outside the weight formats' modules names formats exactly as often as its entry in the
+baseline, the family key tests are of a suite the PR CI's tuner step takes, and every test file of matmul_native
+is in its build file. Each check is also run on a planted violation."""
 
 import fnmatch
 import os
@@ -64,15 +65,35 @@ IDENTITY_MATCHING = ("brgemm/planner/native_tuning_file.cpp", "brgemm/planner/na
 CPUID_FILES = ("common/native_hw.cpp", "common/cost_model.cpp")
 IDENTITY_FIELDS = r"(?:vendor|vendor_ebx|family|model|stepping)"
 
-_LITERALS = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+# Where the weight formats are named: the formats' modules and registry and the headers of the format tables.
+FORMAT_PLACES = ("formats/*", "common/native_format*.hpp")
+# The names of formats (native_format_t::<fmt>; count, which is no format, aside) a file outside FORMAT_PLACES
+# holds, exactly: code of one format outside its module, which the work on the formats moves into the modules or
+# replaces by the descriptor's properties, lowering the entry with each name it removes.  A file without an entry
+# holds none.  A decode (native_decode_t::<kind>) is a property of a descriptor, which code over the formats reads.
+FORMAT_NAME_BASELINE = {
+    "brgemm/planner/native_planner.hpp": 3,
+    "brgemm/planner/native_tuning_file.hpp": 5,
+    "common/native_block.hpp": 5,
+    "common/native_pack.hpp": 1,
+}
+_FORMAT_NAME = re.compile(r"\bnative_format_t\s*::\s*(?!count\b)\w+")
+
+_LITERALS = re.compile(r'//[^\n]*|/\*.*?\*/|(?<!\w)(?:u8|[uUL])?R"(?P<delim>[^()\\\s]{0,16})\(.*?\)(?P=delim)"'
+                       r'|"(?:\\.|[^"\\\n])*"|\b\d(?:[\w.]|\'(?=\w))*|\'(?:\\.|[^\'\\\n])*\'', re.S)
 _INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
 
 
 def code(text, strings=False):
-    """text with its comments blanked, and the contents of its string and character literals unless strings;
-    lines kept."""
+    """text with its comments blanked, and the contents of its string and character literals, raw strings among
+    them, unless strings (the digit separators of a number, as in 1'000, open none); lines kept."""
     def blank(m):
         s = m.group(0)
+        if s[0].isdigit():
+            return s
+        if m.group("delim") is not None:
+            a, b = s.index("(") + 1, s.rindex(")")
+            return s if strings else s[:a] + re.sub(r"[^\n]", " ", s[a:b]) + s[b:]
         if s[0] in "\"'":
             return s if strings else s[0] + re.sub(r"[^\n]", " ", s[1:-1]) + s[-1]
         return re.sub(r"[^\n]", " ", s)
@@ -308,6 +329,31 @@ def extern_constexpr_breaks(src):
     return out
 
 
+def format_name_breaks(src):
+    """Every file outside FORMAT_PLACES names formats exactly as often as its entry in FORMAT_NAME_BASELINE (a file
+    without one, never), comments and strings aside: more is a new name outside the modules, fewer a baseline that no
+    longer counts the names left."""
+    out = []
+    paths = set(src.paths())
+    for path in sorted(paths | set(FORMAT_NAME_BASELINE)):
+        if any(fnmatch.fnmatchcase(path, p) for p in FORMAT_PLACES):
+            continue
+        names = [re.sub(r"\s+", "", n) for n in _FORMAT_NAME.findall(src.code(path))] if path in paths else []
+        allowed = FORMAT_NAME_BASELINE.get(path, 0)
+        if len(names) > allowed:
+            out.append("%s: %d name%s of weight formats (%s), its baseline %d: the code of one format "
+                       "belongs in its module (formats/<fmt>/), and code over the formats reads the properties of "
+                       "their descriptors (native_format(F): geometry, decode, offset_bits, contract, cache) or "
+                       "takes the format as a template parameter" % (
+                           path, len(names), "" if len(names) == 1 else "s", ", ".join(sorted(set(names))), allowed))
+        elif len(names) < allowed:
+            out.append("%s: %d name%s of weight formats, its baseline %d: lower its entry in "
+                       "FORMAT_NAME_BASELINE to %d%s" % (
+                           path, len(names), "" if len(names) == 1 else "s", allowed, len(names),
+                           " (remove it)" if not names else ""))
+    return out
+
+
 class TestSourceRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -370,6 +416,31 @@ class TestSourceRules(unittest.TestCase):
 
     def test_no_object_declared_extern_const_is_defined_constexpr(self):
         self.assertEqual(extern_constexpr_breaks(self.src), [])
+
+    def test_the_weight_formats_are_named_in_their_modules(self):
+        self.assertEqual(format_name_breaks(self.src), [])
+        # The modules, the registry and the format tables name them freely, and a comment or a string names none.
+        for path in ("formats/s4/s4_format.hpp", "formats/native_formats.hpp", "common/native_format_desc.hpp"):
+            planted = self.planted(path, "namespace native {",
+                                   "namespace native {\nconstexpr auto kPlanted = native_format_t::f16;")
+            self.assertEqual(format_name_breaks(planted), [], path)
+        planted = self.planted("brgemm/families/int8/int8_tile.cpp", "namespace native {",
+                               'namespace native {\n// native_format_t::s4\nconst char *kPlanted = "native_format_t::'
+                               's8";')
+        self.assertEqual(format_name_breaks(planted), [])
+        planted = self.planted("brgemm/families/int8/int8_tile.cpp", "namespace native {",
+                               'namespace native {\nconst char *kPlanted = R"({"name":"native_format_t::s4"})";\n'
+                               'const char *kOther = u8R"x(")native_format_t::s8")x";')
+        self.assertEqual(format_name_breaks(planted), [])
+        # A read of a descriptor's decode is no name of a format, nor is the count of the formats.
+        planted = self.planted("brgemm/families/int8/int8_tile.cpp", "namespace native {",
+                               "namespace native {\nconstexpr bool kPlanted = native_decode_t::byte_offset "
+                               "!= native_decode_t::none;")
+        self.assertEqual(format_name_breaks(planted), [])
+        planted = self.planted("brgemm/families/int8/int8_tile.cpp", "namespace native {",
+                               "namespace native {\nconstexpr size_t kPlanted = static_cast<size_t>("
+                               "native_format_t::count);")
+        self.assertEqual(format_name_breaks(planted), [])
 
     def test_every_test_file_of_the_gtests_is_built(self):
         # A test file under GTESTS (families/ included) is in its CMakeLists.txt, or it would never run.
@@ -447,6 +518,30 @@ class TestSourceRules(unittest.TestCase):
              "bf16_plan.cpp"),
             (extern_constexpr_breaks, "brgemm/families/bf16/bf16_keys.cpp", "const native_key_field_t kNativeBf16",
              "constexpr native_key_field_t kNativeBf16", "kNativeBf16KeyFields, declared extern const"),
+            (format_name_breaks, "brgemm/families/int8/int8_group_tile.cpp", "namespace native {",
+             "namespace native {\nconstexpr bool kPlanted = native_format_t::s4 != native_format_t::s8;",
+             "int8_group_tile.cpp: 2 names of weight formats (native_format_t::s4, native_format_t::s8), "
+             "its baseline 0: the code of one format belongs in its module (formats/<fmt>/)"),
+            (format_name_breaks, "brgemm/planner/native_planner.hpp",
+             "bool f16() const { return is(native_format_t::f16); }",
+             "bool f16() const { return is(native_format_t::f16); }\n    bool s4() const { return is(native_format_t "
+             ":: s4); }", "native_planner.hpp: 4 names of weight formats"),
+            (format_name_breaks, "brgemm/families/fp4/fp4_exec.hpp", "",
+             "constexpr auto kFormat = native_format_t::s4;\n",
+             "fp4_exec.hpp: 1 name of weight formats (native_format_t::s4), its baseline 0"),
+            (format_name_breaks, "brgemm/families/fp4/fp4_sizes.hpp", "",
+             "constexpr int kA = 1'000; constexpr auto kF = native_format_t::s4; constexpr int kB = 0x1'00;\n",
+             "fp4_sizes.hpp: 1 name of weight formats (native_format_t::s4), its baseline 0"),
+            (format_name_breaks, "brgemm/families/fp4/fp4_names.hpp", "",
+             'const char *kName = R"x(native_format_t::s8)x"; constexpr auto kF = native_format_t::s4;\n',
+             "fp4_names.hpp: 1 name of weight formats (native_format_t::s4), its baseline 0"),
+            (format_name_breaks, "brgemm/kernel/native_decode.hpp", "namespace native {",
+             "namespace native {\nconstexpr auto kPlanted = native_format_t::s8;",
+             "native_decode.hpp: 1 name of weight formats (native_format_t::s8), its baseline 0"),
+            (format_name_breaks, "common/native_pack.hpp", "native_format(native_format_t::s4)",
+             "native_format(native_format_of_s4())",
+             "native_pack.hpp: 0 names of weight formats, its baseline 1: lower its entry in "
+             "FORMAT_NAME_BASELINE to 0 (remove it)"),
         ]
         for check, path, old, new, finding in cases:
             with self.subTest(check=check.__name__, path=path):

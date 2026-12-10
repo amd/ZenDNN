@@ -78,7 +78,8 @@ of a family whose files did not change: every fixture that differs from the
 commit where HEAD left --base is of a family whose files (FAMILY_FILES), or
 the files of a family it builds on, changed too, unless a file of the core
 did.  A change of the schema fixture counts for the families whose keys it
-adds, removes or changes alone, else for the core.
+adds, removes or changes, or whose formats' entries it changes (their routes
+and the fields the shared draw reads kept), alone, else for the core.
 
   plan_cases.py cases   [--nb | --domains] [--seed S] [--count N] [--machine M]       the dump's input
   plan_cases.py compare DUMP [--nb | --domains] [--seed S] [--count N] [--machine M] [--schema]
@@ -374,6 +375,11 @@ def random_dtype(rng: Rng) -> str:
     return DTYPE_SHARES[0][0]
 
 
+# The fields of a format's entry in the schema fixture that random_case reads: how many values a case of the
+# format takes from the shared draw, so a change of one moves the cases of every family.
+DRAWN = ("grouped", "quantized")
+
+
 def random_case(rng: Rng, machine: Optional[Tuple[Any, ...]] = None, nb: bool = False,
                 streams: Optional[Dict[str, Rng]] = None) -> Case:
     """A case of the shared draw rng; streams: each family's own stream (family_seed), which only the keys a
@@ -646,38 +652,43 @@ def write_fixtures(cs: Sequence[Case], dump: Sequence[str], schema: Any, seed: i
 
 # The files of each family by path in the repository (a path ending in / is a directory's, and a prefix of
 # file names one): its planning module (with the builders of its rows of the family table, in its
-# <type>_plan.hpp), its kernels and its module of the tuner.  A change to them may change its fixture and those
-# of the families that build on it (their modules' BUILDS_ON); a change to a file of the core (CORE_FILES) may
-# change every fixture.
+# <type>_plan.hpp), the module of the weight format it plans (formats/<fmt>/: its descriptor and decode), its
+# kernels and its module of the tuner.  A change to them may change its fixture and those of the families that
+# build on it (their modules' BUILDS_ON); a change to a file of the core (CORE_FILES) may change every fixture.
 LIBRARY = "zendnnl/src/lowoha_operators/matmul/matmul_native/"
 TUNER = "tools/native_brgemm_tuning/"
 FAMILY_FILES = {
-    "bf16": (LIBRARY + "brgemm/families/bf16/", LIBRARY + "brgemm/kernel/bf16/",
+    "bf16": (LIBRARY + "brgemm/families/bf16/", LIBRARY + "formats/bf16/", LIBRARY + "brgemm/kernel/bf16/",
              LIBRARY + "brgemm/kernel/gemv/native_gemv_bf16.cpp", TUNER + "plan/families/bf16.py"),
-    "f32": (LIBRARY + "brgemm/families/f32/", LIBRARY + "brgemm/kernel/fp32/",
+    "f32": (LIBRARY + "brgemm/families/f32/", LIBRARY + "formats/f32/", LIBRARY + "brgemm/kernel/fp32/",
             LIBRARY + "brgemm/kernel/gemv/native_gemv_float.cpp", TUNER + "plan/families/f32.py"),
-    "f16": (LIBRARY + "brgemm/families/f16/", LIBRARY + "brgemm/kernel/f16/",
+    "f16": (LIBRARY + "brgemm/families/f16/", LIBRARY + "formats/f16/", LIBRARY + "brgemm/kernel/f16/",
             LIBRARY + "brgemm/kernel/gemv/native_gemv_float.cpp", LIBRARY + "brgemm/kernel/gemv/native_gemv_f16_ph.cpp",
             TUNER + "plan/families/f16.py"),
-    "int8": (LIBRARY + "brgemm/families/int8/", LIBRARY + "brgemm/kernel/int8/native_int8_ukernel.",
-             LIBRARY + "brgemm/kernel/gemv/native_gemv_int8.cpp", TUNER + "plan/families/int8.py"),
-    "int4": (LIBRARY + "brgemm/families/int4/", LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.",
-             TUNER + "plan/families/int4.py"),
+    "int8": (LIBRARY + "brgemm/families/int8/", LIBRARY + "formats/s8/",
+             LIBRARY + "brgemm/kernel/int8/native_int8_ukernel.", LIBRARY + "brgemm/kernel/gemv/native_gemv_int8.cpp",
+             TUNER + "plan/families/int8.py"),
+    "int4": (LIBRARY + "brgemm/families/int4/", LIBRARY + "formats/s4/",
+             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/int4.py"),
 }
-# The schema fixture, whose change counts for the families whose keys it changes alone (schema_parts).
+# The schema fixture, whose change counts for the families whose keys or formats' entries (but for their routes
+# and DRAWN fields) it changes alone (schema_parts).
 SCHEMA_FIXTURE = TUNER + "fixtures/schema_dump.json"
 # The files of the core, which plans read besides the families' files: on the library side the planner, the
-# kernels and their registry, the modules' shared files, the shared code and the headers outside them that the
-# planning code includes (test_isolation checks the closure of its includes), and every build file
-# (core_file); on the tuner side the modules the cases and the plan mirror load (test_isolation checks them),
-# the plan dump, the refresh and the schema fixture.  No other file of the library or the tuner (the execution,
-# the tuner's commands, backends, A/B gate and replay, its tests, tuning files and plan fixtures) and no
-# document changes a plan.
+# kernels and their registry, the modules' shared files, the shared code, the registry of the weight formats,
+# the header of their decodes and the decode they specialize, and the headers outside them that the planning
+# code includes (test_isolation checks the closure of its includes), and every build file (core_file); on the
+# tuner side the modules the cases and the plan mirror load (test_isolation checks them), the plan dump, the
+# refresh and the schema fixture.  No other file of the library or the tuner (the execution, the tuner's
+# commands, backends, A/B gate and replay, its tests, tuning files and plan fixtures) and no document changes a
+# plan.
 CORE_FILES = (LIBRARY + "brgemm/planner/", LIBRARY + "brgemm/kernel/", LIBRARY + "brgemm/families/",
-              LIBRARY + "common/", LIBRARY + "native_layout_policy.", LIBRARY + "brgemm/looper/native_exec_traits.hpp",
-              LIBRARY + "brgemm/looper/native_family_traits.hpp", TUNER + "__init__.py", TUNER + "plan/",
-              TUNER + "cost/", TUNER + "schema.py", TUNER + "problems.py", TUNER + "candidates.py",
-              TUNER + "tests/plan_cases.py", TUNER + "plan_dump/", TUNER + "refresh_fixtures.sh", SCHEMA_FIXTURE)
+              LIBRARY + "common/", LIBRARY + "formats/native_formats.hpp", LIBRARY + "formats/native_decodes.hpp",
+              LIBRARY + "native_layout_policy.",
+              LIBRARY + "brgemm/looper/native_exec_traits.hpp", LIBRARY + "brgemm/looper/native_family_traits.hpp",
+              TUNER + "__init__.py", TUNER + "plan/", TUNER + "cost/", TUNER + "schema.py", TUNER + "problems.py",
+              TUNER + "candidates.py", TUNER + "tests/plan_cases.py", TUNER + "plan_dump/",
+              TUNER + "refresh_fixtures.sh", SCHEMA_FIXTURE)
 
 
 def core_file(path: str) -> bool:
@@ -687,9 +698,11 @@ def core_file(path: str) -> bool:
 
 def schema_parts(old: str, new: str) -> Tuple[bool, List[str]]:
     """(whether the change of the schema fixture from text old to text new is the core's, the families whose keys
-    it adds, removes or changes): a change of keys of the family modules' KEYS alone is theirs; any other change
-    (another key, the order of the keys it keeps, the kernels, the machine's terms, the plan line) is the
-    core's."""
+    it adds, removes or changes, or whose formats' entries it changes): a change of keys of the family modules'
+    KEYS, or of the entry of a format whose routes and DRAWN fields it keeps (the family of its first route,
+    which plans it), alone is theirs; any other change (another key, the order of the keys it keeps, a format's
+    routes or the fields random_case reads, which move the cases of every family in the shared draw, the set or
+    order of the formats, the kernels, the machine's terms, the plan line) is the core's."""
     try:
         a, b = (json.loads(t) if t else {} for t in (old, new))
     except ValueError:
@@ -698,12 +711,19 @@ def schema_parts(old: str, new: str) -> Tuple[bool, List[str]]:
     keys_a = {k["name"]: k for k in a.get("keys", [])}
     keys_b = {k["name"]: k for k in b.get("keys", [])}
     changed = {n for n in set(keys_a) | set(keys_b) if keys_a.get(n) != keys_b.get(n)}
+    formats_a = {f["name"]: f for f in a.get("formats", [])}
+    formats_b = {f["name"]: f for f in b.get("formats", [])}
+    planner = {n: f["routes"][0]["family"] for n, f in formats_b.items()
+               if list(formats_a) == list(formats_b) and f != formats_a[n] and f.get("routes")
+               and f["routes"] == formats_a[n].get("routes") and f["routes"][0]["family"] in FAMILIES
+               and all(f.get(k) == formats_a[n].get(k) for k in DRAWN)}
 
     def rest(d: Dict[str, Any]) -> Dict[str, Any]:
-        return dict(d, keys=[k for k in d.get("keys", []) if k["name"] not in changed])
+        return dict(d, keys=[k for k in d.get("keys", []) if k["name"] not in changed],
+                    formats=[f for f in d.get("formats", []) if f["name"] not in planner])
 
     core = rest(a) != rest(b) or any(n not in owner for n in changed)
-    return core, sorted({owner[n] for n in changed if n in owner}, key=FAMILIES.index)
+    return core, sorted({owner[n] for n in changed if n in owner} | set(planner.values()), key=FAMILIES.index)
 
 
 def changed_parts(paths: Sequence[str], schema: Optional[Tuple[str, str]] = None

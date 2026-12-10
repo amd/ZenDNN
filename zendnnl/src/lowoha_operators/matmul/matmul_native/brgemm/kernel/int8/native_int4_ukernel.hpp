@@ -32,11 +32,6 @@ namespace native {
 
 using zendnnl::common::data_type_t;
 
-/// Largest group of K values over which the int32 sum of an s8 source
-/// times an s4 weight is exact: |sum| <= 128 * 8 * group.
-inline constexpr int kMaxSafeInt4GroupK
-        = std::numeric_limits<int32_t>::max() / (128 * 8);
-
 /// Largest K of an s4 weight whose K padded to whole octets, which the
 /// layout's K groups and a call's source rows count, an int holds.
 inline constexpr int kMaxNativeInt4K

@@ -3,9 +3,11 @@
 The calls over an s4 weight in groups along K, or of one group over K, with
 a source the call quantizes, on the INT8 tile and the INT4 kernels
 (`brgemm/kernel/int8/native_int4_ukernel.*`, the M = 1 kernels in
-`kernel/gemv/native_gemv_int8.cpp`). It builds on the INT8 module: the INT8
-tile's schedule terms, cost terms, fields, call and keys. How the core calls
-a module, and the recipe of an optimization: `matmul_native/README.md`.
+`kernel/gemv/native_gemv_int8.cpp`). The weight's format is its module in
+`formats/s4/`, its descriptor and decode: int4 is the planning of that
+format on the INT8 tile. It builds on the INT8 module: the INT8 tile's
+schedule terms, cost terms, fields, call and keys. How the core calls a
+module, and the recipe of an optimization: `matmul_native/README.md`.
 
 ## Planning
 

@@ -1,9 +1,9 @@
 # `matmul_native/`
 
 This folder implements the native BRGEMM (`ZENDNNL_MATMUL_ALGO=3`,
-`matmul_algo_t::native_brgemm_blocked`): the weight formats, their layouts
-and the pack (`common/`), the kernels, the kernel registry, the planner and
-the looper (`brgemm/`). What it serves is described in
+`matmul_algo_t::native_brgemm_blocked`): the weight formats (`formats/`),
+their layouts and the pack (`common/`), the kernels, the kernel registry,
+the planner and the looper (`brgemm/`). What it serves is described in
 `docs/operator/low_overhead_operator/lowoha_matmul_operator.md` (Native
 BRGEMM), its tuner in `tools/native_brgemm_tuning/README.md`.
 
@@ -25,9 +25,14 @@ mechanism:
 
 ```
 matmul_native/
-  common/                  formats, blocks, pack, weight cache and view, epilogue, the
-                           machine's detection (native_hw) and cost terms (cost_model),
-                           native_numerics.hpp
+  formats/                 a module per weight format (bf16, f16, f32, s8, s4): its descriptor
+                           (<fmt>_format.hpp) and its decode (<fmt>_decode.hpp); the registry
+                           (native_formats.hpp: kNativeFormats) and the decodes
+                           (native_decodes.hpp); see formats/README.md
+  common/                  the format, family and route tables (native_format.hpp, on the
+                           descriptor's types of native_format_desc.hpp), blocks, pack,
+                           weight cache and view, epilogue, the machine's detection
+                           (native_hw) and cost terms (cost_model), native_numerics.hpp
   brgemm/
     planner/               core: problem and plan (native_planner), the pipeline of the
                            rules, grid (native_grid), K passes (native_passes), cost model
@@ -50,7 +55,8 @@ matmul_native/
       int4/                also the INT4 tile's K pass (int4_tile_plan.hpp)
       f16/                 also F16_PH's planning (f16_ph_plan.cpp) and the widened F16
                            sources (f16_sources.hpp, f16_exec.cpp)
-    kernel/<type>/         the kernels, kernel/gemv/ the M = 1 kernels, the registry
+    kernel/<type>/         the kernels, kernel/gemv/ the M = 1 kernels, the registry, the
+                           decodes the kernels take (native_decode.hpp)
     looper/                core: run_tiles, run_team, route_block, the GEMV driver, the
                            partition, the plan line, the types the modules share
 ```
@@ -67,6 +73,54 @@ preparation of a call's operands, its block traits and M = 1 kernels, its
 plan-line fields, its module of the tuner, its fixture, its tests and its
 README. A module calls the core's helpers with its own parameters; it never
 edits a helper of the core to change its own result.
+
+### Weight formats, compute families and format families
+
+The code of a data type takes one of three roles:
+
+- A **weight format** (`formats/<fmt>/`: bf16, f16, f32, s8, s4) is how a
+  weight is stored and read: its storage (the geometry of the layout's words
+  and the pack's encode), its decode, its contract (the calls over it the
+  layout rule takes) and its cache rules, a constexpr descriptor, and the
+  decode its kernels take (`formats/README.md`).
+- A **compute family** (`brgemm/families/bf16`, `f16`, `f32`, `int8`) is the
+  arithmetic of its kernels and its planning: its routes, tiles, rules, keys
+  and cost terms.
+- A **format family** (`brgemm/families/int4`) is the planning of one format
+  on a compute family: int4 plans the s4 format on the INT8 tile and builds
+  on int8 (`BUILDS_ON` of its tuner module), whose tile and keys it reads.
+
+A planner module (`brgemm/families/<type>`) is not a kernel family
+(`native_kernel_kind_t`, how a kernel multiplies): int4 plans s4 on the
+INT8 tile with kernels of its own, and f16_ph is a kernel family of the f16
+module.
+
+A decode runs in the kernel's K loop: the kernel broadcasts the decode's
+constants once, holds them in registers and decodes each word it loads. A
+decoded panel that the looper keeps per worker, decoded once for the row
+calls that read it, would be a further schedule of the planner, chosen by M
+and priced by the cost model.
+
+The work on the weight formats comes in phases:
+
+1. The modules of the formats and their registry: a structure that changes
+   no plan, plan line, schema dump, output bit or object; and the guard
+   against the names of formats outside the modules
+   (`test_source_rules.py`), whose baseline holds the names left in the
+   planner's, the tuning file's, the blocks' and the pack's headers.
+2. The GGML block formats (Q4_0, Q8_0, Q4_K) as modules with planner
+   families of their own, so that each is tuned on its own; Q4_K's affine
+   term becomes a property of the contract. Each is stored over the type of
+   an existing format (s4 or s8), so a format id beyond the weight's type
+   comes first (Blocked formats).
+3. The INT8 tile, call and M = 1 kernels without the code of one format
+   (the descriptor's properties and templates on the format instead of
+   tests of the weight's data type), with the object and timing gates.
+4. The decoded-panel schedule, an optimization timed against the decode in
+   the K loop.
+5. Further formats and scale types: 4-bit float formats with their scale
+   types, an exact-accumulation bound per format, a layout tag per format,
+   compute path and version.
 
 ### The family table
 
@@ -364,7 +418,7 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
 |---|---|---|
 | A family's keys at their extreme legal values change no plan of another family, and change plans of their own | `NativeConfigSchema.FamilyKeys*` (`gtests/matmul_native/test_native_family_keys.cpp`, the library); `tests/test_isolation.py` (the mirror) | the PR CI's tuner step (its gtest filter `NativeConfigSchema.*`) and the native-suite run (`--gtest_filter='Native*:*/Native*'`); the tuner's tests |
 | A family's fixture changes only with a file of the family, of a family it builds on, or of the core | `plan_cases.py isolation` (on a change); `tests/test_isolation.py` (its rule) | the PR CI's tuner step (against the base it tests the change on); the tuner's tests |
-| A family's keys carry its prefix; the numerics header is the last include of the planning and cost TUs and of no other file; only planning code reaches the family table; only the looper's TU compiles the families' per-call code (`<type>_exec.hpp`); no code reads the CPU identity outside detection and tuning-file matching; no object declared `extern const` is defined `constexpr`; the tuner's family tables are the library's, and the family key tests take every table | `tests/test_source_rules.py` (each check on the sources and on a planted violation) | the tuner's tests |
+| A family's keys carry its prefix; the numerics header is the last include of the planning and cost TUs and of no other file; only planning code reaches the family table; only the looper's TU compiles the families' per-call code (`<type>_exec.hpp`); no code reads the CPU identity outside detection and tuning-file matching; no object declared `extern const` is defined `constexpr`; every file outside the format modules (`formats/`) and `common/native_format*.hpp` names formats exactly as often as its entry in the baseline; the tuner's family tables are the library's, and the family key tests take every table | `tests/test_source_rules.py` (each check on the sources and on a planted violation) | the tuner's tests |
 
 ## Recipe: an optimization of one data type
 
@@ -468,10 +522,11 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
 
 ## Recipe: a further data type
 
-1. **The tables** (`common/native_format.hpp`, `common/native_block.hpp`):
-   the weight's format (`kNativeFormats`, its block in
-   `kNativeFormatBlocks`, its encode and decode policies; see Blocked
-   formats), the family (`native_kernel_kind_t`, `kNativeFamilies`,
+1. **The tables**: the weight's format, a module of `formats/` and its row
+   of the registry's `kNativeFormats` (`formats/README.md`, Recipe: a new
+   weight format: its block in `kNativeFormatBlocks`, its encode and decode
+   policies; see Blocked formats), and in `common/native_format.hpp` the
+   family (`native_kernel_kind_t`, `kNativeFamilies`,
    `kNativeFamilyEngines`) and its routes (`native_route_t`,
    `kNativeRoutes`, `kNativeRouteRows`, `kNativeRouteBase`).
 2. **The planner.** The family's row builder `native_<type>_family_plan()`
@@ -507,7 +562,8 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
 6. **The tuner.** `plan/families/<type>.py` (its rows, keys, search values
    and case keys) in `plan/families/__init__.py`, the kernel kind in
    `schema.py`, the weight type in `problems.py`, the cases and the family's
-   files in `tests/plan_cases.py` (`plan_dump` takes a format by its name),
+   files in `tests/plan_cases.py` (its format's module among them;
+   `plan_dump` takes a format by its name),
    its fixture `fixtures/plan_check_<type>.json` (written by
    `refresh_fixtures.sh`, with the schema fixture) and
    `tests/families/test_<type>.py`. The weight type's share of the draw
@@ -634,15 +690,18 @@ routes of a further engine next to new formats fit.
 
 ## Blocked formats
 
-A weight format is a row of `kNativeFormats` (its geometry, encode and
-decode policies and contract) and a row of `kNativeFormatBlocks`
-(`common/native_block.hpp`: the columns of a block and its side tables, the
-column sums, scales or zero points, their entry type, where they lie, their
-order and the K an entry covers), which `native_blocks_agree` checks
-against each other. A new format adds the two rows, its encode policy with
-a writer in the pack (`common/native_encode.hpp`) and its decode policy for
-the kernels: the pack writes its blocks with their tail sides, and the
-pack, the weight cache and the weight view size them from the description.
+A weight format is its module's descriptor, a row of `kNativeFormats` (its
+geometry, encode and decode policies and contract; `formats/`), and a row
+of `kNativeFormatBlocks` (`common/native_block.hpp`: the columns of a block
+and its side tables, the column sums, scales or zero points, their entry
+type, where they lie, their order and the K an entry covers), which
+`native_blocks_agree` checks against each other. A new format adds the two
+rows and its name in the tuning file's dtype key (`kNativeDtypeFormats`),
+its encode policy with a writer in the pack and an inverse in the unpack
+(`common/native_encode.hpp`, `unpack_layout`) and its decode policy for the
+kernels (its module's `<fmt>_decode.hpp`): the pack writes its blocks with
+their tail sides, and the pack, the weight cache and the weight view size
+them from the description.
 The INT8 tiles read the weight scales the call gives; tiles that take them
 from a block's tail come with the first format that holds them there.
 
@@ -651,9 +710,10 @@ cache packs every weight through the pack without side tables
 (`native_pack_weight` without `native_pack_sides_t`), which refuses a
 format holding a block-tail side other than its column sums: such a format
 needs its side tables in the cache's request, its key and its staleness
-digests. And a weight data type has one format (`native_format_of`): a
-second format over an existing type needs a format id carried from the
-weight reference to the problem, or a data type of its own.
+digests. And a weight data type has one format (`native_format_of`; the
+registry checks it): a second format over an existing type needs a format
+id carried from the weight reference to the problem, or a data type of its
+own.
 
 ## Routes chosen by call properties
 

@@ -39,4 +39,5 @@ endif()
 
 # Subdirectories
 add_subdirectory(common)
+add_subdirectory(formats)
 add_subdirectory(brgemm)

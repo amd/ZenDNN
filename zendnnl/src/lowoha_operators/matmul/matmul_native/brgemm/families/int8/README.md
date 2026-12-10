@@ -4,9 +4,11 @@ The calls over an s8 weight, on the INT8 tile and the INT8 kernels
 (`brgemm/kernel/int8/native_int8_ukernel.*`, the M = 1 kernels in
 `kernel/gemv/native_gemv_int8.cpp`): per channel (weight scales per column;
 a bf16 or f32 source the call quantizes, or a u8 or s8 one) and per group
-(weight scales per group along K). The INT8 tile, its call and its cost
-terms serve the INT4 module too, which builds on this one. How the core
-calls a module, and the recipe of an optimization: `matmul_native/README.md`.
+(weight scales per group along K). The weight's format is its module in
+`formats/s8/`, its descriptor and decode. The INT8 tile, its call and its
+cost terms serve the INT4 module too, which builds on this one. How the
+core calls a module, and the recipe of an optimization:
+`matmul_native/README.md`.
 
 ## Planning
 

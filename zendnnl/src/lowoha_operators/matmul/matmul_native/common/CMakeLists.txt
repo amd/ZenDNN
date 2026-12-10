@@ -32,6 +32,7 @@ set(matmul_native_common_headers
   gemm_descriptor.hpp
   native_bmm_pack_arena.hpp
   native_format.hpp
+  native_format_desc.hpp
   native_pack.hpp
   native_weight_cache.hpp
   native_weight_view.hpp

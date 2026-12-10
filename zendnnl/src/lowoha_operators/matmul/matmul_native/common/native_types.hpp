@@ -32,13 +32,18 @@ using zendnnl::common::data_type_t;
 // The ids of the weight formats and the scale types, for the kernels'
 // headers, which take them without the tables (native_format.hpp).
 
-/// How a weight is stored in the layout (native_format_desc_t).
-enum class native_format_t : uint8_t { bf16, s8, s4, f32, f16 };
+/// How a weight is stored in the layout (native_format_desc_t).  count, kept
+/// last, is the number of formats, not a format: the registry checks its
+/// table against it (formats/native_formats.hpp).
+enum class native_format_t : uint8_t { bf16, s8, s4, f32, f16, count };
 
 /// How a weight's scales are stored; the kernels and the tiles read each
 /// exactly as f32.  A set of them is a mask of native_scale_bit.  Every
 /// dispatch on one is a switch without a default, so a new scale type fails
-/// to compile until each reads it; the call checks refuse scales of a type
+/// to compile until each names it where switch warnings are errors (the GCC
+/// and Clang builds); the cases that break fall to the 16-bit read, so a type
+/// of another width or encoding takes a case of its own that returns, and its
+/// bytes in native_scale_bytes.  The call checks refuse scales of a type
 /// outside their format's contract (native_contract_t::scale_types), which
 /// never holds none.
 enum class native_scale_t : uint8_t { none, f32, f16, bf16 };

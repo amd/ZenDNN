@@ -533,6 +533,18 @@ constexpr bool packs_every_format() {
     return true;
 }
 static_assert(packs_every_format(), "a format the pack does not write");
+
+/// The encodes unpack_layout inverts, copy and nibble_offset (which takes
+/// every encode but copy): a format of another encode fails here until its
+/// inverse is in unpack_layout.
+constexpr bool unpacks_every_format() {
+    for (const native_format_desc_t &f : kNativeFormats)
+        if (f.geometry.encode != native_encode_t::copy
+                && f.geometry.encode != native_encode_t::nibble_offset)
+            return false;
+    return true;
+}
+static_assert(unpacks_every_format(), "a format the unpack does not invert");
 static_assert(
         writes_words(
                 {8, 4, INT8_VNNI_GRP, 1, native_encode_t::copy, false}, false),
