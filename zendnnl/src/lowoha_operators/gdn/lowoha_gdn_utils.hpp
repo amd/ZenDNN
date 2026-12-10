@@ -187,11 +187,12 @@ status_t gdn_decode_native(
         const gdn_tensors_t &io, int64_t n, const gdn_params &params);
 
 /// Speculative verify of sequences [0, n) (params.spec_state_indices set):
-/// sequence i owns token rows [offsets[i], offsets[i + 1]).
+/// sequence i owns token rows [offsets[i], offsets[i + 1]). The native kernel
+/// sets streamed to whether it wrote the states with non-temporal stores.
 status_t gdn_verify_reference(const gdn_tensors_t &io, int64_t n,
         const int32_t *offsets, const gdn_params &params);
 status_t gdn_verify_native(const gdn_tensors_t &io, int64_t n,
-        const int32_t *offsets, const gdn_params &params);
+        const int32_t *offsets, const gdn_params &params, bool &streamed);
 
 /// Prefill sequences [s0, s1) of the batch: sequence i owns token rows
 /// [offsets[i], offsets[i + 1]) and reads params.has_initial_state[i].
@@ -217,6 +218,25 @@ status_t gdn_prefill_native(const gdn_tensors_t &io, int64_t s0, int64_t s1,
 gdn_chunk_split_t gdn_chunk_split(const gdn_params &params,
         const int32_t *state_indices, const int32_t *offsets, int64_t s0,
         int64_t s1, int32_t nthr);
+
+/// Whether native verify may stream its states (ZENDNNL_GDN_VERIFY_STREAM,
+/// read once).
+bool gdn_verify_stream_enabled();
+
+/// Records, for test_api, that a native verify call streams its states from
+/// `heads` per-thread heads.
+void gdn_note_streamed_verify(int64_t heads);
+
+namespace test_api {
+/// Turns counting of the native verify calls that stream their states on,
+/// from zero, or off; the counts stay readable once it is off.
+void count_streamed_verifies(bool on);
+/// Native verify calls that streamed their states while counting was on
+/// since the last `count_streamed_verifies(true)`.
+uint64_t streamed_verifies();
+/// Per-thread heads of the last of those calls (0 if none).
+int64_t last_streamed_heads();
+} // namespace test_api
 
 } // namespace gdn
 } // namespace lowoha

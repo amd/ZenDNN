@@ -16,6 +16,7 @@
 
 #include "lowoha_gdn.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -23,6 +24,7 @@
 #include <omp.h>
 #include <sstream>
 #include <vector>
+#include "common/config_params.hpp"
 #include "common/logging.hpp"
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
@@ -102,6 +104,10 @@ gdn_prefill_algo_t env_prefill_override() {
     }();
     return algo;
 }
+
+std::atomic<bool> g_count_streamed {false};
+std::atomic<uint64_t> g_streamed_verifies {0};
+std::atomic<int64_t> g_streamed_heads {0};
 
 // A field left at 0 passes, so default params ask about the CPU alone.
 bool native_supports(const gdn_params &p) {
@@ -423,10 +429,11 @@ void to_f32(
 }
 
 // split: that of a chunked prefill over `pairs` (sequence, value head)
-// pairs, or null.
+// pairs, or null. verify_store: how a verify call wrote its states, or null.
 void log_call(const gdn_params &p, gdn_kernel_t kernel,
         const char *prefill_algo, const gdn_chunk_split_t *split, int64_t pairs,
-        bool is_profile, zendnnl::profile::profiler_t &profiler) {
+        const char *verify_store, bool is_profile,
+        zendnnl::profile::profiler_t &profiler) {
     std::ostringstream ss;
     ss << "LOWOHA gdn_direct: batch=" << p.batch
        << ", num_decodes=" << p.num_decodes << ", num_tokens=" << p.num_tokens
@@ -446,6 +453,7 @@ void log_call(const gdn_params &p, gdn_kernel_t kernel,
        << ", state_dt=" << dtype_info(p.state_dt)
        << ", kernel=" << kernel_to_string(kernel)
        << ", prefill_algo=" << prefill_algo;
+    if (verify_store != nullptr) { ss << ", verify_store=" << verify_store; }
     if (split != nullptr) {
         const int64_t n_split = split->blocks > 1
                 ? pairs - std::min(split->first_split, pairs)
@@ -569,12 +577,14 @@ status_t gdn_direct(const void *mixed_qkv, const void *a, const void *b,
     const gdn_kernel_t kernel = select_kernel(params);
     const bool native = kernel == gdn_kernel_t::native;
     if (params.spec_verify()) {
-        st = native ? gdn_verify_native(io, ns, offsets, params)
+        bool streamed = false;
+        st = native ? gdn_verify_native(io, ns, offsets, params, streamed)
                     : gdn_verify_reference(io, ns, offsets, params);
         if (st != status_t::success) { return st; }
         if (is_profile) { profiler.tbp_stop(); }
         if (apilog_info_enabled() || is_profile) {
-            log_call(params, kernel, "none", nullptr, 0, is_profile, profiler);
+            log_call(params, kernel, "none", nullptr, 0,
+                    streamed ? "streamed" : "regular", is_profile, profiler);
         }
         return status_t::success;
     }
@@ -608,7 +618,7 @@ status_t gdn_direct(const void *mixed_qkv, const void *a, const void *b,
         log_call(params, kernel,
                 nd < ns ? prefill_algo_to_string(algo) : "none",
                 chunked ? &split : nullptr, (ns - nd) * params.num_v_heads,
-                is_profile, profiler);
+                nullptr, is_profile, profiler);
     }
     return status_t::success;
 }
@@ -616,6 +626,46 @@ status_t gdn_direct(const void *mixed_qkv, const void *a, const void *b,
 bool gdn_native_supported(const gdn_params &params) {
     return native_supports(params);
 }
+
+// ZENDNNL_GDN_VERIFY_STREAM=0|1 (or false|true, off|on, no|yes) turns the
+// streamed verify states off or on.
+bool gdn_verify_stream_enabled() {
+    static const bool on = []() {
+        const char *env = std::getenv("ZENDNNL_GDN_VERIFY_STREAM");
+        if (env == nullptr || *env == '\0') { return true; }
+        bool value = true;
+        if (zendnnl::common::parse_cache_bool(env, value)) { return value; }
+        log_warning("gdn: ignoring ZENDNNL_GDN_VERIFY_STREAM=", env,
+                " (expected 0/1, false/true, off/on or no/yes)");
+        return true;
+    }();
+    return on;
+}
+
+void gdn_note_streamed_verify(int64_t heads) {
+    if (g_count_streamed.load(std::memory_order_relaxed)) {
+        g_streamed_verifies.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_heads.store(heads, std::memory_order_relaxed);
+    }
+}
+
+namespace test_api {
+void count_streamed_verifies(bool on) {
+    if (on) {
+        g_streamed_verifies.store(0, std::memory_order_relaxed);
+        g_streamed_heads.store(0, std::memory_order_relaxed);
+    }
+    g_count_streamed.store(on, std::memory_order_relaxed);
+}
+
+uint64_t streamed_verifies() {
+    return g_streamed_verifies.load(std::memory_order_relaxed);
+}
+
+int64_t last_streamed_heads() {
+    return g_streamed_heads.load(std::memory_order_relaxed);
+}
+} // namespace test_api
 
 } // namespace gdn
 } // namespace lowoha

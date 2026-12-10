@@ -140,6 +140,16 @@ inline void store16_mask<data_type_t::f16>(uint16_t *p, __m512 v, __mmask16 m) {
             _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 }
 
+// Copies n_bytes, a multiple of 64, to the 64-byte aligned dst with
+// non-temporal stores. The caller fences before dst is read elsewhere.
+inline void stream_copy(void *dst, const void *src, int64_t n_bytes) {
+    __m512i *d = static_cast<__m512i *>(dst);
+    const char *s = static_cast<const char *>(src);
+    for (int64_t i = 0; i < n_bytes / 64; ++i) {
+        _mm512_stream_si512(d + i, _mm512_loadu_si512(s + 64 * i));
+    }
+}
+
 // One element as FP32.
 template <data_type_t DT>
 inline float load1(const elem_t<DT> *p);

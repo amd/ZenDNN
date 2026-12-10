@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -58,6 +59,26 @@ bool kernel_env_set() {
 bool prefill_env_set() {
     return std::getenv("ZENDNNL_GDN_PREFILL") != nullptr;
 }
+// ZENDNNL_GDN_VERIFY_STREAM decides which store path a verify call takes,
+// so path checks run only without it.
+bool stream_env_set() {
+    return std::getenv("ZENDNNL_GDN_VERIFY_STREAM") != nullptr;
+}
+
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// Counts the verify calls that stream their states while it lives.
+struct streamed_t {
+    streamed_t() { ng::test_api::count_streamed_verifies(true); }
+    ~streamed_t() { ng::test_api::count_streamed_verifies(false); }
+    uint64_t calls() const { return ng::test_api::streamed_verifies(); }
+};
 
 #define GDN_SKIP_UNLESS_NATIVE() \
     if (!has_native_isa()) { GTEST_SKIP() << "needs AVX-512 BF16"; } \
@@ -129,35 +150,72 @@ uint16_t f32_to_f16(float f) {
             sign | static_cast<uint16_t>((e + 14) << 10) | (man - 1024u));
 }
 
-/// Typed buffer stored as raw 16-bit words (two per f32 element).
+/// 64-byte aligned storage, as torch allocates tensors: the native verify
+/// kernel streams its states to slots on cache lines.
+template <typename T>
+struct aligned64_t {
+    using value_type = T;
+    aligned64_t() = default;
+    template <typename U>
+    aligned64_t(const aligned64_t<U> &) {}
+    T *allocate(size_t n) {
+        return static_cast<T *>(
+                ::operator new(n * sizeof(T), std::align_val_t(64)));
+    }
+    void deallocate(T *p, size_t) {
+        ::operator delete(p, std::align_val_t(64));
+    }
+    template <typename U>
+    bool operator==(const aligned64_t<U> &) const {
+        return true;
+    }
+    template <typename U>
+    bool operator!=(const aligned64_t<U> &) const {
+        return false;
+    }
+};
+
+/// Typed buffer stored as raw 16-bit words (two per f32 element), starting
+/// `off` words into its storage.
 struct buf_t {
     data_type_t dt;
-    std::vector<uint16_t> raw;
+    std::vector<uint16_t, aligned64_t<uint16_t>> raw;
+    size_t off = 0;
 
     buf_t() : dt(data_type_t::f32) {}
-    buf_t(data_type_t d, size_t n)
-        : dt(d), raw(n * (d == data_type_t::f32 ? 2 : 1), 0) {}
+    buf_t(data_type_t d, size_t n, size_t off_words = 0)
+        : dt(d)
+        , raw(n * (d == data_type_t::f32 ? 2 : 1) + off_words, 0)
+        , off(off_words) {}
 
     size_t size() const {
-        return dt == data_type_t::f32 ? raw.size() / 2 : raw.size();
+        return dt == data_type_t::f32 ? (raw.size() - off) / 2
+                                      : raw.size() - off;
     }
-    void *data() { return raw.data(); }
-    const void *data() const { return raw.data(); }
+    void *data() { return raw.data() + off; }
+    const void *data() const { return raw.data() + off; }
+    uint16_t *words_at(size_t i) {
+        return raw.data() + off + i * (dt == data_type_t::f32 ? 2 : 1);
+    }
+    const uint16_t *words_at(size_t i) const {
+        return raw.data() + off + i * (dt == data_type_t::f32 ? 2 : 1);
+    }
 
     float get(size_t i) const {
         if (dt == data_type_t::f32) {
             float f;
-            std::memcpy(&f, raw.data() + 2 * i, sizeof(f));
+            std::memcpy(&f, words_at(i), sizeof(f));
             return f;
         }
-        return dt == data_type_t::f16 ? f16_to_f32(raw[i])
-                                      : bf16_to_f32(raw[i]);
+        return dt == data_type_t::f16 ? f16_to_f32(*words_at(i))
+                                      : bf16_to_f32(*words_at(i));
     }
     void set(size_t i, float v) {
         if (dt == data_type_t::f32) {
-            std::memcpy(raw.data() + 2 * i, &v, sizeof(v));
+            std::memcpy(words_at(i), &v, sizeof(v));
         } else {
-            raw[i] = dt == data_type_t::f16 ? f32_to_f16(v) : f32_to_bf16(v);
+            *words_at(i)
+                    = dt == data_type_t::f16 ? f32_to_f16(v) : f32_to_bf16(v);
         }
     }
     void fill_uniform(std::mt19937 &rng, float lo, float hi) {
@@ -610,6 +668,19 @@ void set_conv_strides(problem_t &x, int64_t taps, int64_t tap_stride,
             = buf_t(x.conv_state.dt, static_cast<size_t>(x.slots * slot + 1));
     std::mt19937 rng(seed);
     x.conv_state.fill_uniform(rng, -1.0f, 1.0f);
+}
+
+// x's SSM pool laid out with head_pad elements after every head, slot_pad
+// after every slot, starting off_bytes into its buffer; refilled at random.
+void lay_out_states(problem_t &x, int64_t head_pad, int64_t slot_pad,
+        size_t off_bytes, uint32_t seed) {
+    x.p.ssm_state_head_stride = x.s.K * x.s.V + head_pad;
+    x.p.ssm_state_slot_stride = x.s.HV * x.p.ssm_state_head_stride + slot_pad;
+    x.ssm_state = buf_t(x.ssm_state.dt,
+            static_cast<size_t>(x.slots * x.p.ssm_state_slot_stride),
+            off_bytes / sizeof(uint16_t));
+    std::mt19937 rng(seed);
+    x.ssm_state.fill_uniform(rng, -0.5f, 0.5f);
 }
 
 // Decode then prefill on both kernels with one params tweak applied.
@@ -2164,13 +2235,19 @@ status_t verify_rows(verify_t &v, int64_t r0, const std::vector<int32_t> &qsl,
 // i's state from slot spec[i * stride + accepted[i] - 1], conv slot i the
 // conv_width - 1 taps from tap accepted[i] - 1, and row s * n + i the token
 // that sequence i decodes in step s (rows[s * n + i] of v, or -1: a pad slot
-// in that step). With verify_layout its conv slots have v's strides.
+// in that step). Its SSM pool has v's layout, and with verify_layout its
+// conv slots have v's strides.
 problem_t decode_twin(const verify_t &v, const split_cfg_t &c,
         const std::vector<int64_t> &rows, int64_t n,
         bool verify_layout = false) {
     const problem_t &x = v.x;
     problem_t tw(c.s, static_cast<int64_t>(rows.size()), n, x.p.state_dt,
             c.layout, c.norm, 103, c.src);
+    tw.p.ssm_state_slot_stride = x.p.ssm_state_slot_stride;
+    tw.p.ssm_state_head_stride = x.p.ssm_state_head_stride;
+    tw.ssm_state = buf_t(x.p.state_dt,
+            static_cast<size_t>(n * x.p.ssm_state_slot_stride),
+            x.ssm_state.off);
     if (verify_layout) {
         tw.p.conv_state_slot_stride = x.p.conv_state_slot_stride;
         tw.p.conv_state_tap_stride = x.p.conv_state_tap_stride;
@@ -2192,14 +2269,13 @@ problem_t decode_twin(const verify_t &v, const split_cfg_t &c,
         from[j] = std::max<int64_t>(rows[j], 0);
     }
     gather_rows(x, tw, from);
-    const size_t sw = static_cast<size_t>(x.p.ssm_state_slot_stride)
-            * words(x.ssm_state);
+    const int64_t ss = x.p.ssm_state_slot_stride;
     const int64_t D = 2 * c.s.H * c.s.K + c.s.HV * c.s.V;
     for (int64_t i = 0; i < n; ++i) {
         const int64_t acc = v.accepted[i];
-        std::memcpy(tw.ssm_state.raw.data() + i * sw,
-                x.ssm_state.raw.data() + v.spec[i * v.stride + acc - 1] * sw,
-                sw * sizeof(uint16_t));
+        std::memcpy(tw.ssm_state.words_at(i * ss),
+                x.ssm_state.words_at(v.spec[i * v.stride + acc - 1] * ss),
+                ss * words(x.ssm_state) * sizeof(uint16_t));
         for (int64_t j = 0; j + 1 < c.s.W; ++j) {
             for (int64_t ch = 0; ch < D; ++ch) {
                 tw.conv_state.set(i * tw.p.conv_state_slot_stride
@@ -2228,12 +2304,55 @@ status_t twin_step(problem_t &tw, const std::vector<int64_t> &rows, int64_t s,
             std::vector<uint8_t>(static_cast<size_t>(n), 1), k, n);
 }
 
+// The states of SSM slot xs of x and slot ys of y, head by head, not the
+// padding around them.
 bool same_slot(const problem_t &x, int64_t xs, const problem_t &y, int64_t ys) {
-    const size_t n = static_cast<size_t>(x.p.ssm_state_slot_stride)
-            * words(x.ssm_state);
-    return std::memcmp(x.ssm_state.raw.data() + xs * n,
-                   y.ssm_state.raw.data() + ys * n, n * sizeof(uint16_t))
-            == 0;
+    const size_t n = static_cast<size_t>(x.s.K * x.s.V) * words(x.ssm_state);
+    for (int64_t h = 0; h < x.s.HV; ++h) {
+        const uint16_t *a = x.ssm_state.words_at(
+                xs * x.p.ssm_state_slot_stride + h * x.p.ssm_state_head_stride);
+        const uint16_t *b = y.ssm_state.words_at(
+                ys * y.p.ssm_state_slot_stride + h * y.p.ssm_state_head_stride);
+        if (std::memcmp(a, b, n * sizeof(uint16_t)) != 0) { return false; }
+    }
+    return true;
+}
+
+// Every SSM word that verify does not store a state to is as it was in
+// `before`: the words ahead of the pool, the padding of every head and slot,
+// and every slot no token of the call stores to.
+void expect_pool_kept(const verify_t &v, const std::vector<int32_t> &lens,
+        const buf_t &before) {
+    const problem_t &x = v.x;
+    const int64_t ss = x.p.ssm_state_slot_stride;
+    const int64_t hs = x.p.ssm_state_head_stride;
+    const int64_t kv = x.s.K * x.s.V;
+    std::vector<bool> stored(static_cast<size_t>(x.slots), false);
+    for (size_t i = 0; i < lens.size(); ++i) {
+        for (int32_t t = 0; t < lens[i]; ++t) {
+            const int32_t s = v.spec[i * v.stride + t];
+            if (s >= 0 && s < x.slots) { stored[s] = true; }
+        }
+    }
+    size_t bad = !std::equal(x.ssm_state.raw.begin(),
+            x.ssm_state.raw.begin() + x.ssm_state.off, before.raw.begin());
+    const auto kept = [&](int64_t from, int64_t to) {
+        if (to <= from) { return; }
+        bad += std::memcmp(x.ssm_state.words_at(from), before.words_at(from),
+                       (to - from) * words(x.ssm_state) * sizeof(uint16_t))
+                != 0;
+    };
+    for (int64_t s = 0; s < x.slots; ++s) {
+        if (!stored[s]) {
+            kept(s * ss, (s + 1) * ss);
+            continue;
+        }
+        for (int64_t h = 0; h < x.s.HV; ++h) {
+            kept(s * ss + h * hs + kv, s * ss + (h + 1) * hs);
+        }
+        kept(s * ss + x.s.HV * hs, (s + 1) * ss);
+    }
+    EXPECT_EQ(bad, 0u) << "SSM words outside the stored states changed";
 }
 
 // Each verified sequence's conv state after the call: the conv_width - 2
@@ -2288,13 +2407,22 @@ std::vector<int32_t> verify_threads(ng::gdn_kernel_t k) {
                                          : std::vector<int32_t> {0};
 }
 
+// The calls that stream their states among one verify call on kernel k whose
+// pool streams or not; -1 (not checked) while ZENDNNL_GDN_VERIFY_STREAM picks
+// the path.
+int expect_streams(ng::gdn_kernel_t k, bool streams) {
+    if (stream_env_set()) { return -1; }
+    return k == ng::gdn_kernel_t::native && streams ? 1 : 0;
+}
+
 // One verify call over v's sequences (lengths lens) against decode steps from
 // the accepted states on its twin: every output, the state stored after every
-// token, and the conv state afterwards. With verify_layout the twin's conv
-// state has v's strides.
+// token, the conv state afterwards, and every other SSM word unchanged. With
+// verify_layout the twin's conv state has v's strides; streams >= 0 is the
+// number of calls that must stream their states.
 void expect_verify_matches_decode(verify_t &v, const split_cfg_t &c,
         const std::vector<int32_t> &lens, ng::gdn_kernel_t k,
-        bool verify_layout = false) {
+        bool verify_layout = false, int streams = -1) {
     const std::vector<int32_t> qsl = offsets(lens);
     const int64_t n = static_cast<int64_t>(lens.size()), stride = v.stride;
     std::vector<int64_t> rows(static_cast<size_t>(stride * n));
@@ -2305,7 +2433,15 @@ void expect_verify_matches_decode(verify_t &v, const split_cfg_t &c,
     }
     problem_t tw = decode_twin(v, c, rows, n, verify_layout);
     const buf_t before = v.x.conv_state;
-    ASSERT_EQ(verify_rows(v, 0, qsl, k), status_t::success);
+    const buf_t pool = v.x.ssm_state;
+    {
+        const streamed_t counted;
+        ASSERT_EQ(verify_rows(v, 0, qsl, k), status_t::success);
+        if (streams >= 0) {
+            EXPECT_EQ(counted.calls(), static_cast<uint64_t>(streams))
+                    << "verify calls that streamed their states";
+        }
+    }
     for (int64_t s = 0; s < stride; ++s) {
         ASSERT_EQ(twin_step(tw, rows, s, n, k), status_t::success);
         for (int64_t i = 0; i < n; ++i) {
@@ -2322,13 +2458,14 @@ void expect_verify_matches_decode(verify_t &v, const split_cfg_t &c,
     }
     expect_rows_match(tw, v.x, to_twin);
     expect_conv_rolled(v, before, qsl, 0);
+    expect_pool_kept(v, lens, pool);
 }
 
 // One verify call gives, bit for bit, what that many decode steps from the
 // accepted state give. Sequences of 16, 9 and 2 draft tokens (the shorter
 // ones sit out the later decode steps as pad slots), accepted counts of 1 and
 // of every token, every source and state type, kv and vk, the fused norm, and
-// DS and SD conv states.
+// DS and SD conv states. The native kernel streams these line-aligned pools.
 TEST(GdnSpecVerify, MatchesDecodeSteps) {
     if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
     const std::vector<int32_t> lens {16, 9, 2};
@@ -2343,10 +2480,181 @@ TEST(GdnSpecVerify, MatchesDecodeSteps) {
                 v.accepted = {1, 9, 2};
                 v.x.p.allow_neg_eigval = c.neg_eigval;
                 v.x.p.num_threads = threads;
-                ASSERT_NO_FATAL_FAILURE(
-                        expect_verify_matches_decode(v, c.c, lens, k));
+                ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                        v, c.c, lens, k, false, expect_streams(k, true)));
             }
         }
+    }
+}
+
+// The same with SSM slots padded off cache lines, which the native kernel
+// writes with regular stores where it streams aligned ones: f32 and bf16
+// states, kv and vk.
+TEST(GdnSpecVerify, MatchesDecodeOnPaddedStateSlots) {
+    if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
+    const std::vector<int32_t> lens {16, 9, 2};
+    for (ng::gdn_kernel_t k : kernels_to_check()) {
+        for (const verify_cfg_t &c :
+                {kVerifyCfgs[0], kVerifyCfgs[1], kVerifyCfgs[2]}) {
+            for (int32_t threads : verify_threads(k)) {
+                SCOPED_TRACE(split_cfg_tag(c.c)
+                        << " " << dt_tag(c.state_dt) << " state "
+                        << ng::kernel_to_string(k) << " T" << threads);
+                verify_t v = make_verify(c.c, c.state_dt, 3, 27, 16, 111);
+                lay_out_states(v.x, 0, 8, 0, 113);
+                v.accepted = {1, 9, 2};
+                v.x.p.num_threads = threads;
+                ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                        v, c.c, lens, k, false, expect_streams(k, false)));
+            }
+        }
+    }
+}
+
+// Verify streams only pools whose tiles are whole, aligned 64-byte lines, and
+// gives decode's bits on every layout: a pool base off a line, heads padded
+// off a line, and 16-column tiles of a bf16 state (32-byte rows) take the
+// regular stores; a base one line in with slots padded by whole lines, as in
+// vLLM's pages, and heads padded by a whole line stream.
+TEST(GdnSpecVerify, StreamsOnlyWholeLinePools) {
+    if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
+    struct layout_t {
+        const char *name;
+        int64_t head_pad_bytes, slot_pad_bytes;
+        size_t off_bytes;
+        bool streams;
+    };
+    const layout_t layouts[] = {{"base off a line", 0, 0, 32, false},
+            {"heads off a line", 32, 0, 0, false},
+            {"whole lines from one line in", 64, 64, 64, true}};
+    const std::vector<int32_t> lens {16, 9, 2};
+    for (ng::gdn_kernel_t k : kernels_to_check()) {
+        for (const verify_cfg_t &c :
+                {kVerifyCfgs[0], kVerifyCfgs[1], kVerifyCfgs[2]}) {
+            const int64_t es = c.state_dt == kF32 ? 4 : 2;
+            for (const layout_t &l : layouts) {
+                SCOPED_TRACE(split_cfg_tag(c.c)
+                        << " " << dt_tag(c.state_dt) << " state, " << l.name
+                        << " " << ng::kernel_to_string(k));
+                verify_t v = make_verify(c.c, c.state_dt, 3, 27, 16, 115);
+                lay_out_states(v.x, l.head_pad_bytes / es,
+                        l.slot_pad_bytes / es, l.off_bytes, 117);
+                v.accepted = {1, 9, 2};
+                // Whole-head tiles on one thread, so the layout alone picks
+                // the path whatever the host's thread count.
+                v.x.p.num_threads = 1;
+                ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                        v, c.c, lens, k, false, expect_streams(k, l.streams)));
+            }
+        }
+        // kSmall's 12 heads take 32-column tiles on one thread and 16-column
+        // ones on 64.
+        const split_cfg_t small_bf16 {kSmall, kBf16, kKv, false, false};
+        for (int32_t threads : {1, 64}) {
+            SCOPED_TRACE(split_cfg_tag(small_bf16)
+                    << " bf16 state " << ng::kernel_to_string(k) << " T"
+                    << threads);
+            verify_t v = make_verify(small_bf16, kBf16, 3, 27, 16, 119);
+            v.accepted = {1, 9, 2};
+            v.x.p.num_threads = threads;
+            ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(v, small_bf16,
+                    lens, k, false, expect_streams(k, threads == 1)));
+        }
+        // A vk state row is head_k_dim elements: 16 bf16 or f16 ones are half
+        // a line and take the regular stores, 32 are a whole line and stream.
+        for (data_type_t st : {kBf16, kF16}) {
+            for (int64_t hk : {int64_t {16}, int64_t {32}}) {
+                const split_cfg_t vk {
+                        {2, 4, hk, 32, 4}, kBf16, kVk, false, false};
+                SCOPED_TRACE(split_cfg_tag(vk) << " " << dt_tag(st) << " state "
+                                               << ng::kernel_to_string(k));
+                verify_t v = make_verify(vk, st, 3, 27, 16, 121);
+                v.accepted = {1, 9, 2};
+                v.x.p.num_threads = 1;
+                ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                        v, vk, lens, k, false, expect_streams(k, hk == 32)));
+            }
+        }
+    }
+}
+
+// The streamed path keeps one head for each thread that gets recurrence units
+// of a sequence that stores states. One 128 x 128 FP32 head at 64 threads:
+// one sequence has 8 units (16-column tiles), so 8 heads; 64 sequences of
+// which only the last has tokens have one unit, so one head.
+TEST(GdnSpecVerify, StreamsWithOneHeadPerWorker) {
+    if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
+    if (!has_native_isa()) { GTEST_SKIP() << "needs AVX-512 BF16"; }
+    const ng::gdn_kernel_t k = ng::gdn_kernel_t::native;
+    const split_cfg_t one_head {{1, 1, 128, 128, 4}, kBf16, kKv, false, false};
+    std::vector<int32_t> sparse(64, 0);
+    sparse.back() = 9;
+    const struct {
+        std::vector<int32_t> lens;
+        int64_t heads;
+    } cases[] = {{{9}, 8}, {sparse, 1}};
+    for (const auto &c : cases) {
+        SCOPED_TRACE(testing::Message() << c.lens.size() << " sequences");
+        const int64_t n = static_cast<int64_t>(c.lens.size());
+        verify_t v = make_verify(one_head, kF32, n, 9, 9, 151);
+        v.accepted.assign(static_cast<size_t>(n), 1);
+        v.x.p.num_threads = 64;
+        ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                v, one_head, c.lens, k, false, expect_streams(k, true)));
+        if (!stream_env_set()) {
+            EXPECT_EQ(ng::test_api::last_streamed_heads(), c.heads);
+        }
+    }
+}
+
+// One sequence on 64 threads splits every head into value tiles (64 columns
+// for 32 or 48 heads, 16 for kSmall's 4), so tiles at nonzero offsets stream
+// on any host: every source and state type, kv and vk.
+TEST(GdnSpecVerify, MatchesDecodeOnSplitTiles) {
+    if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
+    for (ng::gdn_kernel_t k : kernels_to_check()) {
+        for (const verify_cfg_t &c : kVerifyCfgs) {
+            SCOPED_TRACE(split_cfg_tag(c.c)
+                    << " " << dt_tag(c.state_dt) << " state "
+                    << (c.neg_eigval ? "neg_eigval " : "")
+                    << ng::kernel_to_string(k));
+            verify_t v = make_verify(c.c, c.state_dt, 1, 16, 16, 121);
+            v.accepted = {7};
+            v.x.p.allow_neg_eigval = c.neg_eigval;
+            v.x.p.num_threads = 64;
+            ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
+                    v, c.c, {16}, k, false, expect_streams(k, true)));
+        }
+    }
+}
+
+// One native verify call with ZENDNNL_GDN_VERIFY_STREAM=value against decode,
+// exiting 0 if it passes and streams `streams` calls.
+[[noreturn]] void verify_under_stream_env(const char *value, int streams) {
+    set_env("ZENDNNL_GDN_VERIFY_STREAM", value);
+    const verify_cfg_t &c = kVerifyCfgs[0];
+    verify_t v = make_verify(c.c, c.state_dt, 3, 27, 16, 107);
+    v.accepted = {1, 9, 2};
+    expect_verify_matches_decode(
+            v, c.c, {16, 9, 2}, ng::gdn_kernel_t::native, false, streams);
+    std::exit(::testing::Test::HasFailure() ? 1 : 0);
+}
+
+// ZENDNNL_GDN_VERIFY_STREAM is read once, so each value runs in a fresh
+// process: 0 and off take the regular stores, 1 and an invalid value (which
+// warns) stream, and every one gives decode's bits.
+TEST(GdnSpecVerifyDeathTest, StreamSwitch) {
+    if (!has_native_isa()) { GTEST_SKIP() << "needs AVX-512 BF16"; }
+    if (kernel_env_set()) { GTEST_SKIP() << "ZENDNNL_GDN_KERNEL is set"; }
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const struct {
+        const char *value;
+        int streams;
+    } cases[] = {{"0", 0}, {"off", 0}, {"1", 1}, {"bogus", 1}};
+    for (const auto &e : cases) {
+        EXPECT_EXIT(verify_under_stream_env(e.value, e.streams),
+                ::testing::ExitedWithCode(0), "")
+                << "ZENDNNL_GDN_VERIFY_STREAM=" << e.value;
     }
 }
 
@@ -2371,7 +2679,7 @@ TEST(GdnSpecVerify, MatchesDecodeOnAnyConvLayout) {
                 verify_t v = make_verify(ds, kF32, 3, 14, 8, 137);
                 v.accepted = {1, 8, 3};
                 ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
-                        v, ds, {8, 5, 1}, k, true));
+                        v, ds, {8, 5, 1}, k, true, expect_streams(k, true)));
             }
             {
                 SCOPED_TRACE("padded DS, one tap");
@@ -2379,7 +2687,7 @@ TEST(GdnSpecVerify, MatchesDecodeOnAnyConvLayout) {
                 set_conv_strides(v.x, 1, 1, 2, 141);
                 v.accepted = {1, 1};
                 ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
-                        v, one_tap, {1, 1}, k, true));
+                        v, one_tap, {1, 1}, k, true, expect_streams(k, true)));
             }
             {
                 SCOPED_TRACE("SD, channel stride 2");
@@ -2387,7 +2695,7 @@ TEST(GdnSpecVerify, MatchesDecodeOnAnyConvLayout) {
                 set_conv_strides(v.x, kSmall.W - 1 + 8 - 1, 2 * D, 2, 145);
                 v.accepted = {1, 8, 3};
                 ASSERT_NO_FATAL_FAILURE(expect_verify_matches_decode(
-                        v, sd, {8, 5, 1}, k, true));
+                        v, sd, {8, 5, 1}, k, true, expect_streams(k, true)));
             }
         }
     }
@@ -2432,10 +2740,17 @@ void expect_next_step(const verify_cfg_t &c, const shape_t &s,
         }
     }
     problem_t tw = decode_twin(v, sc, rows, n);
+    // FP32 tiles are whole lines at any thread count, so both steps stream
+    // and the second reads states the first streamed.
+    const int streams = c.state_dt == kF32 ? expect_streams(k, true) : -1;
+    const streamed_t counted;
     ASSERT_EQ(verify_rows(v, 0, qsl1, k), status_t::success);
     const buf_t after_first = v.x.conv_state;
     v.accepted = nc.acc2;
     ASSERT_EQ(verify_rows(v, T1, qsl2, k), status_t::success);
+    if (streams >= 0) {
+        EXPECT_EQ(counted.calls(), static_cast<uint64_t>(2 * streams));
+    }
     for (int64_t t = 0; t < 2 * stride; ++t) {
         ASSERT_EQ(twin_step(tw, rows, t, n, k), status_t::success);
         for (int64_t i = 0; t >= stride && i < n; ++i) {
@@ -2501,7 +2816,9 @@ TEST(GdnSpecVerify, PadAndEmptySequencesAreSkipped) {
             v.spec[0] = -1;
             v.accepted = {1, 1, 2};
             const problem_t before = v.x;
+            const streamed_t counted;
             ASSERT_EQ(verify_rows(v, 0, qsl, k), status_t::success);
+            const int streams = expect_streams(k, true);
             const int64_t st = v.x.p.out_stride_t;
             for (int64_t e = qsl[0] * st; e < qsl[1] * st; ++e) {
                 ASSERT_EQ(v.x.out.get(e), 0.0f) << "pad row element " << e;
@@ -2522,6 +2839,13 @@ TEST(GdnSpecVerify, PadAndEmptySequencesAreSkipped) {
                                   cw * sizeof(uint16_t)),
                         0)
                         << "conv slot " << s;
+            }
+            // With the third sequence empty too, the call stores no state, so
+            // it streams nothing.
+            ASSERT_EQ(verify_rows(v, 0, offsets({4, 0, 0}), k),
+                    status_t::success);
+            if (streams >= 0) {
+                EXPECT_EQ(counted.calls(), static_cast<uint64_t>(streams));
             }
         }
     }

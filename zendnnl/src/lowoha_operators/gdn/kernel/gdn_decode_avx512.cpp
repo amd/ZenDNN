@@ -126,6 +126,34 @@ void state_tile(const elem_t<ST> *S_in, elem_t<ST> *S_out, int64_t v0,
     }
 }
 
+// Copies value columns [v0, v0 + VT) of the head at src to the head at dst,
+// both in the pool's head layout, with non-temporal stores.
+template <data_type_t ST>
+void stream_tile(const elem_t<ST> *src, elem_t<ST> *dst, int64_t v0, int64_t VT,
+        const gdn_params &p) {
+    const int64_t K = p.head_k_dim;
+    const bool kv = p.state_layout == gdn_state_layout_t::kv;
+    const int64_t rows = kv ? K : VT, ld = kv ? p.head_v_dim : K;
+    const int64_t bytes = (kv ? VT : K) * sizeof(elem_t<ST>);
+    src += kv ? v0 : v0 * K;
+    dst += kv ? v0 : v0 * K;
+    for (int64_t i = 0; i < rows; ++i) {
+        stream_copy(dst + i * ld, src + i * ld, bytes);
+    }
+}
+
+// Whether the tiles of every slot and head of the pool are whole, aligned
+// cache lines, which non-temporal stores write without reading.
+template <data_type_t ST>
+bool tiles_stream(const elem_t<ST> *state, int64_t VT, const gdn_params &p) {
+    const auto lines
+            = [](int64_t n) { return n * sizeof(elem_t<ST>) % 64 == 0; };
+    const bool kv = p.state_layout == gdn_state_layout_t::kv;
+    return reinterpret_cast<uintptr_t>(state) % 64 == 0
+            && lines(p.ssm_state_slot_stride) && lines(p.ssm_state_head_stride)
+            && lines(kv ? p.head_v_dim : p.head_k_dim)
+            && lines(kv ? VT : p.head_k_dim);
+}
 template <data_type_t SRC, data_type_t ST>
 void decode_typed(const gdn_tensors_t &io, int64_t n, const gdn_params &p) {
     using T = elem_t<SRC>;
@@ -340,8 +368,9 @@ void conv_verify_block(int64_t c0, int64_t nc, int64_t B,
     }
 }
 
+// Returns whether the call streamed its states to their slots.
 template <data_type_t SRC, data_type_t ST>
-void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
+bool verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
         const gdn_params &p) {
     using T = elem_t<SRC>;
     using S_t = elem_t<ST>;
@@ -375,7 +404,6 @@ void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
     float *hws = scratch_f32(3, static_cast<size_t>(nthr * hw_n));
 
     const int64_t n_cblk = (D + kConvBlock - 1) / kConvBlock;
-    const int64_t n_units = B * HV * splits;
 
     const T *in = static_cast<const T *>(io.mixed_qkv);
     const T *a_p = static_cast<const T *>(io.a);
@@ -383,9 +411,48 @@ void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
     T *out = static_cast<T *>(io.output);
     S_t *state = static_cast<S_t *>(io.ssm_state);
 
+    // The recurrence runs the units of the sequences that store states, with
+    // tokens and a first slot that is not the pad slot. Each thread takes a
+    // balanced contiguous range of those units (balanced in units, not in
+    // tokens), so in any team only threads below `workers` get units. The
+    // region reads the calling thread's lists through `seqs` and `pad_seqs`.
+    static thread_local std::vector<int64_t> stores, pads;
+    stores.clear();
+    pads.clear();
+    for (int64_t i = 0; i < B; ++i) {
+        if (offsets[i + 1] == offsets[i]) { continue; }
+        (p.spec_state_indices[i * SS] == p.pad_slot_id ? pads : stores)
+                .push_back(i);
+    }
+    const int64_t *seqs = stores.data();
+    const int64_t *pad_seqs = pads.data();
+    const int64_t n_pads = fuse_norm ? 0 : static_cast<int64_t>(pads.size());
+    const int64_t n_units = static_cast<int64_t>(stores.size()) * HV * splits;
+    const int64_t workers = std::min<int64_t>(n_units, nthr);
+
+    // The call never reads a token's slot back, so the tokens can run on a
+    // per-thread head that stays in cache, with every token's tile streamed
+    // to its slot: the slot's old lines are then not read before the write.
+    // The heads come from the calling thread's scratch, on whole cache lines,
+    // one for each thread that gets units, so the region's other threads keep
+    // no buffer of their own.
+    const bool stream = gdn_verify_stream_enabled()
+            && tiles_stream<ST>(state, VT, p) && n_units > 0;
+    const int64_t run_n
+            = (K * V * static_cast<int64_t>(sizeof(S_t)) + 63) / 64 * 16;
+    float *runs = nullptr;
+    if (stream) {
+        gdn_note_streamed_verify(workers);
+        runs = scratch_f32_lines(4, static_cast<size_t>(workers * run_n));
+    }
+
 #pragma omp parallel num_threads(nthr)
     {
-        float *hw = hws + omp_get_thread_num() * hw_n;
+        const int tid = omp_get_thread_num();
+        float *hw = hws + tid * hw_n;
+        S_t *run = stream && tid < workers
+                ? reinterpret_cast<S_t *>(runs + tid * run_n)
+                : nullptr;
 #pragma omp for schedule(static)
         for (int64_t cb = 0; cb < n_cblk; ++cb) {
             const int64_t c0 = cb * kConvBlock;
@@ -394,28 +461,33 @@ void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
                     xbuf, hw, p);
         }
 
+        // A padded sequence writes zero output rows: here without the fused
+        // norm, in the norm loop with it. No unit writes these rows.
+#pragma omp for schedule(static) nowait
+        for (int64_t u = 0; u < n_pads * HV; ++u) {
+            const int64_t bi = pad_seqs[u / HV], hv = u % HV;
+            for (int64_t row = offsets[bi]; row < offsets[bi + 1]; ++row) {
+                std::memset(out + row * p.out_stride_t + hv * p.out_stride_h, 0,
+                        V * sizeof(T));
+            }
+        }
+
         // Every (sequence, value head, value tile) runs its tokens in order:
         // token t reads the state token t - 1 wrote (the accepted one for the
         // first) and writes its own slot.
         alignas(64) float qn[kMaxHeadDim];
         alignas(64) float kn[kMaxHeadDim];
-#pragma omp for schedule(static)
-        for (int64_t u = 0; u < n_units; ++u) {
-            const int64_t bi = u / (HV * splits);
+        const int64_t team = omp_get_num_threads();
+        const int64_t per = n_units / team, extra = n_units % team;
+        const int64_t u_begin = tid * per + std::min<int64_t>(tid, extra);
+        const int64_t u_end = u_begin + per + (tid < extra ? 1 : 0);
+        for (int64_t u = u_begin; u < u_end; ++u) {
+            const int64_t bi = seqs[u / (HV * splits)];
             const int64_t rem = u % (HV * splits);
             const int64_t hv = rem / splits;
             const int64_t v0 = (rem % splits) * VT;
             const int64_t r0 = offsets[bi], q = offsets[bi + 1] - r0;
             const int32_t *slots = p.spec_state_indices + bi * SS;
-            if (q <= 0) { continue; }
-            if (slots[0] == p.pad_slot_id) {
-                for (int64_t t = 0; !fuse_norm && t < q; ++t) {
-                    std::memset(out + (r0 + t) * p.out_stride_t
-                                    + hv * p.out_stride_h + v0,
-                            0, VT * sizeof(T));
-                }
-                continue;
-            }
             const int64_t h = hv / r;
             const int64_t head = hv * p.ssm_state_head_stride;
             const S_t *S_in = state
@@ -433,16 +505,21 @@ void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
                         dt_bias[hv], p.softplus_threshold, p.beta_scale(), eg,
                         beta);
                 S_t *S_out = state + slots[t] * p.ssm_state_slot_stride + head;
-                state_tile<SRC, ST>(S_in, S_out, v0, VT,
+                S_t *S_new = stream ? run : S_out;
+                state_tile<SRC, ST>(S_in, S_new, v0, VT,
                         xrow + 2 * H * K + hv * V + v0, qn, kn, eg, beta,
                         fuse_norm ? obuf + (row * HV + hv) * V + v0 : nullptr,
                         out + row * p.out_stride_t + hv * p.out_stride_h + v0,
                         p);
-                S_in = S_out;
+                if (stream) { stream_tile<ST>(run, S_out, v0, VT, p); }
+                S_in = S_new;
             }
         }
+        if (stream) { _mm_sfence(); }
 
         if (fuse_norm) {
+            // The norm reads the rows of every thread's units.
+#pragma omp barrier
             const T *z_p = static_cast<const T *>(p.z);
 #pragma omp for schedule(static)
             for (int64_t u = 0; u < B * HV; ++u) {
@@ -461,6 +538,7 @@ void verify_typed(const gdn_tensors_t &io, int64_t B, const int32_t *offsets,
             }
         }
     }
+    return stream;
 }
 
 } // namespace
@@ -486,10 +564,10 @@ status_t gdn_decode_native(
 }
 
 status_t gdn_verify_native(const gdn_tensors_t &io, int64_t n,
-        const int32_t *offsets, const gdn_params &p) {
+        const int32_t *offsets, const gdn_params &p, bool &streamed) {
 #define GDN_VERIFY_CASE(SRC, ST) \
     if (p.src_dt == SRC && p.state_dt == ST) { \
-        verify_typed<SRC, ST>(io, n, offsets, p); \
+        streamed = verify_typed<SRC, ST>(io, n, offsets, p); \
         return status_t::success; \
     }
     GDN_VERIFY_CASE(data_type_t::bf16, data_type_t::f32)

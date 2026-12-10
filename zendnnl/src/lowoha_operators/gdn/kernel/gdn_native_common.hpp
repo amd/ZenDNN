@@ -35,10 +35,16 @@ constexpr int64_t kConvBlock = 64;
 // Per-calling-thread FP32 scratch that only grows, so steady-state calls do
 // not allocate.
 inline float *scratch_f32(int id, size_t n) {
-    static thread_local std::vector<float> bufs[4];
+    static thread_local std::vector<float> bufs[5];
     std::vector<float> &v = bufs[id];
     if (v.size() < n) { v.resize(n); }
     return v.data();
+}
+
+// scratch_f32 starting on a 64-byte boundary.
+inline float *scratch_f32_lines(int id, size_t n) {
+    const auto p = reinterpret_cast<uintptr_t>(scratch_f32(id, n + 15));
+    return reinterpret_cast<float *>((p + 63) & ~uintptr_t {63});
 }
 
 // Number of value tiles per head: the fewest that still give every thread a

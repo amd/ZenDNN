@@ -72,7 +72,8 @@ enum class gdn_gate_input_t : int32_t { raw = 0, precomputed = 1 };
 enum class gdn_prefill_algo_t : int32_t {
     automatic = -1, /*!< Chunked for long sequences, else recurrent */
     recurrent = 0, /*!< Token by token, FP32 throughout */
-    chunked = 1 /*!< Chunked delta rule: src_dt GEMM operands, FP32 state */
+    chunked = 1 /*!< Chunked delta rule: bf16 GEMM operands for bf16 sources,
+                     else FP32; FP32 state */
 };
 
 inline const char *prefill_algo_to_string(gdn_prefill_algo_t algo) {
