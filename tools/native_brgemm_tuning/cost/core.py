@@ -241,8 +241,8 @@ def tile_terms(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any,
                inputs: TileInputs) -> Optional[TileTerms]:
     """The terms of the tiles of plan q of p on the core's inputs: those of the family of p's route (its
     tile_terms), else the rows terms; None for a plan the model does not price."""
-    from ..plan.core import family_plan  # plan.core imports this module
-    terms = family_plan(schema.route(p).family).tile_terms or rows_tile_terms
+    from ..plan.core import problem_family_plan  # plan.core imports this module
+    terms = problem_family_plan(p, schema.route(p).family).tile_terms or rows_tile_terms
     return terms(q, p, uarch, hp, schema, inputs)
 
 

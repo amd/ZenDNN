@@ -33,11 +33,12 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .candidates import MODEL_TEXT, Candidate, Space, builtin_value, parse_values
 from .export import merge_config
 from .problems import FORMATS, Problem, format_families
+from .schema import GGML_FAMILIES
 from .results import ProblemSummary
 from .rules import MIN_RULE_M, OPS, at_team, on_team
 
@@ -65,12 +66,25 @@ def _holds(when: Sequence[Sequence[Any]], feats: Dict[str, float]) -> bool:
     return all(OPS[op](feats[f], v) for f, op, v in when)
 
 
+def _plain(formats: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The formats of the dump but its GGML formats."""
+    return [f for f in formats if f["name"] not in GGML_FAMILIES]
+
+
+# The condition of the calls over a weight of no GGML format (the rule feature ggml): a GGML
+# format's calls are its storage format's on every other feature, so without it the rules of
+# a weight type would reach the GGML formats it stores.
+NOT_GGML = ["ggml", "<=", 0.5]
+
+
 def type_when(formats: Sequence[Dict[str, Any]]) -> Dict[str, List[List[Any]]]:
     """Per weight type, rule conditions that hold for its problems and for no other type's: esz
     above the midpoint to the next smaller element size, the bf16 feature where another type has
     its element size, then esz up to the midpoint to the next larger one where a larger type
-    meets the conditions before it.  A type that another type matches in esz and bf16 has none."""
-    feats = type_features(formats)
+    meets the conditions before it, and NOT_GGML where the formats hold GGML formats.  A type
+    that another type matches in esz and bf16 has none, and so has a GGML format."""
+    ggml = len(_plain(formats)) < len(formats)
+    feats = type_features(_plain(formats))
     sizes = sorted({v["esz"] for v in feats.values()})
     out = {}
     for d, v in feats.items():
@@ -85,7 +99,7 @@ def type_when(formats: Sequence[Dict[str, Any]]) -> Dict[str, List[List[Any]]]:
             when.append(["bf16", ">", 0.5] if v["bf16"] > 0.5 else ["bf16", "<=", 0.5])
         if any(w["esz"] > v["esz"] and _holds(when, w) for w in feats.values()):
             when.append(["esz", "<=", (v["esz"] + sizes[i + 1]) / 2])
-        out[d] = when
+        out[d] = when + ([NOT_GGML] if ggml else [])
     return out
 
 
@@ -93,8 +107,10 @@ def type_splits(formats: Sequence[Dict[str, Any]]) -> Any:
     """The weight types as a tree of splits, {"feature", "le", "then", "else"} with then the types
     of feature <= le, each the most even of bf16 at 0.5 and esz at the midpoints between element
     sizes (on a tie the first of them, in that order); a leaf is a type's name, or the list of the
-    types no split tells apart."""
-    feats = type_features(formats)
+    types no split tells apart.  Where the formats hold GGML formats the root splits on NOT_GGML,
+    the GGML formats a leaf of their own."""
+    feats = type_features(_plain(formats))
+    ggml = [f["name"] for f in formats if f["name"] in GGML_FAMILIES]
     sizes = sorted({v["esz"] for v in feats.values()})
     splits = [("bf16", 0.5)] + [("esz", (a + b) / 2) for a, b in zip(sizes, sizes[1:])]
 
@@ -109,20 +125,38 @@ def type_splits(formats: Sequence[Dict[str, Any]]) -> Any:
             return names[0] if len(names) == 1 else names
         return {"feature": best[1], "le": best[2], "then": build(best[3]), "else": build(best[4])}
 
-    return build(list(feats))
+    tree = build(list(feats))
+    if not ggml:
+        return tree
+    return {"feature": NOT_GGML[0], "le": NOT_GGML[2], "then": tree,
+            "else": ggml[0] if len(ggml) == 1 else ggml}
 
 
 # The rule conditions that tell each weight type's problems from the others' and the types'
-# tree of splits, from the formats of the dump.
+# tree of splits, from the formats of the dump. A GGML format's problems are its storage
+# format's on every feature of the rules but ggml, so the rules of the other types exclude
+# them and take none of them: their entries name their dtype.
 TYPE_WHEN = type_when(list(FORMATS.values()))
 TYPE_SPLITS = type_splits(list(FORMATS.values()))
+# Those for a library without the rule feature ggml: it plans a GGML format's calls as its
+# storage format's, so the rules of that type take them.
+PLAIN_WHEN = type_when(_plain(list(FORMATS.values())))
+PLAIN_SPLITS = type_splits(_plain(list(FORMATS.values())))
 
 
-def _type_when(dtype: str) -> List[List[Any]]:
-    if dtype not in TYPE_WHEN:
-        raise ValueError("weight type %s: no condition on esz and bf16 tells its problems from another type's"
-                         % dtype)
-    return TYPE_WHEN[dtype]
+def _types(features: Optional[Sequence[str]]) -> Tuple[Dict[str, List[List[Any]]], Any]:
+    """The conditions and the splits of the weight types for a library of these rule features
+    (its schema's; the dump's when None): the GGML guard and split only where it has ggml."""
+    if features is None or NOT_GGML[0] in features:
+        return TYPE_WHEN, TYPE_SPLITS
+    return PLAIN_WHEN, PLAIN_SPLITS
+
+
+def _type_when(dtype: str, when: Dict[str, List[List[Any]]]) -> List[List[Any]]:
+    if dtype not in when:
+        raise ValueError("weight type %s: no condition on esz, bf16 and ggml tells its problems from another "
+                         "type's" % dtype)
+    return when[dtype]
 
 
 def configs(cal: Any, dtypes: Sequence[str], keys: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, int]]:
@@ -230,12 +264,16 @@ def _split(feature: str, le: float, then: Dict[str, Any], other: Dict[str, Any])
 
 
 def type_tree(cfgs: Dict[str, Dict[str, Any]], over: Optional[Dict[str, Any]] = None,
-              rule_id: Optional[str] = None) -> Dict[str, Any]:
+              rule_id: Optional[str] = None, features: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """A rule subtree that gives each weight type cfgs[type] (with over merged on top); a type
     the campaign has no problem of gets over alone. The subtree of a rule's leaf (rule_id)
     names its leaves for the rule: <rule_id>_<type> for a calibrated type, rule_id otherwise.
-    The splits are TYPE_SPLITS'; ValueError for a calibrated type no split tells apart."""
+    The splits are those of a library of the rule features features (_types); ValueError for a
+    calibrated type no split tells apart."""
     over = over or {}
+    when, splits = _types(features)
+    for d in cfgs:
+        _type_when(d, when)
 
     def leaf(d: str) -> Dict[str, Any]:
         if d not in cfgs:
@@ -248,27 +286,31 @@ def type_tree(cfgs: Dict[str, Dict[str, Any]], over: Optional[Dict[str, Any]] = 
             return leaf(n)
         if isinstance(n, list):
             if any(d in cfgs for d in n):
-                raise ValueError("weight types %s: no split on esz and bf16 tells them apart" % ", ".join(n))
+                raise ValueError("weight types %s: no split on esz, bf16 and ggml tells them apart" % ", ".join(n))
             return leaf(n[0])
         return _split(n["feature"], n["le"], node(n["then"]), node(n["else"]))
 
-    return node(TYPE_SPLITS)
+    return node(splits)
 
 
-def with_rules(rules: Optional[Dict[str, Any]], cfgs: Dict[str, Dict[str, Any]], threads: int) -> Dict[str, Any]:
+def with_rules(rules: Optional[Dict[str, Any]], cfgs: Dict[str, Dict[str, Any]], threads: int,
+               features: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """rules that give every call of the campaign's team (threads) from M = MIN_RULE_M its
     weight type's calibrated values, which hold for that team only: a tree of them alone, or
     the trained rules with them under every leaf's (tree: of the trained tree at that team) or
     rule's config (ordered: each calibrated type's variant of a rule ahead of the rule, which
-    the other types and teams keep, then one rule per weight type for the calls no rule takes)."""
+    the other types and teams keep, then one rule per weight type for the calls no rule takes).
+    features: the rule features of the library the rules are for (_types)."""
+    when = _types(features)[0]
     if rules is None:
         return {"kind": "tree", "root": {"feature": "m", "le": MIN_RULE_M - 1, "then": {"config": {}},
-                                         "else": on_team(threads, type_tree(cfgs), {"config": {}})}}
+                                         "else": on_team(threads, type_tree(cfgs, features=features),
+                                                         {"config": {}})}}
     if rules["kind"] == "tree":
         def graft(n: Dict[str, Any]) -> Dict[str, Any]:
             if "feature" in n:
                 return dict(n, then=graft(n["then"]), **{"else": graft(n["else"])})
-            return type_tree(cfgs, n.get("config", {}), n.get("id"))
+            return type_tree(cfgs, n.get("config", {}), n.get("id"), features)
 
         root = rules["root"]
         inside = graft(at_team(root["else"], threads))
@@ -279,18 +321,18 @@ def with_rules(rules: Optional[Dict[str, Any]], cfgs: Dict[str, Dict[str, Any]],
         # The first rule that holds wins: a calibrated type's variant, then the rule itself for
         # every other type and team; a rule of other teams takes no variant.
         own = r.get("config", {})
-        when = r.get("when", [])
-        if not all(OPS[op](threads, v) for f, op, v in when if f == "threads"):
+        cond = r.get("when", [])
+        if not all(OPS[op](threads, v) for f, op, v in cond if f == "threads"):
             out.append(r)
             continue
         for d, cal in sorted(cfgs.items()):
             cfg = merge_config(cal, own)
             if cal and cfg != own:
                 out.append(dict(r, id="%s_%s" % (r.get("id", "rule"), d),
-                                when=when + _type_when(d) + ([] if team in when else [team]), config=cfg))
+                                when=cond + _type_when(d, when) + ([] if team in cond else [team]), config=cfg))
         out.append(r)
     for d, cfg in sorted(cfgs.items()):
         if cfg:
-            out.append({"id": "calibration_%s" % d, "when": [["m", ">=", MIN_RULE_M]] + _type_when(d) + [team],
+            out.append({"id": "calibration_%s" % d, "when": [["m", ">=", MIN_RULE_M]] + _type_when(d, when) + [team],
                         "config": dict(cfg)})
     return {"kind": "ordered", "list": out}

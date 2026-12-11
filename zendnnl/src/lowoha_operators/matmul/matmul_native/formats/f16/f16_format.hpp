@@ -36,7 +36,7 @@ inline constexpr native_format_desc_t kNativeF16Format = {native_format_t::f16,
                         "an f16 weight of K whose steps of 16 exceed "
                         "int"},
                 nullptr, kNativeNoLimit, nullptr, native_place_t::caller,
-                nullptr, nullptr, nullptr, 0, false},
+                nullptr, nullptr, nullptr, 0, false, 0},
         {true, true, native_prepack_t::none}};
 
 } // namespace native

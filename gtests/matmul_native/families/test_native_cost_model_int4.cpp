@@ -29,7 +29,7 @@
 
 #include <gtest/gtest.h>
 
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"

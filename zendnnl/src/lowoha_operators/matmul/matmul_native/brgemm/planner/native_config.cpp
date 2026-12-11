@@ -264,6 +264,8 @@ constexpr key_table_t kTables[] = {
         {kNativeF16Keys, kNativeF16KeyFields, std::size(kNativeF16Keys)},
         {kNativeInt8Keys, kNativeInt8KeyFields, std::size(kNativeInt8Keys)},
         {kNativeInt4Keys, kNativeInt4KeyFields, std::size(kNativeInt4Keys)},
+        {kNativeQ4_0Keys, kNativeQ4_0KeyFields, std::size(kNativeQ4_0Keys)},
+        {kNativeQ4_KKeys, kNativeQ4_KKeyFields, std::size(kNativeQ4_KKeys)},
 };
 
 constexpr size_t key_count() {

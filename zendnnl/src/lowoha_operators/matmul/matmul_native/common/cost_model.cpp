@@ -24,6 +24,7 @@
 #include <omp.h>
 #include "common/zendnnl_cpuid_compat.hpp"
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_numerics.hpp"
 
 namespace zendnnl {
@@ -32,10 +33,6 @@ namespace matmul {
 namespace native {
 
 namespace {
-
-/// CPUID leaf 0's EBX of the vendor whose CPUs report their caches in leaf
-/// 0x8000001D (the others in leaf 4).
-constexpr uint32_t kExtCacheVendor = 0x68747541u;
 
 /// Bytes of the level-level data or unified cache the cache-properties leaf
 /// (0x8000001D or 4) reports; 0 when no sub-leaf reports one.
@@ -112,7 +109,7 @@ static UarchParams do_detect() {
     uint32_t cpu_family = pinfo.get_cpu_family();
 
     const native_cpuid_identity_t id = native_cpuid_identity();
-    const bool ext_vendor = id.vendor_ebx == kExtCacheVendor;
+    const bool ext_vendor = id.vendor_ebx == kNativeExtCacheVendor;
     const unsigned cache_leaf = ext_vendor ? 0x8000001Du : 0x04u;
     set_cache_sizes(p, cpuid_cache_size(cache_leaf, 1),
             cpuid_cache_size(cache_leaf, 2), cpuid_cache_size(cache_leaf, 3));
@@ -139,10 +136,7 @@ static UarchParams do_detect() {
     else
         p.family_l3_cores = 1;
 
-    // The CPUs whose INT8 dot products were measured to issue well beyond
-    // the rate of their other paths (UarchParams::int8_wide_dot).
-    p.int8_wide_dot = ext_vendor && id.family == 0x1A && id.model >= 0x50
-            && id.model <= 0x5F;
+    p.flags = native_cpu_flags(id);
 
     return p;
 }

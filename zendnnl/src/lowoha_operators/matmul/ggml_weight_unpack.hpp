@@ -24,6 +24,29 @@ namespace zendnnl {
 namespace lowoha {
 namespace matmul {
 
+/// The values of pack_format::ggml_type that unpack_ggml_weights_and_cache
+/// leaves on the params it normalizes, each naming the block format the
+/// weight was unpacked from: Q4_K keeps its selector, Q4_0 (plain or
+/// superblock) and Q8_0 take theirs.  On input only kGgmlTypeQ4_K selects a
+/// format; any other value infers it from the weight's data type.
+inline constexpr uint8_t kGgmlTypeQ4_K = 1;
+inline constexpr uint8_t kGgmlTypeQ4_0 = 2;
+inline constexpr uint8_t kGgmlTypeQ8_0 = 8;
+
+/// The mark unpack_ggml_weights_and_cache leaves on a weight of type wei that
+/// a GGML pack holds, whose pack_format::ggml_type is ggml_type on input:
+/// kGgmlTypeQ4_K where ggml_type selects it, over an s4 weight or one without
+/// a type; else kGgmlTypeQ4_0 for an s4 weight, kGgmlTypeQ8_0 for an s8 one or
+/// one without a type; 0 for a weight type the unpack refuses.
+constexpr uint8_t ggml_packed_mark(data_type_t wei, uint8_t ggml_type) {
+    if (wei != data_type_t::s4 && wei != data_type_t::s8
+            && wei != data_type_t::none)
+        return 0;
+    if (ggml_type == kGgmlTypeQ4_K)
+        return wei == data_type_t::s8 ? 0 : kGgmlTypeQ4_K;
+    return wei == data_type_t::s4 ? kGgmlTypeQ4_0 : kGgmlTypeQ8_0;
+}
+
 /**
  * @brief Returns the minimum buffer size in bytes needed for the unpacked
  *        GGML weights + scales layout.
@@ -41,6 +64,15 @@ namespace matmul {
  */
 int64_t ggml_unpack_weight_buffer_size(
         int ggml_type, bool use_bf16_scales, int64_t N, int64_t K);
+
+/// The writable weight capacity unpack_ggml_weights_and_cache gives an N x K
+/// weight it unpacks and marks mark (kGgmlTypeQ4_0, kGgmlTypeQ4_K or
+/// kGgmlTypeQ8_0), its wei_buffer_capacity_bytes, before its scales: room
+/// for the raw weight and the default route's images of it, and for a GGML
+/// format whose single calls the native BRGEMM serves over a storage format
+/// it rewrites in place, the native BRGEMM's image (the descriptors of
+/// matmul_native/formats/); 0 for another mark.
+size_t ggml_unpack_weight_capacity(uint8_t mark, int64_t N, int64_t K);
 
 /**
  * @brief Unpack GGML quantised weights into a flat weight region + a flat
@@ -129,10 +161,12 @@ status_t validate_ggml_packed_inputs(const matmul_params &params,
  * This function never reorders.  On success @p weight points at a freshly
  * allocated raw matrix — s8 [N, K] for Q8_0, packed s4 [N, K/2] for Q4_0 —
  * with writable capacity covering the matching AOCL sym-quant blocked image
- * (Q8_0 also covers the custom-kernel INT8 pack), then {K/32, N} bf16 scales
- * past that capacity.  params.mem_format_b is 'n', packing.pack_format_b /
- * is_superblock are cleared, dtypes.wei stays s8 or s4, weight_cache_type
- * is 2 because the call entered with pack_format_b == 1, and
+ * (Q8_0 also covers the custom-kernel INT8 pack) and the native BRGEMM's
+ * image where its format says so (ggml_unpack_weight_capacity), then
+ * {K/32, N} bf16 scales past that capacity.  params.mem_format_b is 'n', packing.pack_format_b /
+ * is_superblock are cleared, packing.ggml_type names the block format
+ * (kGgmlTypeQ4_0, kGgmlTypeQ4_K or kGgmlTypeQ8_0), dtypes.wei stays s8 or s4,
+ * weight_cache_type is 2 because the call entered with pack_format_b == 1, and
  * wei_buffer_capacity_bytes is that capacity so a later AOCL reorder can
  * write its blocked image into this buffer.  The caller-owned packed GGML
  * buffer is not modified (llama.cpp may map it read-only).  bf16 / fp32

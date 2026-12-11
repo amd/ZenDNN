@@ -14,27 +14,35 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_BRGEMM_FAMILIES_INT4_INT4_TILE_PLAN_HPP
-#define MATMUL_NATIVE_BRGEMM_FAMILIES_INT4_INT4_TILE_PLAN_HPP
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_plan.hpp"
 
-#include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_s4_plan.hpp"
+
+#include "lowoha_operators/matmul/matmul_native/common/native_numerics.hpp"
 
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// Quads per K pass of the one group (group_quads quads) of an s4 tile cw
-/// columns wide and rows tall, max_mr rows per call: the whole group while
-/// the tile takes one row call or the group's slab and one call's source
-/// rows fit the pass budget of the plan; else equal passes of whole octets
-/// within it, so every row call after the first reads a pass's slab again.
-int native_int4_pass_quads(
-        const native_plan_t &p, int group_quads, int cw, int rows, int max_mr);
+void native_q4_k_fields(const native_plan_ctx_t &c, native_plan_t &q) {
+    native_int8_s4_fields(c, q, c.hp.q4_k.l1_pct);
+}
+
+native_plan_t native_q4_k_model_plan(
+        const native_plan_ctx_t &ctx, const native_plan_t &q) {
+    return native_int8_s4_model_plan(ctx, q, ctx.hp.q4_k.cm_min_m);
+}
+
+const char *native_q4_k_validate(
+        const native_plan_t &q, const native_problem_t &p) {
+    return native_int8_tile_misfit(q, p,
+            "no INT4 kernel for the rows per call at an allowed width (the "
+            "kernels of one group over K, or the group kernels)");
+}
 
 } // namespace native
 } // namespace matmul
 } // namespace lowoha
 } // namespace zendnnl
-
-#endif // MATMUL_NATIVE_BRGEMM_FAMILIES_INT4_INT4_TILE_PLAN_HPP

@@ -52,12 +52,12 @@ from __future__ import annotations
 import copy
 from dataclasses import asdict, dataclass, replace
 from math import gcd
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 from .. import cost as cm
 from ..cost import ceil_div
 from ..problems import FORMATS, LAYOUT_PACK_NR, Problem
-from ..schema import FIXTURE, KERNEL_KINDS, fixture_tables, load_schema, route_scheme
+from ..schema import FIXTURE, GGML_FAMILIES, KERNEL_KINDS, fixture_tables, load_schema, route_scheme
 
 # The keys of the core's table, which the rules of every family read, in the schema's order.
 KEYS = ("nr", "mr", "mb", "nb", "kc", "col_groups", "schedule", "traversal", "unit_tiles", "threads_cap",
@@ -271,18 +271,21 @@ def rule_switches(hp: Dict[str, Any]) -> Rules:
 class Machine(NamedTuple):
     """native_machine_t: the machine conditions the rules read, from the machine model only: whether an L3
     domain (cost.domain_cores) holds more than WIDE_DOMAIN_CORES cores, the physical cores
-    (plan_l2_caches), and whether INT8 dot products issue well beyond the rate of the other paths
-    (Uarch.int8_wide_dot, of the CPU's identity or the model's item; False for a machine of a dump without
-    it)."""
+    (plan_l2_caches), and the flags of the machine model (Uarch.flags, of the CPU's identity or the model's
+    items; none for a machine of a dump without them), which the rules of the types that declare them read."""
 
     wide_domain: bool
     physical_cores: int
-    int8_wide_dot: bool = False
+    flags: FrozenSet[str] = frozenset()
+
+    def has(self, flag: str) -> bool:
+        """native_has_flag of native_machine_t::flags."""
+        return flag in self.flags
 
 
 def machine(uarch: Any) -> Machine:
     return Machine(cm.domain_cores(uarch) > WIDE_DOMAIN_CORES, uarch.physical_cores,
-                   bool(getattr(uarch, "int8_wide_dot", False)))
+                   frozenset(getattr(uarch, "flags", ())))
 
 
 def team_fills_domains(threads: int, dt: int) -> bool:
@@ -377,6 +380,12 @@ def family_plan(kind: str) -> FamilyPlan:
     return FAMILY[kind]
 
 
+def problem_family_plan(p: Problem, kind: str) -> FamilyPlan:
+    """native_family_plan of a problem: the row of the family that plans p on the kernels of kind, its GGML
+    format's family (Problem.family), else kind's."""
+    return FAMILY[p.family] if p.family not in p.families else FAMILY[kind]
+
+
 class PlanCtx(NamedTuple):
     """native_plan_ctx_t: the inputs of one plan of the rules, built once by plan_ctx: the problem, the
     machine model, the parameters and the schema of the build, the machine conditions, the route of the
@@ -409,7 +418,7 @@ def plan_ctx(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> PlanCtx
     """native_plan_ctx.  The float routes take the rules of BF16 with their own element size, but not the BF16
     tiles of several slabs."""
     route = schema.route(p)
-    fam = family_plan(route.family)
+    fam = problem_family_plan(p, route.family)
     return PlanCtx(p, uarch, hp, schema, machine(uarch), route, route.family, fam, route.cls != "rows", p.esz,
                    p.wei_esz, min(p.threads, hp["threads_cap"]) if hp["threads_cap"] > 0 else p.threads,
                    rule_switches(hp), p.row_byte_units if p.m <= hp["decode_m"] else 0,
@@ -1438,7 +1447,7 @@ def gemv_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any, q: Plan) 
         return q
     q = replace(q, gemv_one_thread_pct=hp["gemv_one_thread_pct"])
     q.one_thread = one_thread(q, p, uarch, schema)
-    fam = FAMILY.get(q.kind)
+    fam = problem_family_plan(p, q.kind) if q.kind in FAMILY else None
     if not hp["gemv"] or (fam is not None and fam.gemv_kernels is not None and not fam.gemv_kernels(schema)):
         return q
     q.gemv = True
@@ -1461,7 +1470,7 @@ def cost_model_plan(c: PlanCtx, q: Plan) -> Plan:
 def tile_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     """The rules' plan and its family's plan for it: the family's tile_plan, else cost_model_plan."""
     q = rules_plan(p, uarch, hp, schema)
-    if hp["cost_model"] == 0 and family_plan(q.kind).tile_plan is None:
+    if hp["cost_model"] == 0 and problem_family_plan(p, q.kind).tile_plan is None:
         return q
     c = plan_ctx(p, uarch, hp, schema)
     if c.fam.tile_plan is not None:
@@ -1562,7 +1571,7 @@ def validate_plan(q: Plan, p: Problem, schema: Any) -> Optional[str]:
                 "schedule has col_groups=%d" % (q.unit_tiles, q.n_tiles, q.domain_threads, q.col_groups))
     if q.row_unit < 1 or q.copy_block < 1 or q.copy_par_min < 0:
         return "row_unit, copy_block or copy_par_min out of range"
-    fam = family_plan(schema.route(p).family)
+    fam = problem_family_plan(p, schema.route(p).family)
     if fam.validate is not None:
         why = fam.validate(q, p, schema)
         if why:
@@ -1728,7 +1737,7 @@ def effective_signature(q: Plan, p: Problem) -> Tuple:
         sig += ["row_groups", q.col_groups, q.row_unit, q.traversal]
     else:
         sig += ["slice", q.traversal if q.m_blocks > 1 and q.n_tiles > 1 else "-", q.sb_blocks]
-    part = family_plan(p.families[0]).signature or rows_signature
+    part = problem_family_plan(p, p.families[0]).signature or rows_signature
     return tuple(sig + part(q, p, width > 0, row_groups) + m1)
 
 
@@ -1742,7 +1751,7 @@ def rows_features(q: Plan, p: Problem) -> Dict[str, float]:
 def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
     """Numeric description of a resolved plan for the surrogate model; the family of p's format gives its K
     passes, calls a tile and pass budget (its features, else the rows routes' rows_features)."""
-    part = (family_plan(p.families[0]).features or rows_features)(q, p)
+    part = (problem_family_plan(p, p.families[0]).features or rows_features)(q, p)
     per_thread = q.tiles / float(q.threads)
     return {
         "nr": float(q.nr), "mr": float(q.mr), "mb": float(q.mb), "m_blocks": float(q.m_blocks),
@@ -1876,9 +1885,11 @@ from .families import MODULES as FAMILY_MODULES  # noqa: E402
 from .families import bf16 as bf16_family  # noqa: E402
 from .families.int8 import int8_plan_defaults  # noqa: E402
 
-# kNativeFamilyPlans: the rows of the family modules, by kernel kind in the order of the kinds.
+# kNativeFamilyPlans: the rows of the family modules, by kernel kind in the order of the kinds, then those of the
+# GGML formats' families in the order of the formats.
+_ROWS = KERNEL_KINDS + tuple(GGML_FAMILIES.values())
 FAMILY: Dict[str, FamilyPlan] = dict(sorted(((kind, row) for m in FAMILY_MODULES for kind, row in m.PLANS.items()),
-                                            key=lambda kv: KERNEL_KINDS.index(kv[0])))
+                                            key=lambda kv: _ROWS.index(kv[0])))
 # A kind of no row (an accel family of the dump): no row groups of any team.
 NO_FAMILY = FamilyPlan(tall_cols=0, row_groups_any_team=False, alias_rows=False)
 # The fields the tuner compares with its plan (compare_fields): the core's and those the family modules' hooks

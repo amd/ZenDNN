@@ -23,6 +23,7 @@
 #include <string>
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_uarch.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/looper/native_family_traits.hpp"
@@ -93,7 +94,7 @@ int wide_min_m(const native_plan_ctx_t &c) {
             || native_int8_ukernel_max_mr(kNativeInt8WideNv) < 1)
         return 0;
     if (c.hp.int8.wide_min_m >= 0) return c.hp.int8.wide_min_m;
-    return c.machine.int8_wide_dot ? kInt8WideMinM : 0;
+    return native_int8_wide_dot(c.machine.flags) ? kInt8WideMinM : 0;
 }
 
 /// Whether threads workers that take whole column tiles take the columns of
@@ -178,7 +179,7 @@ void native_int8_fields(const native_plan_ctx_t &c, native_plan_t &q) {
     // The per-channel tiles read an s8 source as u8: by the rule on a
     // machine of wide dots alone, by the key on any.
     if (channel) {
-        const bool wide_dot = c.machine.int8_wide_dot;
+        const bool wide_dot = native_int8_wide_dot(c.machine.flags);
         // M * N * K >= kInt8U8SrcMinWork * threads, with no product an
         // int64 cannot hold.
         const int64_t per_k = (kInt8U8SrcMinWork * std::max(1, c.threads)

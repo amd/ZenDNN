@@ -26,6 +26,8 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
 
 namespace zendnnl {
@@ -336,6 +338,8 @@ struct heuristic_params_t {
     native_f16_params_t f16;
     native_int8_params_t int8;
     native_int4_params_t int4;
+    native_q4_0_params_t q4_0;
+    native_q4_k_params_t q4_k;
 };
 
 /// A partial heuristic_params_t: what one source sets.  Fields mirror
@@ -372,6 +376,8 @@ struct native_config_t {
     native_f16_config_t f16;
     native_int8_config_t int8;
     native_int4_config_t int4;
+    native_q4_0_config_t q4_0;
+    native_q4_k_config_t q4_k;
 
     bool empty() const;
     bool operator==(const native_config_t &o) const;

@@ -18,8 +18,11 @@ the family's prefix, the numerics header is the last include of every planning a
 planning code reaches the family table, only the looper's TU compiles the families' per-call code and the core's, no
 code reads a CPU identity outside its detection and tuning-file matching, no object a header declares extern const is
 defined constexpr, every file outside the weight formats' modules names formats exactly as often as its entry in the
-baseline, the family key tests are of a suite the PR CI's tuner step takes, and every test file of matmul_native
-is in its build file. Each check is also run on a planted violation."""
+baseline, a module of a weight format includes no file of another module nor of brgemm/, no file of the matmul
+operators (lowoha_operators/matmul/, group matmul included) names a GGML format outside the formats' modules or a
+flag of the machine model outside the module that declares it, the family key tests are of a suite the PR CI's tuner
+step takes, and every test file of matmul_native is in its build file. Each check is also run on a planted
+violation."""
 
 import fnmatch
 import os
@@ -32,6 +35,10 @@ import plan_cases  # noqa: E402
 from helpers import SCHEMA  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+# The matmul operators, matmul_native among them, which the rules of the GGML formats' and the flags' names scan
+# (their paths under it), and matmul_native's place in it.
+TREE = "zendnnl/src/lowoha_operators/matmul/"
+NATIVE = "matmul_native/"
 KEY_TEST = "gtests/matmul_native/test_native_family_keys.cpp"
 # The workflow of the PR CI and its step that runs the tuner's checks.
 WORKFLOW = ".github/workflows/zendnnl_pr.yml"
@@ -56,9 +63,11 @@ EXEC_GATHER = "brgemm/looper/native_family_exec.hpp"
 EXEC_CORE = "brgemm/looper/native_exec.hpp"
 EXEC_TU = "brgemm/looper/native_brgemm_looper.cpp"
 
-# Where the CPU identity is read: the functions that detect it, and the matching of a tuning file's hardware block.
+# Where the CPU identity is read: the functions that detect it (with the match of a flag's CPUs, native_cpu_of),
+# and the matching of a tuning file's hardware block.
 IDENTITY_DETECTION = {"common/native_hw.cpp": ("cpuid_identity",),
-                      "common/cost_model.cpp": ("native_cpuid_identity", "do_detect")}
+                      "common/cost_model.cpp": ("native_cpuid_identity", "do_detect"),
+                      "common/native_uarch_flag_desc.hpp": ("native_cpu_of",)}
 IDENTITY_MATCHING = ("brgemm/planner/native_tuning_file.cpp", "brgemm/planner/native_tuning_file.hpp")
 # The files that detect the machine (caches, topology, instruction sets), which call the identification
 # instruction (the cpuid functions); the planner's model of the machine they build reads no identity.
@@ -78,6 +87,26 @@ FORMAT_NAME_BASELINE = {
     "common/native_pack.hpp": 1,
 }
 _FORMAT_NAME = re.compile(r"\bnative_format_t\s*::\s*(?!count\b)\w+")
+# The GGML formats (native_ggml_t::<fmt>; none and count, which are no formats, aside) are named by no file of the
+# matmul operators outside FORMAT_PLACES, and within matmul_native the mark of a GGML weight
+# (pack_format::ggml_type) is read only by the registry of the GGML formats, through native_ggml_of: the code of a
+# GGML format is in its module and its family's.  Outside matmul_native the mark is the operator's public field,
+# which the unpack sets and the routes of matmul and group matmul read.  The id enum (native_types.hpp) lists the
+# formats without ::, the one shared declaration the rule leaves to them.
+GGML_MARK_READER = "formats/native_ggml_formats.hpp"
+_GGML_NAME = re.compile(r"\bnative_ggml_t\s*::\s*(?!(?:none|count)\b)\w+")
+_GGML_MARK = re.compile(r"\bggml_type\b")
+# A flag of the machine model (native_uarch_flag_t::<flag>, count aside, and a module's descriptor,
+# kNative<Flag>Flag) is named only in the folder of the module that declares it (the file that defines its
+# descriptor) and by their registry; any other file of the matmul operators reads the registry
+# (kNativeUarchFlags) or a predicate of the declaring module (native_int8_wide_dot).  The id enum lists the flags
+# without ::, as for the GGML formats.
+FLAG_REGISTRY = NATIVE + "brgemm/families/native_uarch_flags.hpp"
+_FLAG_NAME = re.compile(r"\bnative_uarch_flag_t\s*::\s*(?!count\b)\w+|\bkNative\w+Flag\b")
+_FLAG_DECL = re.compile(r"\bnative_uarch_flag_desc_t\s+(kNative\w+Flag)\s*=\s*\{\s*native_uarch_flag_t\s*::\s*(\w+)")
+# The modules of the weight formats: a file of formats/<fmt>/ includes the shared code (common/), its own folder and
+# the shared files of formats/ (formats/native_*), never another module's folder or a brgemm/ header.
+_FORMAT_MODULE = re.compile(r"formats/(\w+)/")
 
 _LITERALS = re.compile(r'//[^\n]*|/\*.*?\*/|(?<!\w)(?:u8|[uUL])?R"(?P<delim>[^()\\\s]{0,16})\(.*?\)(?P=delim)"'
                        r'|"(?:\\.|[^"\\\n])*"|\b\d(?:[\w.]|\'(?=\w))*|\'(?:\\.|[^\'\\\n])*\'', re.S)
@@ -354,6 +383,77 @@ def format_name_breaks(src):
     return out
 
 
+def ggml_name_breaks(tree):
+    """No file of the matmul operators (tree, by path under TREE) outside FORMAT_PLACES names a GGML format
+    (native_ggml_t::none and count aside), and no file of matmul_native but GGML_MARK_READER reads the mark of a GGML
+    weight (pack_format::ggml_type), comments and strings aside."""
+    out = []
+    places = tuple(NATIVE + p for p in FORMAT_PLACES)
+    for path in sorted(tree.paths()):
+        text = tree.code(path)
+        if not any(fnmatch.fnmatchcase(path, p) for p in places):
+            names = sorted({re.sub(r"\s+", "", n) for n in _GGML_NAME.findall(text)})
+            if names:
+                out.append("%s: names GGML formats (%s): the code of a GGML format belongs in its module "
+                           "(formats/<fmt>/) and its family's (brgemm/families/<fmt>/), which the problem's ggml "
+                           "selects" % (path, ", ".join(names)))
+        if path.startswith(NATIVE) and path != NATIVE + GGML_MARK_READER:
+            for m in _GGML_MARK.finditer(text):
+                out.append("%s:%d: reads pack_format::ggml_type: the mark of a GGML weight is read by native_ggml_of "
+                           "(%s)" % (path, line_of(text, m.start()), GGML_MARK_READER))
+    return out
+
+
+def flag_declarations(tree):
+    """{name: folder} of the flags of the machine model, each by its descriptor (kNative<Flag>Flag) and its id
+    (native_uarch_flag_t::<flag>), the folder that of the file that defines the descriptor."""
+    out = {}
+    for path in tree.paths():
+        for m in _FLAG_DECL.finditer(tree.code(path)):
+            folder = path.rsplit("/", 1)[0] + "/"
+            out[m.group(1)] = folder
+            out["native_uarch_flag_t::" + m.group(2)] = folder
+    return out
+
+
+def flag_name_breaks(tree):
+    """No file of the matmul operators (tree, by path under TREE) names a flag of the machine model outside the
+    folder of the module that declares it and FLAG_REGISTRY, comments and strings aside; a name no module declares
+    breaks the rule in any file."""
+    out = []
+    declared = flag_declarations(tree)
+    for path in sorted(tree.paths()):
+        if path == FLAG_REGISTRY:
+            continue
+        names = sorted({re.sub(r"\s+", "", n) for n in _FLAG_NAME.findall(tree.code(path))})
+        foreign = [n for n in names if not path.startswith(declared.get(n, "\0"))]
+        if foreign:
+            out.append("%s: names flags of the machine model (%s) outside the module that declares them (%s): a flag "
+                       "is read by the type whose module declares it, and other code reads their registry "
+                       "(kNativeUarchFlags) or a predicate of that module" % (
+                           path, ", ".join(foreign),
+                           ", ".join(sorted({declared.get(n, "none") for n in foreign}))))
+    return out
+
+
+def format_module_include_breaks(src):
+    """A file of a weight format's module (formats/<fmt>/) includes no file of another module's folder and no brgemm/
+    header: a module depends on the shared code, its own files and the shared files of formats/ alone."""
+    prefix = "lowoha_operators/matmul/matmul_native/"
+    out = []
+    for path in src.paths():
+        own = re.match(r"formats/(\w+)/", path)
+        if not own:
+            continue
+        for inc in _INCLUDE.findall(src.code(path, strings=True)):
+            target = inc[len(prefix):] if inc.startswith(prefix) else ""
+            other = _FORMAT_MODULE.match(target)
+            if target.startswith("brgemm/") or (other and other.group(1) != own.group(1)):
+                out.append("%s: includes %s: a module of a weight format includes the shared code (common/), its own "
+                           "folder and the shared files of formats/" % (path, target))
+    return out
+
+
 class TestSourceRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -361,14 +461,17 @@ class TestSourceRules(unittest.TestCase):
         if not os.path.isdir(root):
             raise unittest.SkipTest("the tuner outside its repository")
         cls.src = Sources(root)
+        cls.tree = Sources(os.path.join(REPO, TREE))
 
-    def planted(self, path, old, new):
-        """The sources with old replaced by new in path's text (new alone for a path of no file)."""
-        if not os.path.isfile(os.path.join(self.src.root, path)):
-            return Sources(self.src.root, {path: new})
-        text = self.src.text(path)
+    def planted(self, path, old, new, src=None):
+        """The sources (src, matmul_native's when None) with old replaced by new in path's text (new alone for a
+        path of no file)."""
+        src = src or self.src
+        if not os.path.isfile(os.path.join(src.root, path)):
+            return Sources(src.root, {path: new})
+        text = src.text(path)
         self.assertIn(old, text, path)
-        return Sources(self.src.root, {path: text.replace(old, new, 1)})
+        return Sources(src.root, {path: text.replace(old, new, 1)})
 
     def test_the_keys_of_a_family_carry_its_prefix(self):
         self.assertEqual(key_prefix_breaks(self.src), [])
@@ -441,6 +544,40 @@ class TestSourceRules(unittest.TestCase):
                                "namespace native {\nconstexpr size_t kPlanted = static_cast<size_t>("
                                "native_format_t::count);")
         self.assertEqual(format_name_breaks(planted), [])
+
+    def test_the_ggml_formats_are_named_in_their_modules(self):
+        self.assertEqual(ggml_name_breaks(self.tree), [])
+        # The rule scans the matmul operators, group matmul and the unpack among them.
+        paths = self.tree.paths()
+        for path in ("group_matmul/common/grp_matmul_machine.cpp", "ggml_weight_unpack.cpp", "lowoha_matmul.cpp",
+                     NATIVE + "native_matmul.cpp"):
+            self.assertIn(path, paths)
+        # The registry reads the mark, the modules name their formats, and "no GGML format" is named anywhere.
+        self.assertTrue(_GGML_MARK.search(self.tree.code(NATIVE + GGML_MARK_READER)))
+        for path in ("formats/q4_0/q4_0_format.hpp", "formats/q8_0/q8_0_format.hpp", "formats/q4_k/q4_k_format.hpp"):
+            self.assertTrue(_GGML_NAME.search(self.tree.code(NATIVE + path)), path)
+        self.assertIn("native_ggml_t::none", self.tree.code(NATIVE + "brgemm/planner/native_planner.hpp"))
+        # The unpack sets the mark, the operator's public field, outside matmul_native.
+        self.assertTrue(_GGML_MARK.search(self.tree.code("ggml_weight_unpack.cpp")))
+
+    def test_the_flags_of_the_machine_model_are_named_in_their_modules(self):
+        self.assertEqual(flag_name_breaks(self.tree), [])
+        # Each flag is declared in its type's module, which names it, and the registry gathers it.
+        declared = flag_declarations(self.tree)
+        self.assertEqual(declared, {"kNativeInt8WideDotFlag": NATIVE + "brgemm/families/int8/",
+                                    "native_uarch_flag_t::int8_wide_dot": NATIVE + "brgemm/families/int8/"})
+        self.assertTrue(_FLAG_NAME.search(self.tree.code(NATIVE + "brgemm/families/int8/int8_uarch.hpp")))
+        self.assertTrue(_FLAG_NAME.search(self.tree.code(FLAG_REGISTRY)))
+        self.assertFalse(_FLAG_NAME.search("static_cast<size_t>(native_uarch_flag_t::count) kNativeUarchFlags"))
+        # Group matmul reads the INT8 flag through the INT8 module's predicate.
+        self.assertIn("native_int8_wide_dot", self.tree.code("group_matmul/common/grp_matmul_machine.cpp"))
+
+    def test_a_format_module_includes_no_other_module(self):
+        self.assertEqual(format_module_include_breaks(self.src), [])
+        # The s4 and s8 modules share the rules of an INT8 source through a shared file of formats/.
+        inc = '#include "lowoha_operators/matmul/matmul_native/formats/native_int8_source_route.hpp"'
+        for path in ("formats/s4/s4_route.cpp", "formats/s8/s8_route.cpp"):
+            self.assertIn(inc, self.src.text(path), path)
 
     def test_every_test_file_of_the_gtests_is_built(self):
         # A test file under GTESTS (families/ included) is in its CMakeLists.txt, or it would never run.
@@ -538,6 +675,44 @@ class TestSourceRules(unittest.TestCase):
             (format_name_breaks, "brgemm/kernel/native_decode.hpp", "namespace native {",
              "namespace native {\nconstexpr auto kPlanted = native_format_t::s8;",
              "native_decode.hpp: 1 name of weight formats (native_format_t::s8), its baseline 0"),
+            (ggml_name_breaks, NATIVE + "brgemm/families/int8/int8_tile.cpp", "namespace native {",
+             "namespace native {\nconstexpr bool kPlanted = native_ggml_t::q4_0 != native_ggml_t::none;",
+             "int8_tile.cpp: names GGML formats (native_ggml_t::q4_0)"),
+            (ggml_name_breaks, NATIVE + "brgemm/planner/native_planner.cpp", "namespace native {",
+             "namespace native {\nbool planted(const matmul_params &p) { return p.packing.ggml_type == 2; }",
+             "native_planner.cpp:"),
+            (ggml_name_breaks, "group_matmul/common/grp_matmul_machine.cpp", "namespace grp_machine {",
+             "namespace grp_machine {\nconstexpr auto kPlanted = native::native_ggml_t::q4_k;",
+             "group_matmul/common/grp_matmul_machine.cpp: names GGML formats (native_ggml_t::q4_k)"),
+            (flag_name_breaks, NATIVE + "common/cost_model.cpp", "namespace native {",
+             "namespace native {\nconstexpr auto kPlanted = native_uarch_flag_t :: int8_wide_dot;",
+             "cost_model.cpp: names flags of the machine model (native_uarch_flag_t::int8_wide_dot) outside the "
+             "module that declares them (matmul_native/brgemm/families/int8/)"),
+            (flag_name_breaks, NATIVE + "brgemm/planner/native_planner.cpp", "namespace native {",
+             "namespace native {\nconstexpr auto kPlanted = kNativeInt8WideDotFlag.id;",
+             "native_planner.cpp: names flags of the machine model (kNativeInt8WideDotFlag)"),
+            (flag_name_breaks, NATIVE + "brgemm/families/bf16/bf16_plan.cpp", "namespace native {",
+             "namespace native {\nbool planted(uint32_t f) { return native_has_flag(f, kNativeInt8WideDotFlag.id); }",
+             "bf16_plan.cpp: names flags of the machine model (kNativeInt8WideDotFlag) outside the module that "
+             "declares them"),
+            (flag_name_breaks, "group_matmul/common/grp_matmul_machine.cpp",
+             "native::native_int8_wide_dot(hw.uarch.flags)",
+             "native::native_has_flag(hw.uarch.flags, native::kNativeInt8WideDotFlag.id)",
+             "group_matmul/common/grp_matmul_machine.cpp: names flags of the machine model "
+             "(kNativeInt8WideDotFlag)"),
+            (flag_name_breaks, NATIVE + "brgemm/families/int8/int8_plan.cpp", "namespace native {",
+             "namespace native {\nconstexpr auto kPlanted = kNativeInt8NarrowDotFlag;",
+             "int8_plan.cpp: names flags of the machine model (kNativeInt8NarrowDotFlag) outside the module that "
+             "declares them (none)"),
+            (format_module_include_breaks, "formats/s4/s4_route.cpp", '#include "',
+             '#include "lowoha_operators/matmul/matmul_native/formats/s8/s8_route.hpp"\n#include "',
+             "formats/s4/s4_route.cpp: includes formats/s8/s8_route.hpp"),
+            (format_module_include_breaks, "formats/s8/s8_format.hpp", '#include "',
+             '#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan.hpp"\n#include "',
+             "formats/s8/s8_format.hpp: includes brgemm/families/int8/int8_plan.hpp"),
+            (identity_breaks, "brgemm/families/int8/int8_uarch.hpp", "namespace native {",
+             "namespace native {\nconstexpr bool planted(const native_cpuid_identity_t &id) { return id.model > 0; }",
+             "int8_uarch.hpp:"),
             (format_name_breaks, "common/native_pack.hpp", "native_format(native_format_t::s4)",
              "native_format(native_format_of_s4())",
              "native_pack.hpp: 0 names of weight formats, its baseline 1: lower its entry in "
@@ -545,7 +720,8 @@ class TestSourceRules(unittest.TestCase):
         ]
         for check, path, old, new, finding in cases:
             with self.subTest(check=check.__name__, path=path):
-                found = check(self.planted(path, old, new))
+                src = self.tree if check in (ggml_name_breaks, flag_name_breaks) else None
+                found = check(self.planted(path, old, new, src))
                 self.assertEqual(len(found), 1, found)
                 self.assertIn(finding, found[0])
 

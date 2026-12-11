@@ -6,17 +6,18 @@ The calls over an s8 weight, on the INT8 tile and the INT8 kernels
 a bf16 or f32 source the call quantizes, or a u8 or s8 one) and per group
 (weight scales per group along K). The weight's format is its module in
 `formats/s8/`, its descriptor and decode. The INT8 tile, its call and its
-cost terms serve the INT4 module too, which builds on this one. How the
-core calls a module, and the recipe of an optimization:
+cost terms serve the INT4 module and the modules of the GGML formats
+(Q4_0, Q8_0, Q4_K) too, which build on this one. How the core calls a
+module, and the recipe of an optimization:
 `matmul_native/README.md`.
 
 ## Planning
 
-Its row of the family table (`native_int8_family_plan()` in
-`int8_plan.hpp`, from `native_int8_tile_family_plan`, which INT4's row
-takes too): no `tall_cols` (the INT8 kernels' rows per call come from the
-route table), and these hooks (`int8_plan.hpp`, `int8_plan.cpp`,
-`int8_cost.cpp`):
+Its row of the family table (`native_int8_family_plan()` in `int8_plan.hpp`,
+from `native_int8_tile_family_plan`, which the rows of INT4, Q4_0 and Q4_K
+take too; Q8_0's row is this one): no `tall_cols` (the INT8 kernels' rows
+per call come from the route table), and these hooks (`int8_plan.hpp`,
+`int8_plan.cpp`, `int8_cost.cpp`):
 
 | Hook | Step |
 |---|---|
@@ -33,9 +34,20 @@ route table), and these hooks (`int8_plan.hpp`, `int8_plan.cpp`,
 by the route, the widths, the pass budget, the pinned K pass, the direct
 store, the bias placement, the scheme); the plan dump prints them for the
 plans of the INT8 tile only, so a change of what it writes rewrites the
-INT8 and INT4 fixtures, as a change of this module.
-`native_int8_pass_quads` (`int8_plan.cpp`, declared in `int8_tile_plan.hpp`)
-gives the quads of a K pass; the channel tile calls it per tile.
+fixtures of INT8 and of the families that build on it, as a change of this
+module. `native_int8_pass_quads` (`int8_plan.cpp`, declared in
+`int8_tile_plan.hpp`) gives the quads of a K pass; the channel tile calls it
+per tile.
+
+The rules of the INT8 tile over an s4 weight (`int8_s4_plan.hpp`,
+`int8_s4_plan.cpp`) are helpers each family of such a weight calls with the
+values of its own keys: `native_int8_s4_fields` (the batches of the groups
+and the copy of the source) and `native_int8_s4_model_plan` (the M blocks of
+a single row block, then the K passes of one group over K); INT4 calls them
+at `int4_l1_pct` and `cm_int4_min_m`, Q4_0 at `q4_0_l1_pct` and
+`cm_q4_0_min_m`, Q4_K at `q4_k_l1_pct` and `cm_q4_k_min_m`.
+`native_int4_pass_quads` (there too, declared in `int8_tile_plan.hpp`) gives
+the quads of a K pass of the one group.
 
 ### The per-channel tile's fields
 
@@ -68,7 +80,8 @@ is the one of a build before them.
 `int8_kc`, `bias_in_dequant`, `cm_int8_l1_pct` and the per-channel tile's
 two keys apply to a per-channel call only: the planner drops them from the
 config of a call of another scheme (`native_config_for_scheme`), every s4
-call included. The INT4 tile reads the other keys too.
+call included. The INT4 tile reads the other keys too, for each family on
+it, and Q8_0's calls read all of them.
 
 ## Plan fields
 
@@ -117,15 +130,19 @@ first ones and their code) are in
 
 A wide L3 domain (`c.machine.wide_domain`: the blocks rule's rows, the L1
 pass's bound), the threads of a domain (`c.dt`), the L1 and L2 bytes of the
-machine model, and `c.machine.int8_wide_dot`: INT8 dot products issue well
-beyond the rate of the other paths, faster than a call of 32 columns, which
-broadcasts or flips its source once per two of them, keeps up with (the
-rules of the per-channel tile's two fields). It is an item of the machine
-model (`UarchParams::int8_wide_dot`) that only the CPU's identity gives:
-detection sets it (`do_detect`, `common/cost_model.cpp`), and
-`int8_wide_dot=0|1` of `ZENDNNL_MATMUL_NATIVE_UARCH` or of a version 3
-tuning file's model sets it for any machine; no rate of the cost model
-moves with it.
+machine model, and the flag `int8_wide_dot` of `c.machine.flags`: INT8 dot
+products issue well beyond the rate of the other paths, faster than a call
+of 32 columns, which broadcasts or flips its source once per two of them,
+keeps up with (the rules of the per-channel tile's two fields). The module
+declares it (`int8_uarch.hpp`: its name, the CPUs whose identity gives it,
+and the predicate `native_int8_wide_dot`, which the rules and group
+matmul's u8 source read; no file outside this folder names the flag) and
+the registry of the flags lists it
+(`brgemm/families/native_uarch_flags.hpp`): detection sets it from the CPU's
+identity, and `int8_wide_dot=0|1` of `ZENDNNL_MATMUL_NATIVE_UARCH` or of a
+version 3 tuning file's model sets it for any machine; no rate of the cost
+model moves with it. The tuner's module declares it too (`FLAGS` of
+`int8.py`), and its cases set it (`CASE_MODEL`).
 
 ## Tests and fixture
 
@@ -144,7 +161,10 @@ compares or prints (`families/native_int8_fields.hpp`, `plan_diff` of
 (`kSameBitsSettings` of `test_native_tuning_exec.cpp`, the wide tiles of
 `test_native_brgemm_any_n.cpp`), and in `test_native_config.cpp` the
 key docs, the plan line (`kPlanLineFields`, `PlanLineFields`) and the schema
-dump (`int8_wide`, `uarch.int8_wide_dot`, the `flags` of the model's items).
+dump (`int8_wide`, `uarch.int8_wide_dot`, the `flags` of the model's items,
+both from the registry of the flags).
 The tuner's
 module `tools/native_brgemm_tuning/plan/families/int8.py`, its tests
-`tests/families/test_int8.py` and its fixture `fixtures/plan_check_int8.json`.
+`tests/families/test_int8.py` and its fixture `fixtures/plan_check_int8.json`;
+a change of this module may rewrite the fixtures of the families that build
+on it (int4, q4_0, q8_0, q4_k) too.

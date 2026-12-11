@@ -271,6 +271,39 @@ class FamilyTable:
                 self.assertIsNone(SCHEMA.key(k).check(v), (k, v))
 
 
+def ggml_twin_plans(test: Any, dtype: str, storage: str, keys: Dict[str, str], count: int = 400) -> int:
+    """Checks that the mirror plans the first count cases of GGML format dtype of the GGML draw (those whose
+    config parses) as the same cases of its storage format storage, each key of keys of the family renamed to the
+    storage family's key of the same rule and the keys of the storage format's other families (those the family
+    does not build on) left out; the cases compared."""
+    from native_brgemm_tuning.candidates import parse_settings
+    family = plan_cases.family_of(dtype)
+    siblings = {plan_cases.family_of(d) for d, f in plan_cases.FORMATS.items() if f.get("storage", d) == storage} \
+        - {family} - set(plan_cases.FAMILY_MODULE[family].BUILDS_ON)
+    others = {k for f in siblings for k in plan_cases.FAMILY_MODULE[f].KEYS}
+    compared = 0
+    for c in plan_cases.ggml_cases():
+        if c.dtype != dtype:
+            continue
+        kept = ["%s=%s" % (keys.get(k, k), v) for k, v in c.settings().items() if k not in others]
+        twin = c._replace(dtype=storage, cfg=",".join(kept) if c.cfg != "-" and kept else "-")
+        try:
+            cfg = parse_settings(c.cfg, SCHEMA) if c.cfg != "-" else {}
+            twin_cfg = parse_settings(twin.cfg, SCHEMA) if twin.cfg != "-" else {}
+        except ValueError:
+            continue
+        plans = []
+        for case, settings in ((c, cfg), (twin, twin_cfg)):
+            p = case.problem()
+            q = plan_cases.heuristic_plan(p, case.uarch(), plan_cases.params_from_config(settings, SCHEMA), SCHEMA)
+            plans.append((dataclasses.asdict(q), plan_cases.validate_plan(q, p, SCHEMA)))
+        test.assertEqual(plans[0], plans[1], c.line())
+        compared += 1
+        if compared == count:
+            break
+    return compared
+
+
 class LibraryPlans:
     """The plan mirror against the library's plans for a family's cases of plan_cases.py (the random problems,
     machines and configs of its weight types): the mixin of a TestCase whose FAMILY names the family, checked against
@@ -282,7 +315,7 @@ class LibraryPlans:
         """(the fixture's set name, the family's cases of that set, their schema, the mirror's lines of them), the
         case counts checked against the set's."""
         fx = plan_cases.load_fixture(self.FAMILY)[name]
-        cs = plan_cases.family_cases(plan_cases.cases(fx["seed"], fx["count"], nb=name == "nb"), self.FAMILY)
+        cs = plan_cases.family_cases(plan_cases.set_cases(fx, name == "nb"), self.FAMILY)
         self.assertEqual(plan_cases.case_counts(cs, self.FAMILY), fx["cases"])
         schema = fixture_schema(fx)
         return fx, cs, schema, [plan_cases.tuner_line(c, schema) for c in cs]

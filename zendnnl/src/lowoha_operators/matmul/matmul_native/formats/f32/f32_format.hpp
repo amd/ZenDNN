@@ -32,7 +32,7 @@ inline constexpr native_format_desc_t kNativeF32Format = {native_format_t::f32,
                  "f32 weight with a non-f32 source"}},
                 native_isa_t::base, false, 32, 0, kNativeNoLimit, nullptr,
                 kNativeNoLimit, nullptr, native_place_t::caller, nullptr,
-                nullptr, nullptr, 0, false},
+                nullptr, nullptr, 0, false, 0},
         {false, false, native_prepack_t::none}};
 
 } // namespace native

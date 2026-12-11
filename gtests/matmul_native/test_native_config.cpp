@@ -40,6 +40,7 @@
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
@@ -61,6 +62,8 @@
 #include "matmul_native/families/native_int4_key_docs.hpp"
 #include "matmul_native/families/native_int8_fields.hpp"
 #include "matmul_native/families/native_int8_key_docs.hpp"
+#include "matmul_native/families/native_q4_0_key_docs.hpp"
+#include "matmul_native/families/native_q4_k_key_docs.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
 #include "matmul_native/native_key_docs.hpp"
 #include "nlohmann/json.hpp"
@@ -376,6 +379,12 @@ const key_doc_table_t kKeyDocTables[] = {
         {kNativeInt4KeyDocs, std::size(kNativeInt4KeyDocs), kNativeInt4Keys,
                 std::size(kNativeInt4Keys),
                 family_bit(native_kernel_kind_t::int4)},
+        {kNativeQ4_0KeyDocs, std::size(kNativeQ4_0KeyDocs), kNativeQ4_0Keys,
+                std::size(kNativeQ4_0Keys),
+                family_bit(native_kernel_kind_t::int4)},
+        {kNativeQ4_KKeyDocs, std::size(kNativeQ4_KKeyDocs), kNativeQ4_KKeys,
+                std::size(kNativeQ4_KKeys),
+                family_bit(native_kernel_kind_t::int4)},
 };
 
 /// The docs of every table.
@@ -505,16 +514,17 @@ TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
         if (integer && !native_text_int64(d.builtin, text_value)) {
             // -1: col_groups by the schedule, cm_tall_pct by the L3 domain,
             // cm_stream_cycles by the machine model (0 is a rate), int4_l1_pct
-            // and l1_pct by the L2 of the plan's threads, int8_blocks_min_m by
-            // the tile's slab and the L3 domain, int8_wide_min_m and
-            // int8_u8_src by the machine's INT8 dot rate; row_unit 12: the
-            // rules' unit, which the cost model's row groups of short calls
-            // replace by cm_short_rows.
+            // (q4_0_l1_pct, q4_k_l1_pct) and l1_pct by the L2 of the plan's
+            // threads, int8_blocks_min_m by the tile's slab and the L3 domain,
+            // int8_wide_min_m and int8_u8_src by the machine's INT8 dot rate;
+            // row_unit 12: the rules' unit, which the cost model's row groups
+            // of short calls replace by cm_short_rows.
             const std::string name = k.name;
             const int64_t auto_value = name == "row_unit" ? 12
                     : name == "col_groups" || name == "cm_tall_pct"
                             || name == "cm_stream_cycles"
-                            || name == "int4_l1_pct" || name == "l1_pct"
+                            || name == "int4_l1_pct" || name == "q4_0_l1_pct"
+                            || name == "q4_k_l1_pct" || name == "l1_pct"
                             || name == "int8_blocks_min_m"
                             || name == "int8_wide_min_m"
                             || name == "int8_u8_src"
@@ -1091,6 +1101,22 @@ TEST(NativeConfigOverride, EveryFilter) {
     EXPECT_TRUE(holds("dtype=s8,int8_scheme=per_group", grouped));
     EXPECT_FALSE(holds("int8_scheme=per_channel", grouped));
     EXPECT_TRUE(holds("INT8_SCHEME = Per_Channel/Per_Group", grouped));
+    // A GGML weight matches its format's name, not its storage type's.
+    native_problem_t q4 = int4_problem(5, 4096, 2048, 32);
+    q4.ggml = native_ggml_t::q4_0;
+    EXPECT_TRUE(holds("dtype=q4_0,group=32", q4));
+    EXPECT_FALSE(holds("dtype=s4", q4));
+    EXPECT_FALSE(holds("dtype=q4_k/q8_0", q4));
+    EXPECT_TRUE(holds("dtype=s4/q4_0", q4));
+    EXPECT_FALSE(holds("dtype=q4_0", int4_problem(5, 4096, 2048, 32)));
+    q4.ggml = native_ggml_t::q4_k;
+    EXPECT_TRUE(holds("DTYPE = Q4_K", q4));
+    EXPECT_FALSE(holds("dtype=q4_0", q4));
+    native_problem_t q8 = grouped;
+    q8.ggml = native_ggml_t::q8_0;
+    EXPECT_TRUE(holds("dtype=q8_0,int8_scheme=per_group", q8));
+    EXPECT_FALSE(holds("dtype=s8", q8));
+    EXPECT_FALSE(holds("dtype=q8_0", grouped));
 }
 
 TEST(NativeConfigOverride, EmptySettingsExemptLaterClauses) {
@@ -1728,9 +1754,35 @@ TEST(NativeConfigTuningFile, Int4Entries) {
             "mb=24");
 }
 
+// A GGML weight's entries name its format: an entry of its storage type takes
+// none of its calls, and an entry of the format none of the storage type's.
+TEST(NativeConfigTuningFile, GgmlEntries) {
+    const native_tuning_sources_t s = load(tuning(R"("entries": [
+        {"id": "a", "match": {"dtype": "q4_0", "n": 4096, "k": 4096},
+         "config": {"q4_0_l1_pct": 60}},
+        {"id": "b", "match": {"dtype": "s4", "n": 4096, "k": 4096},
+         "config": {"int8_mr": 4}},
+        {"id": "c", "match": {"dtype": ["q4_k", "q8_0"]},
+         "config": {"int8_cw": [16]}}])"));
+    ASSERT_NE(s.table, nullptr);
+    const native_config_source_t *t = s.table.get();
+    native_problem_t q4_0 = int4_problem(8, 4096, 4096, 32);
+    q4_0.ggml = native_ggml_t::q4_0;
+    native_problem_t q4_k = q4_0;
+    q4_k.ggml = native_ggml_t::q4_k;
+    native_problem_t q8_0 = problem(8, 4096, 4096, false);
+    q8_0.int8_scheme = native_int8_scheme_t::per_group;
+    q8_0.ggml = native_ggml_t::q8_0;
+    EXPECT_EQ(config_of(t, q4_0), "q4_0_l1_pct=60");
+    EXPECT_EQ(config_of(t, int4_problem(8, 4096, 4096, 32)), "int8_mr=4");
+    EXPECT_EQ(config_of(t, q4_k), "int8_cw=16");
+    EXPECT_EQ(config_of(t, q8_0), "int8_cw=16");
+    EXPECT_EQ(config_of(t, problem(8, 4096, 4096, false)), "<none>");
+}
+
 // The dtype key names every format: an entry of a format's name and an
-// exact n and k (indexed for the key's first four) keys a weight of that
-// format and of no other.
+// exact n and k (indexed by them) keys a weight of that format and of no
+// other.
 TEST(NativeConfigTuningFile, DtypeKeysEveryFormat) {
     const auto mb = [](const native_format_desc_t &f) {
         return 8 * (1 + static_cast<int>(f.id));
@@ -1798,6 +1850,101 @@ TEST(NativeConfigTuningFile, IndexKeepsFileOrder) {
     EXPECT_EQ(config_of(b.table.get(), problem(8, 1024, 4096)), "nr=16");
 }
 
+// Entries of one name of the dtype key and an exact n and k, of every name
+// the key takes (the GGML formats' among them), between entries of any
+// dtype, of two names and of a range of n, before and after them: each call
+// takes the first entry in file order whose filters hold, as a scan of the
+// entries in order finds it.
+TEST(NativeConfigTuningFile, IndexTakesTheFirstMatchOfEveryDtype) {
+    struct entry_t {
+        std::vector<std::string> dtypes; ///< empty: any
+        int n; ///< 0: any; < 0: n from -n to -2n
+        int k; ///< 0: any
+        int m_max; ///< 0: any
+    };
+    const std::vector<std::string> names(
+            kNativeDtypeNames.begin(), kNativeDtypeNames.end());
+    std::vector<entry_t> entries = {{{}, 0, 0, 1}};
+    for (const std::string &d : names)
+        entries.push_back({{d}, 4096, 4096, 0});
+    entries.push_back({{}, 1024, 0, 0});
+    for (const std::string &d : names) {
+        entries.push_back({{d}, 1024, 4096, 0});
+        entries.push_back({{d}, 4096, 1024, 16});
+        entries.push_back({{d}, -2048, 1024, 0});
+        entries.push_back({{d}, 4096, 1024, 0});
+    }
+    entries.push_back({{names.front(), names.back()}, 11008, 4096, 0});
+    entries.push_back({{}, 0, 0, 64});
+    for (const std::string &d : names) {
+        entries.push_back({{d}, 11008, 4096, 0});
+        entries.push_back({{d}, 4096, 4096, 0});
+    }
+    entries.push_back({{}, 0, 0, 0});
+    entries.push_back({{names.back()}, 2048, 4096, 0});
+    json list = json::array();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const entry_t &e = entries[i];
+        json match = json::object();
+        if (e.dtypes.size() == 1) match["dtype"] = e.dtypes[0];
+        if (e.dtypes.size() > 1) match["dtype"] = e.dtypes;
+        if (e.n > 0) match["n"] = e.n;
+        if (e.n < 0) match["n"] = {{"min", -e.n}, {"max", -2 * e.n}};
+        if (e.k > 0) match["k"] = e.k;
+        if (e.m_max > 0) match["m"] = {{"max", e.m_max}};
+        list.push_back({{"id", "e" + std::to_string(i)}, {"match", match},
+                {"config", json::object()}});
+    }
+    const native_tuning_sources_t s
+            = load(tuning("\"entries\": " + list.dump()));
+    ASSERT_NE(s.table, nullptr);
+    const auto holds = [](const entry_t &e, const std::string &dtype, int M,
+                               int N, int K) {
+        return (e.dtypes.empty()
+                       || std::find(e.dtypes.begin(), e.dtypes.end(), dtype)
+                               != e.dtypes.end())
+                && (e.n == 0 || e.n == N
+                        || (e.n < 0 && N >= -e.n && N <= -2 * e.n))
+                && (e.k == 0 || e.k == K) && (e.m_max == 0 || M <= e.m_max);
+    };
+    std::vector<int> exact_picks(names.size(), 0);
+    for (size_t d = 0; d < names.size(); ++d) {
+        native_problem_t p = problem(1, 1, 1, false);
+        if (d < std::size(kNativeDtypeFormats)) {
+            p.wei_dt = native_format(kNativeDtypeFormats[d]).wei_dt;
+        } else {
+            const native_ggml_desc_t &g
+                    = kNativeGgmlFormats[d - std::size(kNativeDtypeFormats)];
+            p.wei_dt = native_format(g.storage).wei_dt;
+            p.ggml = g.id;
+        }
+        for (const int M : {1, 8, 32, 128})
+            for (const int N : {1024, 2048, 3072, 4096, 11008})
+                for (const int K : {1024, 4096}) {
+                    p.M = M;
+                    p.N = N;
+                    p.K = K;
+                    size_t want = entries.size();
+                    for (size_t i = 0;
+                            i < entries.size() && want == entries.size(); ++i)
+                        if (holds(entries[i], names[d], M, N, K)) want = i;
+                    const native_config_entry_t *got = s.table->lookup(p);
+                    const std::string at = names[d] + " M=" + std::to_string(M)
+                            + " N=" + std::to_string(N)
+                            + " K=" + std::to_string(K);
+                    ASSERT_NE(got, nullptr) << at;
+                    EXPECT_NE(got->label.find(
+                                      "(id e" + std::to_string(want) + ")"),
+                            std::string::npos)
+                            << at << ": " << got->label;
+                    const entry_t &e = entries[want];
+                    if (e.dtypes.size() == 1 && e.n > 0 && e.k > 0)
+                        ++exact_picks[d];
+                }
+        EXPECT_GT(exact_picks[d], 0) << names[d];
+    }
+}
+
 TEST(NativeConfigTuningFile, TreeRules) {
     const native_tuning_sources_t s = load(tuning(R"("rules": {"kind": "tree",
         "root": {"feature": "m", "le": 16,
@@ -1859,7 +2006,7 @@ TEST(NativeConfigTuningFile, EveryFeature) {
             {"n_per_thread", 256}, {"flops_per_thread", 25165824},
             {"l2", 1048576}, {"l3", 33554432}, {"l3_threads", 16}, {"smt", 2},
             {"cores", 128}, {"a_l3", 0.0029296875}, {"b_l3", 0.5},
-            {"slab_l2", 0.125}, {"group", 0}};
+            {"slab_l2", 0.125}, {"group", 0}, {"ggml", 0}};
     ASSERT_EQ(expected.size(), std::size(kNativeRuleFeatures));
     // An s4 weight's: its elements are half a byte, its source's one.
     const native_problem_t g = int4_problem(24, 4096, 2048, 128, 16);
@@ -1885,6 +2032,16 @@ TEST(NativeConfigTuningFile, EveryFeature) {
         EXPECT_TRUE(holds(feature, value, "==", g))
                 << feature << " != " << value;
         EXPECT_FALSE(holds(feature, value, ">", g)) << feature;
+    }
+    // A GGML format's weight: its id (native_ggml_t), its storage format's on
+    // every other feature.
+    for (const native_ggml_desc_t &d : kNativeGgmlFormats) {
+        native_problem_t q = g;
+        q.ggml = d.id;
+        EXPECT_TRUE(holds("ggml", static_cast<int>(d.id), "==", q)) << d.name;
+        EXPECT_FALSE(holds("ggml", 0, "==", q)) << d.name;
+        for (const auto &[feature, value] : int4)
+            EXPECT_TRUE(holds(feature, value, "==", q)) << d.name << feature;
     }
     for (const auto &[feature, value] : expected) {
         const auto rules = [&, name = feature, v = value](const char *op) {
@@ -3355,8 +3512,9 @@ nlohmann::ordered_json schema_json() {
             {"dot_source",
                     kNativeDotSourceNames[static_cast<int>(u.dot_source)]},
             {"mem_cycles", u.mem_cycles}, {"stream_cycles", u.stream_cycles},
-            {"priced", native_dot_prices(u)},
-            {"int8_wide_dot", u.int8_wide_dot}};
+            {"priced", native_dot_prices(u)}};
+    for (const native_uarch_flag_desc_t &f : kNativeUarchFlags)
+        doc["uarch"][f.name] = native_has_flag(u.flags, f.id);
     const native_accel_terms_t &a = native_plan_accel();
     nlohmann::ordered_json accel_rate = nlohmann::ordered_json::object();
     for (int i = 0; i < kNativeAccelOps; ++i)
@@ -3443,6 +3601,17 @@ nlohmann::ordered_json schema_json() {
                 {"scale_bytes", scale_bytes}, {"routes", routes}});
     }
     doc["formats"] = formats;
+    // The GGML formats, each over its storage format, planned by its family.
+    nlohmann::ordered_json ggml = nlohmann::ordered_json::array();
+    for (const native_ggml_desc_t &g : kNativeGgmlFormats)
+        ggml.push_back({{"name", g.name}, {"id", static_cast<int>(g.id)},
+                {"storage", native_format(g.storage).name}, {"family", g.name},
+                {"block", g.contract.block_k}, {"group", g.contract.group_k},
+                {"scale_bytes", native_scale_bytes(g.contract.scale)},
+                {"offset",
+                        g.contract.offset == native_offset_t::none ? "none"
+                                                                   : "f32"}});
+    doc["ggml"] = ggml;
     nlohmann::ordered_json families = nlohmann::ordered_json::array();
     for (const native_family_desc_t &f : kNativeFamilies) {
         const native_family_engine_t &e = native_family_engine(f.id);
@@ -3484,6 +3653,9 @@ nlohmann::ordered_json schema_json() {
     // model binds to.
     const nlohmann::ordered_json cycles
             = {{"min", 1}, {"max", kNativeUarchMaxCycles}, {"whole", true}};
+    std::vector<std::string> flags;
+    for (const native_uarch_flag_desc_t &f : kNativeUarchFlags)
+        flags.push_back(f.name);
     nlohmann::ordered_json memory = nlohmann::ordered_json::object();
     for (const char *k : kNativeUarchMemoryKeys)
         memory[k] = cycles;
@@ -3510,9 +3682,7 @@ nlohmann::ordered_json schema_json() {
                             {"chains",
                                     {{"min", 1}, {"max", kNativeUarchMaxChains},
                                             {"whole", true}}}}},
-            {"memory", memory},
-            {"flags", std::vector<std::string> {kNativeUarchInt8WideDotKey}},
-            {"accel", accel_items},
+            {"memory", memory}, {"flags", flags}, {"accel", accel_items},
             {"hardware",
                     std::vector<std::string>(
                             std::begin(kNativeModelHardwareKeys),
@@ -3770,7 +3940,8 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(doc.at("int8_wide").at("max_mr"),
             native_int8_ukernel_max_mr(kNativeInt8WideNv));
     EXPECT_EQ(doc.at("uarch").at("int8_wide_dot"),
-            native_plan_uarch().int8_wide_dot);
+            native_has_flag(
+                    native_plan_uarch().flags, kNativeInt8WideDotFlag.id));
     // The cost model's inputs and its row-group bounds apply to BF16 and
     // per-channel INT8 plans, its stream rules to BF16 and its INT8 rule to
     // INT8; the dot products a cycle default to the machine model's
@@ -3821,7 +3992,9 @@ TEST(NativeConfigSchema, SchemaDump) {
                 || name == "l1_pass" || name == "l1_pct"
                 || name == "l1_pass_max_mb" || name == "cm_reuse_pct"
                 || name.rfind("cm_group_", 0) == 0 || name == "cm_int8_l1_pct";
-        const bool per_group = name == "cm_int4_min_m" || name == "int4_l1_pct";
+        const bool per_group = name == "cm_int4_min_m" || name == "int4_l1_pct"
+                || name == "cm_q4_0_min_m" || name == "q4_0_l1_pct"
+                || name == "cm_q4_k_min_m" || name == "q4_k_l1_pct";
         const json want = e.at("applies") == "bf16" ? json::array()
                 : per_channel ? json::array({"per_channel"})
                 : per_group   ? json::array({"per_group"})
@@ -3925,11 +4098,24 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(doc.at("match_keys").size(), 14u);
     EXPECT_EQ(doc.at("match_keys").at("group"), "range");
     EXPECT_EQ(doc.at("match_keys").at("dtype"),
-            json::array({"bf16", "s8", "f32", "s4", "f16"}));
+            json::array({"bf16", "s8", "f32", "s4", "f16", "q4_0", "q8_0",
+                    "q4_k"}));
+    // The GGML formats over their storage formats.
+    ASSERT_EQ(doc.at("ggml").size(), std::size(kNativeGgmlFormats));
+    EXPECT_EQ(doc.at("ggml")[0].at("name"), "q4_0");
+    // The id of each, which the rule feature ggml stores in tuning files.
+    for (size_t i = 0; i < std::size(kNativeGgmlFormats); ++i)
+        EXPECT_EQ(doc.at("ggml")[i].at("id"),
+                static_cast<int>(kNativeGgmlFormats[i].id));
+    EXPECT_EQ(doc.at("ggml")[0].at("storage"), "s4");
+    EXPECT_EQ(doc.at("ggml")[0].at("scale_bytes"), 2);
+    EXPECT_EQ(doc.at("ggml")[1].at("storage"), "s8");
+    EXPECT_EQ(doc.at("ggml")[2].at("block"), 256);
+    EXPECT_EQ(doc.at("ggml")[2].at("offset"), "f32");
     EXPECT_EQ(doc.at("match_keys").at("int8_scheme"),
             json::array({"per_channel", "per_group"}));
-    EXPECT_EQ(doc.at("features").size(), 27u);
-    EXPECT_EQ(doc.at("features").back(), "group");
+    EXPECT_EQ(doc.at("features").size(), 28u);
+    EXPECT_EQ(doc.at("features").back(), "ggml");
     // The formats with their routes, and the families.
     ASSERT_EQ(doc.at("formats").size(), std::size(kNativeFormats));
     EXPECT_EQ(doc.at("formats")[2].at("name"), "s4");
@@ -4193,8 +4379,8 @@ TEST(NativeConfigSchema, TheTunerFollowsThePlanner) {
             = ": tools/native_brgemm_tuning does not follow the "
               "planner (refresh_fixtures.sh, then its tests)";
     for (const char *member : {"format", "version", "match_keys", "features",
-                 "rule_ops", "formats", "families", "int8_wide", "tuning_file",
-                 "plan_line", "plan_line_gemv"})
+                 "rule_ops", "formats", "ggml", "families", "int8_wide",
+                 "tuning_file", "plan_line", "plan_line_gemv"})
         EXPECT_EQ(tuner.value(member, json()), live.at(member))
                 << member << fix;
     const json &keys = live.at("keys");

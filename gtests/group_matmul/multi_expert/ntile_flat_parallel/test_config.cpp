@@ -29,6 +29,7 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel_config.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 
 namespace {
 
@@ -58,8 +59,12 @@ mm::native::native_hw_t amd(const int family, const int model) {
     hw.vendor = "AuthenticAMD";
     hw.family = family;
     hw.model = model;
-    // Model detect_uarch's centrally detected feature for this synthetic CPU.
-    hw.uarch.int8_wide_dot = family == 0x1A && model >= 0x50 && model <= 0x5F;
+    // The flags detect_uarch gives this synthetic CPU's identity.
+    mm::native::native_cpuid_identity_t id;
+    id.vendor_ebx = mm::native::kNativeExtCacheVendor;
+    id.family = family;
+    id.model = model;
+    hw.uarch.flags = mm::native::native_cpu_flags(id);
     return hw;
 }
 
@@ -152,7 +157,8 @@ TEST(GrpMatmulMachine, UnmeasuredRatesUseNativeWideDotFeature) {
     mm::native::native_hw_t hw;
     std::array<gm::dot_rate, gm::kDotPaths> dot {};
     EXPECT_FALSE(gm::make_dot_rates(hw, dot, false).u8_src_pays);
-    hw.uarch.int8_wide_dot = true;
+    hw.uarch.flags = mm::native::native_flag_bit(
+            mm::native::kNativeInt8WideDotFlag.id);
     EXPECT_TRUE(gm::make_dot_rates(hw, dot, false).u8_src_pays);
 }
 

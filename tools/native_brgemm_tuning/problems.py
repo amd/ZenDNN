@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from .schema import fixture_tables
+from .schema import GGML_FAMILIES, fixture_formats, fixture_tables
 
 
 def format_families(fmt: Dict[str, Any]) -> Tuple[str, ...]:
@@ -36,8 +36,11 @@ DTYPES = tuple(_NAMES["dtype"])
 SRC_TYPES = tuple(_NAMES["src"])
 DST_TYPES = tuple(_NAMES["dst"])
 EPILOGUES = tuple(_NAMES["epilogue"])
-FORMATS = {f["name"]: f for f in fixture_tables()["formats"]}
+FORMATS = {f["name"]: f for f in fixture_formats()}
 FAMILIES = {name: format_families(f) for name, f in FORMATS.items()}
+# The id of each GGML format (native_ggml_t, the id of its entry of the dump's ggml block), by name: the
+# value the rule feature ggml stores in tuning files.
+GGML_IDS = {g["name"]: int(g["id"]) for g in fixture_tables()["ggml"]}
 DST_BYTES = {"f32": 4, "bf16": 2, "f16": 2, "u8": 1, "s8": 1, "s32": 4}
 INT8_SCHEMES = ("per_channel", "per_group")
 # Columns of one block of the native layout: a weight of N not a multiple of it is
@@ -48,6 +51,21 @@ DEFAULT_M_CLASSES = (
     "1,2-4:4,5-8:8,9-16:16,17-32:32,33-64:64,65-128:128,129-512:256/512,"
     "513-2048:1024/2048,2049-:4096"
 )
+
+
+def ggml_scheme(dtype: str, k: int) -> str:
+    """The INT8 scheme decide_int8_call takes for a weight of GGML format dtype over K k, whose unpack leaves
+    {K / group, N} weight scales: per group, but per channel for {1, N} scales (one group over K) over a storage
+    format without group scales only (q8_0 at K 32: s8); over s4 one group over K is per group (its kernels of
+    one group)."""
+    fmt = FORMATS[dtype]
+    return "per_channel" if not fmt["grouped"] and k <= fmt["group"] else "per_group"
+
+
+def row_group_read(dtype: str) -> bool:
+    """Whether a shapes TSV row of weight type dtype gives a group along K: a GGML format's (its format's, or the
+    row's group column) or an s4 weight's; any other row is read with group 0."""
+    return dtype in GGML_FAMILIES or FORMATS[dtype]["grouped"]
 
 
 def _bool(v: Any) -> bool:
@@ -64,9 +82,11 @@ def _bool(v: Any) -> bool:
 @dataclass(frozen=True)
 class Problem:
     """One matmul as the planner sees it (native_problem_t).  dtype is the weight type
-    (bf16, s8, f32, s4 or f16); n is the call's N (plan_n the width the planner and the
+    (bf16, s8, f32, s4 or f16, or a GGML format, q4_0, q8_0 or q4_k, planned as its
+    storage format, s4 or s8, by a family of its own); n is the call's N (plan_n the width the planner and the
     tuning file see); an s8 problem's int8_scheme is that of its weight scales, an s4
-    problem's is per_group.  group is an s4 weight's group size along K (K for one group
+    problem's is per_group, a GGML format's ggml_scheme (per_channel for q8_0 at K = its group).
+    group is an s4 or GGML weight's group size along K (K for one group
     over K: {1, N} scales), or that of a per-group s8 weight when the problem gives it, and
     scale_bytes the bytes of one of its weight scales; both are 0 for any other weight.  The
     planner reads an s4 weight's group only, so an s8 group changes no plan, feature or
@@ -109,16 +129,33 @@ class Problem:
         if self.epilogue not in EPILOGUES:
             raise ValueError("epilogue %r is not one of %s" % (self.epilogue, EPILOGUES))
         # A format of group scales only takes per-group calls, another quantized format the
-        # schemes of its routes, a float format none (per_channel).
-        schemes = (("per_group",) if fmt["grouped"] else tuple(
-            s for r in fmt["routes"] for s in r["int8_schemes"])) if fmt["quantized"] else ("per_channel",)
+        # schemes of its routes, a float format none (per_channel).  A GGML format's calls are
+        # over its own groups along K with scales of its own type, as the unpack leaves them
+        # ({K / group, N}), whatever the defaults of an s4 or s8 weight, of the scheme the library
+        # decides for those scales (ggml_scheme).
+        ggml = self.dtype in GGML_FAMILIES
+        if ggml:
+            schemes: Tuple[str, ...] = (ggml_scheme(self.dtype, self.k),)
+        elif fmt["quantized"]:
+            schemes = ("per_group",) if fmt["grouped"] else tuple(
+                s for r in fmt["routes"] for s in r["int8_schemes"])
+        else:
+            schemes = ("per_channel",)
         if self.int8_scheme is None:
             object.__setattr__(self, "int8_scheme", schemes[0])
         if self.int8_scheme not in INT8_SCHEMES or self.int8_scheme not in schemes:
-            raise ValueError("INT8 scheme %r: an s8 weight takes one of %s, an s4 weight per_group" % (
-                self.int8_scheme, INT8_SCHEMES))
-        if fmt["grouped"] or (fmt["quantized"] and self.int8_scheme == "per_group"
-                              and (self.group or self.scale_bytes)):
+            raise ValueError("INT8 scheme %r: an s8 weight takes one of %s, an s4 weight per_group, a %s weight "
+                             "%s" % (self.int8_scheme, INT8_SCHEMES, self.dtype, "/".join(schemes)))
+        if ggml:
+            if self.group == 0:
+                object.__setattr__(self, "group", fmt["group"])
+            if self.scale_bytes == 0:
+                object.__setattr__(self, "scale_bytes", fmt["scale_bytes"][0])
+            if self.group != fmt["group"]:
+                raise ValueError("a %s weight's scale groups are %d values of K, not %d" % (
+                    self.dtype, fmt["group"], self.group))
+        if fmt["grouped"] or ggml or (fmt["quantized"] and self.int8_scheme == "per_group"
+                                      and (self.group or self.scale_bytes)):
             if self.scale_bytes == 0:
                 object.__setattr__(self, "scale_bytes", 2 if fmt["grouped"] else 4)
             if self.group < 1 or self.group > self.k or self.k % self.group:
@@ -136,6 +173,12 @@ class Problem:
     def families(self) -> Tuple[str, ...]:
         """The kernel families of its format's routes, in route order."""
         return FAMILIES[self.dtype]
+
+    @property
+    def family(self) -> str:
+        """The family that plans it (native_family_plan of the problem): its GGML format's, else that of its
+        format's first route."""
+        return GGML_FAMILIES.get(self.dtype, self.families[0])
 
     @property
     def bf16(self) -> bool:
@@ -196,6 +239,12 @@ class Problem:
         over its element bits (2 over s4 weights)."""
         f = FORMATS[self.dtype]
         return f["src_bits"] // f["elem_bits"]
+
+    @property
+    def trace_key(self) -> Tuple[str, int, int, int]:
+        """The (dtype, N, K, group) of the shapes TSV rows of its weight (calls_by_m): its group where such a
+        row gives one (row_group_read), else 0."""
+        return (self.dtype, self.n, self.k, self.group if row_group_read(self.dtype) else 0)
 
     def key(self) -> str:
         """Identity string; Problem.parse(p.key()) == p."""
@@ -356,7 +405,10 @@ def _shape_rows(path: str, dtypes: Optional[Iterable[str]], skip_names: Iterable
                 continue
             n, k = int(row["n"]), int(row["k"])
             gs = 0
-            if FORMATS[dtype]["grouped"]:
+            if dtype in GGML_FAMILIES:
+                # A GGML format's groups are its own, not the default group of the import.
+                gs = int((row.get("group") or "").strip() or FORMATS[dtype]["group"])
+            elif row_group_read(dtype):
                 gs = int((row.get("group") or "").strip() or group)
                 gs = k if gs == -1 else gs
             lo = int(row.get("m_lo", "1") or 1)
@@ -428,7 +480,12 @@ def problems_from_shapes(shapes: Iterable[Shape], classes: List[MClass], threads
                 ms = [max(s.m_lo, min(c.reps[0], hi if hi is not None else c.reps[0]))]
             for m in ms:
                 extra = dict(attrs)
-                if FORMATS[s.dtype]["grouped"]:
+                if s.dtype in GGML_FAMILIES:
+                    # Its groups, scale type and scheme are its format's.
+                    extra["group"] = s.group
+                    for key in ("scale_bytes", "int8_scheme"):
+                        extra.pop(key, None)
+                elif FORMATS[s.dtype]["grouped"]:
                     extra["group"] = s.group
                 elif "scale_bytes" in extra:
                     del extra["scale_bytes"]
@@ -445,7 +502,8 @@ def rule_features(p: Problem, uarch: Any, hw: Any = None) -> Dict[str, float]:
     loader evaluates them).  esz is the bytes of a weight element of p's format (0.5 for s4),
     a_bytes counts the source at the bits the format's kernels read (4 for f32, 2 for bf16
     and f16, 1 for an s8 source), b_bytes and slab_l2 the weight at esz; group is the group
-    size of a format of group scales only (s4).
+    size of a format of group scales only (s4); ggml the GGML format's id (GGML_IDS), 0 for
+    another weight.
 
     uarch gives l2 / l3; hw (schema.Hardware) gives l3_threads / smt / cores (0 when None).
     """
@@ -476,4 +534,6 @@ def rule_features(p: Problem, uarch: Any, hw: Any = None) -> Dict[str, float]:
         # The library's feature is native_problem_t::wei_group_size, of a weight of a format
         # of group scales only.
         "group": float(p.group) if p.int4 else 0.0,
+        # native_problem_t::ggml: the GGML format's id (native_ggml_t), 0 for any other weight.
+        "ggml": float(GGML_IDS.get(p.dtype, 0)),
     }

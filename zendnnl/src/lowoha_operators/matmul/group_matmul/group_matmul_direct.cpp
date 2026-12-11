@@ -36,6 +36,7 @@
 #include "lowoha_operators/matmul/auto_tuner/auto_tuner.hpp"
 #include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
 #include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"

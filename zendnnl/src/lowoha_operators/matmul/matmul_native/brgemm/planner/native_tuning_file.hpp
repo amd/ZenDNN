@@ -26,6 +26,7 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -60,9 +61,9 @@ inline constexpr const char *kNativeMatchKeys[]
                 "epilogue", "int8_scheme", "trans_a", "dynamic", "has_bias"};
 inline constexpr int kNativeNumericMatchKeys = 6;
 inline constexpr int kNativeNamedMatchKeys = 5;
-/// The formats the dtype match key names, in its order: the table index
-/// holds the first four in two bits.  Every format of kNativeFormats, each
-/// once, so that a tuning file keys a weight of any of them.
+/// The formats the dtype match key names, in its order, before the GGML
+/// formats.  Every format of kNativeFormats, each once, so that a tuning file
+/// keys a weight of any of them.
 inline constexpr native_format_t kNativeDtypeFormats[]
         = {native_format_t::bf16, native_format_t::s8, native_format_t::f32,
                 native_format_t::s4, native_format_t::f16};
@@ -82,16 +83,23 @@ constexpr bool native_dtype_key_names_every_format() {
 static_assert(native_dtype_key_names_every_format(),
         "the dtype match key names every format once");
 
-constexpr std::array<const char *, std::size(kNativeDtypeFormats)>
+constexpr std::array<const char *,
+        std::size(kNativeDtypeFormats) + std::size(kNativeGgmlFormats)>
 native_dtype_names() {
-    std::array<const char *, std::size(kNativeDtypeFormats)> names {};
-    for (size_t i = 0; i < names.size(); ++i)
+    std::array<const char *,
+            std::size(kNativeDtypeFormats) + std::size(kNativeGgmlFormats)>
+            names {};
+    for (size_t i = 0; i < std::size(kNativeDtypeFormats); ++i)
         names[i] = native_format(kNativeDtypeFormats[i]).name;
+    for (size_t i = 0; i < std::size(kNativeGgmlFormats); ++i)
+        names[std::size(kNativeDtypeFormats) + i] = kNativeGgmlFormats[i].name;
     return names;
 }
 
 /// The names the named match keys dtype, src, dst, epilogue and int8_scheme
-/// take; dtype's are its formats', int8_scheme's the schemes' in the order of
+/// take; dtype's are its formats', then the GGML formats' in native_ggml_t
+/// order (a weight of a GGML format matches its format's name, not its
+/// storage format's), int8_scheme's the schemes' in the order of
 /// native_int8_scheme_t.
 inline constexpr auto kNativeDtypeNames = native_dtype_names();
 inline constexpr const char *kNativeSrcNames[]
@@ -111,12 +119,14 @@ static_assert(static_cast<int>(native_int8_scheme_t::per_channel) == 0
 /// bytes of a weight element of the weight's format (0.5 for s4, 2 for f16);
 /// a_bytes counts the source's elements at the bits the format's kernels
 /// read (1 for an s8 source, 2 for an f16 one), b_bytes and slab_l2 the
-/// weight's at esz; group is the match key's.
+/// weight's at esz; group is the match key's; ggml the GGML format of the
+/// weight (native_problem_t::ggml: its native_ggml_t, 0 for none), whose
+/// calls are its storage format's on every other feature.
 inline constexpr const char *kNativeRuleFeatures[] = {"m", "n", "k", "threads",
         "pack_nr", "bf16", "dynamic", "trans_a", "has_bias", "epilogue",
         "dst_bytes", "esz", "a_bytes", "b_bytes", "col_tiles", "m_per_thread",
         "n_per_thread", "flops_per_thread", "l2", "l3", "l3_threads", "smt",
-        "cores", "a_l3", "b_l3", "slab_l2", "group"};
+        "cores", "a_l3", "b_l3", "slab_l2", "group", "ggml"};
 inline constexpr const char *kNativeRuleOps[]
         = {"<", "<=", ">", ">=", "==", "!="};
 

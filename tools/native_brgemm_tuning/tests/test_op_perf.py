@@ -290,6 +290,32 @@ class TestHeadroom(unittest.TestCase):
         # A model trace's rows give each problem the calls at its M, not the shape's 105.
         self.assertEqual({Problem.parse(k).m: v for k, v in weights.items()}, {16: 100, 64: 5})
 
+    def test_calls_of_grouped_weights(self):
+        # Each problem takes the calls of its weight's rows, read with the group they give: a GGML format's own
+        # (Q8_0's too, stored as s8), an s4 row's (the import's when it names none, -1 one group over K); an s8
+        # row is read without a group, whatever its column says.
+        rows = [("q8_0", 4096, "", 11), ("q8_0", 32, "", 12), ("q4_0", 4096, "", 13), ("q4_k", 4096, "", 14),
+                ("s4", 4096, "64", 15), ("s4", 2048, "", 16), ("s4", 1024, "-1", 17), ("s8", 4096, "", 18),
+                ("s8", 2048, "128", 19), ("bf16", 4096, "", 20)]
+        tmp = tempfile.mkdtemp(prefix="nbt_group_calls_")
+        self.addCleanup(shutil.rmtree, tmp)
+        shapes = os.path.join(tmp, "shapes.tsv")
+        with open(shapes, "w") as f:
+            f.write("model\tname\tN\tK\twei\tcalls\tm_lo\tm_hi\tgroup\n")
+            f.writelines("m\tw%d\t4096\t%d\t%s\t%d\t1\t16\t%s\n" % (i, k, w, c, g)
+                         for i, (w, k, g, c) in enumerate(rows))
+        wd = os.path.join(tmp, "syn")
+        self.assertEqual(run("init", "--workdir", wd, "--shapes", shapes, "--m-classes", "2-16:16",
+                             "--threads", 32, "--backend", "synthetic")[0], 0)
+        with open(os.path.join(wd, "campaign.json")) as f:
+            camp = json.load(f)
+        probs = [Problem.from_dict(d) for d in camp["problems"]]
+        self.assertEqual({(p.dtype, p.k): camp["weights"].get(p.key()) for p in probs},
+                         {(w, k): c for w, k, _, c in rows})
+        self.assertEqual({(p.dtype, p.k): p.group for p in probs if p.group},
+                         {("q8_0", 4096): 32, ("q8_0", 32): 32, ("q4_0", 4096): 32, ("q4_k", 4096): 32,
+                          ("s4", 4096): 64, ("s4", 2048): 128, ("s4", 1024): 1024})
+
     def test_per_group_s8(self):
         from native_brgemm_tuning.candidates import builtin_plan
         from native_brgemm_tuning.problems import rule_features
@@ -471,6 +497,8 @@ class TestCalibration(unittest.TestCase):
             self.assertEqual(eval_rules(r, features(s8)), cfgs["s8"])
             # No s4 problem in the campaign, and M = 1 runs on the GEMV kernels.
             self.assertIn(eval_rules(r, features(s4)), ({}, None))
+            # The calibration of s8 reaches no Q8_0 call, whose weights it stores.
+            self.assertIn(eval_rules(r, features(Problem("q8_0", 8, 4096, 4096))), ({}, None))
             self.assertIn(eval_rules(r, features(Problem("bf16", 1, 4096, 4096))), ({}, None))
             # The values were measured on the campaign's team of 32: other teams keep the rules.
             for t in (16, 31, 33, 64):
@@ -506,6 +534,9 @@ class TestCalibration(unittest.TestCase):
         for p, d in ((bf, "bf16"), (s8, "s8"), (s4, "s4"), (Problem("f16", 8, 4096, 4096), "f16")):
             self.assertEqual(eval_rules(r, features(p)), every[d], d)
         self.assertIn(eval_rules(r, features(Problem("f32", 8, 4096, 4096))), ({}, None))
+        # The GGML formats are tuned apart: the calibration of their storage formats reaches none of their calls.
+        for d in problems_mod.GGML_FAMILIES:
+            self.assertIn(eval_rules(r, features(Problem(d, 8, 4096, 4096))), ({}, None), d)
         from op_perf_utility.matmul.calibrate import calibrate
 
         cal = calibrate(Ceilings(ceilings_doc()))
@@ -517,16 +548,27 @@ class TestCalibration(unittest.TestCase):
 
         # The conditions and splits of the dump's formats; each type's conditions hold for its
         # problems and no other type's, and the tree gives each type its own leaf.
+        g = calibration.NOT_GGML
+        self.assertEqual(g, ["ggml", "<=", 0.5])
         self.assertEqual(calibration.TYPE_WHEN, {
-            "s4": [["esz", "<=", 0.75]], "s8": [["esz", ">", 0.75], ["esz", "<=", 1.5]],
-            "bf16": [["esz", ">", 1.5], ["bf16", ">", 0.5]],
-            "f16": [["esz", ">", 1.5], ["bf16", "<=", 0.5], ["esz", "<=", 3.0]], "f32": [["esz", ">", 3.0]]})
-        self.assertEqual(calibration.TYPE_SPLITS, {
+            "s4": [["esz", "<=", 0.75], g], "s8": [["esz", ">", 0.75], ["esz", "<=", 1.5], g],
+            "bf16": [["esz", ">", 1.5], ["bf16", ">", 0.5], g],
+            "f16": [["esz", ">", 1.5], ["bf16", "<=", 0.5], ["esz", "<=", 3.0], g], "f32": [["esz", ">", 3.0], g]})
+        ggml = list(problems_mod.GGML_FAMILIES)
+        self.assertEqual(calibration.TYPE_SPLITS, {"feature": "ggml", "le": 0.5, "then": {
             "feature": "esz", "le": 1.5, "then": {"feature": "esz", "le": 0.75, "then": "s4", "else": "s8"},
             "else": {"feature": "bf16", "le": 0.5, "then": {"feature": "esz", "le": 3.0, "then": "f16", "else": "f32"},
-                     "else": "bf16"}})
-        dtypes = problems_mod.DTYPES
+                     "else": "bf16"}}, "else": ggml})
+        # The rules tell the formats apart; a GGML format's problems are its storage format's on every feature of
+        # the rules but ggml, so the other types' conditions exclude them, it has none and a calibration of it is
+        # refused.
+        dtypes = [d for d in problems_mod.DTYPES if d not in problems_mod.GGML_FAMILIES]
+        self.assertEqual(set(calibration.TYPE_WHEN), set(dtypes))
+        for rules in (None, {"kind": "ordered", "list": []}):
+            with self.assertRaises(ValueError):
+                calibration.with_rules(rules, {"q4_0": {"nr": 16}}, 32)
         probs = {d: Problem(d, 8, 4096, 4096, group=128 if problems_mod.FORMATS[d]["grouped"] else 0) for d in dtypes}
+        probs.update({d: Problem(d, 8, 4096, 4096) for d in ggml})
         for d, when in calibration.TYPE_WHEN.items():
             only = {"kind": "ordered", "list": [{"when": when, "config": {"nr": 16}}]}
             for o, p in probs.items():
@@ -535,6 +577,8 @@ class TestCalibration(unittest.TestCase):
         tree = {"kind": "tree", "root": calibration.type_tree(every)}
         for d in dtypes:
             self.assertEqual(eval_rules(tree, features(probs[d])), every[d], d)
+        for d in ggml:
+            self.assertEqual(eval_rules(tree, features(probs[d])), {}, d)
         # A format another matches in esz and bf16 has no conditions, nor a leaf of its own: a
         # calibration of either is refused, of another type kept.
         formats = list(problems_mod.FORMATS.values())
@@ -542,7 +586,11 @@ class TestCalibration(unittest.TestCase):
         when = calibration.type_when(formats + [twin])
         self.assertEqual(when, {d: w for d, w in calibration.TYPE_WHEN.items() if d != "s4"})
         splits = calibration.type_splits(formats + [twin])
-        self.assertEqual(splits["then"]["then"], ["s4", "x4"])
+        self.assertEqual(splits["then"]["then"]["then"], ["s4", "x4"])
+        # Without GGML formats the conditions and the tree are the plain types' alone.
+        plain = [problems_mod.FORMATS[d] for d in dtypes]
+        self.assertEqual(calibration.type_when(plain), {d: w[:-1] for d, w in calibration.TYPE_WHEN.items()})
+        self.assertEqual(calibration.type_splits(plain), calibration.TYPE_SPLITS["then"])
         with unittest.mock.patch.object(calibration, "TYPE_WHEN", when), \
                 unittest.mock.patch.object(calibration, "TYPE_SPLITS", splits):
             kept = calibration.with_rules(None, {"s8": {"cm_fma_lat": 4}}, 32)
@@ -551,6 +599,37 @@ class TestCalibration(unittest.TestCase):
             for rules in (None, {"kind": "ordered", "list": []}):
                 with self.assertRaises(ValueError):
                     calibration.with_rules(rules, {"s4": {"cm_fma_lat": 4}}, 32)
+
+    def test_rules_for_a_library_without_ggml(self):
+        from native_brgemm_tuning.rules import eval_rules
+        from native_brgemm_tuning.schema import Schema
+
+        # The dump of a library without the rule feature ggml (and so without GGML formats): its
+        # calibration rules have no GGML guard or split, which it would refuse, and its GGML calls
+        # take their storage format's rules, as it plans them; the dump's rules keep both.
+        doc = copy.deepcopy(SCHEMA.doc)
+        doc["features"] = [f for f in doc["features"] if (f["name"] if isinstance(f, dict) else f) != "ggml"]
+        del doc["ggml"]
+        older = Schema(doc)
+        self.assertNotIn("ggml", older.features)
+        self.assertFalse(set(older.formats) & set(problems_mod.GGML_FAMILIES))
+        cfgs = {"bf16": {"cm_fma_lat": 6}, "s8": {"cm_fma_lat": 4}}
+        trained = {"kind": "tree", "root": {"feature": "m", "le": 1, "then": {"config": {}}, "else": {
+            "feature": "k", "le": 8192, "then": {"config": {}}, "else": {"id": "c1", "config": {"nr": 16}}}}}
+        ordered = {"kind": "ordered", "list": [{"id": "c1", "when": [["m", ">=", 2], ["k", ">", 8192]],
+                                                "config": {"nr": 16}}]}
+        for rules in (None, trained, ordered):
+            self.assertTrue([e for e in E._check_rules(calibration.with_rules(rules, cfgs, 32), older) if "ggml" in e])
+            r = calibration.with_rules(rules, cfgs, 32, older.features)
+            self.assertEqual(E._check_rules(r, older), [])
+            self.assertNotIn('"ggml"', json.dumps(r))
+            self.assertEqual(eval_rules(r, features(Problem("bf16", 8, 4096, 4096))), cfgs["bf16"])
+            self.assertEqual(eval_rules(r, features(Problem("s8", 8, 4096, 4096))), cfgs["s8"])
+            self.assertEqual(eval_rules(r, features(Problem("q8_0", 8, 4096, 4096))), cfgs["s8"])
+            self.assertEqual(calibration.with_rules(rules, cfgs, 32, SCHEMA.features),
+                             calibration.with_rules(rules, cfgs, 32))
+        with self.assertRaises(ValueError):
+            calibration.with_rules(None, {"q4_0": {"nr": 16}}, 32, older.features)
 
     def test_plans_and_verify_under_rules(self):
         probs = [CHANGED[0], UNCHANGED[0]]

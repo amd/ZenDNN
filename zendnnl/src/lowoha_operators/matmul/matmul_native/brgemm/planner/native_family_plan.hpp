@@ -125,11 +125,15 @@ struct native_auto_schedule_t {
     native_schedule_terms_t terms;
 };
 
-/// What a family of kernels adds to the core's planning steps, a row per
-/// family on its engine.  A null member takes the core's step.
+/// What a family adds to the core's planning steps: a row per family of
+/// kernels on its engine, then a row per GGML format on the kernels of its
+/// storage format.  A null member takes the core's step.
 struct native_family_plan_t {
     native_kernel_kind_t kind;
     native_engine_t engine;
+    /// The name of the family of a GGML format, its descriptor's; nullptr for
+    /// a family of kernels, which kNativeFamilies names.
+    const char *name;
     /// The tile width from which a call of the rules takes tall_rows rows;
     /// 0: tile_rows at every width.
     int tall_cols;
@@ -217,8 +221,18 @@ constexpr native_family_plan_t native_rows_family_plan(
     return f;
 }
 
-/// The row of the family kind.
-const native_family_plan_t &native_family_plan(native_kernel_kind_t kind);
+/// The row of the family of the kernels of kind, which a GGML format's row
+/// takes the plan line of (native_plan_line.cpp).  A planning step takes the
+/// row of its problem (native_family_plan), the GGML format's for a GGML
+/// problem.
+const native_family_plan_t &native_kernel_family_plan(
+        native_kernel_kind_t kind);
+
+/// The row of the family that plans p on the kernels of kind, the family of
+/// p's route: the row of p's GGML format (native_problem_t::ggml), which
+/// plans every route of its storage format, else kind's.
+const native_family_plan_t &native_family_plan(
+        const native_problem_t &p, native_kernel_kind_t kind);
 
 /// Percent more output elements, and bytes read, the busiest workers of a
 /// route the cost model does not price may take under the rules' row groups

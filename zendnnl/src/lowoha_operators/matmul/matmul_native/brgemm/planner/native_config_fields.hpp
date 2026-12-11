@@ -124,6 +124,10 @@ extern const native_key_field_t
         kNativeInt8KeyFields[std::size(kNativeInt8Keys)];
 extern const native_key_field_t
         kNativeInt4KeyFields[std::size(kNativeInt4Keys)];
+extern const native_key_field_t
+        kNativeQ4_0KeyFields[std::size(kNativeQ4_0Keys)];
+extern const native_key_field_t
+        kNativeQ4_KKeyFields[std::size(kNativeQ4_KKeys)];
 
 } // namespace native
 } // namespace matmul

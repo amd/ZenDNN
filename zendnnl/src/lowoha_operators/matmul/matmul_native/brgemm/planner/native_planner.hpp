@@ -78,6 +78,10 @@ struct native_problem_t {
     /// The call's N where N above is its padded width (N not a multiple of
     /// the layout's blocks), else 0.
     int valid_n = 0;
+    /// The GGML format of a weight the unpack normalized (native_ggml_of):
+    /// the family that plans it and its name in the tuning file's dtype key;
+    /// none for every other weight.
+    native_ggml_t ggml = native_ggml_t::none;
 
     /// A weight of format id.
     bool is(native_format_t id) const {

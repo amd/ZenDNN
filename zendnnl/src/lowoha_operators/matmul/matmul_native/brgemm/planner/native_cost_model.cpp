@@ -421,7 +421,7 @@ native_plan_cost_t native_plan_cost(const native_plan_t &q,
             || q.n_tiles < 1 || q.m_blocks < 1)
         return out;
     const native_tile_inputs_t in = tile_inputs(q, p, uarch, hp);
-    const native_family_plan_t &fam = native_family_plan(route.family);
+    const native_family_plan_t &fam = native_family_plan(p, route.family);
     native_tile_terms_t terms;
     if (!(fam.tile_terms != nullptr
                         ? fam.tile_terms(q, p, uarch, hp, in, terms)

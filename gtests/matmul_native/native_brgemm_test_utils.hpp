@@ -47,14 +47,14 @@ using zendnnl::memory::status_t;
 namespace mm = zendnnl::lowoha::matmul;
 
 /// The machine a test of worked plans starts from: this CPU's detected model
-/// (its ISA, which the kernels of the plans follow) without the items that
-/// only its identity gives (UarchParams::int8_wide_dot), so that the examples
-/// hold on every CPU.  The test sets the caches, the L3 domain and the items
-/// it is about.
+/// (its ISA, which the kernels of the plans follow) without the flags that
+/// only its identity gives (UarchParams::flags), so that the examples hold on
+/// every CPU.  The test sets the caches, the L3 domain and the items it is
+/// about.
 inline zendnnl::lowoha::matmul::native::UarchParams native_example_uarch() {
     zendnnl::lowoha::matmul::native::UarchParams u
             = zendnnl::lowoha::matmul::native::detect_uarch();
-    u.int8_wide_dot = false;
+    u.flags = 0;
     return u;
 }
 

@@ -32,6 +32,7 @@
 #include <gtest/gtest.h>
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_machine.hpp"
@@ -46,6 +47,18 @@
 namespace {
 
 using namespace native_brgemm_test::tuning_plan;
+
+/// Whether a mask of the machine model's flags holds int8_wide_dot.
+bool wide_dot(uint32_t flags) {
+    return nat::native_has_flag(flags, nat::kNativeInt8WideDotFlag.id);
+}
+
+/// u with the flag int8_wide_dot set or cleared.
+nat::UarchParams with_wide_dot(nat::UarchParams u, bool on) {
+    const uint32_t bit = nat::native_flag_bit(nat::kNativeInt8WideDotFlag.id);
+    u.flags = on ? u.flags | bit : u.flags & ~bit;
+    return u;
+}
 
 /// Quads per K pass of an INT8 tile cw columns wide and rows tall, max_mr
 /// rows per call, under budget bytes: all of K unless the tile takes more
@@ -176,11 +189,10 @@ TEST(NativeTuningPlan, Int8WideCallsAndU8View) {
     plain.l3_detected = true;
     plain.family_l3_cores = 8;
     plain.l3_domain_cores = 32;
-    plain.int8_wide_dot = false;
-    nat::UarchParams wide = plain;
-    wide.int8_wide_dot = true;
-    EXPECT_FALSE(nat::native_machine(plain).int8_wide_dot);
-    EXPECT_TRUE(nat::native_machine(wide).int8_wide_dot);
+    plain = with_wide_dot(plain, false);
+    const nat::UarchParams wide = with_wide_dot(plain, true);
+    EXPECT_FALSE(wide_dot(nat::native_machine(plain).flags));
+    EXPECT_TRUE(wide_dot(nat::native_machine(wide).flags));
     // A model that prices kernels leaves it to the CPU: an entry that pins
     // the cost model's terms plans as those pins do without the model.
     const auto priced
@@ -192,8 +204,9 @@ TEST(NativeTuningPlan, Int8WideCallsAndU8View) {
         return u;
     };
     EXPECT_FALSE(
-            nat::native_machine(priced(plain, 3.7, 2.0, 2.0)).int8_wide_dot);
-    EXPECT_TRUE(nat::native_machine(priced(wide, 2.0, 2.0, 2.0)).int8_wide_dot);
+            wide_dot(nat::native_machine(priced(plain, 3.7, 2.0, 2.0)).flags));
+    EXPECT_TRUE(
+            wide_dot(nat::native_machine(priced(wide, 2.0, 2.0, 2.0)).flags));
 
     const nat::heuristic_params_t hp;
     const int pack = nat::kNativeLayoutPackNr;
@@ -439,10 +452,8 @@ TEST(NativeTuningPlan, Int8WideCallsAndU8View) {
 // and differs from the plan of the same machine without them only in what
 // the wide calls and the u8 view move.
 TEST(NativeTuningPlan, WideDotPlansAreLegal) {
-    nat::UarchParams plain = nat::detect_uarch();
-    plain.int8_wide_dot = false;
-    nat::UarchParams wide = plain;
-    wide.int8_wide_dot = true;
+    const nat::UarchParams plain = with_wide_dot(nat::detect_uarch(), false);
+    const nat::UarchParams wide = with_wide_dot(plain, true);
     const nat::heuristic_params_t hp;
     report_t report;
     size_t variant = 0, wide_plans = 0;
@@ -478,29 +489,118 @@ TEST(NativeTuningPlan, WideDotPlansAreLegal) {
 // the source of the model's rates as it is (the cost model prices as
 // before); any other value is a bad item.
 TEST(NativeTuningPlan, Int8WideDotIsAnItemOfTheMachineModel) {
-    nat::UarchParams u = nat::detect_uarch();
-    u.int8_wide_dot = false;
-    const nat::UarchParams before = u;
+    const nat::UarchParams before = with_wide_dot(nat::detect_uarch(), false);
+    nat::UarchParams u = before;
     std::string why;
     ASSERT_TRUE(nat::apply_native_uarch(u, "int8_wide_dot=1", why)) << why;
-    EXPECT_TRUE(u.int8_wide_dot);
-    EXPECT_TRUE(nat::native_machine(u).int8_wide_dot);
+    EXPECT_TRUE(wide_dot(u.flags));
+    EXPECT_TRUE(wide_dot(nat::native_machine(u).flags));
+    EXPECT_EQ(u.flags & ~nat::native_flag_bit(nat::kNativeInt8WideDotFlag.id),
+            before.flags);
     EXPECT_EQ(u.dot_source, before.dot_source);
     EXPECT_EQ(nat::native_dot_prices(u), nat::native_dot_prices(before));
     EXPECT_EQ(u.fma_ports, before.fma_ports);
     ASSERT_TRUE(nat::apply_native_uarch(u, "int8_wide_dot=0", why)) << why;
-    EXPECT_FALSE(u.int8_wide_dot);
+    EXPECT_FALSE(wide_dot(u.flags));
     // With an item of the rates the model prices, and the flag is as set.
     ASSERT_TRUE(nat::apply_native_uarch(u, "int8_ipc=3,int8_wide_dot=1", why))
             << why;
-    EXPECT_TRUE(u.int8_wide_dot);
+    EXPECT_TRUE(wide_dot(u.flags));
     EXPECT_TRUE(nat::native_dot_prices(u));
     for (const char *bad : {"int8_wide_dot=2", "int8_wide_dot=-1",
                  "int8_wide_dot=0.5", "int8_wide_dot=", "int8_wide_dot=yes"}) {
         nat::UarchParams v = before;
         EXPECT_FALSE(nat::apply_native_uarch(v, bad, why)) << bad;
-        EXPECT_FALSE(v.int8_wide_dot) << bad;
+        EXPECT_FALSE(wide_dot(v.flags)) << bad;
+        EXPECT_NE(why.find("int8_wide_dot=0|1"), std::string::npos) << why;
     }
+}
+
+// The CPUs of a flag set it at detection: those of its module's identity
+// rule and no other.  The registry finds a flag by its item's name.
+TEST(NativeTuningPlan, TheFlagsComeFromTheirModules) {
+    const nat::native_uarch_flag_desc_t &flag = nat::kNativeInt8WideDotFlag;
+    ASSERT_GE(flag.cpu_count, 1);
+    for (int i = 0; i < flag.cpu_count; ++i) {
+        const nat::native_cpu_models_t &cpus = flag.cpus[i];
+        nat::native_cpuid_identity_t id;
+        id.vendor_ebx = cpus.vendor_ebx;
+        id.family = cpus.family;
+        for (int model = cpus.model_min - 2; model <= cpus.model_max + 2;
+                ++model) {
+            id.model = model;
+            bool listed = false;
+            for (int j = 0; j < flag.cpu_count; ++j)
+                listed = listed || nat::native_cpu_of(flag.cpus[j], id);
+            EXPECT_EQ(
+                    listed, model >= cpus.model_min && model <= cpus.model_max)
+                    << model;
+            EXPECT_EQ(wide_dot(nat::native_cpu_flags(id)), listed) << model;
+        }
+        id.model = cpus.model_min;
+        id.family = cpus.family + 1;
+        EXPECT_EQ(wide_dot(nat::native_cpu_flags(id)),
+                nat::native_flag_of_cpu(flag, id));
+        id.family = cpus.family;
+        id.vendor_ebx = cpus.vendor_ebx + 1;
+        EXPECT_EQ(nat::native_cpu_flags(id), 0u);
+    }
+    const nat::native_uarch_flag_desc_t *named
+            = nat::native_uarch_flag_named("int8_wide_dot");
+    ASSERT_NE(named, nullptr);
+    EXPECT_EQ(named->id, nat::kNativeInt8WideDotFlag.id);
+    EXPECT_EQ(nat::native_uarch_flag_named("int8_wide"), nullptr);
+    EXPECT_EQ(wide_dot(nat::detect_uarch().flags),
+            wide_dot(nat::native_cpu_flags(nat::native_cpuid_identity())));
+    // The predicate of the INT8 module reads its flag.
+    EXPECT_TRUE(nat::native_int8_wide_dot(nat::native_flag_bit(flag.id)));
+    EXPECT_FALSE(nat::native_int8_wide_dot(0u));
+}
+
+// A flag lists up to kNativeMaxFlagCpus ranges of CPUs, each of a vendor and
+// of models in order, all of them counted: a second range sets the flag on
+// the CPUs of either, and the registry refuses a count past the ranges it
+// lists, a range past the count, a range of models out of order, a flag of
+// another row's id or name.
+TEST(NativeTuningPlan, AFlagListsItsRangesOfCpus) {
+    EXPECT_TRUE(nat::native_uarch_flags_agree(nat::kNativeUarchFlags));
+    nat::native_uarch_flag_desc_t two[] = {nat::kNativeInt8WideDotFlag};
+    two[0].cpus[1] = {nat::kNativeExtCacheVendor, 0x30, 0x10, 0x1F};
+    two[0].cpu_count = 2;
+    EXPECT_TRUE(nat::native_uarch_flags_agree(two));
+    nat::native_cpuid_identity_t id;
+    id.vendor_ebx = nat::kNativeExtCacheVendor;
+    id.family = 0x30;
+    id.model = 0x18;
+    EXPECT_TRUE(nat::native_flag_of_cpu(two[0], id));
+    id.model = 0x20;
+    EXPECT_FALSE(nat::native_flag_of_cpu(two[0], id));
+    id.family = two[0].cpus[0].family;
+    id.model = two[0].cpus[0].model_min;
+    EXPECT_TRUE(nat::native_flag_of_cpu(two[0], id));
+    nat::native_uarch_flag_desc_t uncounted[] = {two[0]};
+    uncounted[0].cpu_count = 1;
+    EXPECT_FALSE(nat::native_uarch_flags_agree(uncounted));
+    nat::native_uarch_flag_desc_t overcounted[] = {nat::kNativeInt8WideDotFlag};
+    overcounted[0].cpu_count = 2;
+    EXPECT_FALSE(nat::native_uarch_flags_agree(overcounted));
+    overcounted[0].cpu_count = nat::kNativeMaxFlagCpus + 1;
+    EXPECT_FALSE(nat::native_uarch_flags_agree(overcounted));
+    nat::native_uarch_flag_desc_t reversed[] = {nat::kNativeInt8WideDotFlag};
+    reversed[0].cpus[0].model_min = reversed[0].cpus[0].model_max + 1;
+    EXPECT_FALSE(nat::native_uarch_flags_agree(reversed));
+    nat::native_uarch_flag_desc_t none[] = {nat::kNativeInt8WideDotFlag};
+    none[0].cpus[0] = {};
+    none[0].cpu_count = 0;
+    EXPECT_TRUE(nat::native_uarch_flags_agree(none));
+    EXPECT_FALSE(nat::native_flag_of_cpu(none[0], id));
+    nat::native_uarch_flag_desc_t pair[]
+            = {nat::kNativeInt8WideDotFlag, nat::kNativeInt8WideDotFlag};
+    EXPECT_FALSE(nat::native_uarch_flags_agree(pair));
+    pair[1].id = static_cast<nat::native_uarch_flag_t>(1);
+    EXPECT_FALSE(nat::native_uarch_flags_agree(pair));
+    pair[1].name = "int8_other";
+    EXPECT_TRUE(nat::native_uarch_flags_agree(pair));
 }
 
 } // namespace

@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <limits>
 
+// BenchDNN reads this header with only the installed headers on its include
+// path, so it includes none of matmul_native's.
 #include "common/data_types.hpp"
 #include "lowoha_operators/reorder/reorder_format_tag.hpp"
 
@@ -29,6 +31,9 @@ namespace matmul {
 namespace native {
 
 using zendnnl::common::data_type_t;
+
+/// The weight formats of the registry (common/native_types.hpp).
+enum class native_format_t : uint8_t;
 
 /// Columns per block of every weight the layout rule places on the native
 /// layout.
@@ -79,43 +84,42 @@ struct native_layout_decision_t {
 /// Whether a native BRGEMM mode packs the weight in the native VNNI layout
 /// with pack_nr columns per block. Native when all hold:
 ///   * a CPU with AVX-512 F, BW, VL and DQ and FMA (native_base_isa);
-///   * wei bf16 with src bf16 on a CPU with AVX512-BF16, wei s8 with src
-///     u8 / s8 or wei s4 with src s8 on a CPU with AVX512-VNNI, wei f32
-///     with src f32, or wei f16 with src f16 (on AVX-512 F; the kernels
-///     of a CPU with AVX512-FP16 read the same layout);
+///   * a weight of a format of the layout (native_format_of), whose contract
+///     (native_contract_t, in the module of the format:
+///     formats/<fmt>/<fmt>_format.hpp) takes the source, on a CPU of its
+///     instruction set;
 ///   * N from 1 to kMaxNativeN, whose whole blocks of 32 columns an int
 ///     holds (a weight of N not a multiple of 32 is held padded with zero
 ///     columns to whole blocks), K >= 1, ldb >= (transB ? K : N);
-///   * bf16: K at most kMaxNativeBf16K, whose pairs the kernels offset in an
-///     int;
-///   * f16: K at most kMaxNativeF16K, whose steps of 16 an int holds;
-///   * s8: K whose whole quads an int holds (the int32 sums of a K past
-///     INT32_MAX / (255 * 128), kMaxSafeInt8AccumK, wrap for a dot product
-///     that does not fit int32), and per-group weight scales only over
-///     groups of whole K quads (a group size that divides K and is a
-///     multiple of 4);
-///   * s4: groups of whole K quads (one group over K without per-group
-///     weight scales) of at most kMaxSafeInt4GroupK values, and K at most
-///     kMaxNativeInt4K, whose whole octets an int holds.
+///   * K within the contract's bound, weight scale groups of its
+///     granularities within its bound of a group, and K whose whole words
+///     an int holds (native_max_layout_k) where the contract says so.
 native_layout_decision_t decide_native_layout(const native_layout_query_t &q);
 
 /// AVX-512 F, BW, VL and DQ and FMA: what the native kernels and epilogue
 /// use besides AVX512-BF16 / AVX512-VNNI (native_hw_t::base_isa).
 bool native_base_isa();
 
-/// Whether this host can execute the implicit BF16 native default. Kept as a
-/// named query for callers and tests that specifically exercise BF16.
+/// Whether this host can execute the implicit BF16 native default
+/// (native_default_isa of bf16). Kept as a named query for callers and tests
+/// that specifically exercise BF16.
 bool native_bf16_isa();
 
-/// Whether this host can execute the implicit INT8 native default.
+/// Whether this host can execute the implicit INT8 native default
+/// (native_default_isa of s8).
 bool native_int8_isa();
 
-/// Whether this host can use the implicit native default for wei_dtype.
-/// F32/F16 need the native base ISA, BF16 additionally needs AVX512-BF16,
-/// and S8/S4/U4 additionally need AVX512-VNNI. Dtypes without a native
-/// implementation return false. Explicit native requests remain authoritative
-/// and may report isa_unsupported instead.
+/// Whether this host can use the implicit native default for wei_dtype:
+/// native_format_isa of the format of its layout (the storage of its route,
+/// formats/native_weight_routes.hpp). Dtypes without a route return false.
+/// Explicit native requests remain authoritative and may report
+/// isa_unsupported instead.
 bool native_default_isa(data_type_t wei_dtype);
+
+/// Whether this host runs the kernels of format storage: the native base ISA
+/// and the instruction set of its contract (native_contract_t::isa, in the
+/// module of the format).
+bool native_format_isa(native_format_t storage);
 
 /// Resolve an input tag to the physical producer/consumer format. Automatic
 /// A16W4 stays on AOCL-DLP; every other implicit supported contract is

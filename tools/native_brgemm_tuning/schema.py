@@ -38,7 +38,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 BEGIN_MARK = "BEGIN NATIVE TUNING SCHEMA"
 END_MARK = "END NATIVE TUNING SCHEMA"
@@ -52,16 +52,41 @@ INT8_SCHEME = "per_channel"
 
 
 def fixture_tables() -> Dict[str, Any]:
-    """The formats, families and match keys of fixtures/schema_dump.json."""
+    """The formats, GGML formats, families, match keys and flags of the machine model of
+    fixtures/schema_dump.json."""
     if not _FIXTURE_TABLES:
         with open(FIXTURE, encoding="utf-8") as f:
             fixture = json.load(f)
         _FIXTURE_TABLES.update({k: fixture[k] for k in ("formats", "families", "match_keys")})
+        _FIXTURE_TABLES["ggml"] = fixture.get("ggml", [])
+        _FIXTURE_TABLES["flags"] = fixture["tuning_file"]["uarch_keys"]["flags"]
     return _FIXTURE_TABLES
 
 
+def ggml_formats(formats: Sequence[Dict[str, Any]], ggml: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The GGML formats of a dump's ggml block as formats of the dump: each its storage format's (its routes,
+    kernels and layout), with its own name, the family that plans it, the group of its weight scales, its blocks,
+    the bytes of its scales and its affine term."""
+    by_name = {f["name"]: f for f in formats}
+    out = []
+    for g in ggml:
+        f = dict(by_name[g["storage"]])
+        f.update({"name": g["name"], "storage": g["storage"], "family": g["family"], "group": g["group"],
+                  "block": g["block"], "scale_bytes": [g["scale_bytes"]], "offset": g["offset"]})
+        out.append(f)
+    return out
+
+
+def fixture_formats() -> List[Dict[str, Any]]:
+    """The formats of fixtures/schema_dump.json, then its GGML formats (ggml_formats)."""
+    tables = fixture_tables()
+    return list(tables["formats"]) + ggml_formats(tables["formats"], tables["ggml"])
+
+
 _FIXTURE_TABLES: Dict[str, Any] = {}
-_FORMATS = {f["name"]: f for f in fixture_tables()["formats"]}
+_FORMATS = {f["name"]: f for f in fixture_formats()}
+# The weight types of the GGML formats (native_ggml_t), by name, and the family that plans each.
+GGML_FAMILIES = {g["name"]: g["family"] for g in fixture_tables()["ggml"]}
 # Weight types as the dtype match key names them, in its order.
 WEIGHT_DTYPES = tuple(fixture_tables()["match_keys"]["dtype"])
 # The planner's kernel kinds (native_kernel_kind_t), the families of the formats' routes:
@@ -101,9 +126,11 @@ MODEL_ACCEL_KEYS = tuple("accel_%s_rate" % o for o in ACCEL_OPS) + tuple(MODEL_A
 # The schema dump's names of the other terms in uarch.accel (beside its rate per op), by item.
 DUMP_ACCEL_TERMS = {"accel_lat": "latency", "accel_drain": "drain", "accel_panel": "panel",
                     "accel_session": "session", "accel_smt_pct": "smt_pct"}
-# The items of the machine's identity (kNativeUarchInt8WideDotKey), 0 or 1 each: no rate of the cost model, so
-# one leaves the source of the model's rates as it is.
-MODEL_FLAG_KEYS = ("int8_wide_dot",)
+# The flags of the machine model, the items of the machine's identity (kNativeUarchFlags, each declared by the
+# module of the type whose rules read it, as the family module of the tuner that mirrors those rules declares its
+# name in FLAGS), 0 or 1 each: no rate of the cost model, so one leaves the source of the model's rates as it is.
+# The fixture's (uarch_keys.flags of the dump's tuning file).
+MODEL_FLAG_KEYS = tuple(fixture_tables()["flags"])
 MODEL_KEYS = (tuple("%s_%s" % (p, f) for p in DOT_PATHS for f in MODEL_PATH_FIELDS) + MODEL_MEMORY_KEYS
               + MODEL_FLAG_KEYS + MODEL_ACCEL_KEYS)
 # Version 2 hardware keys, in the order the loader checks them.
@@ -586,7 +613,7 @@ class Uarch:
                  mem_cycles: int = 0, stream_cycles: int = 0, accel: Optional[Dict[str, float]] = None,
                  cpuset_cpus: int = 0, place_cores: Sequence[int] = (), domain_assumed: bool = False,
                  cpuset_cores: int = 0, set_domain: int = 0, machine_cores: int = 0, machine_domain: int = 0,
-                 int8_wide_dot: bool = False):
+                 flags: Iterable[str] = ()):
         self.l1d_bytes = l1d_bytes
         self.l2_bytes = l2_bytes
         self.l3_bytes = l3_bytes
@@ -626,10 +653,13 @@ class Uarch:
         self.set_domain = set_domain
         self.machine_cores = machine_cores
         self.machine_domain = machine_domain
-        # UarchParams::int8_wide_dot: the CPU is one whose INT8 dot products were measured to issue well
-        # beyond its other paths' rate, by its identity or the item of that name (MODEL_FLAG_KEYS); the plan
-        # reads it as a machine condition (plan.Machine.int8_wide_dot).
-        self.int8_wide_dot = bool(int8_wide_dot)
+        # UarchParams::flags: the flags of the machine model set (of MODEL_FLAG_KEYS), by the CPU's identity or
+        # the item of that name; the rules of the types that declare them read them (plan.Machine.flags).
+        self.flags: FrozenSet[str] = frozenset(flags)
+
+    def has(self, flag: str) -> bool:
+        """native_has_flag: whether the flag of the machine model named flag is set."""
+        return flag in self.flags
 
     @property
     def priced(self) -> bool:
@@ -671,7 +701,7 @@ class Uarch:
         elif d.get("fma_ports") is not None:
             u.dot = {p: v._replace(ipc=float(u.fma_ports)) for p, v in DEFAULT_DOT.items()}
             u.dot_source = "fma_ports"
-        u.int8_wide_dot = bool(d.get("int8_wide_dot"))
+        u.flags = frozenset(k for k in MODEL_FLAG_KEYS if d.get(k))
         # The accel terms the model's items set (uarch.accel); a zero term is one no item set.
         accel = d.get("accel")
         if isinstance(accel, dict):
@@ -693,8 +723,8 @@ class Uarch:
 
     def with_overrides(self, text: str) -> "Uarch":
         """A copy with "field=value,..." applied (e.g. "family_l3_cores=8"), the machine model's
-        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n", "stream_cycles=n", the items of the machine's identity
-        (MODEL_FLAG_KEYS, "int8_wide_dot=0|1", which leave the source of the rates as it is) and the accel terms
+        "<path>_ipc=v", "<path>_lat=n", "mem_cycles=n", "stream_cycles=n", the flags of the machine model
+        (MODEL_FLAG_KEYS, "<flag>=0|1", which leave the source of the rates as it is) and the accel terms
         (MODEL_ACCEL_KEYS) as ZENDNNL_MATMUL_NATIVE_UARCH takes them, and fma_ports, which sets every path's
         ipc.  As the library, it refuses an empty item, a space inside an item and a number that is not
         finite or out of its range."""
@@ -702,7 +732,7 @@ class Uarch:
                   mem_cycles=self.mem_cycles, stream_cycles=self.stream_cycles, accel=self.accel,
                   cpuset_cpus=self.cpuset_cpus, place_cores=self.place_cores, domain_assumed=self.domain_assumed,
                   cpuset_cores=self.cpuset_cores, set_domain=self.set_domain, machine_cores=self.machine_cores,
-                  machine_domain=self.machine_domain, int8_wide_dot=self.int8_wide_dot)
+                  machine_domain=self.machine_domain, flags=self.flags)
         dot_set = False
         for item in [t.strip(" \t") for t in text.split(",")] if text.strip() else []:
             k, eq, v = item.partition("=")
@@ -744,7 +774,7 @@ class Uarch:
                     value = _uarch_number(v)
                     if value not in (0, 1):
                         raise ValueError(item)
-                    setattr(u, k, value == 1)
+                    u.flags = u.flags | {k} if value == 1 else u.flags - {k}
                     continue
                 if not eq or k not in self.FIELDS:
                     raise ValueError(item)
@@ -782,7 +812,7 @@ class Uarch:
         d["mem_cycles"] = self.mem_cycles
         d["stream_cycles"] = self.stream_cycles
         d["priced"] = self.priced
-        d["int8_wide_dot"] = self.int8_wide_dot
+        d.update((k, k in self.flags) for k in MODEL_FLAG_KEYS)
         d["accel"] = dict({"rate": {o: float(self.accel.get("accel_%s_rate" % o, 0.0)) for o in ACCEL_OPS}},
                           **{name: int(self.accel.get(k, 0)) for k, name in DUMP_ACCEL_TERMS.items()},
                           priced=self.accel_priced)
@@ -817,7 +847,9 @@ class Schema:
         self.int8_wide_cols = int(wide.get("cols") or 0)
         self.int8_wide_max_mr = int(wide.get("max_mr") or 0)
         tables = _descriptions(doc)
-        self.formats = {f.name: f for f in map(Format, tables["formats"])}
+        ggml = doc.get("ggml") if doc.get("formats") else fixture_tables()["ggml"]
+        self.formats = {f.name: f for f in map(Format, list(tables["formats"])
+                                               + ggml_formats(tables["formats"], ggml or []))}
         self.families = {f.name: f for f in map(Family, tables["families"])}
         hw = doc.get("hw") or doc.get("hardware") or doc.get("native_hw")
         self.hw = Hardware(hw) if hw else None
@@ -845,6 +877,19 @@ class Schema:
             return self.key_map[name]
         except KeyError:
             raise SchemaError("unknown config key %r" % (name,))
+
+    def check_problems(self, problems: Iterable[Any]) -> None:
+        """SchemaError, naming the schema, for problems of weight types it does not hold: the GGML formats of a
+        problem list that a dump of a library without them (no ggml block) does not describe, which its library
+        plans as calls of their storage formats."""
+        missing = sorted({p.dtype for p in problems if p.dtype not in self.formats})
+        if not missing:
+            return
+        ggml = [d for d in missing if d in GGML_FAMILIES]
+        raise SchemaError("the schema %s holds no weight type %s%s: tune them with the schema dump of a library "
+                          "that has them, or leave out their problems" % (
+                              self.source, ", ".join(missing),
+                              " (GGML formats: its dump has no ggml block of %s)" % ", ".join(ggml) if ggml else ""))
 
     def caps(self, kind: str, nr: int, scheme: Optional[str] = None) -> Optional[KernelCaps]:
         """native_kernel_registry_t::caps: the kernels of kind at width nr; for INT8 and INT4

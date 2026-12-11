@@ -34,7 +34,8 @@ inline constexpr int kMaxSafeInt4GroupK
         = std::numeric_limits<int32_t>::max() / (128 * 8);
 
 /// The s4 format: two nibble planes of the weight plus 8, a K octet a word;
-/// weight scales in groups along K only.
+/// weight scales in groups along K only; its group kernels (the INT4 group
+/// tile and GEMV) apply a GGML format's f32 offset per group.
 inline constexpr native_format_desc_t kNativeS4Format = {native_format_t::s4,
         "s4", data_type_t::s4,
         {4, INT8_VNNI_GRP, 8, 2, native_encode_t::nibble_offset, false},
@@ -52,7 +53,8 @@ inline constexpr native_format_desc_t kNativeS4Format = {native_format_t::s4,
                 native_place_t::caller, "an s4 weight with zero points",
                 "an s4 weight with a source zero point",
                 "an s4 weight with weight scales other than {G, N}",
-                kNativeFloatScales, true},
+                kNativeFloatScales, true,
+                native_offset_bit(native_offset_t::group_f32)},
         {true, false, native_prepack_t::none}};
 
 } // namespace native

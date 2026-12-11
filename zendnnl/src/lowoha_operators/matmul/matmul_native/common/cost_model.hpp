@@ -116,15 +116,15 @@ struct UarchParams {
     /// SMT siblings share; 0 when unknown.  detect_uarch() leaves it 0: only
     /// the native BRGEMM plan reads it (native_plan_uarch).
     int physical_cores;
-    /// The CPU is one whose INT8 dot products (VPDPBUSD) were measured to
-    /// issue well beyond its other paths' rate, where a kernel that
-    /// broadcasts or flips its source once per two of them loses to the
-    /// rate of those.  Only the CPU's identity gives it: detect_uarch() sets
-    /// it for AMD family 1Ah models 50h-5Fh, and the item int8_wide_dot of
-    /// ZENDNNL_MATMUL_NATIVE_UARCH or of a tuning file's machine model for
-    /// any machine.  One reader: the native BRGEMM plan's machine traits
-    /// (native_machine_t::int8_wide_dot).
-    bool int8_wide_dot;
+    /// The flags of the machine model, a bit per native_uarch_flag_t
+    /// (native_has_flag): facts of the CPU's identity that no rate of the
+    /// cost model gives, each declared by the module of the type whose rules
+    /// read it (brgemm/families/native_uarch_flags.hpp).  detect_uarch() sets
+    /// those of the CPU's identity, and an item <flag>=0|1 of
+    /// ZENDNNL_MATMUL_NATIVE_UARCH or of a tuning file's machine model sets
+    /// one for any machine; the native BRGEMM plan reads them
+    /// (native_machine_t::flags).
+    uint32_t flags;
 
     UarchParams()
         : l1d_bytes(32768)
@@ -147,7 +147,7 @@ struct UarchParams {
         , mem_cycles(0)
         , stream_cycles(0)
         , physical_cores(0)
-        , int8_wide_dot(false) {}
+        , flags(0) {}
 };
 
 /// Whether the cost model prices kernels at u.dot's dot products a cycle: a
@@ -165,6 +165,10 @@ struct native_cpuid_identity_t {
     int stepping = -1;
 };
 native_cpuid_identity_t native_cpuid_identity();
+
+/// CPUID leaf 0's EBX of the vendor whose CPUs report their caches in leaf
+/// 0x8000001D (the others in leaf 4).
+inline constexpr uint32_t kNativeExtCacheVendor = 0x68747541u;
 
 /// The cache fields of p from the sizes CPUID reports, 0 for a level it
 /// does not report: a reported size as is; for an unreported L1d or L2 the

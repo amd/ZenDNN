@@ -280,7 +280,9 @@ It is also selected by `lowoha_algo == native_brgemm_blocked` or
   default route reads it. It keeps the native error instead when its
   arguments are wrong (ldb checked against a weight row of the caller's
   layout), when its buffer holds an image a native call wrote in place,
-  and for the forms `kept_from_default_route` lists, which the default route
+  and for the forms `kept_from_default_route` lists (with the gaps of each
+  weight type, `default_gap` of its route in its format's module,
+  `formats/<fmt>/<fmt>_route.cpp`), which the default route
   computes wrongly or does not implement (in a build without AOCL-DLP also
   what `kept_in_this_build` adds for the reference kernel). Flag a hand-back of a form without a test that
   compares its dst with an independent model, and a kept form whose error

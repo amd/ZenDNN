@@ -38,7 +38,7 @@ inline constexpr native_format_desc_t kNativeBf16Format = {
                         "a bf16 weight of K past the bf16 kernels' "
                         "int offsets"},
                 nullptr, kNativeNoLimit, nullptr, native_place_t::caller,
-                nullptr, nullptr, nullptr, 0, false},
+                nullptr, nullptr, nullptr, 0, false, 0},
         {true, true, native_prepack_t::bf16}};
 
 } // namespace native

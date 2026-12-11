@@ -46,6 +46,7 @@ set(matmul_native_common_headers
   native_int8_scheme.hpp
   native_numerics.hpp
   native_types.hpp
+  native_uarch_flag_desc.hpp
   cost_model.hpp
   kernel_cache.hpp
   avx512_math.hpp

@@ -32,6 +32,7 @@ from helpers import (ACCEL, ACCEL_INT8, ACCEL_ROW_BYTES, ACCEL_ROWS, BF16_SLABS,
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import problems as P  # noqa: E402
+from native_brgemm_tuning import schema as S  # noqa: E402
 from native_brgemm_tuning.backends import synthetic  # noqa: E402
 from native_brgemm_tuning.candidates import parse_settings, value_choices  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
@@ -903,9 +904,21 @@ class TestFamilies(unittest.TestCase):
 
     def test_the_formats_kernels(self):
         for d in P.DTYPES:
-            p = Problem(d, 8, 4096, 4096, group=128 if P.FORMATS[d]["grouped"] else 0)
+            ggml, grouped = d in S.GGML_FAMILIES, P.FORMATS[d]["grouped"]
+            p = Problem(d, 8, 4096, 4096, int8_scheme="per_group" if ggml else None,
+                        group=(P.FORMATS[d]["group"] if ggml else 128) if grouped else 0,
+                        scale_bytes=P.FORMATS[d]["scale_bytes"][0] if ggml and grouped else 0)
             self.assertEqual(p.families, tuple(r["family"] for r in P.FORMATS[d]["routes"]), d)
             self.assertEqual((p.bf16, p.f32, p.f16), (d == "bf16", d == "f32", d == "f16"), d)
+            # A GGML format runs on the kernels of its storage format, planned by its own family.
+            if ggml:
+                self.assertEqual(p.families, Problem(P.FORMATS[d]["storage"], 8, 4096, 4096,
+                                                     int8_scheme=p.int8_scheme, group=p.group,
+                                                     scale_bytes=p.scale_bytes).families, d)
+                # The GGML format's calls are per-group over its groups with its scale type.
+                self.assertEqual((p.int8_scheme, p.group, p.scale_bytes),
+                                 ("per_group", P.FORMATS[d]["group"], P.FORMATS[d]["scale_bytes"][0]), d)
+                self.assertEqual(p.family, S.GGML_FAMILIES[d], d)
         # A format of the dump on the F16 kernels is an f16 weight whatever its name.
         twin = dict(P.FORMATS["f16"], name="x16")
         with unittest.mock.patch.object(P, "DTYPES", P.DTYPES + ("x16",)), \
@@ -1156,26 +1169,35 @@ class TestLibraryPlans(unittest.TestCase):
 
     def test_every_case_is_in_its_familys_fixture(self):
         # The families of the weight types are the fixtures'; each fixture holds both sets of the draws of
-        # plan_cases.py, and the cases of the families make up each draw.
+        # plan_cases.py (a family of a GGML format, those of the GGML draw), and the cases of the families make up
+        # each draw.
         self.assertEqual({plan_cases.family_of(d) for d in P.DTYPES}, set(plan_cases.FAMILIES))
-        for name, seed, count, nb in (("main", plan_cases.SEED, plan_cases.COUNT, False),
-                                      ("nb", plan_cases.NB_SEED, plan_cases.NB_COUNT, True)):
-            cs = plan_cases.cases(seed, count, nb=nb)
-            for family in plan_cases.FAMILIES:
+        for name, seed, count, nb, draw in (
+                ("main", plan_cases.SEED, plan_cases.COUNT, False, ""),
+                ("nb", plan_cases.NB_SEED, plan_cases.NB_COUNT, True, ""),
+                ("main", plan_cases.GGML_SEED, plan_cases.GGML_COUNT, False, "ggml"),
+                ("nb", plan_cases.GGML_NB_SEED, plan_cases.GGML_NB_COUNT, True, "ggml")):
+            cs = plan_cases.ggml_cases(seed, count, nb) if draw else plan_cases.cases(seed, count, nb=nb)
+            families = [f for f in plan_cases.FAMILIES if (f in plan_cases.GGML_FAMILIES) == bool(draw)]
+            for family in families:
                 fx = plan_cases.load_fixture(family)
                 self.assertEqual((fx["family"], list(fx)[2:]), (family, list(plan_cases.SETS)), family)
-                self.assertEqual((fx[name]["seed"], fx[name]["count"]), (seed, count), (family, name))
-            self.assertEqual(sum(len(plan_cases.family_cases(cs, f)) for f in plan_cases.FAMILIES), count, name)
+                self.assertEqual((fx[name]["seed"], fx[name]["count"], fx[name].get("draw", "")), (seed, count, draw),
+                                 (family, name))
+            self.assertEqual(sum(len(plan_cases.family_cases(cs, f)) for f in families), count, (name, draw))
 
     def test_every_kind_of_case_is_a_sizable_share(self):
         # The families' case counts make up those of the draw, where every kind of case, and every weight
         # type, is a sizable share of the cases.
-        totals = {}
-        for family in plan_cases.FAMILIES:
-            for kind, n in plan_cases.load_fixture(family)["main"]["cases"].items():
-                totals[kind] = totals.get(kind, 0) + n
-        self.assertEqual(totals, plan_cases.case_counts(plan_cases.cases()))
-        self.assertGreater(min(totals.values()), 1000)
+        for ggml, cs in ((False, plan_cases.cases()), (True, list(plan_cases.ggml_cases()))):
+            totals = {}
+            for family in [f for f in plan_cases.FAMILIES if (f in plan_cases.GGML_FAMILIES) == ggml]:
+                for kind, n in plan_cases.load_fixture(family)["main"]["cases"].items():
+                    totals[kind] = totals.get(kind, 0) + n
+            counts = plan_cases.case_counts(cs)
+            self.assertEqual(totals, {k: n for k, n in counts.items() if k in totals}, ggml)
+            self.assertEqual(sum(n for k, n in counts.items() if k not in totals), 0, ggml)
+            self.assertGreater(min(totals.values()), 1000, ggml)
 
     def test_cases_of_other_domains(self):
         # The set of L3 domains of 4, 6, 7 and 12 cores, which no fixture holds: the same draw each time, at teams of

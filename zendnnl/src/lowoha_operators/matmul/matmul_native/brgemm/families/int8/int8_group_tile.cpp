@@ -26,7 +26,6 @@
 
 #include "common/data_types.hpp"
 #include "common/zendnnl_compat.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int4_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/int8/native_int8_ukernel.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/avx512_math.hpp"

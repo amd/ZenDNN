@@ -14,27 +14,50 @@
 # * limitations under the License.
 # *******************************************************************************/
 
-# Weight formats of the native BRGEMM: a module per format (its descriptor
-# and its decode), gathered by the registry
+# Weight formats of the native BRGEMM: a module per format (its descriptor,
+# its decode and the routes of its weight type besides the native BRGEMM),
+# gathered by the registries, and a module per GGML format over its storage
+# format, gathered by the GGML registry
+set(sources
+  native_int8_source_route.cpp
+  bf16/bf16_route.cpp
+  f16/f16_route.cpp
+  f32/f32_route.cpp
+  s4/s4_route.cpp
+  s8/s8_route.cpp)
+
 set(headers
   native_decodes.hpp
   native_formats.hpp
+  native_ggml_formats.hpp
+  native_int8_source_route.hpp
+  native_weight_routes.hpp
   bf16/bf16_format.hpp
+  bf16/bf16_route.hpp
   f16/f16_format.hpp
+  f16/f16_route.hpp
   f32/f32_format.hpp
+  f32/f32_route.hpp
+  q4_0/q4_0_format.hpp
+  q4_k/q4_k_format.hpp
+  q8_0/q8_0_format.hpp
   s4/s4_decode.hpp
   s4/s4_format.hpp
+  s4/s4_route.hpp
   s8/s8_decode.hpp
-  s8/s8_format.hpp)
+  s8/s8_format.hpp
+  s8/s8_route.hpp)
 
 if(ZENDNNL_LIB_BUILD_ARCHIVE)
   target_sources(zendnnl_archive
+    PRIVATE ${sources}
     PRIVATE FILE_SET zendnnl_pvt_headers
             TYPE HEADERS FILES ${headers})
 endif()
 
 if(ZENDNNL_LIB_BUILD_SHARED)
   target_sources(zendnnl
+    PRIVATE ${sources}
     PRIVATE FILE_SET zendnnl_pvt_headers
             TYPE HEADERS FILES ${headers})
 endif()

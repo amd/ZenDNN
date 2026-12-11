@@ -30,6 +30,8 @@
 
 #include "ggml_weight_unpack.hpp"
 #include "lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
 #else
@@ -288,6 +290,48 @@ static size_t ggml_s4_sym_quant_weight_capacity(int64_t N, int64_t K) {
     return capacity;
 }
 
+// The mark the unpack leaves on a weight of block format ggml_type.
+uint8_t ggml_block_mark(int ggml_type) {
+    if (ggml_type == kGgmlBlockQ4_K) return kGgmlTypeQ4_K;
+    return ggml_type == kGgmlBlockQ4_0 ? kGgmlTypeQ4_0 : kGgmlTypeQ8_0;
+}
+
+// Bytes of the native BRGEMM's image of an N x K weight of the GGML format of
+// mark, stored as wei: the layout of its storage format where the native
+// BRGEMM serves the format's single calls and rewrites its storage format's
+// weights in place (native_ggml_desc_t::dense_native and the storage
+// format's cache.in_place); 0 for any other format or a weight the layout
+// does not hold.
+size_t ggml_native_image_bytes(
+        uint8_t mark, data_type_t wei, int64_t N, int64_t K) {
+    const native::native_ggml_t id = native::native_ggml_of(mark, wei);
+    if (id == native::native_ggml_t::none) return 0;
+    const native::native_ggml_desc_t &g = native::native_ggml(id);
+    if (!g.dense_native || !native::native_format(g.storage).cache.in_place)
+        return 0;
+    if (N < 1 || K < 1 || N > std::numeric_limits<int>::max()
+            || K > std::numeric_limits<int>::max())
+        return 0;
+    const int n = static_cast<int>(N), k = static_cast<int>(K);
+    if (!native::native_layout_fits(wei, k, n, native::kNativeLayoutPackNr))
+        return 0;
+    return native::native_packed_bytes(wei, k, n, native::kNativeLayoutPackNr);
+}
+
+// Writable weight capacity of an N x K weight of block format ggml_type: the
+// default route's images of it (ggml_sym_quant_weight_capacity,
+// ggml_s4_sym_quant_weight_capacity) and the native BRGEMM's
+// (ggml_native_image_bytes).  Scales sit AFTER this capacity.
+size_t ggml_weight_capacity(int ggml_type, int64_t N, int64_t K) {
+    const bool s4 = ggml_type == kGgmlBlockQ4_0 || ggml_type == kGgmlBlockQ4_K;
+    const size_t capacity = s4 ? ggml_s4_sym_quant_weight_capacity(N, K)
+                               : ggml_sym_quant_weight_capacity(N, K);
+    const size_t native_bytes
+            = ggml_native_image_bytes(ggml_block_mark(ggml_type),
+                    s4 ? data_type_t::s4 : data_type_t::s8, N, K);
+    return std::max(capacity, align_up(native_bytes));
+}
+
 // Unpack a GGML block-quantized weight into a freshly-allocated buffer laid out
 // as [ raw weights, with writable capacity >= the matching sym-quant blocked
 // size | bf16 scales ({K/32, N}) ].  Q8_0 (ggml_type 8) unpacks straight to s8.
@@ -320,9 +364,7 @@ static status_t ggml_unpack_to_s8_buffer(const void *weight, int64_t N,
     // Q4_K stores a second {K/32, N} table, the per-group offset, as f32.
     const size_t min_bytes = q4k ? ggml_scale_bytes(N, K, false) : 0;
     const size_t meta_bytes = scale_bytes + min_bytes;
-    const size_t weight_capacity = (ggml_type == kGgmlBlockQ4_0 || q4k)
-            ? ggml_s4_sym_quant_weight_capacity(N, K)
-            : ggml_sym_quant_weight_capacity(N, K);
+    const size_t weight_capacity = ggml_weight_capacity(ggml_type, N, K);
     const size_t canon_size = align_up(weight_capacity + meta_bytes);
 
     void *canon = zendnnl_aligned_alloc(64, canon_size);
@@ -392,6 +434,16 @@ static status_t ggml_unpack_to_s8_buffer(const void *weight, int64_t N,
 }
 
 } // anonymous namespace
+
+size_t ggml_unpack_weight_capacity(uint8_t mark, int64_t N, int64_t K) {
+    if (mark == kGgmlTypeQ4_K)
+        return ggml_weight_capacity(kGgmlBlockQ4_K, N, K);
+    if (mark == kGgmlTypeQ4_0)
+        return ggml_weight_capacity(kGgmlBlockQ4_0, N, K);
+    if (mark == kGgmlTypeQ8_0)
+        return ggml_weight_capacity(kGgmlBlockQ8_0, N, K);
+    return 0;
+}
 
 namespace {
 size_t quant_param_nelems(const std::vector<int64_t> &dims) {
@@ -809,9 +861,7 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
     const bool keep_packed_s4
             = ggml_type == kGgmlBlockQ4_0 || ggml_type == kGgmlBlockQ4_K;
     const bool q4k = ggml_type == kGgmlBlockQ4_K;
-    const size_t weight_capacity = keep_packed_s4
-            ? ggml_s4_sym_quant_weight_capacity(N, K)
-            : ggml_sym_quant_weight_capacity(N, K);
+    const size_t weight_capacity = ggml_weight_capacity(ggml_type, N, K);
 
     Key_matmul cache_key(trans == 't', static_cast<unsigned int>(K),
             static_cast<unsigned int>(N), static_cast<unsigned int>(ldb),
@@ -877,10 +927,11 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
     params.packing.pack_format_b = 0;
     params.packing.is_superblock = false;
     params.dtypes.wei = keep_packed_s4 ? data_type_t::s4 : data_type_t::s8;
-    // Q4_K must stay identifiable after the packed flag is cleared: the s4
-    // kernel reads wei_zp as the per-group offset only while ggml_type is 1.
+    // Every block format stays identifiable after the packed flag is cleared:
+    // the s4 kernel reads wei_zp as the per-group offset only while ggml_type
+    // is kGgmlTypeQ4_K.
     if (q4k) {
-        params.packing.ggml_type = 1;
+        params.packing.ggml_type = kGgmlTypeQ4_K;
         const size_t scale_bytes
                 = ggml_scale_bytes(N, K, /*use_bf16_scales=*/false);
         params.quant_params.wei_zp.buff
@@ -888,7 +939,8 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
                 + scale_bytes;
         params.quant_params.wei_zp.dt = data_type_t::f32;
     } else {
-        params.packing.ggml_type = 0;
+        params.packing.ggml_type
+                = keep_packed_s4 ? kGgmlTypeQ4_0 : kGgmlTypeQ8_0;
         params.quant_params.wei_zp = {};
     }
     // This function runs only for pack_format_b == 1 (GGML int4/int8). The
@@ -958,7 +1010,7 @@ status_t unpack_ggml_weights_and_cache(const void *&weight, int N, int K,
                 trans, ", ldb=", ldb, ", K=", K);
         return status_t::failure;
     }
-    if (params.packing.ggml_type == 1) {
+    if (params.packing.ggml_type == kGgmlTypeQ4_K) {
         if (params.dtypes.wei != data_type_t::s4
                 && params.dtypes.wei != data_type_t::none) {
             log_error("GGML Q4_K requires an s4 weight, got ",

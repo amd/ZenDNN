@@ -36,13 +36,35 @@ from . import cost as cm
 from .plan import (
     FAMILY_MODULES, GEMV_KEYS, Plan, any_team_family, builtin_plan, ceil_div, effective_signature, mirrored,
     resolve, slab_tile_width, team_domain_threads, team_uarch, worker_threads)
-from .problems import Problem
-from .schema import Schema
+from .problems import FAMILIES, Problem
+from .schema import GGML_FAMILIES, KeySpec, Schema
 
 MAX_CLAUSES = 64
 # The values the search tries for the keys of the family modules (their SEARCH_VALUES): a list, or a rule of
 # the problem and the schema.
 FAMILY_VALUES: Dict[str, Any] = {k: v for m in FAMILY_MODULES for k, v in m.SEARCH_VALUES.items()}
+# The family whose table holds each key of a family module (its KEYS), and the families each one builds on.
+KEY_FAMILY: Dict[str, str] = {k: m.__name__.rsplit(".", 1)[-1] for m in FAMILY_MODULES for k in m.KEYS}
+FAMILY_BUILDS_ON: Dict[str, Tuple[str, ...]] = {m.__name__.rsplit(".", 1)[-1]: tuple(m.BUILDS_ON)
+                                               for m in FAMILY_MODULES}
+
+
+def key_applies(spec: KeySpec, dtype: str) -> bool:
+    """The key changes the plan of a problem of weight type dtype: it applies to the kernels of dtype's routes
+    (KeySpec.applies_to), and a key of a family's table is read by the family that plans dtype (Problem.family) or
+    by one it builds on, so int4's keys move no Q4_0 or Q4_K plan and theirs no s4 plan."""
+    if not spec.applies_to(dtype):
+        return False
+    owner = KEY_FAMILY.get(spec.name)
+    if owner is None or dtype not in FAMILIES:
+        return True
+    reads, todo = set(), [GGML_FAMILIES.get(dtype, FAMILIES[dtype][0])]
+    while todo:
+        f = todo.pop()
+        if f not in reads:
+            reads.add(f)
+            todo.extend(FAMILY_BUILDS_ON.get(f, ()))
+    return owner in reads
 # The most values a rule of the team and the L3 domain gives a key: its anchors, then the others in order.
 MAX_TEAM_VALUES = 16
 FILTER_KEYS = ("m", "n", "k", "threads", "pack_nr", "group", "dtype", "src", "dst", "epilogue",
@@ -106,7 +128,7 @@ def canonical(config: Dict[str, Any], schema: Schema, dtype: str, keep: Sequence
     of keep)."""
     out = {}
     for spec in schema.keys:
-        if spec.name not in config or not spec.applies_to(dtype):
+        if spec.name not in config or not key_applies(spec, dtype):
             continue
         v = config[spec.name]
         if spec.type == "list":
@@ -173,7 +195,7 @@ def search_keys(schema: Schema, dtype: str, allow_bit_changing: bool = False,
     out = []
     for n in names:
         spec = schema.key(n)
-        if not spec.applies_to(dtype) or n in skip:
+        if not key_applies(spec, dtype) or n in skip:
             continue
         if not spec.same_bits(dtype) and not allow_bit_changing:
             continue
@@ -386,7 +408,7 @@ class Space:
         self.choices: Dict[str, List[Any]] = {}
         for k in keys:
             spec = schema.key(k)
-            if not spec.applies_to(problem.dtype):
+            if not key_applies(spec, problem.dtype):
                 continue
             # A key the INT8 scheme of the problem does not apply is dropped by the library.
             if problem.int8 and problem.int8_scheme not in spec.int8_schemes:

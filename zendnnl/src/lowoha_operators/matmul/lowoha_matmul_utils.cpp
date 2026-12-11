@@ -25,6 +25,8 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
@@ -809,21 +811,18 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         // GGML packed weights: a Q4_0 weight is still s4 here, so
         // is_sym_quant_config does not recognise it yet, but the unpack keeps
         // packed s4 and the call runs on the s8×s4 sym_quant kernel.  The
-        // blocked native BRGEMM applies mish on the dense Q4 calls it serves.
+        // blocked native BRGEMM applies mish on the single calls of the GGML
+        // formats it serves (native_ggml_dense_native).
         else if (po.po_type == post_op_type_t::mish) {
             if (!dlp_int8_path_checked) {
                 const int batch_count = std::max(Batch_A, Batch_B);
-                const bool native_ggml_q4 = batch_count == 1
-                        && params.packing.pack_format_b == 1
-                        && (params.dtypes.wei == data_type_t::s4
-                                || (params.packing.ggml_type == 1
-                                        && params.dtypes.wei
-                                                == data_type_t::none))
+                const bool native_ggml = batch_count == 1
+                        && native::native_ggml_dense_native(params)
                         && native::native_brgemm_requested_algo(
                                    params, batch_count)
                                 == matmul_algo_t::native_brgemm_blocked;
                 dlp_int8_path = !((native && params.packing.pack_format_b != 1)
-                                        || native_ggml_q4)
+                                        || native_ggml)
                         && (is_sym_quant_config(params)
                                 || is_dynamic_quant_config(params) || is_w4a8
                                 || params.packing.pack_format_b == 1);

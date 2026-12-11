@@ -323,6 +323,33 @@ class TestEntries(unittest.TestCase):
                 parse_m_classes(text)
         self.assertEqual(parse_m_classes("1-16:8")[0].reps, (8,))
 
+    def test_ggml_shapes_take_their_formats_groups_and_scales(self):
+        # A GGML row of a shapes file plans as the unpack leaves the call: per-group over its format's groups
+        # of 32 values of K with its scale type (Q4_K's f32), whatever the import's default group and scale
+        # bytes, so that its exported entry matches the normalized call.
+        import tempfile
+
+        from native_brgemm_tuning.problems import read_shapes_tsv
+
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False) as f:
+            f.write("model\tname\tn\tk\twei\tcalls\tm_lo\tm_hi\n")
+            for d in ("q4_0", "q4_k", "q8_0", "s4"):
+                f.write("m\tproj\t4096\t4096\t%s\t10\t1\t64\n" % d)
+            path = f.name
+        try:
+            shapes = {s.dtype: s for s in read_shapes_tsv(path, group=128)}
+        finally:
+            os.unlink(path)
+        self.assertEqual({d: s.group for d, s in shapes.items()}, {"q4_0": 32, "q4_k": 32, "q8_0": 32, "s4": 128})
+        probs = {p.dtype: p for p in problems_from_shapes(list(shapes.values()), parse_m_classes("2-64:8"),
+                                                          threads=32, scale_bytes=2)}
+        self.assertEqual({d: (p.int8_scheme, p.group, p.scale_bytes) for d, p in probs.items()},
+                         {"q4_0": ("per_group", 32, 2), "q4_k": ("per_group", 32, 4), "q8_0": ("per_group", 32, 2),
+                          "s4": ("per_group", 128, 2)})
+        # A GGML weight's groups are its format's.
+        with self.assertRaises(ValueError):
+            Problem("q4_0", 8, 4096, 4096, group=128)
+
     def test_a_problem_at_m1_is_a_class_of_its_own(self):
         # A shape whose M range is 1 alone meets the class 1-16 at M 1 (its representative 8 taken down
         # to 1): that problem is judged and exported as a class of M 1 alone, so a winner of the GEMV

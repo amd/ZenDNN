@@ -16,7 +16,12 @@ set(sources
   int8/int8_group_tile.cpp
   int8/int8_keys.cpp
   int8/int8_plan.cpp
-  int8/int8_tile.cpp)
+  int8/int8_s4_plan.cpp
+  int8/int8_tile.cpp
+  q4_0/q4_0_keys.cpp
+  q4_0/q4_0_plan.cpp
+  q4_k/q4_k_keys.cpp
+  q4_k/q4_k_plan.cpp)
 
 set(headers
   bf16/bf16_exec.hpp
@@ -31,15 +36,22 @@ set(headers
   f32/f32_plan.hpp
   int4/int4_keys.hpp
   int4/int4_plan.hpp
-  int4/int4_tile_plan.hpp
   int8/int8_call.hpp
   int8/int8_exec.hpp
   int8/int8_keys.hpp
   int8/int8_plan.hpp
   int8/int8_plan_fields.hpp
+  int8/int8_s4_plan.hpp
   int8/int8_tile.hpp
   int8/int8_tile_internal.hpp
-  int8/int8_tile_plan.hpp)
+  int8/int8_tile_plan.hpp
+  int8/int8_uarch.hpp
+  native_uarch_flags.hpp
+  q4_0/q4_0_keys.hpp
+  q4_0/q4_0_plan.hpp
+  q4_k/q4_k_keys.hpp
+  q4_k/q4_k_plan.hpp
+  q8_0/q8_0_plan.hpp)
 
 if(ZENDNNL_LIB_BUILD_ARCHIVE)
   target_sources(zendnnl_archive

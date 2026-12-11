@@ -38,6 +38,8 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -98,32 +100,82 @@ native_layout_query_t native_layout_query_for(
 }
 
 bool is_default_native_matmul(const matmul_params &params) {
-    if (!native_default_isa(params.dtypes.wei)) return false;
-    switch (params.dtypes.wei) {
-        case data_type_t::bf16: return params.dtypes.src == data_type_t::bf16;
-        case data_type_t::f32: return params.dtypes.src == data_type_t::f32;
-        case data_type_t::f16: return params.dtypes.src == data_type_t::f16;
-        case data_type_t::s8:
-            if (params.packing.pack_format_b != 0) return false;
-            return is_default_native_int8(params);
-        case data_type_t::s4:
-            // GGML Q4 normalization remains an explicitly selected native
-            // path. The automatic INT4 compute route is DA8W4 only.
-            if (params.packing.pack_format_b != 0) return false;
-            if (is_w4a8_config(params)) return true;
-            // Static DA8W4 permits an omitted source scale. Selection must
-            // happen before prepare_direct_call materializes its per-row ones.
-            return params.dtypes.src == data_type_t::s8
-                    && params.dtypes.compute == data_type_t::s8
-                    && (params.dtypes.dst == data_type_t::bf16
-                            || params.dtypes.dst == data_type_t::f32)
-                    && !params.dynamic_quant
-                    && params.quant_params.src_scale.buff == nullptr
-                    && params.quant_params.src_zp.buff == nullptr
-                    && params.quant_params.wei_zp.buff == nullptr
-                    && has_quant_scale_metadata(params.quant_params.wei_scale);
-        default: return false;
+    const native_weight_route_t *route = native_weight_route(params.dtypes.wei);
+    return route != nullptr && route->default_call != nullptr
+            && native_format_isa(route->storage) && route->default_call(params);
+}
+
+bool default_route_has_kernel(
+        data_type_t src, data_type_t wei, data_type_t dst) {
+    const native_weight_route_t *route = native_weight_route(wei);
+    return route != nullptr && route->default_kernel(src, dst);
+}
+
+namespace {
+
+/// A call as the default route's gaps read it.
+native_route_call_t route_call(
+        const matmul_params &params, int M, int N, float alpha) {
+    const data_type_t src = params.dtypes.src;
+    const data_type_t compute = params.dtypes.compute;
+    // The default route quantizes a bf16 or f32 source only.
+    const bool quantizes = params.dynamic_quant
+            && (src == data_type_t::bf16 || src == data_type_t::f32)
+            && (compute == data_type_t::s8 || compute == data_type_t::u8);
+    return {params, M, N, alpha, quantizes,
+            src == data_type_t::u8 || src == data_type_t::s8};
+}
+
+/// The default route's gap at stage of the call over a weight of route; null
+/// for a weight without one.
+const char *route_gap(const native_weight_route_t *route,
+        const native_route_call_t &call, native_route_stage_t stage) {
+    return route != nullptr && route->default_gap != nullptr
+            ? route->default_gap(call, stage)
+            : nullptr;
+}
+
+} // namespace
+
+const char *kept_from_default_route(char layout, int M, int N, float alpha,
+        bool is_weights_const, matmul_gated_act_t gated_act,
+        const matmul_params &params) {
+    if (gated_act == matmul_gated_act_t::gelu_tanh_and_mul)
+        return "the default route does not implement gelu_tanh_and_mul";
+    if (params.mem_format_a != 'n')
+        return "the default route does not compute a call with a reordered "
+               "source correctly";
+    const data_type_t wei = params.dtypes.wei;
+    const native_weight_route_t *route = native_weight_route(wei);
+    const native_route_call_t call = route_call(params, M, N, alpha);
+    if (layout != 'r' && layout != 'R'
+            && (is_weights_const || (route != nullptr && route->integer)
+                    || call.int_src))
+        return "the default route does not compute a column-major call on a "
+               "constant weight or with integer operands correctly";
+    const data_type_t dst = params.dtypes.dst;
+    if (!call.int_src && !call.quantizes) {
+        if (const char *why
+                = route_gap(route, call, native_route_stage_t::float_source))
+            return why;
+        if (dst == data_type_t::s32 || dst == data_type_t::s8
+                || dst == data_type_t::u8)
+            return "the default route does not compute a call of float "
+                   "operands into an integer dst correctly";
+    } else if (const char *why
+            = route_gap(route, call, native_route_stage_t::int_source)) {
+        return why;
     }
+    // The default route quantizes the source of a weight whose route says
+    // so only.
+    const bool quantized
+            = call.quantizes && route != nullptr && route->quantizes_source;
+    if (!default_route_has_kernel(
+                quantized ? params.dtypes.compute : params.dtypes.src, wei,
+                dst))
+        return "the default route does not compute a call of these source, "
+               "weight and dst types";
+    return nullptr;
 }
 
 namespace {
@@ -193,126 +245,11 @@ ZENDNNL_ALWAYS_INLINE inline void note_default_route(const char *reason) {
         note_other_default_route(reason);
 }
 
-/// The default route has a kernel for a call of a src source (the type it
-/// quantizes the source to, for a call it quantizes), a wei weight and a
-/// dst destination.  For other types it returns success with dst not
-/// written.
-bool default_route_has_kernel(
-        data_type_t src, data_type_t wei, data_type_t dst) {
-    const bool f32_or_bf16
-            = dst == data_type_t::f32 || dst == data_type_t::bf16;
-    switch (wei) {
-        case data_type_t::f32:
-            return src == data_type_t::f32 && dst == data_type_t::f32;
-        case data_type_t::bf16: return src == data_type_t::bf16 && f32_or_bf16;
-        case data_type_t::f16:
-            return src == data_type_t::f16
-                    && (dst == data_type_t::f16 || dst == data_type_t::f32);
-        case data_type_t::s8:
-            return src == data_type_t::u8 || src == data_type_t::s8
-                    || ((src == data_type_t::bf16 || src == data_type_t::f32)
-                            && dst != data_type_t::s32
-                            && dst != data_type_t::f16);
-        case data_type_t::s4:
-            return (src == data_type_t::bf16 || src == data_type_t::s8)
-                    && f32_or_bf16;
-        case data_type_t::u4: return src == data_type_t::bf16 && f32_or_bf16;
-        default: return false;
-    }
-}
-
-/// Why a process-wide native call the native BRGEMM does not serve keeps its
-/// error instead of taking the default route: for these the
-/// default route returns success with a dst that is wrong or not written,
-/// or it does not implement the activation.  Null for any other call.
-const char *kept_from_default_route(char layout, int M, int N, float alpha,
-        bool is_weights_const, matmul_gated_act_t gated_act,
-        const matmul_params &params) {
-    if (gated_act == matmul_gated_act_t::gelu_tanh_and_mul)
-        return "the default route does not implement gelu_tanh_and_mul";
-    if (params.mem_format_a != 'n')
-        return "the default route does not compute a call with a reordered "
-               "source correctly";
-    const data_type_t src = params.dtypes.src;
-    const data_type_t wei = params.dtypes.wei;
-    const auto &qp = params.quant_params;
-    const bool int_wei = wei == data_type_t::s8 || wei == data_type_t::s4
-            || wei == data_type_t::u4;
-    const bool int_src = src == data_type_t::u8 || src == data_type_t::s8;
-    if (layout != 'r' && layout != 'R'
-            && (is_weights_const || int_wei || int_src))
-        return "the default route does not compute a column-major call on a "
-               "constant weight or with integer operands correctly";
-    const data_type_t compute = params.dtypes.compute;
-    // The default route quantizes a bf16 or f32 source only.
-    const bool quantizes = params.dynamic_quant
-            && (src == data_type_t::bf16 || src == data_type_t::f32)
-            && (compute == data_type_t::s8 || compute == data_type_t::u8);
-    const data_type_t dst = params.dtypes.dst;
-    if (!int_src && !quantizes) {
-        if (wei == data_type_t::s8)
-            return "the default route does not compute W8A16 (an s8 weight "
-                   "with a source it does not quantize) correctly";
-        if ((wei == data_type_t::s4 || wei == data_type_t::u4)
-                && qp.wei_scale.buff != nullptr
-                && qp.wei_scale.dt == data_type_t::f16)
-            return "the default route does not compute W4A16 with f16 "
-                   "weight scales correctly";
-        if (wei == data_type_t::s4 && qp.wei_zp.buff != nullptr)
-            return "the default route does not compute W4A16 with a zero "
-                   "point of its s4 weight correctly";
-        if (dst == data_type_t::s32 || dst == data_type_t::s8
-                || dst == data_type_t::u8)
-            return "the default route does not compute a call of float "
-                   "operands into an integer dst correctly";
-    } else if (wei == data_type_t::s8 || wei == data_type_t::s4) {
-        if (quantizes && qp.src_zp.buff != nullptr
-                && compute == data_type_t::s8)
-            return "the default route does not compute a source quantized to "
-                   "s8 with a source zero point correctly";
-        if (quantizes && compute == data_type_t::u8
-                && quant_param_tensor_or_batched_row_values(qp.src_zp.dims, M)
-                        > 1)
-            return "the default route does not compute a source quantized to "
-                   "u8 with a zero point per row correctly";
-        if (wei == data_type_t::s8 && qp.wei_zp.buff != nullptr
-                && (quantizes
-                        || !quant_param_dims_are_per_tensor(qp.wei_zp.dims)))
-            return "the default route does not compute a weight zero point "
-                   "of more than one value, or over a source it quantizes, "
-                   "correctly";
-        if (wei == data_type_t::s8 && alpha != 1.0f
-                && (qp.wei_zp.buff != nullptr || qp.src_zp.buff != nullptr
-                        || (quantizes && compute == data_type_t::u8)))
-            return "the default route does not compute zero points with "
-                   "alpha correctly";
-        const data_type_t ws = qp.wei_scale.buff != nullptr ? qp.wei_scale.dt
-                                                            : data_type_t::none;
-        const data_type_t ss = qp.src_scale.buff != nullptr || quantizes
-                ? qp.src_scale.dt
-                : data_type_t::none;
-        if ((wei == data_type_t::s8
-                    && (ws == data_type_t::f16 || ss == data_type_t::f16))
-                || (ws == data_type_t::f32 && ss == data_type_t::bf16)
-                || (wei == data_type_t::s4 && ws == data_type_t::bf16
-                        && ss == data_type_t::f32))
-            return "the default route does not compute these weight and "
-                   "source scale types correctly";
-    }
-    // The default route quantizes the source of an s8 / s4 weight only.
-    const bool quantized
-            = quantizes && (wei == data_type_t::s8 || wei == data_type_t::s4);
-    if (!default_route_has_kernel(quantized ? compute : src, wei, dst))
-        return "the default route does not compute a call of these source, "
-               "weight and dst types";
-    return nullptr;
-}
-
 /// kept_from_default_route, and in a build without AOCL-DLP what its default
 /// route, the reference kernel, does not compute: it reads a row-major raw
-/// weight, per-group weight scales of an s8 weight with source scales of
-/// the same groups only, a binary operand as {1, N} or as rows of N values,
-/// and no pooling.
+/// weight, the calls of the gaps of the weight's route at no_aocl
+/// (native_weight_route_t::default_gap, in the module of its format), a
+/// binary operand as {1, N} or as rows of N values, and no pooling.
 const char *kept_in_this_build(char layout, int M, int N, float alpha,
         bool is_weights_const, matmul_gated_act_t gated_act,
         const matmul_params &params) {
@@ -326,17 +263,9 @@ const char *kept_in_this_build(char layout, int M, int N, float alpha,
     if (params.mem_format_b != 'n' || params.packing.pack_format_b != 0)
         return "the default route of a build without AOCL-DLP does not "
                "compute a call on a reordered or GGML packed weight";
-    const auto &qp = params.quant_params;
-    if (params.dtypes.wei == data_type_t::s8 && qp.wei_scale.buff != nullptr) {
-        const int64_t w = checked_quant_param_num_elements(qp.wei_scale.dims);
-        const int64_t s = qp.src_scale.buff != nullptr || params.dynamic_quant
-                ? checked_quant_param_num_elements(qp.src_scale.dims)
-                : 0;
-        if (w > N && w % N == 0 && !(s > M && s % M == 0 && s / M == w / N))
-            return "the default route of a build without AOCL-DLP does not "
-                   "compute per-group weight scales without source scales of "
-                   "the same groups";
-    }
+    if (const char *gap = route_gap(native_weight_route(params.dtypes.wei),
+                route_call(params, M, N, alpha), native_route_stage_t::no_aocl))
+        return gap;
     for (const matmul_post_op &po : params.postop_)
         if (po.po_type == post_op_type_t::pooling
                 || (zendnnl::common::is_binary_post_op(po.po_type)
@@ -365,9 +294,10 @@ enum class native_source_t : uint8_t {
     prepacked,
 };
 
-/// The bytes at weight a call of layout reads from a bf16 / s8 / s4 / f32 /
-/// f16 weight: an AOCL prepack this route unreorders, a native prepack, or
-/// the span of a plain weight as the caller lays it out; 0 when not known.
+/// The bytes at weight a call of layout reads from a weight of a format of
+/// the layout (native_format_of): an AOCL prepack this route unreorders, a
+/// native prepack, or the span of a plain weight as the caller lays it out;
+/// 0 when not known.
 ZENDNNL_ALWAYS_INLINE inline size_t weight_read_bytes(char layout,
         const matmul_params &params, int K, int N, int ldb, bool transB) {
     size_t reads = 0;
@@ -402,10 +332,11 @@ ZENDNNL_ALWAYS_INLINE inline size_t weight_buffer_bytes(char layout,
 }
 
 /// The bytes at weight the default route reads of a call of layout handed
-/// to it: the blocks of a GGML pack, the aocl_dlp_blocked prepack of its
-/// weight's format, or the raw elements of a weight of any type as the
-/// caller lays them out (two u4 elements a byte, as for s4); at least
-/// weight_buffer_bytes.
+/// to it: the blocks of a GGML pack (native_ggml_pack_bytes of the format
+/// the unpack will give it), the aocl_dlp_blocked prepack of its weight's
+/// format, or the raw elements of a weight of any type as the caller lays
+/// them out, in the layout's weight type (native_storage_weight_dtype); at
+/// least weight_buffer_bytes.
 ZENDNNL_NOINLINE size_t handed_back_weight_bytes(char layout,
         const matmul_params &params, int K, int N, int ldb, bool transB) {
     const size_t owned = weight_buffer_bytes(layout, params, K, N, ldb, transB);
@@ -414,10 +345,9 @@ ZENDNNL_NOINLINE size_t handed_back_weight_bytes(char layout,
     const bool row_trans = transB != (layout != 'r' && layout != 'R');
     size_t reads = 0;
     if (params.packing.pack_format_b == 1) {
-        // Each row of N holds a block per 32 values of K: an f16 scale and
-        // 32 s8 values (Q8_0) or 16 bytes of s4 values (Q4_0, an s4 weight).
-        reads = static_cast<size_t>(N) * ceil_div(K, 32)
-                * (wdt == data_type_t::s4 ? 18 : 34);
+        const native_ggml_t ggml = native_ggml_packed(params);
+        if (ggml != native_ggml_t::none)
+            reads = native_ggml_pack_bytes(ggml, K, N);
     } else if (native_prepacked_weight(params)) {
         reads = owned;
     } else if (params.mem_format_b == 'r') {
@@ -431,8 +361,7 @@ ZENDNNL_NOINLINE size_t handed_back_weight_bytes(char layout,
     }
     if (reads == 0)
         reads = native_raw_weight_bytes(
-                wdt == data_type_t::u4 ? data_type_t::s4 : wdt, K, N, ldb,
-                row_trans);
+                native_storage_weight_dtype(wdt), K, N, ldb, row_trans);
     return std::max(reads, owned);
 }
 

@@ -249,12 +249,20 @@ struct matmul_batch_params_t {
  * weight.  After unpack, ggml_type stays 1 and quant_params.wei_zp holds the
  * f32 per-group offset.  A filled wei_zp with ggml_type == 0 keeps its
  * existing zero-point meaning.
+ *
+ * The unpack leaves ggml_type on the library's copy of the params naming the
+ * block format it unpacked: 1 for Q4_K, 2 for Q4_0 (plain or superblock), 8
+ * for Q8_0 (kGgmlTypeQ4_K, kGgmlTypeQ4_0, kGgmlTypeQ8_0 of
+ * ggml_weight_unpack.hpp).  The native BRGEMM plans and tunes the weight of
+ * each mark with that format's family.  On input, a value other than 1
+ * infers the format from the weight dtype, as 0 does.
  */
 struct pack_format {
     int pack_format_b; ///< 0 = unpacked (default), 1 = GGML packed weights
     /// false = plain block.  true = 8-row interleave (Q4_0x8 or Q4_Kx8).
     bool is_superblock;
-    /// 0 = infer Q8_0/Q4_0 from the weight dtype.  1 = Q4_K.
+    /// 0 = infer Q8_0/Q4_0 from the weight dtype.  1 = Q4_K.  After the
+    /// unpack: 1 Q4_K, 2 Q4_0, 8 Q8_0.
     uint8_t ggml_type;
 
     pack_format() : pack_format_b(0), is_superblock(false), ggml_type(0) {}

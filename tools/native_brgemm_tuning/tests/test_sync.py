@@ -39,12 +39,22 @@ from native_brgemm_tuning import problems as P  # noqa: E402
 from native_brgemm_tuning import rules as R  # noqa: E402
 from native_brgemm_tuning import schema as S  # noqa: E402
 
+
+def problem(d: str, m: int) -> P.Problem:
+    """A problem of weight type d: an s4 weight in groups of 128, a GGML format's weight per group, in its groups
+    and scales."""
+    f = P.FORMATS[d]
+    if d in S.GGML_FAMILIES:
+        return P.Problem(d, m, 4096, 4096, int8_scheme="per_group", group=f["group"] if f["grouped"] else 0,
+                         scale_bytes=f["scale_bytes"][0] if f["grouped"] else 0)
+    return P.Problem(d, m, 4096, 4096, group=128 if d == "s4" else 0)
+
+
 # Problems of every weight type the planner serves, at a decode and a prefill M.
-PROBLEMS = [P.Problem(d, m, 4096, 4096, group=128 if d == "s4" else 0)
-            for d in P.DTYPES for m in (8, 2048)]
+PROBLEMS = [problem(d, m) for d in P.DTYPES for m in (8, 2048)]
 # The schema members that do not depend on the machine of the dump.
-SHARED = ("format", "version", "keys", "match_keys", "features", "rule_ops", "formats", "families", "tuning_file",
-          "plan_line", "plan_line_gemv")
+SHARED = ("format", "version", "keys", "match_keys", "features", "rule_ops", "formats", "ggml", "families",
+          "tuning_file", "plan_line", "plan_line_gemv")
 
 
 def schemas():
@@ -117,6 +127,17 @@ class TestNamesAndFeatures(unittest.TestCase):
                 self.assertEqual(list(P.rule_features(p, s.uarch, s.hw)), list(s.features), (s.source, p.dtype))
             self.assertEqual(list(s.doc.get("rule_ops", [])), list(R.OPS), s.source)
 
+    def test_the_ids_of_the_ggml_formats(self):
+        # The rule feature ggml is the id of a problem's GGML format, which tuning files store: the tuner's ids are
+        # those of the dump's ggml block, from 1 in its order, and 0 for every other weight.
+        for s in schemas():
+            ggml = s.doc.get("ggml", [])
+            self.assertEqual({g["name"]: g["id"] for g in ggml}, P.GGML_IDS, s.source)
+            self.assertEqual([g["id"] for g in ggml], list(range(1, len(ggml) + 1)), s.source)
+            for p in PROBLEMS:
+                self.assertEqual(P.rule_features(p, s.uarch, s.hw)["ggml"], float(P.GGML_IDS.get(p.dtype, 0)),
+                                 (s.source, p.dtype))
+
     def test_tuning_file_names(self):
         for s in schemas():
             tf = s.doc.get("tuning_file", {})
@@ -179,14 +200,16 @@ class TestNamesAndFeatures(unittest.TestCase):
                     self.assertFalse(takes(k, v), (k, v))
                     with self.assertRaises(ValueError):
                         E.model_items(dict(memory, **{k: v}))
-            # The items of the machine's identity: 0 or 1 each, which leave the source of the rates as it is.
+            # The flags of the machine model, the items of its identity: 0 or 1 each, which leave the source of the
+            # rates as it is.
             self.assertEqual(uk.get("flags"), list(S.MODEL_FLAG_KEYS), s.source)
             for k in uk["flags"]:
                 for v in (0, 1):
                     self.assertTrue(takes(k, v), (k, v))
                     self.assertIn("%s=%d" % (k, v), E.model_items(dict(memory, **{k: v})))
                     u = S.Uarch(family_l3_cores=None).with_overrides("%s=%d" % (k, v))
-                    self.assertEqual((getattr(u, k), u.dot_source, u.priced), (v == 1, "default", False), (k, v))
+                    self.assertEqual((u.has(k), u.dot_source, u.priced), (v == 1, "default", False), (k, v))
+                    self.assertEqual(u.flags, frozenset({k} if v else ()), (k, v))
                 for v in (-1, 2, 0.5):
                     self.assertFalse(takes(k, v), (k, v))
                     with self.assertRaisesRegex(ValueError, "uarch.%s is not 0 or 1" % k):

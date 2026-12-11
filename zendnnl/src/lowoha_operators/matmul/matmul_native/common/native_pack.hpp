@@ -34,13 +34,6 @@ namespace native {
 
 using zendnnl::error_handling::status_t;
 
-/// Physical native storage for a weight dtype. U4 has no native execution
-/// family, but its raw nibbles can round-trip through the signed-S4 encoding
-/// and later be converted to an AOCL U4 pack.
-inline data_type_t native_storage_weight_dtype(data_type_t wei_dt) {
-    return wei_dt == data_type_t::u4 ? data_type_t::s4 : wei_dt;
-}
-
 /// K values of an s4 weight in one K group of the layout: an octet, whose
 /// 4 bytes per column hold two K quads.
 inline constexpr int kNativeS4Octet

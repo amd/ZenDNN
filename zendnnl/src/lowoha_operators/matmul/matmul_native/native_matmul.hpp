@@ -27,7 +27,8 @@ namespace matmul {
 namespace native {
 
 /// The layout-rule query of a matmul call: a bf16 or f32 source the call
-/// quantizes dynamically to u8 / s8 (over an s8 or s4 weight) counts as that
+/// quantizes dynamically to u8 / s8 (over a weight whose format's contract
+/// quantizes the source, native_contract_t::dynamic_quant) counts as that
 /// type, and a {G > 1, N} weight scale as per-group.
 native_layout_query_t native_layout_query_for(
         const matmul_params &params, int K, int N, int ldb, bool transB);
@@ -38,29 +39,28 @@ inline bool is_native_brgemm_algo(matmul_algo_t algo) {
 }
 
 /// Whether an otherwise-unselected raw single MatMul belongs to the implicit
-/// native default. F32, F16 and BF16 use their like-typed native family; plain
-/// S8 weights use native for static S8/U8 input and supported dynamic
-/// quantization; signed-S4 uses native only for a valid DA8W4 call. A16W4 and
-/// U4 have no native compute family and remain on their existing execution
-/// route.
+/// native default: on a CPU of the instruction set of its weight's layout
+/// (native_default_isa), the process default of its weight type's route
+/// (native_weight_route_t::default_call, in the module of its format:
+/// formats/<fmt>/<fmt>_route.hpp).  A type without a route, or whose route
+/// has no process default, keeps its existing execution route.
 bool is_default_native_matmul(const matmul_params &params);
 
-inline bool is_default_native_int8(const matmul_params &params) {
-    if (params.dtypes.wei != data_type_t::s8 || !native_int8_isa())
-        return false;
-    // The per-channel native epilogue reaches s32 through f32. Keep an
-    // implicit raw call on the exact integer backend; an explicit native
-    // selection remains authoritative.
-    if (params.dtypes.dst == data_type_t::s32) return false;
-    if (params.dtypes.src == data_type_t::u8
-            || params.dtypes.src == data_type_t::s8)
-        return true;
-    return params.dynamic_quant
-            && (params.dtypes.src == data_type_t::bf16
-                    || params.dtypes.src == data_type_t::f32)
-            && (params.dtypes.compute == data_type_t::s8
-                    || params.dtypes.compute == data_type_t::u8);
-}
+/// The default route has a kernel for a call of a src source (the type it
+/// quantizes the source to, for a call it quantizes), a wei weight and a dst
+/// destination (native_weight_route_t::default_kernel of the weight's route).
+/// For other types it returns success with dst not written.
+bool default_route_has_kernel(
+        data_type_t src, data_type_t wei, data_type_t dst);
+
+/// Why a process-wide native call the native BRGEMM does not serve keeps its
+/// error instead of taking the default route: for these the default route
+/// returns success with a dst that is wrong or not written, or it does not
+/// implement the activation (the gaps of the weight's route,
+/// native_weight_route_t::default_gap, among them).  Null for any other call.
+const char *kept_from_default_route(char layout, int M, int N, float alpha,
+        bool is_weights_const, matmul_gated_act_t gated_act,
+        const matmul_params &params);
 
 inline packed_format effective_prepacked_format(
         const matmul_params &params, matmul_algo_t configured) {

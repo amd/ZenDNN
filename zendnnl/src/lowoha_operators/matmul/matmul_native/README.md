@@ -28,7 +28,9 @@ matmul_native/
   formats/                 a module per weight format (bf16, f16, f32, s8, s4): its descriptor
                            (<fmt>_format.hpp) and its decode (<fmt>_decode.hpp); the registry
                            (native_formats.hpp: kNativeFormats) and the decodes
-                           (native_decodes.hpp); see formats/README.md
+                           (native_decodes.hpp); a module per GGML format (q4_0, q8_0,
+                           q4_k) over the format it is stored as, and their registry
+                           (native_ggml_formats.hpp); see formats/README.md
   common/                  the format, family and route tables (native_format.hpp, on the
                            descriptor's types of native_format_desc.hpp), blocks, pack,
                            weight cache and view, epilogue, the machine's detection
@@ -41,7 +43,8 @@ matmul_native/
                            (native_plan_line), machine traits (native_machine.hpp), the
                            family table and the planning context (native_family_plan)
     families/<type>/       a module per data type: bf16, f32, f16 (the F16 and F16_PH
-                           kernels), int8 (per channel and per group), int4
+                           kernels), int8 (per channel and per group), int4, and the
+                           GGML formats q4_0, q8_0 and q4_k
       <type>_plan.*        the family's planning hooks
       <type>_keys.*        its key table, its parts of the parameters and configs
       <type>_cost.cpp      its cost-model terms
@@ -51,8 +54,8 @@ matmul_native/
       int8/                also the INT8 call (int8_call.*) and the INT8 and INT4 tiles
                            (int8_tile.*, int8_channel_tile.cpp, int8_group_tile.cpp,
                            int8_tile_internal.hpp), hot-path code, with the tile's plan
-                           helpers and fields (int8_tile_plan.hpp, int8_plan_fields.hpp)
-      int4/                also the INT4 tile's K pass (int4_tile_plan.hpp)
+                           helpers and fields (int8_tile_plan.hpp, int8_plan_fields.hpp),
+                           and the tile's rules of an s4 weight (int8_s4_plan.*)
       f16/                 also F16_PH's planning (f16_ph_plan.cpp) and the widened F16
                            sources (f16_sources.hpp, f16_exec.cpp)
     kernel/<type>/         the kernels, kernel/gemv/ the M = 1 kernels, the registry, the
@@ -82,13 +85,20 @@ The code of a data type takes one of three roles:
   weight is stored and read: its storage (the geometry of the layout's words
   and the pack's encode), its decode, its contract (the calls over it the
   layout rule takes) and its cache rules, a constexpr descriptor, and the
-  decode its kernels take (`formats/README.md`).
+  decode its kernels take (`formats/README.md`). A GGML format
+  (`formats/q4_0`, `q8_0`, `q4_k`) is stored as one of them (s4, s8): its
+  descriptor holds that format, the mark the unpack sets on its weights and
+  its contract (its blocks, groups, scale type and affine term).
 - A **compute family** (`brgemm/families/bf16`, `f16`, `f32`, `int8`) is the
   arithmetic of its kernels and its planning: its routes, tiles, rules, keys
   and cost terms.
-- A **format family** (`brgemm/families/int4`) is the planning of one format
-  on a compute family: int4 plans the s4 format on the INT8 tile and builds
-  on int8 (`BUILDS_ON` of its tuner module), whose tile and keys it reads.
+- A **format family** (`brgemm/families/int4`, `q4_0`, `q8_0`, `q4_k`) is the
+  planning of one format on a compute family: int4 plans the s4 format on
+  the INT8 tile and builds on int8 (`BUILDS_ON` of its tuner module), whose
+  tile and keys it reads; q4_0 and q4_k plan their GGML formats on the INT8
+  tile and the INT4 kernels, and q8_0 on the INT8 kernels, each built on int8
+  alone (the INT8 tile's rules of an s4 weight at keys of its own), so that
+  no key of int4 moves a plan of theirs.
 
 A planner module (`brgemm/families/<type>`) is not a kernel family
 (`native_kernel_kind_t`, how a kernel multiplies): int4 plans s4 on the
@@ -112,7 +122,11 @@ The work on the weight formats comes in phases:
    families of their own, so that each is tuned on its own; Q4_K's affine
    term becomes a property of the contract. Each is stored over the type of
    an existing format (s4 or s8), so a format id beyond the weight's type
-   comes first (Blocked formats).
+   comes first: the unpack marks the library's copy of a call's parameters
+   with the format it normalized (`pack_format::ggml_type`), the problem's
+   `ggml` selects the format's family, keys and tuning-file dtype name, and
+   the kernels, layouts and weight caches stay the storage format's; no plan
+   of today's calls changes at the built-in keys.
 3. The INT8 tile, call and M = 1 kernels without the code of one format
    (the descriptor's properties and templates on the format instead of
    tests of the weight's data type), with the object and timing gates.
@@ -125,14 +139,23 @@ The work on the weight formats comes in phases:
 ### The family table
 
 `native_family_plan_t` (`planner/native_family_plan.hpp`) is what a family
-adds to the core's steps: one row per family, in `native_kernel_kind_t`
-order, each on its family's engine (both checked at compile time), read
-through `native_family_plan(kind)` alone. Each module builds its rows with
+adds to the core's steps: one row per kernel kind, in `native_kernel_kind_t`
+order, then one per GGML format, in `native_ggml_t` order, each on its
+family's engine (all checked at compile time). A planning step reads the
+row of its problem, `native_family_plan(p, kind)` (the row of its GGML
+format, if it has one, which plans every route of its storage format, each
+of the row's kind, as the table's check requires; else the kind's); the
+plan line reads the row of the kernels, `native_kernel_family_plan(kind)`:
+a GGML format's row takes the plan line of the row of its kernels, so it
+sets no plan-line member. Each module builds its rows with
 a constexpr function in its header (`native_bf16_family_plan()` in
 `bf16_plan.hpp`, `native_f32_family_plan()` in `f32_plan.hpp`,
 `native_int8_family_plan()` in `int8_plan.hpp`,
 `native_int4_family_plan()` in `int4_plan.hpp`, `native_f16_family_plan()`
-and `native_f16_ph_family_plan()` in `f16_plan.hpp`), from the core's row of
+and `native_f16_ph_family_plan()` in `f16_plan.hpp`,
+`native_q4_0_family_plan()`, `native_q8_0_family_plan()` and
+`native_q4_k_family_plan()` in the GGML formats' `<fmt>_plan.hpp`), from the
+core's row of
 rows calls (`native_rows_family_plan(kind, alias_rows, reasons)`, with the
 reasons `validate_native_plan` gives for a plan of the family's calls;
 f32's row is it) or the INT8 tile's (`native_int8_tile_family_plan(kind)`);
@@ -148,16 +171,16 @@ header. A null member takes the core's step.
 | `rows_reasons` | why `validate_native_plan` turns away a plan of the family's rows calls: no kernel for a row count, the K pass, the K block | none: the family of every route of rows calls gives them (checked at compile time) | bf16, f32, f16, f16_ph |
 | `tile_cols` | the widest tile of a plan without a pinned `nr` | the pack width, at most `kNativeMaxCallCols` (`native_pack_tile_cols`) | f16_ph; int8 (`native_int8_tile_cols`) |
 | `k_passes` | the K passes of rows calls without a pinned `kc` | `native_rows_k_passes` at every M | bf16 |
-| `schedule_terms` | the terms of the automatic schedule | `native_rows_schedule_terms` | bf16; int8 and int4 (`native_int8_schedule_terms`) |
+| `schedule_terms` | the terms of the automatic schedule | `native_rows_schedule_terms` | bf16; int8, int4 and the GGML formats (`native_int8_schedule_terms`) |
 | `schedule` | the family's rules after the blocks rule, and whether the narrow blocks follow | `native_narrow_blocks` | bf16 |
 | `shape` | the traversal and the superblocks | none | bf16 |
-| `fields` | the family's plan fields, after those every plan carries | none | int8, int4 |
+| `fields` | the family's plan fields, after those every plan carries | none | int8, int4, the GGML formats |
 | `refine` | a plan in place of the rules' | none | bf16 |
 | `tile_plan` | the family's plan for the rules' plan, at every `cost_model` | `native_cost_model_plan`: `model_plan` with `cost_model`, else the rules' plan | none |
-| `model_plan` | the cost model's choice among the rules' variants | `native_rows_model_plan` with the defaults of `native_rows_model_t` | bf16, int8, int4 |
-| `validate` | the first rule of the family a plan breaks | none | int8, int4 |
+| `model_plan` | the cost model's choice among the rules' variants | `native_rows_model_plan` with the defaults of `native_rows_model_t` | bf16, int8, int4, the GGML formats |
+| `validate` | the first rule of the family a plan breaks | none | int8, int4, the GGML formats |
 | `gemv_kernels` | whether the build has the family's M = 1 kernels | it has | f16_ph |
-| `tile_terms` | the cost model's terms of the family's tile | `native_rows_tile_terms` | int8 and int4 (`native_int8_tile_terms`) |
+| `tile_terms` | the cost model's terms of the family's tile | `native_rows_tile_terms` | int8, int4 and the GGML formats (`native_int8_tile_terms`) |
 | `plan_line_pass` | the plan-line fields after `mb` (the K pass) | none | the float families |
 | `plan_line_tile` | the plan-line fields after the traversal and the superblocks (the tile) | none | int8, int4 |
 
@@ -210,8 +233,8 @@ each compute path, the memory terms), and `c.machine`
 (`planner/native_machine.hpp`, `native_machine_t` from the model: a domain
 wider than `kNativeWideDomainCores` cores, the physical cores the process
 runs on, whose L2 caches `native_plan_l2_caches` counts for the plan's
-workers, the first threads of the team, and INT8 dot products issued well
-beyond the rate of the other paths, `int8_wide_dot`), with
+workers, the first threads of the team, and the flags of the machine model,
+`flags`, below), with
 `native_team_fills_domains(threads, dt)`; a team of more threads than
 those cores plans as a
 `domain_threads` pin of `native_team_domain_threads`, which maps its
@@ -249,15 +272,40 @@ identity (vendor, family, model, stepping) is read by the machine's
 detection (`common/native_hw.cpp`, `common/cost_model.cpp`) and by the
 matching of a tuning file's hardware block
 (`planner/native_tuning_file.cpp`) only: never by a planning rule, nor by
-`native_plan_uarch`, the planner's model of the machine. An item only the
-identity can give is set in `do_detect` (`common/cost_model.cpp`, whose
-`detect_uarch()` group matmul reads too), documented with its one
-reader: `UarchParams::int8_wide_dot` (the item `int8_wide_dot=0|1`, which
-leaves the source of the model's rates as it is), read by
-`native_machine_t::int8_wide_dot` for the rules of the per-channel INT8
-tile. A setting for one machine type belongs in its tuning file.
+`native_plan_uarch`, the planner's model of the machine. A fact only the
+identity can give, which the rules of one type read, is a flag of the
+machine model (`UarchParams::flags`, a bit per `native_uarch_flag_t`): the
+module of that type declares it, its item's name and the CPUs whose
+identity sets it (`native_uarch_flag_desc_t` of
+`common/native_uarch_flag_desc.hpp`: up to `kNativeMaxFlagCpus` ranges of
+models of a vendor and family, counted by `cpu_count`, which the registry
+checks; `int8_wide_dot`, of the INT8 family, in
+`brgemm/families/int8/int8_uarch.hpp`, with the predicate its readers call,
+`native_int8_wide_dot`), and the registry
+`brgemm/families/native_uarch_flags.hpp` lists it. Detection (`do_detect`,
+`common/cost_model.cpp`, whose `detect_uarch()` group matmul reads too),
+the items of `ZENDNNL_MATMUL_NATIVE_UARCH` and of a version 3 tuning
+file's model (`<flag>=0|1`, which leave the source of the model's rates as
+it is), their error texts and the schema dump's uarch block read the
+registry, and the type's rules read the flag of `native_machine_t::flags`
+through its module's predicate; no other file of the matmul operators
+names a flag: group matmul's u8 source reads the INT8 flag through
+`native_int8_wide_dot` (`flag_name_breaks` of the tuner's source rules
+scans `lowoha_operators/matmul/` and admits a flag's names only in the
+folder of the module that declares it and in the registry). A setting for
+one machine type belongs in its tuning file.
 
-The core commit of a further model item touches: the `UarchParams` member
+A new flag is its enumerator (`native_uarch_flag_t` in
+`common/native_types.hpp`, the one shared file it edits: the id enums
+there are the shared touch point of a new flag, format or GGML format,
+which the source rules leave to them as they list names without `::`), its
+descriptor and predicate in its type's module, its row in
+`kNativeUarchFlags`, and on the tuner's side the refreshed schema fixture
+(the tuner reads the flags from its `uarch_keys.flags`), the flag's name in
+`FLAGS` of its tuner module and the items its family's cases set
+(`CASE_MODEL`), which `test_isolation.py` requires of every flag; the core
+is untouched. The core commit
+of a further model item of another kind touches: the `UarchParams` member
 and its constructor, `do_detect`, `native_machine_t` and `native_machine()`;
 `apply_uarch_item` (`ZENDNNL_MATMUL_NATIVE_UARCH`) and the version 3 tuning
 file's model block; the schema dump's uarch block (`uarch_keys`) and
@@ -295,7 +343,8 @@ of the configs (`native_<type>_config_t`, the member `<type>` of
 `native_config_t`), and the bindings of its keys to them,
 `kNative<Type>KeyFields` in `<type>_keys.cpp` (declared in
 `native_config_fields.hpp`). `kTables` in `native_config.cpp` takes the
-generic table, then bf16's, f16's, int8's and int4's (f32 has no keys),
+generic table, then bf16's, f16's, int8's, int4's, q4_0's and q4_k's (f32
+and q8_0 have no keys),
 and merges them into the visible order at compile time, each index one key.
 
 - The text stays flat (`key=value`) and today's keys keep their names and
@@ -310,7 +359,8 @@ and merges them into the visible order at compile time, each index one key.
   `bf16_l2_pct`, `bf16_copy_par_min`, `bf16_alias`, `bf16_alias_mr` and
   `bf16_blocks_min_m`. A generic key takes no family's prefix.
 - A family's keys are read by its own rules only; the INT4 tile reads the
-  INT8 tile's keys (int4 builds on int8). The keys of the K passes and of
+  INT8 tile's keys for each family on it (int4, q4_0 and q4_k build on
+  int8), and q8_0's calls read the INT8 module's. The keys of the K passes and of
   the cost model's row groups (`min_pass_k`, `l1_pass`, `l1_pct`,
   `l1_pass_max_mb`, `cm_reuse_pct`, `cm_group_*`) are generic: the float
   rules read them as well.
@@ -418,7 +468,7 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
 |---|---|---|
 | A family's keys at their extreme legal values change no plan of another family, and change plans of their own | `NativeConfigSchema.FamilyKeys*` (`gtests/matmul_native/test_native_family_keys.cpp`, the library); `tests/test_isolation.py` (the mirror) | the PR CI's tuner step (its gtest filter `NativeConfigSchema.*`) and the native-suite run (`--gtest_filter='Native*:*/Native*'`); the tuner's tests |
 | A family's fixture changes only with a file of the family, of a family it builds on, or of the core | `plan_cases.py isolation` (on a change); `tests/test_isolation.py` (its rule) | the PR CI's tuner step (against the base it tests the change on); the tuner's tests |
-| A family's keys carry its prefix; the numerics header is the last include of the planning and cost TUs and of no other file; only planning code reaches the family table; only the looper's TU compiles the families' per-call code (`<type>_exec.hpp`); no code reads the CPU identity outside detection and tuning-file matching; no object declared `extern const` is defined `constexpr`; every file outside the format modules (`formats/`) and `common/native_format*.hpp` names formats exactly as often as its entry in the baseline; the tuner's family tables are the library's, and the family key tests take every table | `tests/test_source_rules.py` (each check on the sources and on a planted violation) | the tuner's tests |
+| A family's keys carry its prefix; the numerics header is the last include of the planning and cost TUs and of no other file; only planning code reaches the family table; only the looper's TU compiles the families' per-call code (`<type>_exec.hpp`); no code reads the CPU identity outside detection and tuning-file matching; no object declared `extern const` is defined `constexpr`; every file outside the format modules (`formats/`) and `common/native_format*.hpp` names formats exactly as often as its entry in the baseline and no GGML format, and no file but the GGML formats' registry reads the mark of a GGML weight (`pack_format::ggml_type`); the tuner's family tables are the library's, and the family key tests take every table | `tests/test_source_rules.py` (each check on the sources and on a planted violation) | the tuner's tests |
 
 ## Recipe: an optimization of one data type
 
@@ -468,7 +518,8 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
    Keeping the tuner in sync with the planner).
 4. **The fixture and the tests.** Refresh the fixtures from the new build
    (`refresh_fixtures.sh`): only `fixtures/plan_check_<type>.json` changes,
-   and that of a family that builds on it (int4 on int8), which
+   and those of the families that build on it (int4, q4_0, q8_0 and q4_k on
+   int8), which
    `plan_cases.py isolation` shows. A new key changes the schema dump too,
    so the refresh also rewrites `fixtures/schema_dump.json`, whose change
    `plan_cases.py isolation` counts for the family whose keys it adds or
@@ -500,7 +551,8 @@ family (`fixtures/plan_check_<type>.json`) and the tests of each module
    `planner/native_planner` (`make_native_problem`, `native_planner`,
    `native_planner_t::plan`, `native_plan_scratch_floats`) and the per-tile
    functions `native_int8_pass_quads` and `native_int4_pass_quads` (in the
-   INT8 and INT4 plan objects, the rest of which is cold); the entries of
+   INT8 module's plan objects `int8_plan` and `int8_s4_plan`, the rest of
+   which is cold); the entries of
    `tunings/` that the change moves are measured again (`test_tunings.py`
    names them).
 6. **When a core commit comes first.** A member the table does not have

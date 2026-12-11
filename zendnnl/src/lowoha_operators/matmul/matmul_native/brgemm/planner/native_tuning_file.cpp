@@ -17,6 +17,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,7 @@
 
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_tuning_keys.hpp"
 #include "nlohmann/json.hpp"
 
@@ -77,11 +79,8 @@ static_assert(std::size(kMatchKeys) == kNumericKeys + kNamedKeys + kFlagKeys,
         "every match key has a kind");
 
 constexpr auto &kDtypeNames = kNativeDtypeNames;
-static_assert(std::size(kDtypeNames) <= 8,
-        "a named key's uint8_t mask holds a bit per dtype");
-/// Dtypes of the table index (index_key holds two bits of dtype): the first
-/// four.
-constexpr int kIndexedDtypes = 4;
+static_assert(std::size(kDtypeNames) <= 16,
+        "a named key's uint16_t mask holds a bit per dtype");
 constexpr auto &kSrcNames = kNativeSrcNames;
 const data_type_t kSrcTypes[] = {data_type_t::bf16, data_type_t::f32,
         data_type_t::u8, data_type_t::s8, data_type_t::f16};
@@ -126,6 +125,7 @@ enum feature_t : int {
     f_b_l3,
     f_slab_l2,
     f_group,
+    f_ggml,
     kFeatureCount
 };
 constexpr auto &kFeatureNames = kNativeRuleFeatures;
@@ -146,11 +146,15 @@ names_t named_key_values(int named) {
     }
 }
 
-/// The dtype index of a weight of wei_dt: its format's in kNativeDtypeFormats,
-/// which names every format; -1 for a type no format holds.
-int dtype_index(data_type_t wei_dt) {
+/// The dtype index of p's weight (kNativeDtypeNames): its GGML format's after
+/// the formats, else its format's in kNativeDtypeFormats, which names every
+/// format; -1 for a type no format holds.
+int dtype_index(const native_problem_t &p) {
+    if (p.ggml != native_ggml_t::none)
+        return static_cast<int>(std::size(kNativeDtypeFormats))
+                + static_cast<int>(p.ggml) - 1;
     for (size_t i = 0; i < std::size(kNativeDtypeFormats); ++i) {
-        if (native_format(kNativeDtypeFormats[i]).wei_dt == wei_dt)
+        if (native_format(kNativeDtypeFormats[i]).wei_dt == p.wei_dt)
             return static_cast<int>(i);
     }
     return -1;
@@ -184,11 +188,11 @@ int match_key(std::string_view name, bool any_case) {
 }
 
 /// Bit of name among the values of named key named; 0 when it is none.
-uint8_t name_bit(int named, std::string_view name) {
+uint16_t name_bit(int named, std::string_view name) {
     const names_t v = named_key_values(named);
     for (size_t i = 0; i < v.count; ++i) {
         if (native_text_iequals(name, v.names[i]))
-            return static_cast<uint8_t>(1u << i);
+            return static_cast<uint16_t>(1u << i);
     }
     return 0;
 }
@@ -265,7 +269,7 @@ struct range_t {
 /// any value.
 struct problem_match_t {
     std::vector<range_t> numeric[kNumericKeys]; ///< any range holds
-    uint8_t named[kNamedKeys] = {}; ///< masks of names; 0: any
+    uint16_t named[kNamedKeys] = {}; ///< masks of names; 0: any
     int8_t flags[kFlagKeys] = {-1, -1, -1}; ///< -1: any
     uint32_t given = 0; ///< bit per match key read
 
@@ -285,7 +289,7 @@ int64_t numeric_value(const native_problem_t &p, int key) {
 
 int named_value(const native_problem_t &p, int named) {
     switch (named) {
-        case 0: return dtype_index(p.wei_dt);
+        case 0: return dtype_index(p);
         case 1: return type_index(kSrcTypes, p.src_dt);
         case 2: return type_index(kDstTypes, p.dst_dt);
         case 3: return static_cast<int>(p.epilogue);
@@ -386,8 +390,8 @@ bool parse_filter(
     } else if (i < kNumericKeys + kNamedKeys) {
         const int named = i - kNumericKeys;
         ok = for_each_piece(value, '/', [&](std::string_view name) {
-            const uint8_t bit = name_bit(named, native_text_trim(name));
-            m.named[named] = static_cast<uint8_t>(m.named[named] | bit);
+            const uint16_t bit = name_bit(named, native_text_trim(name));
+            m.named[named] = static_cast<uint16_t>(m.named[named] | bit);
             return bit != 0;
         });
     } else {
@@ -485,12 +489,12 @@ bool json_ranges(const json &v, std::vector<range_t> &out) {
 }
 
 /// A name or an array of names (any of them).
-bool json_names(const json &v, int named, uint8_t &mask) {
+bool json_names(const json &v, int named, uint16_t &mask) {
     const auto add = [&](const json &s) {
-        const uint8_t bit = s.is_string()
+        const uint16_t bit = s.is_string()
                 ? name_bit(named, s.get_ref<const std::string &>())
                 : 0;
-        mask = static_cast<uint8_t>(mask | bit);
+        mask = static_cast<uint16_t>(mask | bit);
         return bit != 0;
     };
     if (v.is_string()) return add(v);
@@ -853,7 +857,7 @@ std::string model_item_error(const std::string &key) {
             : field == "chains" ? kNativeUarchMaxChains
                                 : 0;
     char text[160];
-    if (key == kNativeUarchInt8WideDotKey)
+    if (native_uarch_flag_named(key) != nullptr)
         std::snprintf(text, sizeof(text), "%s.%s is not 0 or 1", kModelKey,
                 key.c_str());
     else if (path && field == "ipc")
@@ -1013,10 +1017,11 @@ public:
     const native_config_entry_t *lookup(
             const native_problem_t &p) const noexcept override {
         const std::vector<uint32_t> *bucket = nullptr;
-        const int d = dtype_index(p.wei_dt);
-        if (d >= 0 && d < kIndexedDtypes && !indexed_.empty()) {
-            const auto it = indexed_.find(index_key(d, p.N, p.K));
-            if (it != indexed_.end()) bucket = &it->second;
+        const int d = dtype_index(p);
+        if (d >= 0 && static_cast<size_t>(d) < indexed_.size()
+                && !indexed_[d].empty()) {
+            const auto it = indexed_[d].find(index_key(p.N, p.K));
+            if (it != indexed_[d].end()) bucket = &it->second;
         }
         // Both lists hold positions in file order: walk them merged.
         const size_t na = bucket != nullptr ? bucket->size() : 0;
@@ -1032,8 +1037,7 @@ public:
         return nullptr;
     }
 
-    /// Entries with one dtype of the index and an exact n and k are indexed
-    /// by them.
+    /// Entries of one dtype name and an exact n and k are indexed by them.
     void add(std::unique_ptr<matched_entry_t> e) {
         const problem_match_t &m = e->match;
         const auto exact = [](const std::vector<range_t> &v, int64_t &x) {
@@ -1047,14 +1051,12 @@ public:
         int64_t n = 0;
         int64_t k = 0;
         // The one dtype of a mask of a single name: its index.
-        const uint8_t d = m.named[0];
-        const int dtype = d == 1 ? 0
-                : d == 2         ? 1
-                : d == 4         ? 2
-                : d == 8         ? 3
-                                 : -1;
+        const unsigned d = m.named[0];
+        int dtype = -1;
+        for (size_t i = 0; i < indexed_.size(); ++i)
+            if (d == 1u << i) dtype = static_cast<int>(i);
         if (dtype >= 0 && exact(m.numeric[1], n) && exact(m.numeric[2], k))
-            indexed_[index_key(dtype, n, k)].push_back(at);
+            indexed_[dtype][index_key(n, k)].push_back(at);
         else
             others_.push_back(at);
         entries_.push_back(std::move(e));
@@ -1063,15 +1065,16 @@ public:
     size_t size() const { return entries_.size(); }
 
 private:
-    /// n and k below 2^31, dtype below 4.
-    static uint64_t index_key(int dtype, int64_t n, int64_t k) {
-        return (static_cast<uint64_t>(n) << 33)
-                | (static_cast<uint64_t>(k) << 2)
-                | static_cast<uint64_t>(dtype);
+    /// n and k below 2^31.
+    static uint64_t index_key(int64_t n, int64_t k) {
+        return (static_cast<uint64_t>(n) << 31) | static_cast<uint64_t>(k);
     }
 
     std::vector<std::unique_ptr<matched_entry_t>> entries_;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> indexed_;
+    /// By dtype index (kDtypeNames), then by n and k.
+    std::array<std::unordered_map<uint64_t, std::vector<uint32_t>>,
+            std::size(kDtypeNames)>
+            indexed_;
     std::vector<uint32_t> others_;
 };
 
@@ -1154,6 +1157,7 @@ void problem_features(
     f[f_b_l3] = hw.l3 != 0.0 ? f[f_b_bytes] / hw.l3 : 0.0;
     f[f_slab_l2] = hw.l2 != 0.0 ? pack_nr * k * esz / hw.l2 : 0.0;
     f[f_group] = p.wei_group_size;
+    f[f_ggml] = static_cast<int>(p.ggml);
 }
 
 class rules_source_t final : public native_config_source_t {

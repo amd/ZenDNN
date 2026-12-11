@@ -41,6 +41,9 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_uarch.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_machine.hpp"
@@ -67,19 +70,25 @@ const key_table_t kKeyTables[] = {
         {"f16", nat::kNativeF16Keys, std::size(nat::kNativeF16Keys)},
         {"int8", nat::kNativeInt8Keys, std::size(nat::kNativeInt8Keys)},
         {"int4", nat::kNativeInt4Keys, std::size(nat::kNativeInt4Keys)},
+        {"q4_0", nat::kNativeQ4_0Keys, std::size(nat::kNativeQ4_0Keys)},
+        {"q4_k", nat::kNativeQ4_KKeys, std::size(nat::kNativeQ4_KKeys)},
 };
 
 /// Whether the keys of family keys may change a plan of family plans: its
-/// own, or one of a family that builds on it.
+/// own, or one of a family that builds on it (int4 and the GGML formats'
+/// families on int8).
 bool may_change(const std::string &keys, const std::string &plans) {
-    return keys == plans || (keys == "int8" && plans == "int4");
+    return keys == plans || (keys == "int8" && plans == "int4")
+            || (keys == "int8" && plans == "q4_0")
+            || (keys == "int8" && plans == "q8_0")
+            || (keys == "int8" && plans == "q4_k");
 }
 
 /// A weight of a family: its type, the INT8 scheme, the group size along K
-/// of an s4 weight (0: one group over K), and the source of an INT8 call
-/// (none: a bf16 source the call quantizes).  The problem of an s8 weight
-/// carries no group size (make_native_problem sets one for the formats of
-/// group scales only).
+/// of an s4 weight (0: one group over K), the source of an INT8 call (none: a
+/// bf16 source the call quantizes) and the GGML format of a weight the unpack
+/// normalized.  The problem of an s8 weight carries no group size
+/// (make_native_problem sets one for the formats of group scales only).
 struct weight_t {
     const char *family;
     const char *name;
@@ -87,6 +96,7 @@ struct weight_t {
     nat::native_int8_scheme_t scheme;
     int group;
     data_type_t src = data_type_t::none;
+    nat::native_ggml_t ggml = nat::native_ggml_t::none;
 };
 
 constexpr nat::native_int8_scheme_t kPerChannel
@@ -104,10 +114,16 @@ const weight_t kWeights[] = {
         {"int8", "s8 per group", data_type_t::s8, kPerGroup, 0},
         {"int4", "s4 groups of 128", data_type_t::s4, kPerGroup, 128},
         {"int4", "s4 one group", data_type_t::s4, kPerGroup, 0},
+        {"q4_0", "Q4_0", data_type_t::s4, kPerGroup, 32, data_type_t::none,
+                nat::native_ggml_t::q4_0},
+        {"q8_0", "Q8_0", data_type_t::s8, kPerGroup, 0, data_type_t::none,
+                nat::native_ggml_t::q8_0},
+        {"q4_k", "Q4_K", data_type_t::s4, kPerGroup, 32, data_type_t::none,
+                nat::native_ggml_t::q4_k},
 };
 
 /// The example machine's caches with L3 domains of domain cores; l3 false:
-/// no L3; wide_dot: a CPU of UarchParams::int8_wide_dot.
+/// no L3; wide_dot: a CPU of the flag int8_wide_dot.
 nat::UarchParams machine(int domain, bool l3, bool wide_dot = false) {
     nat::UarchParams u;
     u.l1d_bytes = 48 << 10;
@@ -116,7 +132,8 @@ nat::UarchParams machine(int domain, bool l3, bool wide_dot = false) {
     u.l3_detected = l3;
     u.family_l3_cores = 1;
     u.l3_domain_cores = domain;
-    u.int8_wide_dot = wide_dot;
+    u.flags = wide_dot ? nat::native_flag_bit(nat::kNativeInt8WideDotFlag.id)
+                       : 0;
     return u;
 }
 
@@ -148,6 +165,7 @@ nat::native_problem_t problem(
         p.wei_group_size = w.group > 0 ? w.group : K;
         p.wei_scale_bytes = 4;
     }
+    p.ggml = w.ggml;
     return p;
 }
 
@@ -344,12 +362,14 @@ TEST(NativeConfigSchema, FamilyKeysChangePlansOfTheirFamily) {
     // the F16_PH plans only, which a registry without the F16_PH kernels
     // makes none of; cm_int8_l1_pct's rule needs a core that streams slower
     // than its share of the domain's link (native_plan_core_streams), which
-    // the example caches do not model; cm_int4_min_m at either extreme
+    // the example caches do not model; cm_int4_min_m (and the GGML s4
+    // formats' cm_q4_0_min_m and cm_q4_k_min_m) at either extreme
     // turns off a rule (int4_model_plan) whose M blocks the cost model
     // takes for no case of the grid.
     const bool f16_ph = nat::native_kernel_registry().has(
             nat::native_kernel_kind_t::f16_ph);
-    const std::set<std::string> no_case = {"cm_int8_l1_pct", "cm_int4_min_m"};
+    const std::set<std::string> no_case = {"cm_int8_l1_pct", "cm_int4_min_m",
+            "cm_q4_0_min_m", "cm_q4_k_min_m"};
     for (const key_table_t &t : kKeyTables)
         for (size_t i = 0; i < t.count; ++i) {
             const nat::native_config_key_t &k = t.keys[i].key;

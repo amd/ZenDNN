@@ -15,6 +15,7 @@
  *******************************************************************************/
 
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_machine.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_uarch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -53,7 +54,7 @@ dot_rates_t make_dot_rates(const native::native_hw_t &hw,
             = std::max(d.rate(dot_path::bf16).ipc, d.rate(dot_path::fp32).ipc);
     d.u8_src_pays = measured
             ? others > 0 && d.rate(dot_path::int8).ipc > 1.5 * others
-            : hw.uarch.int8_wide_dot;
+            : native::native_int8_wide_dot(hw.uarch.flags);
     return d;
 }
 

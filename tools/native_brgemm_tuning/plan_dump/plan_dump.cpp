@@ -20,10 +20,15 @@
 // Reads one case per line, "cfg l1d l2 l3 family_l3 dom wei scheme N K M
 // threads pack_nr group scale_bytes [cores]" (cfg: an override setting list,
 // or -; l3 0: a machine without an L3; wei: a format's name, bf16, s8, s4, f16
-// or f32; scheme: per_channel or per_group, read for a quantized weight of
-// other than group scales only (s8); group and scale_bytes: the group size
-// along K and the bytes of one weight scale of a weight of group scales only
-// (s4), 0 for other weights; cores: the physical cores the process runs on,
+// or f32, or a GGML format's, q4_0, q8_0 or q4_k, whose weight is of its
+// storage format and marked as the unpack marks it (pack_format::ggml_type);
+// scheme: per_channel or per_group, read for a quantized weight of
+// other than group scales only (s8) but a GGML format's, whose call takes the
+// decision decide_int8_call gives the {K / group, N} weight scales its unpack
+// leaves (per channel over an s8 weight of one group over K); group and
+// scale_bytes: the group size along K and the bytes of one weight scale of a
+// weight of group scales only (s4) or of a GGML format, 0 for other weights;
+// cores: the physical cores the process runs on,
 // UarchParams::physical_cores, 0 or absent where unknown), then the items of
 // the machine model the case sets, "name=value" each as
 // ZENDNNL_MATMUL_NATIVE_UARCH takes them (int8_wide_dot=1; none: the model's
@@ -50,6 +55,7 @@
 #include <sstream>
 #include <string>
 
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_call.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
@@ -57,6 +63,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
 
 namespace mm = zendnnl::lowoha::matmul;
 namespace nat = zendnnl::lowoha::matmul::native;
@@ -64,11 +71,31 @@ using zendnnl::memory::data_type_t;
 
 namespace {
 
+/// The weight scales of a GGML call: decide_int8_call reads their presence
+/// and dims only.
+const float kScalesPresent = 0.0f;
+
 /// The format named wei; nullptr for no format of that name.
 const nat::native_format_desc_t *format_named(const std::string &wei) {
     for (const nat::native_format_desc_t &f : nat::kNativeFormats)
         if (wei == f.name) return &f;
     return nullptr;
+}
+
+/// The GGML format named wei; nullptr for none of that name.
+const nat::native_ggml_desc_t *ggml_named(const std::string &wei) {
+    for (const nat::native_ggml_desc_t &g : nat::kNativeGgmlFormats)
+        if (wei == g.name) return &g;
+    return nullptr;
+}
+
+/// The format named wei, or the storage format of the GGML format named wei
+/// (in ggml); nullptr for neither.
+const nat::native_format_desc_t *weight_named(
+        const std::string &wei, const nat::native_ggml_desc_t *&ggml) {
+    ggml = ggml_named(wei);
+    return ggml != nullptr ? &nat::native_format(ggml->storage)
+                           : format_named(wei);
 }
 
 /// The first scale type of f's contract, in native_scale_t order, whose
@@ -144,17 +171,19 @@ int main() {
         int cores = 0;
         std::string items;
         const nat::native_format_desc_t *f = nullptr;
+        const nat::native_ggml_desc_t *ggml = nullptr;
         data_type_t scale_dt = data_type_t::none;
         bool grouped = false;
         if (!(is >> cfg >> l1d >> l2 >> l3 >> family_l3 >> dom >> wei >> scheme
                     >> N >> K >> M >> threads >> pack_nr >> group
                     >> scale_bytes)
                 || !read_cores_and_items(is, cores, items)
-                || (f = format_named(wei)) == nullptr
+                || (f = weight_named(wei, ggml)) == nullptr
                 || (scheme != "per_channel" && scheme != "per_group")
-                || ((grouped = (nat::native_type_bit(f->wei_dt)
-                                       & nat::kNativeGroupedTypes)
-                                    != 0)
+                || ((grouped = ggml != nullptr
+                                    || (nat::native_type_bit(f->wei_dt)
+                                               & nat::kNativeGroupedTypes)
+                                            != 0)
                         && (group < 1 || K % group != 0
                                 || !scale_type(*f, scale_bytes, scale_dt)))) {
             std::printf("BADLINE\n");
@@ -194,12 +223,17 @@ int main() {
         mm::matmul_params params;
         params.dynamic_quant = int8;
         nat::native_int8_decision_t decision;
-        decision.scheme = scheme == "per_group" || grouped
-                ? nat::native_int8_scheme_t::per_group
-                : nat::native_int8_scheme_t::per_channel;
-        if (grouped) {
-            decision.groups = K / group;
-            params.quant_params.wei_scale.dt = scale_dt;
+        if (grouped) params.quant_params.wei_scale.dt = scale_dt;
+        if (ggml != nullptr) {
+            params.packing.ggml_type = ggml->mark;
+            params.quant_params.wei_scale.buff = &kScalesPresent;
+            params.quant_params.wei_scale.dims = {K / group, N};
+            decision = nat::decide_int8_call(desc, params, nullptr);
+        } else {
+            decision.scheme = scheme == "per_group" || grouped
+                    ? nat::native_int8_scheme_t::per_group
+                    : nat::native_int8_scheme_t::per_channel;
+            if (grouped) decision.groups = K / group;
         }
         const nat::native_problem_t p = nat::make_native_problem(
                 desc, params, nullptr, pack_nr, decision);

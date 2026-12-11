@@ -29,13 +29,47 @@ namespace native {
 
 using zendnnl::common::data_type_t;
 
-// The ids of the weight formats and the scale types, for the kernels'
-// headers, which take them without the tables (native_format.hpp).
+// The ids of the weight formats, the GGML formats, the flags of the machine
+// model and the scale types, for the kernels' headers, which take them
+// without the tables (native_format.hpp).  The id enums are the one shared
+// file a new format or flag edits: its module and its registry row hold the
+// rest.
 
 /// How a weight is stored in the layout (native_format_desc_t).  count, kept
 /// last, is the number of formats, not a format: the registry checks its
 /// table against it (formats/native_formats.hpp).
 enum class native_format_t : uint8_t { bf16, s8, s4, f32, f16, count };
+
+/// The GGML block format of a weight the unpack normalized, which is stored as
+/// a format of native_format_t (native_ggml_desc_t); none for every other
+/// weight.  The values are stable and append-only: the rule feature ggml of a
+/// tuning file holds them (native_tuning_file.cpp), so a new format takes the
+/// next value, just before count, and no value is reused; each module pins
+/// its own.  count, kept last, is not a format: the GGML registry checks its
+/// table against it (formats/native_ggml_formats.hpp).
+enum class native_ggml_t : uint8_t {
+    none = 0,
+    q4_0 = 1,
+    q8_0 = 2,
+    q4_k = 3,
+    count
+};
+
+/// A flag of the machine model (UarchParams::flags): a fact of the CPU's
+/// identity that no rate of the cost model gives, which the rules of a type
+/// read.  The module of the type declares it and the registry lists it
+/// (brgemm/families/native_uarch_flags.hpp); count, kept last, is not a flag.
+enum class native_uarch_flag_t : uint8_t { int8_wide_dot, count };
+
+/// The bit of flag f in a mask of flags.
+constexpr uint32_t native_flag_bit(native_uarch_flag_t f) {
+    return 1u << static_cast<unsigned>(f);
+}
+
+/// Whether flags, a mask of native_flag_bit, holds flag f.
+constexpr bool native_has_flag(uint32_t flags, native_uarch_flag_t f) {
+    return (flags & native_flag_bit(f)) != 0;
+}
 
 /// How a weight's scales are stored; the kernels and the tiles read each
 /// exactly as f32.  A set of them is a mask of native_scale_bit.  Every

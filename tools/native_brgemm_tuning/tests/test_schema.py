@@ -26,7 +26,7 @@ from helpers import ACCEL, BF16_RULE_KEYS, BLOCKS_RULE_KEYS, DESIGN, NO_BLOCKS, 
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning import schema as S  # noqa: E402
-from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
+from native_brgemm_tuning.candidates import canonical, key_applies, parse_settings  # noqa: E402
 from native_brgemm_tuning.plan import AUTO_KEYS, BUILTIN_PARAMS, RULE_SWITCHES, builtin_params  # noqa: E402
 from native_brgemm_tuning.problems import Problem  # noqa: E402
 
@@ -144,7 +144,18 @@ class TestFixture(unittest.TestCase):
         self.assertTrue(SCHEMA.key("kc").applies_to("f16_ph") and SCHEMA.key("kc").applies_to("f16"))
         self.assertFalse(SCHEMA.key("kc").applies_to("int4") or SCHEMA.key("kc").applies_to("s4"))
         self.assertEqual((S.WEIGHT_DTYPES, S.INT8_DTYPES, S.FLOAT_DTYPES),
-                         (("bf16", "s8", "f32", "s4", "f16"), ("s8", "s4"), ("bf16", "f32", "f16")))
+                         (("bf16", "s8", "f32", "s4", "f16", "q4_0", "q8_0", "q4_k"),
+                          ("s8", "s4", "q4_0", "q8_0", "q4_k"), ("bf16", "f32", "f16")))
+        # A GGML format runs its storage format's kernels, whose keys the kernel rule (applies_to) takes; of a
+        # family's table, only the family that plans the weight and those it builds on read the keys
+        # (key_applies): int4's keys move no Q4_0 or Q4_K plan, theirs no s4 plan, the INT8 tile's every one.
+        self.assertTrue(SCHEMA.key("int8_cw").applies_to("q4_0") and SCHEMA.key("int4_l1_pct").applies_to("s4"))
+        for k, dtypes in (("int8_cw", ("s8", "s4", "q4_0", "q8_0", "q4_k")), ("int4_l1_pct", ("s4",)),
+                          ("cm_int4_min_m", ("s4",)), ("q4_0_l1_pct", ("q4_0",)), ("cm_q4_k_min_m", ("q4_k",)),
+                          ("kc", ("bf16", "f32", "f16"))):
+            for d in S.WEIGHT_DTYPES:
+                self.assertEqual(key_applies(SCHEMA.key(k), d), d in dtypes, (k, d))
+        self.assertEqual(canonical({"int4_l1_pct": 60, "q4_0_l1_pct": 60}, SCHEMA, "q4_0"), {"q4_0_l1_pct": 60})
 
     def test_older_schema(self):
         self.assertEqual(S.schema_diff(DESIGN, SCHEMA),
@@ -542,6 +553,35 @@ class TestLoading(unittest.TestCase):
         self.assertFalse(no_topology.complete)
         self.assertEqual(no_topology.with_overrides("family_l3_cores=8").plan_domain, 8)
         self.assertEqual(S.Uarch.from_dict({"family_l3_cores": 8, "l3_domain_cores": 32}).plan_domain, 32)
+
+    def test_a_schema_without_the_ggml_formats_refuses_their_problems(self):
+        # A dump of a library without the GGML formats (no ggml block) holds none of their weight types: a problem
+        # of one is refused where the problems are loaded, naming the schema, instead of failing when it is routed.
+        with open(S.FIXTURE) as f:
+            doc = json.load(f)
+        del doc["ggml"]
+        path = self._write(json.dumps(doc))
+        older = S.load_schema(path)
+        q4_0 = Problem("q4_0", 8, 4096, 4096, int8_scheme="per_group", group=32)
+        s8 = Problem("s8", 8, 4096, 4096)
+        older.check_problems([s8])
+        SCHEMA.check_problems([s8, q4_0])
+        with self.assertRaises(S.SchemaError) as e:
+            older.check_problems([s8, q4_0])
+        self.assertIn(path, str(e.exception))
+        self.assertIn("no weight type q4_0", str(e.exception))
+        self.assertIn("GGML formats", str(e.exception))
+        # A campaign over that schema refuses its GGML problems when it loads them.
+        from native_brgemm_tuning import tune as T
+        work = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(work, ignore_errors=True))
+        with open(os.path.join(work, T.CAMPAIGN), "w") as f:
+            json.dump({"schema": path, "uarch": "family_l3_cores=8", "problems": [s8.to_dict(), q4_0.to_dict()],
+                       "m_classes": "1,2-4:4", "backend": {"backend": "synthetic", "threads": 4}}, f)
+        with self.assertRaises(SystemExit) as e:
+            T.Campaign(work)
+        self.assertIn(path, str(e.exception.code))
+        self.assertIn("q4_0", str(e.exception.code))
 
     def test_diff(self):
         with open(S.FIXTURE) as f:

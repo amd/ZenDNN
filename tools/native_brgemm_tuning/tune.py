@@ -81,6 +81,10 @@ class Campaign:
         self.model = self.c.get("model") or ""
         self.uarch = self.schema.uarch.with_overrides(self.model) if self.model else self.schema.uarch
         self.problems = [Problem.from_dict(d) for d in self.c["problems"]]
+        try:
+            self.schema.check_problems(self.problems)
+        except schema_mod.SchemaError as e:
+            sys.exit("%s: %s" % (path, e))
         self.by_key = {p.key(): p for p in self.problems}
         self.classes = prob_mod.parse_m_classes(self.c["m_classes"])
         self.db = res_mod.ResultsDB(os.path.join(self.workdir, RESULTS))
@@ -260,6 +264,10 @@ def cmd_problems(a: argparse.Namespace) -> int:
 def cmd_space(a: argparse.Namespace) -> int:
     s = schema_mod.load_schema(a.schema, a.uarch)
     p = _parse_problem(a.problem, a.threads)
+    try:
+        s.check_problems([p])
+    except schema_mod.SchemaError as e:
+        sys.exit(str(e))
     keys = cand_mod.search_keys(s, p.dtype, a.allow_bit_changing, a.keys.split(",") if a.keys else None, m=p.m)
     sp = cand_mod.Space(p, s, s.uarch, keys, cand_mod.parse_values(a.values or [], s), a.allow_bit_changing,
                         a.keep_threads)
@@ -313,7 +321,12 @@ def cmd_init(a: argparse.Namespace) -> int:
     except ValueError as e:
         sys.exit("%s backend: %s" % (a.backend, e))
     probs, skipped = [], []
-    for p in _read_problems(a, a.threads):
+    read = _read_problems(a, a.threads)
+    try:
+        s.check_problems(read)
+    except schema_mod.SchemaError as e:
+        sys.exit(str(e))
+    for p in read:
         why = backend.supports(p)
         (skipped if why else probs).append((p, why) if why else p)
     if not probs:
@@ -330,7 +343,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         rows = prob_mod.calls_by_m(a.shapes, a.dtypes.split(",") if a.dtypes else None, min_calls=a.min_calls,
                                    group=a.s4_group)
         for p in probs:
-            mine = rows.get((p.dtype, p.n, p.k, p.group if p.int4 else 0), [])
+            mine = rows.get(p.trace_key, [])
             c = prob_mod.calls_at(mine, p.m) or sum(r[2] for r in mine)
             if c:
                 weights.setdefault(p.key(), c)
@@ -569,12 +582,12 @@ def cmd_export(a: argparse.Namespace) -> int:
             texts = [t for t in rules_report["classes"] if t]
             bad = [t for t in texts if any(not camp.schema.key(k).same_bits(d)
                                            for k in cand_mod.parse_settings(t, camp.schema) for d in prob_mod.DTYPES
-                                           if camp.schema.key(k).applies_to(d))]
+                                           if cand_mod.key_applies(camp.schema.key(k), d))]
             if bad:
                 rules, rules_report["skipped"] = None, "classes with bit-changing keys: %s" % bad
     cal_cfgs = {d: exp.config_json(c, camp.schema) for d, c in camp.calibration.items() if c}
     if cal_cfgs and not a.no_calibration_rule:
-        rules = calib_mod.with_rules(rules, cal_cfgs, int(camp.c["backend"]["threads"]))
+        rules = calib_mod.with_rules(rules, cal_cfgs, int(camp.c["backend"]["threads"]), camp.schema.features)
         rules_report["calibration"] = "the calibrated values of each weight type in the rules, from M = 2"
     meta = {"backend": camp.c["backend"]["backend"], "m_classes": camp.c["m_classes"],
             "min_gain": camp.c["min_gain"], "z": camp.c["z"], "rules_report": rules_report}
@@ -636,6 +649,10 @@ def cmd_check(a: argparse.Namespace) -> int:
         log("hardware key %s does not hold on this machine (%s): the loader ignores the file there" % (
             mism, json.dumps(s.hw_match[mism]) if mism in s.hw_match else "not reported"))
     probs = (camp.problems if camp else []) + [_parse_problem(t, a.threads) for t in a.problem or []]
+    try:
+        s.check_problems(probs)
+    except schema_mod.SchemaError as e:
+        sys.exit(str(e))
     # The library plans a version 3 file under its model, any other under the class default; the
     # explicit items (--uarch, or the campaign's uarch) win over the file's, as the items of
     # ZENDNNL_MATMUL_NATIVE_UARCH do.

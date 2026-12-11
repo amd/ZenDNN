@@ -57,17 +57,16 @@ struct native_machine_t {
     /// UarchParams::physical_cores: the cores of the team, one L2 cache a
     /// core, of which the plan's workers use theirs (native_plan_l2_caches).
     int physical_cores = 0;
-    /// UarchParams::int8_wide_dot: INT8 dot products issue well beyond the
-    /// rate of the other paths, faster than a call of 32 columns, which
-    /// broadcasts or flips its source once per two of them, keeps up with.
-    bool int8_wide_dot = false;
+    /// UarchParams::flags: the flags of the machine model, which the rules of
+    /// the types that declare them read (native_has_flag).
+    uint32_t flags = 0;
 };
 
 inline native_machine_t native_machine(const UarchParams &uarch) {
     native_machine_t m;
     m.wide_domain = native_plan_domain_cores(uarch) > kNativeWideDomainCores;
     m.physical_cores = uarch.physical_cores;
-    m.int8_wide_dot = uarch.int8_wide_dot;
+    m.flags = uarch.flags;
     return m;
 }
 

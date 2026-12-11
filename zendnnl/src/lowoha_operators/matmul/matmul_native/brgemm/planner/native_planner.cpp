@@ -44,6 +44,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
 
 #include "lowoha_operators/matmul/matmul_native/common/native_numerics.hpp"
 
@@ -111,7 +112,8 @@ int row_byte_units(const native_problem_t &p) {
 }
 
 const char *dtype_name(const native_problem_t &p) {
-    return native_format(p.wei_dt).name;
+    return p.ggml != native_ggml_t::none ? native_ggml(p.ggml).name
+                                         : native_format(p.wei_dt).name;
 }
 
 const char *source_name(native_plan_source_t s) {
@@ -169,7 +171,8 @@ bool native_problem_t::operator==(const native_problem_t &o) const {
             && dynamic_quant == o.dynamic_quant && has_bias == o.has_bias
             && epilogue == o.epilogue && int8_scheme == o.int8_scheme
             && wei_group_size == o.wei_group_size
-            && wei_scale_bytes == o.wei_scale_bytes && valid_n == o.valid_n;
+            && wei_scale_bytes == o.wei_scale_bytes && valid_n == o.valid_n
+            && ggml == o.ggml;
 }
 
 size_t hash_native_problem(const native_problem_t &p) noexcept {
@@ -184,7 +187,8 @@ size_t hash_native_problem(const native_problem_t &p) noexcept {
     h = hash_combine(h, static_cast<int>(p.dst_dt));
     const unsigned flags = (p.trans_a ? 1u : 0u) | (p.dynamic_quant ? 2u : 0u)
             | (p.has_bias ? 4u : 0u) | (static_cast<unsigned>(p.epilogue) << 3)
-            | (static_cast<unsigned>(p.int8_scheme) << 5);
+            | (static_cast<unsigned>(p.int8_scheme) << 5)
+            | (static_cast<unsigned>(p.ggml) << 6);
     h = hash_combine(h, flags);
     // Zero but for a padded N: the other problems hash as before.
     if (p.valid_n != 0) h = hash_combine(h, p.valid_n);
@@ -226,6 +230,7 @@ native_problem_t make_native_problem(const GemmDescriptor &desc,
         p.wei_scale_bytes = static_cast<int>(native_scale_bytes(
                 native_scale_of(params.quant_params.wei_scale.dt)));
     }
+    p.ggml = int8 ? native_ggml_of(params, desc.wei_dt) : native_ggml_t::none;
 
     bool postops = desc.alpha != 1.0f || desc.beta != 0.0f
             || (int8 && params.quant_params.dst_scale.buff != nullptr);
@@ -261,7 +266,8 @@ native_rule_switches_t rule_switches(const heuristic_params_t &hp) {
 native_plan_t tile_plan(const native_problem_t &p, const UarchParams &uarch,
         const heuristic_params_t &hp) {
     const native_plan_t q = native_rules_plan(p, uarch, hp);
-    if (hp.cost_model == 0 && native_family_plan(q.kind).tile_plan == nullptr)
+    if (hp.cost_model == 0
+            && native_family_plan(p, q.kind).tile_plan == nullptr)
         return q;
     const native_plan_ctx_t c = native_plan_ctx(p, uarch, hp);
     return c.fam.tile_plan != nullptr ? c.fam.tile_plan(c, q)
@@ -279,7 +285,7 @@ void m1_fields(const native_problem_t &p, const heuristic_params_t &hp,
     if (p.M != 1) return;
     q.gemv_one_thread_pct = hp.gemv_one_thread_pct;
     const native_route_desc_t &rd = native_route(q.route);
-    const native_family_plan_t &fam = native_family_plan(rd.family);
+    const native_family_plan_t &fam = native_family_plan(p, rd.family);
     if (!hp.gemv || (fam.gemv_kernels != nullptr && !fam.gemv_kernels()))
         return;
     q.gemv = true;
@@ -311,8 +317,9 @@ native_plan_ctx_t native_plan_ctx(const native_problem_t &p,
     const native_route_t route = p.route();
     const native_route_desc_t &rd = native_route(route);
     return native_plan_ctx_t {p, uarch, hp, native_machine(uarch), route, rd,
-            native_family_plan(rd.family), rd.cls != native_route_class_t::rows,
-            elem_bytes(p), wei_elem_bytes(p),
+            native_family_plan(p, rd.family),
+            rd.cls != native_route_class_t::rows, elem_bytes(p),
+            wei_elem_bytes(p),
             hp.threads_cap > 0 ? std::min(p.threads, hp.threads_cap)
                                : p.threads,
             rule_switches(hp), p.M <= hp.decode_m ? row_byte_units(p) : 0,
@@ -920,7 +927,7 @@ const char *validate_native_plan(
                                                           : route_family;
         const native_family_desc_t &fam = native_family(kind);
         const native_rows_reasons_t &why
-                = native_family_plan(kind).rows_reasons;
+                = native_family_plan(p, kind).rows_reasons;
         if (kind != q.kind || (!accel && !kernels.covers(kind, q.mr, q.nr)))
             return why.no_kernel;
         if (q.kc < p.K && (q.kc < fam.k_step || q.kc % fam.k_step != 0))
@@ -943,7 +950,7 @@ const char *validate_native_plan(
                "1, or the blocks schedule has col_groups";
     if (q.row_unit < 1 || q.copy_block < 1 || q.copy_par_min < 0)
         return "row_unit, copy_block or copy_par_min is out of range";
-    const native_family_plan_t &fam = native_family_plan(route_family);
+    const native_family_plan_t &fam = native_family_plan(p, route_family);
     if (fam.validate != nullptr) {
         const char *why = fam.validate(q, p);
         if (why != nullptr) return why;

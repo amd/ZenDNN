@@ -121,12 +121,13 @@ class TestInt8Rules(unittest.TestCase):
         # source from 64 rows where the call's products per thread pay for the rewrite.  Another machine takes
         # neither by the rules, and a call of fewer than 32 rows plans as on it.
         wide = LARGE.with_overrides("int8_wide_dot=1")
-        self.assertEqual((PL.machine(wide).int8_wide_dot, PL.machine(LARGE).int8_wide_dot), (True, False))
-        self.assertFalse(PL.machine(LARGE.with_overrides("int8_ipc=4")).int8_wide_dot)
-        self.assertTrue(PL.machine(wide.with_overrides("int8_ipc=2,bf16_ipc=2,fp32_ipc=2")).int8_wide_dot)
-        # The item leaves the source of the model's rates as it is.
+        self.assertEqual((PL.machine(wide).has(int8.WIDE_DOT), PL.machine(LARGE).has(int8.WIDE_DOT)), (True, False))
+        self.assertFalse(PL.machine(LARGE.with_overrides("int8_ipc=4")).has(int8.WIDE_DOT))
+        self.assertTrue(PL.machine(wide.with_overrides("int8_ipc=2,bf16_ipc=2,fp32_ipc=2")).has(int8.WIDE_DOT))
+        # The item leaves the source of the model's rates as it is, and the flags of the machine model hold it.
         self.assertEqual((wide.dot_source, wide.priced), (LARGE.dot_source, LARGE.priced))
-        self.assertFalse(wide.with_overrides("int8_wide_dot=0").int8_wide_dot)
+        self.assertEqual((wide.flags, LARGE.flags), (frozenset({int8.WIDE_DOT}), frozenset()))
+        self.assertFalse(wide.with_overrides("int8_wide_dot=0").has(int8.WIDE_DOT))
         gate = int8.U8_SRC_MIN_WORK * 32
         for n, k in ((4096, 4096), (6144, 4096), (24576, 4096), (4096, 12288)):
             for m in (8, 12, 23, 24, 31, 32, 48, 63, 64, 128, 1024):

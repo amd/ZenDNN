@@ -36,6 +36,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_epilogue.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_operator_bridge.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -336,22 +337,24 @@ bool group_dst(data_type_t dt) {
             || dt == data_type_t::s32;
 }
 
-/// The affine offset produced only by GGML Q4_K normalization. Ordinary S4
-/// zero points remain unsupported.
-bool native_q4k_offset(
+/// The affine offset of a weight whose GGML format's contract has one
+/// (native_ggml_contract_t::offset): f32 {groups, N} offsets beside the
+/// {groups, N} weight scales of the contract's type, of the format's groups
+/// over a K of whole blocks.  Other weight zero points remain unsupported.
+bool native_ggml_offset(
         const GemmDescriptor &desc, const matmul_params &params) {
-    if (desc.wei_dt != data_type_t::s4 || desc.K <= 0 || desc.K % 256 != 0
-            || params.packing.ggml_type != 1) {
-        return false;
-    }
+    const native_ggml_t g = native_ggml_of(params, desc.wei_dt);
+    if (!native_ggml_has_offset(g) || desc.K <= 0) return false;
+    const native_ggml_contract_t &c = native_ggml(g).contract;
+    if (desc.K % c.block_k != 0) return false;
     const auto &qp = params.quant_params;
-    const int64_t groups = desc.K / 32;
-    const auto exact = [&](const quant_t &q) {
-        return q.buff != nullptr && q.dt == data_type_t::f32
-                && q.dims.size() == 2 && q.dims[0] == groups
-                && q.dims[1] == desc.N;
+    const int64_t groups = desc.K / c.group_k;
+    const auto exact = [&](const quant_t &q, data_type_t dt) {
+        return q.buff != nullptr && q.dt == dt && q.dims.size() == 2
+                && q.dims[0] == groups && q.dims[1] == desc.N;
     };
-    return exact(qp.wei_scale) && exact(qp.wei_zp);
+    return exact(qp.wei_scale, native_scale_dt(c.scale))
+            && exact(qp.wei_zp, data_type_t::f32);
 }
 
 /// check_int8_call of a call with groups per-group weight scales on a weight
@@ -508,7 +511,7 @@ status_t check_int8_call(const GemmDescriptor &desc,
     if (desc.K > contract.k.max)
         return turned_away(status_t::unimplemented, contract.k.why, why);
     const auto &qp = params.quant_params;
-    if (qp.wei_zp.buff != nullptr && !native_q4k_offset(desc, params))
+    if (qp.wei_zp.buff != nullptr && !native_ggml_offset(desc, params))
         return turned_away(
                 status_t::unimplemented, contract.wei_zp_refusal, why);
     // The tile applies beta of a gated call over the dst's N pre-activation
@@ -837,7 +840,7 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
     }
     assert((f.contract.scale_types & native_scale_bit(call.wei_scale_type))
             != 0);
-    if (native_q4k_offset(desc, params)) {
+    if (native_ggml_offset(desc, params)) {
         call.wei_offset = static_cast<const float *>(qp.wei_zp.buff);
     }
     call.scales_after_groups = decision.scales_after_groups;

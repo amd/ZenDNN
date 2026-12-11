@@ -44,6 +44,8 @@
 #include "lowoha_operators/matmul/matmul_native/common/kernel_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
 #include "matmul_native/native_matmul.hpp"
 #include "partitioning/bmm/looper/bmm_looper.hpp"
@@ -901,16 +903,6 @@ ZENDNNL_NOINLINE bool batched_on_native_prepacks(const char layout,
     return true;
 }
 
-/// Whether p names one of the GGML Q4 representations normalized before a
-/// selected blocked-native call.  Q4_K's fused-MoE scratch params may carry
-/// no weight dtype; ggml_type is its unambiguous discriminator there.
-bool ggml_q4_packed(const matmul_params &p) {
-    return p.packing.pack_format_b == 1
-            && (p.dtypes.wei == data_type_t::s4
-                    || (p.packing.ggml_type == 1
-                            && p.dtypes.wei == data_type_t::none));
-}
-
 /// The one GGML validation and normalization path shared by execution and its
 /// native preflight.  It changes only the call's params copy and redirects
 /// weight to library-owned storage; the caller's packed bytes stay read-only.
@@ -952,10 +944,10 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
     const void *exec_weight = weight;
     const matmul_algo_t requested_algo = native::native_brgemm_requested_algo(
             call.params, call.batch_count);
-    const bool native_only_q4 = call.batch_count == 1
-            && ggml_q4_packed(call.params)
+    const bool native_only_ggml = call.batch_count == 1
+            && native::native_ggml_dense_native(call.params)
             && requested_algo == matmul_algo_t::native_brgemm_blocked;
-    if (native_only_q4) {
+    if (native_only_ggml) {
         const status_t unpacked = unpack_ggml_for_matmul(exec_weight, N, K, ldb,
                 transB, call.params, is_weights_const, batch_params.Batch_B);
         // Let execution report malformed GGML input through its normal
@@ -978,10 +970,10 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
             ldc, is_weights_const, call.batch_count, num_threads,
             call.run_gated_act ? gated_act->act : matmul_gated_act_t::none,
             call.params, status, why);
-    if (!native_checked && !native_only_q4) return status_t::success;
+    if (!native_checked && !native_only_ggml) return status_t::success;
     if (!native_checked && status == status_t::success) {
         status = status_t::failure;
-        why = "a selected GGML Q4 call handed back by the native BRGEMM";
+        why = "a selected GGML call handed back by the native BRGEMM";
     }
     if (reason != nullptr) *reason = why;
     return status;
@@ -1122,10 +1114,11 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // A single native call may hand a safe refusal to its default route.
     // Native BMM selection is terminal below: it never falls back to AOCL.
 
-    // One normalization path serves selected blocked-native Q4 and the
-    // existing group/scalar route.  Only an effective ALGO 3 request
-    // normalizes before native inspection; ALGO 6 and non-native overrides
-    // retain their old packed-weight refusal followed by the normal unpack.
+    // One normalization path serves selected blocked-native GGML formats the
+    // native BRGEMM serves (native_ggml_dense_native) and the existing
+    // group/scalar route.  Only an effective ALGO 3 request normalizes before
+    // native inspection; ALGO 6 and non-native overrides retain their old
+    // packed-weight refusal followed by the normal unpack.
     bool ggml_unpacked = false;
     const auto unpack_ggml = [&]() -> status_t {
         const status_t unpacked = unpack_ggml_for_matmul(exec_weight, N, K, ldb,
@@ -1136,17 +1129,18 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     };
     const matmul_algo_t requested_native_algo
             = native::native_brgemm_requested_algo(exec_params, batch_count);
-    if (batch_count == 1 && ggml_q4_packed(exec_params)
+    if (batch_count == 1 && native::native_ggml_dense_native(exec_params)
             && requested_native_algo == matmul_algo_t::native_brgemm_blocked) {
         const status_t unpacked = unpack_ggml();
         if (unpacked != status_t::success) return unpacked;
     }
     const bool ggml_algo3_only = ggml_unpacked
             && requested_native_algo == matmul_algo_t::native_brgemm_blocked;
-    // A selected native route that sees the original GGML Q4 pack may hand it
-    // back.  Its actual downstream reader uses the normalized allocation, so
-    // defer the raw hold and cache-mode cap until that allocation exists.
-    const bool defer_ggml_hold = ggml_q4_packed(exec_params)
+    // A selected native route that sees the original pack of such a GGML
+    // format may hand it back.  Its actual downstream reader uses the
+    // normalized allocation, so defer the raw hold and cache-mode cap until
+    // that allocation exists.
+    const bool defer_ggml_hold = native::native_ggml_dense_native(exec_params)
             && native::native_brgemm_selected(exec_params);
 
     // The native BRGEMM takes the calls that ask for it: it serves them or

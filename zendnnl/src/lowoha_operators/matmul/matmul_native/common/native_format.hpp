@@ -464,6 +464,17 @@ constexpr bool native_family_takes(native_format_t f) {
     return native_family_takes(Kind, f);
 }
 
+/// Whether every route of format f computes a route of family kind's kernels
+/// (as the vec route it computes, native_route_base).
+constexpr bool native_routes_on_family(
+        native_format_t f, native_kernel_kind_t kind) {
+    for (const native_route_desc_t &r : kNativeRoutes)
+        if (r.format == f
+                && native_route(native_route_base(r.id)).family != kind)
+            return false;
+    return true;
+}
+
 template <native_kernel_kind_t Kind>
 constexpr size_t native_family_format_count() {
     size_t n = 0;
@@ -587,7 +598,8 @@ constexpr bool native_refusals_have_reasons(const native_format_desc_t &f) {
 /// The tables agree: each entry at its index; every refusal with its
 /// reason; a format's kernels decoding what its pack wrote (the nibble
 /// planes of nibbles, an offset exactly for a quantized format), with
-/// scale types exactly for a quantized format, none of them none; every
+/// scale types exactly for a quantized format, none of them none, and a
+/// GGML format's affine terms only for a quantized one; every
 /// format and family on a
 /// route; a family's slab two vectors; a route's family stepping K by its
 /// format's words, on its format's instruction set or one that adds to
@@ -613,7 +625,8 @@ constexpr bool native_tables_agree() {
                 || (f.contract.scale_types != 0) != f.quantized()
                 || (f.contract.scale_types
                            & native_scale_bit(native_scale_t::none))
-                        != 0)
+                        != 0
+                || (f.contract.offsets != 0 && !f.quantized()))
             return false;
     }
     for (size_t i = 0; i < std::size(kNativeFamilies); ++i) {

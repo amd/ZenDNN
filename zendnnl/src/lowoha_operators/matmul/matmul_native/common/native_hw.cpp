@@ -32,6 +32,7 @@
 
 #include "common/zendnnl_cpuid_compat.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 
 // After every library header: <windows.h> defines macros (interface, min,
 // max) those headers must not see.
@@ -651,11 +652,12 @@ bool apply_uarch_item(UarchParams &out, native_accel_terms_t &accel,
     if (key.substr(0, accel_prefix.size()) == accel_prefix)
         return apply_accel_item(
                 accel, key.substr(accel_prefix.size()), v, whole);
-    // The identity's item: no rate of the cost model, so the model's rates
-    // keep their source.
-    if (key == kNativeUarchInt8WideDotKey) {
+    // A flag's item: no rate of the cost model, so the model's rates keep
+    // their source.
+    if (const native_uarch_flag_desc_t *f = native_uarch_flag_named(key)) {
         if (v != 0 && v != 1) return false;
-        out.int8_wide_dot = v == 1;
+        out.flags = v == 1 ? out.flags | native_flag_bit(f->id)
+                           : out.flags & ~native_flag_bit(f->id);
         return true;
     }
     if ((key == kNativeUarchMemoryKeys[0] || key == kNativeUarchMemoryKeys[1])
@@ -702,16 +704,18 @@ bool apply_native_uarch(UarchParams &u, native_accel_terms_t &accel,
         const std::string_view item = trim(text.substr(at, end - at));
         at = end + 1;
         if (!apply_uarch_item(out, accel_out, item, model)) {
-            char text[352];
+            std::string flags;
+            for (const native_uarch_flag_desc_t &f : kNativeUarchFlags)
+                flags.append(f.name).append("=0|1, ");
+            char text[480];
             std::snprintf(text, sizeof(text),
                     "bad item '%.*s' (<path>_ipc=(0..64], <path>_lat=1..64, "
                     "<path>_chains=1..64, mem_cycles=1..2^20, "
-                    "stream_cycles=1..2^20, int8_wide_dot=0|1, "
-                    "accel_<op>_rate=(0..64], "
+                    "stream_cycles=1..2^20, %saccel_<op>_rate=(0..64], "
                     "accel_lat=1..64, accel_drain, accel_panel or "
                     "accel_session=1..2^20, or accel_smt_pct=1..100)",
                     static_cast<int>(std::min<size_t>(item.size(), 64)),
-                    item.data());
+                    item.data(), flags.c_str());
             why = text;
             return false;
         }

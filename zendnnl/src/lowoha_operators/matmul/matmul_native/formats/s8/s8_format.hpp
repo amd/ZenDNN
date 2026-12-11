@@ -26,7 +26,7 @@ namespace matmul {
 namespace native {
 
 /// The s8 format: the weight as stored, a K quad a word, then the column
-/// sums of each block.
+/// sums of each block; its kernels apply no GGML affine term.
 inline constexpr native_format_desc_t kNativeS8Format = {native_format_t::s8,
         "s8", data_type_t::s8,
         {8, INT8_VNNI_GRP, INT8_VNNI_GRP, 1, native_encode_t::copy, true},
@@ -44,7 +44,7 @@ inline constexpr native_format_desc_t kNativeS8Format = {native_format_t::s8,
                 kNativeNoLimit,
                 "an s8 weight of K whose whole quads exceed int",
                 native_place_t::caller, "weight zero points", nullptr, nullptr,
-                kNativeFloatScales, false},
+                kNativeFloatScales, false, 0},
         {false, false, native_prepack_t::u8s8}};
 
 } // namespace native

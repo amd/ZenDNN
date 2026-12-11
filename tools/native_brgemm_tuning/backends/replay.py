@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..candidates import MAX_CLAUSES
 from ..problems import Problem
+from ..schema import GGML_FAMILIES
 from .common import Backend, filter_parts, place_lines
 
 RESULT_RE = re.compile(
@@ -96,6 +97,8 @@ class ReplayBackend(Backend):
         why = super().supports(p)
         if why:
             return why
+        if p.dtype in GGML_FAMILIES:
+            return "the driver makes no weight of a GGML format (the unpack's mark)"
         own = "f16" if p.f16 else "bf16"
         if p.f32 or p.int8_scheme != ("per_group" if p.int4 else "per_channel"):
             return "the driver makes bf16, s8 (per-channel scales), s4 and f16 calls"

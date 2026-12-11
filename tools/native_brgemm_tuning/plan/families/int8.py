@@ -24,6 +24,7 @@ misfit), its terms of the cost model (with the accumulator sets of its kernels a
 by its rows), its fields of the plan line and its part of a plan's signature (the K passes of the calls a tile
 takes in turn and the source its tiles read).  The int4 family builds on them."""
 
+from dataclasses import replace
 from math import gcd
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,7 +34,7 @@ from ...problems import Problem
 from ...schema import route_scheme
 from ..core import (MAX_CALL_ROWS, MAX_TILE_COLS, FamilyPlan, Plan, PlanCtx, ScheduleTerms, fit_pass_k,
                     gain_bound_cycles, groups_traffic_holds, l1_pass_pct, l1_pass_rows, pack_tile_cols,
-                    row_groups_split, rules_plan, short_tall_pass, validate_plan)
+                    plan_l2_caches, row_groups_split, rules_plan, short_tall_pass, validate_plan)
 
 KEYS = ("int8_mr", "int8_cw", "int8_l2_pct", "int8_kc", "direct_store", "bias_in_dequant", "int8_copy_par_min",
         "int8_blocks_min_m", "cm_int8_l1_pct", "int8_wide_min_m", "int8_u8_src")
@@ -53,6 +54,11 @@ BLOCKS_MIN_M = 2048
 # (kNativeInt8WideNv).
 WIDE_COLS = 2 * MAX_TILE_COLS
 WIDE_NV = WIDE_COLS // VECTOR_COLS
+# The flag of the machine model the module declares (kNativeInt8WideDotFlag, int8_uarch.hpp): INT8 dot products
+# issue well beyond the rate of the other paths, faster than a call of 32 columns keeps up with.
+WIDE_DOT = "int8_wide_dot"
+# The flags of the machine model the module declares, which its cases set (CASE_MODEL).
+FLAGS = (WIDE_DOT,)
 # The rows from which the per-channel plans take wide calls at int8_wide_min_m -1 on a machine of int8_wide_dot
 # (kInt8WideMinM), the share of the busiest worker with wide tiles over its share with tiles of 32 columns up to
 # which the rule takes the wide tiles of a call of at most l1_pass_max_mb rows (kInt8WideUnevenNum over
@@ -142,7 +148,7 @@ def wide_min_m(c: PlanCtx) -> int:
         return 0
     if c.hp["int8_wide_min_m"] >= 0:
         return c.hp["int8_wide_min_m"]
-    return WIDE_MIN_M if c.machine.int8_wide_dot else 0
+    return WIDE_MIN_M if c.machine.has(WIDE_DOT) else 0
 
 
 def wide_tiles_even(n: int, threads: int) -> bool:
@@ -211,7 +217,7 @@ def fields(c: PlanCtx, q: Plan) -> None:
     q.int8_wide_rows = (min(hp["int8_mr"], c.schema.int8_wide_max_mr)
                         if q.nr >= WIDE_COLS and wide_tiles(c) else 0)
     if channel:
-        wide_dot = c.machine.int8_wide_dot
+        wide_dot = c.machine.has(WIDE_DOT)
         pays = p.m * p.plan_n * k >= U8_SRC_MIN_WORK * max(1, c.threads)
         q.int8_src_u8 = (hp["int8_u8_src"] > 0
                          or (hp["int8_u8_src"] < 0 and p.m >= U8_SRC_MIN_M and wide_dot and pays))
@@ -485,14 +491,117 @@ CASE_KEYS = {"rule": ((17, "int8_blocks_min_m", ["1", "1024", "3072", "8192"]),)
                      (None, "int8_wide_min_m", ["-1", "0", "1", "32", "100", "4096"]),
                      (None, "int8_u8_src", ["-1", "0", "1"]))}
 
-# The items of the machine model its rules read (Machine.int8_wide_dot), which the cases of the family and of the
+# The items of the machine model its rules read (its flag, WIDE_DOT), which the cases of the family and of the
 # families that build on it set: (item, percent of the cases that set it, values as ZENDNNL_MATMUL_NATIVE_UARCH
 # takes them), drawn from the family's own stream after its keys without a place.  A case that sets none plans on
 # the model's default, a machine without the item.
-CASE_MODEL = (("int8_wide_dot", 33, ["1"]),)
+CASE_MODEL = ((WIDE_DOT, 33, ["1"]),)
 
 # The plan-line fields its hooks write besides the core's (LOG_PLAN_FIELDS).
 LOG_FIELDS = ("int8_rows", "int8_cw", "int8_wide", "int8_src", "int8_scheme", "int8_pass")
+
+
+# The rules of the INT8 tile over a weight stored as s4 (the INT4 kernels, int8_s4_plan.cpp), which each family that
+# plans such a weight (int4, and the GGML formats stored as s4) calls with the values of its own keys.
+# Row blocks the cost model weighs for a single s4 row block: 2 to this.
+S4_ROW_BLOCKS = 4
+# The batch share of L1 of the built-in rule where the weight fits the L2 of the plan's threads and the source rows
+# of its row block fit one L2 (the group span keeps whole a slab of up to twice the budget: at half of L1 only a slab
+# that fits L1 runs whole), and otherwise: a thread whose share of the weight exceeds its L2 is paced by the weight
+# stream, and source rows over L2 are read again from L3 by each of a thread's column tiles, in runs of one batch's
+# K; a slab of up to 2.5 L1 runs whole from L2.
+S4_FIT_L1_PCT = 50
+S4_STREAM_L1_PCT = 125
+
+
+def s4_batch_l1_pct(c: PlanCtx, q: Plan, l1_pct: int) -> int:
+    """int4_batch_l1_pct of int8_s4_plan.cpp: the share of L1 the batches of the s4 plan q's groups take in a plan
+    of at most decode_m rows: l1_pct, or at -1 S4_FIT_L1_PCT where the weight fits the L2 caches of q's workers
+    (plan_l2_caches) and the source rows of its row block fit one L2, else S4_STREAM_L1_PCT."""
+    if l1_pct >= 0:
+        return l1_pct
+    p, uarch, hp = c.p, c.uarch, c.hp
+    weight = int(float(p.plan_n) * p.k * c.wei_esz)
+    fits = (weight <= uarch.l2_bytes * plan_l2_caches(q, c.machine, p.threads, hp)
+            and q.mb * p.k * c.esz <= uarch.l2_bytes)
+    return S4_FIT_L1_PCT if fits else S4_STREAM_L1_PCT
+
+
+def int8_s4_fields(c: PlanCtx, q: Plan, l1_pct: int) -> None:
+    """native_int8_s4_fields: the later row calls of an s4 tile read each batch of its groups again: in a plan of
+    at most decode_m rows, batches of the l1_pct share of L1 (s4_batch_l1_pct).  The copy threshold of the INT8
+    tile."""
+    pct = s4_batch_l1_pct(c, q, l1_pct) if c.p.m <= c.hp["decode_m"] else 0
+    if pct > 0:
+        q.int8_pass_budget = min(q.int8_pass_budget, c.uarch.l1d_bytes * pct // 100)
+    q.copy_par_min = c.hp["int8_copy_par_min"]
+
+
+def s4_row_block_plan(c: PlanCtx, q: Plan, cm_min_m: int) -> Plan:
+    """int4_model_plan of int8_s4_plan.cpp: the cost model's plan for the rules' plan q of the INT4 kernels: M
+    blocks of ceil(M / b) rows, b 2 to S4_ROW_BLOCKS, for a single row block of cm_min_m rows or more whose slice
+    does not divide its column tiles over the threads.  The model's tile is that of the format's per-group route:
+    the plans of a weight of one group are weighed at its rows per call and keep their own."""
+    p, uarch, hp, schema = c.p, c.uarch, c.hp, c.schema
+    if (cm_min_m <= 0 or p.m < cm_min_m or hp["mb"] != 0 or hp["col_groups"] >= 0
+            or hp["schedule"] != "auto" or q.nr < MAX_TILE_COLS or q.m_blocks != 1 or q.col_groups != 0
+            or q.unit_tiles != 0 or q.n_tiles < q.threads or q.n_tiles % q.threads == 0):
+        return q
+
+    group = schema.route_of(p.dtype, "per_group")
+
+    def cost(r: Plan) -> float:
+        r = replace(r, int8_rows_nv1=min(r.int8_rows_nv1, schema.route_max_mr(group, 1)),
+                    int8_rows_nv2=min(r.int8_rows_nv2, schema.route_max_mr(group, 2)))
+        return cm.plan_cost(r, p, uarch, hp, schema).cycles
+
+    base = cost(q)
+    if not base > 0:
+        return q
+    best, bound = q, gain_bound_cycles(base, hp)
+    for b in range(2, S4_ROW_BLOCKS + 1):
+        mb = ceil_div(p.m, b)
+        if mb < hp["tile_rows"]:
+            break
+        r = rules_plan(p, uarch, dict(hp, mb=mb), schema)
+        if r.m_blocks < 2 or validate_plan(r, p, schema) is not None:
+            continue
+        cycles = cost(r)
+        if cycles < bound:
+            best, bound = r, cycles
+    return best
+
+
+def int4_pass_quads(q: Any, group_quads: int, cw: int, rows: int, max_mr: int) -> int:
+    """native_int4_pass_quads: quads per K pass of the one group of an s4 tile."""
+    quad_bytes = 2 * cw + 4 * max_mr
+    budget = q.int8_pass_budget
+    if rows <= max_mr or group_quads * quad_bytes <= budget:
+        return group_quads
+    per = max(2, budget // quad_bytes)
+    passes = ceil_div(group_quads, per)
+    quads = ceil_div(group_quads, passes)
+    return min(group_quads, (quads + 1) & ~1)
+
+
+def s4_group_passes(c: PlanCtx, q: Plan) -> Plan:
+    """int4_group_passes of int8_s4_plan.cpp: the cost model's pass budget for the s4 plan q of one group over K
+    whose row blocks take K passes at its budget: the int8_l2_pct share of L2."""
+    p = c.p
+    if p.group < p.k:
+        return q
+    cw = int8_col_width(q, q.nr)
+    rows = int8_call_rows(q, cw // 16)
+    quads = ceil_div(p.k, 4)
+    if rows < 1 or int4_pass_quads(q, quads, int8_pass_cols(q), q.mb, rows) >= quads:
+        return q
+    return replace(q, int8_pass_budget=max(q.int8_pass_budget, c.uarch.l2_bytes * c.hp["int8_l2_pct"] // 100))
+
+
+def int8_s4_model_plan(c: PlanCtx, q: Plan, cm_min_m: int) -> Plan:
+    """native_int8_s4_model_plan: the K passes of one group (s4_group_passes) of the row blocks' plan
+    (s4_row_block_plan) from cm_min_m rows."""
+    return s4_group_passes(c, s4_row_block_plan(c, q, cm_min_m))
 
 
 def int8_tile_family_plan() -> FamilyPlan:

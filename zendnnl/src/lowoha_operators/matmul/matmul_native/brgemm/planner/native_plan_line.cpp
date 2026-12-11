@@ -30,7 +30,7 @@ namespace native {
 std::string native_plan_line_pass_fields(
         const native_plan_line_t &l, const native_plan_t &q) {
     std::string out;
-    const native_family_plan_t &fam = native_family_plan(q.kind);
+    const native_family_plan_t &fam = native_kernel_family_plan(q.kind);
     if (fam.plan_line_pass != nullptr) fam.plan_line_pass(l, q, out);
     return out;
 }
@@ -38,7 +38,7 @@ std::string native_plan_line_pass_fields(
 std::string native_plan_line_tile_fields(
         const native_plan_line_t &l, const native_plan_t &q) {
     std::string out;
-    const native_family_plan_t &fam = native_family_plan(q.kind);
+    const native_family_plan_t &fam = native_kernel_family_plan(q.kind);
     if (fam.plan_line_tile != nullptr) fam.plan_line_tile(l, q, out);
     return out;
 }

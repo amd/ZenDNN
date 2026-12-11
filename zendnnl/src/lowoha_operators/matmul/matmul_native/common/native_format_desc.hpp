@@ -26,6 +26,9 @@
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
+
+struct matmul_params;
+
 namespace native {
 
 // The description of a weight format (native_format_desc_t), which the
@@ -119,6 +122,19 @@ struct native_limit_t {
 inline constexpr native_limit_t kNativeNoLimit {
         std::numeric_limits<int32_t>::max(), nullptr};
 
+/// The affine term of a GGML format's weights: none, or group_f32, one f32
+/// offset per scale group and column ({K / group_k, N}, the call's wei_zp),
+/// which the tiles subtract times the group's sum of the source.
+enum class native_offset_t : uint8_t { none, group_f32 };
+
+/// A set of affine terms is a mask of these bits; none takes no bit, so
+/// every set holds it.
+constexpr uint8_t native_offset_bit(native_offset_t o) {
+    return o == native_offset_t::none
+            ? 0
+            : static_cast<uint8_t>(1u << static_cast<unsigned>(o));
+}
+
 /// The calls over a format's layout that the layout rule takes, checked in
 /// this order: the source (each refusal in turn), the instruction set, K
 /// against k, the weight scale groups, then K against the largest whose
@@ -160,7 +176,17 @@ struct native_contract_t {
     /// format quantizes it; otherwise only one quantized to s8 with scales
     /// per row or per group narrower than f32 is (quantize_source).
     bool transposed_as_given;
+    /// The affine terms of a GGML format's weights its kernels apply
+    /// (native_ggml_contract_t::offset), a native_offset_bit mask: a GGML
+    /// format with a term is stored only as a format whose kernels apply it.
+    uint8_t offsets;
 };
+
+/// Whether the kernels of a format of contract c apply affine term o.
+constexpr bool native_applies_offset(
+        const native_contract_t &c, native_offset_t o) {
+    return (c.offsets & native_offset_bit(o)) == native_offset_bit(o);
+}
 
 /// The scale types of the weight scales of today's quantized formats.
 inline constexpr uint8_t kNativeFloatScales
@@ -192,6 +218,90 @@ struct native_format_desc_t {
     native_cache_rules_t cache;
 
     constexpr bool quantized() const { return contract.scale_grains != 0; }
+};
+
+/// What a call over a weight of a GGML format holds besides its storage
+/// format's contract: K a multiple of block_k, weight scales of type scale per
+/// group of group_k values of K, and the format's affine term (one its
+/// storage format's kernels apply).
+struct native_ggml_contract_t {
+    int block_k;
+    /// Bytes of one block of block_k values of one column in the GGML pack:
+    /// the span of a pack of N columns is N * ceil(K / block_k) blocks.
+    int block_bytes;
+    int group_k;
+    native_scale_t scale;
+    native_offset_t offset;
+};
+
+/// The description of a GGML format (formats/<ggml>/), whose weights the
+/// unpack normalizes to its storage format.
+struct native_ggml_desc_t {
+    native_ggml_t id;
+    /// The weight type's name in the tuning file's dtype key, and the name of
+    /// the family that plans it.
+    const char *name;
+    /// The format its weights are stored as: their layout, decode, routes,
+    /// kernels and weight cache.
+    native_format_t storage;
+    /// pack_format::ggml_type of a weight the unpack normalized.
+    uint8_t mark;
+    native_ggml_contract_t contract;
+    /// Whether the native BRGEMM serves a single call over a pack of the
+    /// format: a call that selects the blocked native BRGEMM unpacks the
+    /// weight before the native BRGEMM looks at it, which serves the call or
+    /// fails it (native_ggml_dense_native); else the call unpacks on the
+    /// default route.
+    bool dense_native;
+};
+
+/// Where the default route computes a call over a weight type wrongly
+/// (native_weight_route_t::default_gap): over a source it neither takes as
+/// an integer nor quantizes (float_source), over one it takes or quantizes
+/// (int_source), and in a build without AOCL-DLP on its reference kernel as
+/// well (no_aocl).
+enum class native_route_stage_t : uint8_t { float_source, int_source, no_aocl };
+
+/// A call the native BRGEMM hands to the default route, as the default
+/// route's gaps read it: its params, M and N, alpha, whether the default
+/// route quantizes its bf16 or f32 source to s8 or u8 (dynamic_quant), and
+/// whether its source is u8 or s8.
+struct native_route_call_t {
+    const matmul_params &params;
+    int M;
+    int N;
+    float alpha;
+    bool quantizes;
+    bool int_src;
+};
+
+/// The routes of a weight type besides the native BRGEMM, in the module of
+/// the format of its layout (formats/<fmt>/<fmt>_route.hpp), which the
+/// registry (formats/native_weight_routes.hpp) gathers.
+struct native_weight_route_t {
+    data_type_t wei_dt;
+    /// The format of its layout, whose instruction set the process default
+    /// needs (native_default_isa).
+    native_format_t storage;
+    /// An integer weight: the default route computes no column-major call
+    /// over it.
+    bool integer;
+    /// The default route quantizes the source of a call over it.
+    bool quantizes_source;
+    /// The process default: whether a single raw call that names no
+    /// algorithm, in a process that names none, takes the native BRGEMM
+    /// (is_default_native_matmul), on a CPU of the storage format's
+    /// instruction set; null for never.
+    bool (*default_call)(const matmul_params &params);
+    /// Whether the default route has a kernel for a src source (the type it
+    /// quantizes the source to, for a call it quantizes) into a dst
+    /// destination (default_route_has_kernel).
+    bool (*default_kernel)(data_type_t src, data_type_t dst);
+    /// Why the default route computes a call over the weight wrongly at
+    /// stage (kept_from_default_route); null for no such call, as a null
+    /// default_gap.
+    const char *(*default_gap)(
+            const native_route_call_t &call, native_route_stage_t stage);
 };
 
 } // namespace native

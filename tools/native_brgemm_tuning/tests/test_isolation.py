@@ -37,6 +37,8 @@ from helpers import SCHEMA  # noqa: E402
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning.candidates import parse_settings  # noqa: E402
+from native_brgemm_tuning.plan.families import FLAGS as FAMILY_FLAGS  # noqa: E402
+from native_brgemm_tuning.schema import fixture_tables  # noqa: E402
 
 # The cases of each family the key isolation plans, a third of them from the N block's draw (nb, unit_tiles with nb,
 # and the keys of an M = 1 call, which the fixtures' draw does not set).
@@ -77,8 +79,7 @@ def family_cases(family):
     """(problem, machine, parameters) of the family's first cases whose config parses, of the fixtures' draw and of
     the N block's draw."""
     out = []
-    for draw, count in ((plan_cases.cases(), CASES - NB_CASES),
-                        (plan_cases.cases(plan_cases.NB_SEED, plan_cases.NB_COUNT, nb=True), NB_CASES)):
+    for draw, count in ((plan_cases.draw_of(family), CASES - NB_CASES), (plan_cases.draw_of(family, True), NB_CASES)):
         taken = 0
         for c in plan_cases.family_cases(draw, family):
             try:
@@ -128,6 +129,10 @@ class TestKeyIsolation(unittest.TestCase):
                     self.assertGreater(self.changed(family, family), 0)
         self.assertEqual(plan_cases.FAMILY_MODULE["int4"].BUILDS_ON, ("int8",))
         self.assertGreater(self.changed("int8", "int4"), 0)
+        # The families of the GGML formats build on int8 alone: int4's keys change none of their plans.
+        for family in plan_cases.GGML_FAMILIES:
+            self.assertEqual(plan_cases.FAMILY_MODULE[family].BUILDS_ON, ("int8",), family)
+            self.assertGreater(self.changed("int8", family), 0, family)
 
     def test_every_key_of_a_family_has_two_extremes(self):
         # extremes() keeps the legal values only: a key whose least or largest value were illegal (a step or a power
@@ -223,6 +228,28 @@ class TestCaseIsolation(unittest.TestCase):
         self.assertGreater(drew["int4"], 0)
 
 
+    def test_every_flag_is_declared_and_set_by_the_cases_of_a_family(self):
+        # Each flag of the dump (the library's kNativeUarchFlags) is declared by one family module (FLAGS), which
+        # the tuner gathers as the library's registry does, and set by the cases of some family (CASE_MODEL).
+        self.assertEqual(plan_cases.flag_breaks(), [])
+        self.assertEqual(sorted(FAMILY_FLAGS), sorted(fixture_tables()["flags"]))
+        # A module whose cases forget its flag, a flag of the dump no module declares, one two modules declare and
+        # one the dump lacks each break the rule once.
+        with unittest.mock.patch.object(plan_cases.FAMILY_MODULE["int8"], "CASE_MODEL", ()):
+            found = plan_cases.flag_breaks()
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("flag int8_wide_dot: no family module's cases set it (CASE_MODEL)", found[0])
+        found = plan_cases.flag_breaks(tuple(fixture_tables()["flags"]) + ("planted_flag",))
+        self.assertEqual(len(found), 2, found)
+        self.assertIn("flag planted_flag: no family module declares it", found[0])
+        with unittest.mock.patch.object(plan_cases.FAMILY_MODULE["int4"], "FLAGS", ("int8_wide_dot",), create=True):
+            found = plan_cases.flag_breaks()
+        self.assertEqual(found, ["flag int8_wide_dot: declared by the modules int8, int4, not by one"])
+        with unittest.mock.patch.object(plan_cases.FAMILY_MODULE["bf16"], "FLAGS", ("planted_flag",), create=True):
+            found = plan_cases.flag_breaks()
+        self.assertEqual(found, ["flag planted_flag of the module bf16: not a flag of the dump (uarch_keys.flags of "
+                                 "its tuning file)"])
+
     def test_the_items_of_the_machine_model_a_familys_cases_set(self):
         # The INT8 module's rules read int8_wide_dot: the cases of INT8, and of INT4, which builds on it, set the
         # item after the columns of their lines, drawn from their family's own stream; the lines of the other
@@ -240,13 +267,13 @@ class TestCaseIsolation(unittest.TestCase):
                 self.assertEqual(columns[15:], list(c.model))
                 if family not in set_it:
                     self.assertEqual((c.model, len(columns)), ((), 15), c.line())
-                    self.assertFalse(c.uarch().int8_wide_dot)
+                    self.assertFalse(c.uarch().has("int8_wide_dot"))
                     continue
                 self.assertIn(c.model, ((), ("int8_wide_dot=1",)), c.line())
-                self.assertEqual(c.uarch().int8_wide_dot, bool(c.model))
+                self.assertEqual(c.uarch().has("int8_wide_dot"), bool(c.model))
                 # The compute model's values of a dump (--uarch) come before the case's own.
-                self.assertEqual(c.uarch("int8_wide_dot=1,int8_ipc=3").int8_wide_dot, True)
-                self.assertEqual(c.uarch("int8_wide_dot=0").int8_wide_dot, bool(c.model))
+                self.assertEqual(c.uarch("int8_wide_dot=1,int8_ipc=3").has("int8_wide_dot"), True)
+                self.assertEqual(c.uarch("int8_wide_dot=0").has("int8_wide_dot"), bool(c.model))
                 set_it[family] += bool(c.model)
             share = plan_cases.FAMILY_MODULE["int8"].CASE_MODEL[0][1]
             for family, n in set_it.items():
@@ -273,7 +300,7 @@ class TestCaseIsolation(unittest.TestCase):
         self.assertEqual(m, (49152, 1048576, 134217728, 8, 32, ("int8_wide_dot=1",)))
         self.assertEqual(plan_cases.parse_machine("49152,1048576,33554432,8,8")[5], ())
         fixed = plan_cases.cases(plan_cases.SEED, 200, machine=m)
-        self.assertTrue(all(c.model == ("int8_wide_dot=1",) and c.uarch().int8_wide_dot and c.dom == 32
+        self.assertTrue(all(c.model == ("int8_wide_dot=1",) and c.uarch().has("int8_wide_dot") and c.dom == 32
                             for c in fixed))
         for bad in ("49152,1048576,33554432,8", "49152,1048576,33554432,8,8,1", "1,2,3,4,5,int8_wide_dot=2",
                     "1,2,3,4,5,no_item=1", "a,2,3,4,5"):
@@ -316,7 +343,13 @@ class TestFixtureIsolation(unittest.TestCase):
             self.assertEqual(breaks([core] + every), [], core)
         self.assertEqual(plan_cases.changed_parts([self.M + "brgemm/kernel/int8/native_int4_ukernel.cpp",
                                                    "docs/runtime_env.md", self.T + "tunings/x.json"]),
-                         (False, ["int4"], []))
+                         (False, ["int4", "q4_0", "q4_k"], []))
+        # The rules of the INT8 tile over an s4 weight are int8's: they may rewrite the s4 families' fixtures; int4's
+        # module may rewrite only its own.
+        s4_rules = self.M + "brgemm/families/int8/int8_s4_plan.cpp"
+        self.assertEqual(breaks([s4_rules, self.fixture("int4"), self.fixture("q4_0"), self.fixture("q4_k")]), [])
+        self.assertEqual(breaks([self.M + "brgemm/families/int4/int4_plan.cpp", self.fixture("int4"),
+                                 self.fixture("q4_0")]), ["q4_0"])
         # A family's README changes no plan.
         self.assertEqual(breaks([self.M + "brgemm/families/bf16/README.md", self.fixture("bf16")]), ["bf16"])
         # The INT8 tile's plan fields (and their defaults, in int8_plan.cpp) are the INT8 module's: the dump prints
@@ -326,16 +359,19 @@ class TestFixtureIsolation(unittest.TestCase):
         self.assertEqual(breaks([fields, self.fixture("int8"), self.fixture("bf16")]), ["bf16"])
 
     def test_the_format_modules(self):
-        # A weight format's module (its descriptor and decode) is a file of the family that plans the format, so
-        # its change rewrites that family's fixture and those of the families that build on it; the registry, the
-        # header of the decodes and the decode they specialize are the core's, and the modules' README a document.
+        # A weight format's module (its descriptor and decode) is a file of the families that plan its weights
+        # (the format's, and those of the GGML formats stored as it), so its change rewrites their fixtures and
+        # those of the families that build on them; the registry, the header of the decodes and the decode they
+        # specialize are the core's, and the modules' README a document.
         breaks = plan_cases.isolation_breaks
-        planned = {"bf16": "bf16", "f32": "f32", "f16": "f16", "s8": "int8", "s4": "int4"}
-        for fmt, family in planned.items():
+        planned = {"bf16": ["bf16"], "f32": ["f32"], "f16": ["f16"], "s8": ["int8", "q8_0"],
+                   "s4": ["int4", "q4_0", "q4_k"], "q4_0": ["q4_0"], "q8_0": ["q8_0"], "q4_k": ["q4_k"]}
+        for fmt, families in planned.items():
             path = self.M + "formats/%s/%s_format.hpp" % (fmt, fmt)
-            self.assertEqual(plan_cases.changed_parts([path]), (False, [family], []), path)
+            self.assertEqual(plan_cases.changed_parts([path]), (False, families, []), path)
         s4 = self.M + "formats/s4/s4_format.hpp"
         self.assertEqual(breaks([s4, self.fixture("int4")]), [])
+        self.assertEqual(breaks([s4, self.fixture("int4"), self.fixture("q4_0"), self.fixture("q4_k")]), [])
         self.assertEqual(breaks([s4, self.fixture("bf16")]), ["bf16"])
         self.assertEqual(breaks([self.M + "formats/s4/s4_decode.hpp", self.fixture("int4"), self.fixture("int8")]),
                          ["int8"])
@@ -343,6 +379,7 @@ class TestFixtureIsolation(unittest.TestCase):
                          [])
         every = [self.fixture(f) for f in plan_cases.FAMILIES]
         for core in (self.M + "formats/native_formats.hpp", self.M + "formats/native_decodes.hpp",
+                     self.M + "formats/native_ggml_formats.hpp",
                      self.M + "brgemm/kernel/native_decode.hpp", self.M + "common/native_format_desc.hpp",
                      self.M + "formats/CMakeLists.txt"):
             self.assertEqual(plan_cases.changed_parts([core]), (True, [], []), core)
@@ -412,7 +449,8 @@ class TestFixtureIsolation(unittest.TestCase):
         # the family (and of the families that build on it); the table that gathers the rows is the core's.
         breaks = plan_cases.isolation_breaks
         rows = {"bf16": "bf16/bf16_plan.hpp", "int8": "int8/int8_plan.hpp", "int4": "int4/int4_plan.hpp",
-                "f16": "f16/f16_plan.hpp"}
+                "f16": "f16/f16_plan.hpp", "q4_0": "q4_0/q4_0_plan.hpp", "q8_0": "q8_0/q8_0_plan.hpp",
+                "q4_k": "q4_k/q4_k_plan.hpp"}
         for family, header in rows.items():
             path = self.M + "brgemm/families/" + header
             self.assertEqual(plan_cases.changed_parts([path]), (False, [family], []), path)
@@ -475,7 +513,8 @@ class TestFixtureIsolation(unittest.TestCase):
 
     def test_the_files_of_the_families(self):
         # Every family has its files: its module of the tuner and the files of its kernels and of its weight
-        # format's module in the repository; every format module is the files of one family.
+        # format's module in the repository; every format module is the files of the families that plan its
+        # weights: its format's family, and those of the GGML formats stored as it.
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         if not os.path.isdir(os.path.join(repo, self.M)):
             self.skipTest("the tuner outside its repository")
@@ -489,10 +528,14 @@ class TestFixtureIsolation(unittest.TestCase):
         formats = os.path.join(repo, self.M, "formats")
         modules = sorted(d for d in os.listdir(formats) if os.path.isdir(os.path.join(formats, d)))
         self.assertIn("s4", modules)
+        ggml = {g["name"]: g for g in fixture_tables()["ggml"]}
         for module in modules:
             folder = self.M + "formats/%s/" % module
             owners = [f for f, paths in plan_cases.FAMILY_FILES.items() if folder in paths]
-            self.assertEqual(len(owners), 1, "%s is the files of one family: %s" % (folder, owners))
+            own = ggml[module]["family"] if module in ggml else plan_cases.family_of(module)
+            want = sorted({own} | {g["family"] for g in ggml.values() if g["storage"] == module},
+                          key=plan_cases.FAMILIES.index)
+            self.assertEqual(owners, want, "%s is the files of the families that plan its weights" % folder)
 
     @unittest.skipUnless(shutil.which("git"), "no git")
     def test_the_command(self):

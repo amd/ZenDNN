@@ -61,7 +61,7 @@ struct native_int8_params_t {
     /// nr below 64 and an int8_cw without 32 keep the calls inside one block;
     /// tiles of 128 take two such calls in turn.  0: none; -1: 32 where the machine
     /// issues INT8 dot products faster than the calls of 32 columns keep up
-    /// with (native_machine_t::int8_wide_dot), a call of at most
+    /// with (the flag int8_wide_dot, int8_uarch.hpp), a call of at most
     /// l1_pass_max_mb rows only where the wide tiles lengthen the busiest
     /// thread's share of the columns by at most an eighth; none elsewhere.
     int wide_min_m = -1;

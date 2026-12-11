@@ -1,0 +1,54 @@
+{
+ "origin": "plans of the library's planner for the q4_0 cases of plan_cases.py (main) and of its N block's cases (nb)",
+ "family": "q4_0",
+ "main": {
+  "draw": "ggml",
+  "seed": 20261208,
+  "count": 12000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 602,
+   "rules_off": 687,
+   "cost_inputs": 1377,
+   "q4_0": 4007
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f16_ph",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "0eacc9067e846fa6ba8d85aa7a691e75f47f8214089baa04bd59bca859f62f99",
+   "6679349b3b5a166348f3380febd035acd939ba10a121c730aa2ad85e17e22ca5",
+   "93a3665c2b0d73c18fe27017c9f775ccbf1ed36cd0eddcd890008cd1ecb528e0",
+   "e99dfda58c176e94871b1c6f3d5098f4b4ac5b13c1df70b298747e9692589827",
+   "418851d102d3b04a89d237b5606954be779221428826dbe5f3e1f5baefb57f70"
+  ]
+ },
+ "nb": {
+  "draw": "ggml",
+  "seed": 20261209,
+  "count": 6000,
+  "chunk": 1000,
+  "cases": {
+   "no_config": 0,
+   "rules_off": 511,
+   "cost_inputs": 840,
+   "q4_0": 1974
+  },
+  "kernels": [
+   "bf16",
+   "f16",
+   "f32",
+   "int4",
+   "int8"
+  ],
+  "sha256": [
+   "3c8631ec14f4e941ea127b069b2f304c943b74d2bd0ec1c348337e0ff5360d7e",
+   "3bd05187280f2f7826e6a192406ed31d66710d274e4b8286e447a8d96471971d"
+  ]
+ }
+}

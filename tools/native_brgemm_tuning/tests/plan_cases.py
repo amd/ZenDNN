@@ -106,11 +106,15 @@ from native_brgemm_tuning import schema as schema_mod  # noqa: E402
 from native_brgemm_tuning.candidates import parse_settings, value_choices  # noqa: E402
 from native_brgemm_tuning.plan import (  # noqa: E402
     FAMILY_MODULES, RULE_SWITCHES, Plan, any_team_build, gemv_kind, heuristic_plan, params_from_config, validate_plan)
-from native_brgemm_tuning.problems import FORMATS, Problem  # noqa: E402
+from native_brgemm_tuning.problems import FORMATS, Problem, ggml_scheme  # noqa: E402
 
 FIXTURES = os.path.dirname(schema_mod.FIXTURE)
-# The families of the weight types, each with a fixture of its cases' plans.
-FAMILIES = ("bf16", "f32", "f16", "int8", "int4")
+# The families of the weight types, each with a fixture of its cases' plans: those of the formats, then those of
+# the GGML formats, whose cases are a draw of their own (ggml_cases).
+FAMILIES = ("bf16", "f32", "f16", "int8", "int4", "q4_0", "q8_0", "q4_k")
+# The GGML formats (problems.py: each planned as its storage format by its family) and their families.
+GGML_DTYPES = tuple(schema_mod.GGML_FAMILIES)
+GGML_FAMILIES = tuple(schema_mod.GGML_FAMILIES.values())
 # The sets of a fixture: the cases and the N block's cases.
 SETS = ("main", "nb")
 SEED = 20261023
@@ -125,6 +129,13 @@ MASK64 = (1 << 64) - 1
 # primes among their teams.
 DOMAINS_SEED = 20261204
 DOMAINS_COUNT = 20000
+# The cases of the GGML formats (ggml_cases): their seed and count, and those of their N block's cases.  The cases
+# command appends them to the fixtures' draws (after the cores draw), and the fixture command writes them into the
+# GGML families' fixtures.
+GGML_SEED = 20261208
+GGML_COUNT = 12000
+GGML_NB_SEED = 20261209
+GGML_NB_COUNT = 6000
 DOMAINS = (4, 6, 7, 12)
 PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 127,
           131, 191, 251)
@@ -167,6 +178,33 @@ def model_items(family: str) -> Tuple[Tuple[str, int, List[str]], ...]:
     keys without a place, so that no other family's cases change."""
     return tuple(e for owner in (family,) + tuple(FAMILY_MODULE[family].BUILDS_ON)
                  for e in getattr(FAMILY_MODULE[owner], "CASE_MODEL", ()))
+
+
+def flag_breaks(flags: Optional[Sequence[str]] = None) -> List[str]:
+    """Where the flags of the machine model (flags; the dump's, schema.MODEL_FLAG_KEYS, when None) and the family
+    modules disagree: a flag no module declares (FLAGS) or two do, a module's flag the dump lacks, and a flag no
+    module's cases set (CASE_MODEL), whose rules the plan comparison would then never reach."""
+    flags = tuple(schema_mod.MODEL_FLAG_KEYS if flags is None else flags)
+    owners: Dict[str, List[str]] = {}
+    for name, m in FAMILY_MODULE.items():
+        for f in getattr(m, "FLAGS", ()):
+            owners.setdefault(f, []).append(name)
+    drawn = {item for m in FAMILY_MODULE.values() for item, _, _ in getattr(m, "CASE_MODEL", ())}
+    out = []
+    for f in flags:
+        if f not in owners:
+            out.append("flag %s: no family module declares it (FLAGS of the module of the type whose rules read it)"
+                       % f)
+        elif len(owners[f]) > 1:
+            out.append("flag %s: declared by the modules %s, not by one" % (f, ", ".join(owners[f])))
+        if f not in drawn:
+            out.append("flag %s: no family module's cases set it (CASE_MODEL), so the plan comparison never reaches "
+                       "the rules that read it" % f)
+    for f, names in sorted(owners.items()):
+        if f not in flags:
+            out.append("flag %s of the module %s: not a flag of the dump (uarch_keys.flags of its tuning file)"
+                       % (f, names[0]))
+    return out
 
 
 def family_seed(seed: int, family: str) -> int:
@@ -466,6 +504,66 @@ def cores_cases(seed: int = CORES_SEED, count: int = CORES_COUNT) -> Tuple[Case,
     return tuple(out)
 
 
+def ggml_case(rng: Rng, nb: bool, streams: Dict[str, Rng]) -> Case:
+    """A case of a GGML format, drawn as random_case draws a case but of a weight of a GGML format: K of whole
+    blocks of the format, the format's groups and the bytes of its scales, and the scheme the library takes for
+    the scales its unpack leaves (ggml_scheme: per channel for a Q8_0 weight of one block, which the dump takes
+    from the library)."""
+    if rng.percent(30):
+        n, k = rng.choice(LAYERS)
+        m = rng.choice(LAYER_MS) if rng.percent(70) else rng.randint(1, 4096)
+        threads = rng.choice([24, 32, 48, 64, 96, 128, 192, 256])
+        pack = rng.choice([32, 32, 64])
+    else:
+        pack = rng.choice([32, 32, 32, 64])
+        m = rng.choice([rng.randint(1, 16), rng.randint(17, 160), rng.randint(161, 2000), rng.randint(2001, 8192),
+                        rng.randint(8193, 65536)])
+        n = pack * rng.choice([1, 2, 3, rng.randint(1, 64), rng.randint(64, 2048)])
+        k = rng.choice([32, 64, rng.randint(1, 1024), rng.randint(1024, 32768)])
+        threads = rng.choice([1, 8, 24, 32, 33, 64, rng.randint(1, 256)])
+    if rng.percent(15):
+        n = rng.choice([rng.randint(1, 31), rng.randint(33, 4095), rng.randint(4097, 65536),
+                        rng.choice([30522, 32005, 50257, 50265, 151937])])
+    dtype = rng.choice(GGML_DTYPES)
+    fmt = FORMATS[dtype]
+    block = fmt["block"]
+    k = block * max(1, k // block)
+    group, scale_bytes = fmt["group"], fmt["scale_bytes"][0]
+    l1d = rng.choice([32768, 49152])
+    l2 = rng.choice([512 << 10, 1 << 20, 2 << 20])
+    l3 = rng.choice([16 << 20, 32 << 20, 128 << 20]) if rng.percent(95) else 0
+    family_l3 = rng.choice([1, 8])
+    dom = rng.choice([0, 8, 16, 32])
+    family = family_of(dtype)
+    return Case(random_config(rng, m, nb, family, streams.get(family)), l1d, l2, l3, family_l3, dom, dtype,
+                ggml_scheme(dtype, k), n, k, m, threads, pack, group, scale_bytes)
+
+
+@functools.lru_cache(maxsize=4)
+def ggml_cases(seed: int = GGML_SEED, count: int = GGML_COUNT, nb: bool = False) -> Tuple[Case, ...]:
+    """The cases of the GGML formats: a draw of its own, from seed, each family's keys added later from the
+    family's own stream."""
+    rng = Rng(seed)
+    streams = {family: Rng(family_seed(seed, family)) for family in FAMILIES}
+    return tuple(ggml_case(rng, nb, streams) for _ in range(count))
+
+
+def set_cases(fx: Dict[str, Any], nb: bool) -> List[Case]:
+    """The cases of a set of a fixture: of the GGML formats' draw for a set of a GGML family (draw "ggml"), else of
+    the fixtures' draw."""
+    if fx.get("draw") == "ggml":
+        return list(ggml_cases(fx["seed"], fx["count"], nb))
+    return cases(fx["seed"], fx["count"], nb=nb)
+
+
+def draw_of(family: str, nb: bool = False) -> List[Case]:
+    """The cases of the draw that holds family's cases: the GGML formats' (or their N block's) for a family of a GGML
+    format, else the fixtures' (or the N block's)."""
+    if family in GGML_FAMILIES:
+        return list(ggml_cases(GGML_NB_SEED, GGML_NB_COUNT, True) if nb else ggml_cases())
+    return cases(NB_SEED, NB_COUNT, nb=True) if nb else cases()
+
+
 def fixture_dump(dump: Sequence[str], count: int) -> Sequence[str]:
     """The lines of the count cases of the main draw in dump: the dump without the cores draw's lines where it is
     the dump of the cases command of the main draw, which ends with them."""
@@ -521,9 +619,9 @@ def domain_cases(seed: int = DOMAINS_SEED, count: int = DOMAINS_COUNT) -> List[C
 
 
 def family_of(dtype: str) -> str:
-    """The family whose fixture holds the cases of weight type dtype: the kernels of its format's first route
-    (an f16 weight's F16 and F16_PH kernels are one family)."""
-    return FORMATS[dtype]["routes"][0]["family"]
+    """The family whose fixture holds the cases of weight type dtype: a GGML format's family, else the kernels of
+    its format's first route (an f16 weight's F16 and F16_PH kernels are one family)."""
+    return FORMATS[dtype].get("family") or FORMATS[dtype]["routes"][0]["family"]
 
 
 def family_cases(cs: Sequence[Case], family: str) -> List[Case]:
@@ -606,7 +704,7 @@ def case_counts(cs: Sequence[Case], family: Optional[str] = None) -> Dict[str, i
     input, and the cases of each weight type (of family's)."""
     out = {"no_config": sum(c.cfg == "-" for c in cs), "rules_off": sum(c.rules_off() for c in cs),
            "cost_inputs": sum(c.costs_varied() for c in cs)}
-    for dtype, _ in DTYPE_SHARES:
+    for dtype in [d for d, _ in DTYPE_SHARES] + list(GGML_DTYPES):
         if family is None or family_of(dtype) == family:
             out[dtype] = sum(c.dtype == dtype for c in cs)
     return out
@@ -619,16 +717,17 @@ def load_fixture(family: str, directory: str = FIXTURES) -> Dict[str, Any]:
 
 
 def write_fixtures(cs: Sequence[Case], dump: Sequence[str], schema: Any, seed: int, count: int, chunk: int,
-                   nb: bool, directory: str = FIXTURES) -> List[Tuple[str, int, bool]]:
-    """Writes the set of a dump of the cases cs (main, or nb) into every family's fixture in directory, the
-    lines of the family's cases in their order, and keeps the fixture's other set: (family, cases,
-    whether its bytes changed) per family."""
+                   nb: bool, directory: str = FIXTURES, families: Sequence[str] = FAMILIES,
+                   draw: str = "") -> List[Tuple[str, int, bool]]:
+    """Writes the set of a dump of the cases cs (main, or nb) into the fixture of each family of families in
+    directory, the lines of the family's cases in their order, and keeps the fixture's other set: (family, cases,
+    whether its bytes changed) per family.  draw names a draw other than the fixtures' (ggml)."""
     if len(dump) != len(cs):
         raise ValueError("%d dump lines for %d cases" % (len(dump), len(cs)))
     name = SETS[1] if nb else SETS[0]
     kernels = sorted({k["kind"] for k in schema.doc["kernels"]})
     done = []
-    for family in FAMILIES:
+    for family in families:
         lines = [x for c, x in zip(cs, dump) if family_of(c.dtype) == family]
         path = fixture_path(family, directory)
         old = ""
@@ -639,6 +738,8 @@ def write_fixtures(cs: Sequence[Case], dump: Sequence[str], schema: Any, seed: i
         sets[name] = {"seed": seed, "count": count, "chunk": chunk,
                       "cases": case_counts(family_cases(cs, family), family), "kernels": kernels,
                       "sha256": digests(lines, chunk)}
+        if draw:
+            sets[name] = dict({"draw": draw}, **sets[name])
         doc = {"origin": "plans of the library's planner for the %s cases of plan_cases.py (main) and of its "
                          "N block's cases (nb)" % family, "family": family}
         doc.update((s, sets[s]) for s in SETS if s in sets)
@@ -652,8 +753,9 @@ def write_fixtures(cs: Sequence[Case], dump: Sequence[str], schema: Any, seed: i
 
 # The files of each family by path in the repository (a path ending in / is a directory's, and a prefix of
 # file names one): its planning module (with the builders of its rows of the family table, in its
-# <type>_plan.hpp), the module of the weight format it plans (formats/<fmt>/: its descriptor and decode), its
-# kernels and its module of the tuner.  A change to them may change its fixture and those of the families that
+# <type>_plan.hpp), the module of the weight format it plans (formats/<fmt>/: its descriptor and decode, or a
+# GGML format's descriptor and the module of its storage format, whose descriptor plans its weights), its kernels
+# (a GGML format's: those of its storage format) and its module of the tuner.  A change to them may change its fixture and those of the families that
 # build on it (their modules' BUILDS_ON); a change to a file of the core (CORE_FILES) may change every fixture.
 LIBRARY = "zendnnl/src/lowoha_operators/matmul/matmul_native/"
 TUNER = "tools/native_brgemm_tuning/"
@@ -670,6 +772,13 @@ FAMILY_FILES = {
              TUNER + "plan/families/int8.py"),
     "int4": (LIBRARY + "brgemm/families/int4/", LIBRARY + "formats/s4/",
              LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/int4.py"),
+    "q4_0": (LIBRARY + "brgemm/families/q4_0/", LIBRARY + "formats/q4_0/", LIBRARY + "formats/s4/",
+             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/q4_0.py"),
+    "q8_0": (LIBRARY + "brgemm/families/q8_0/", LIBRARY + "formats/q8_0/", LIBRARY + "formats/s8/",
+             LIBRARY + "brgemm/kernel/int8/native_int8_ukernel.", LIBRARY + "brgemm/kernel/gemv/native_gemv_int8.cpp",
+             TUNER + "plan/families/q8_0.py"),
+    "q4_k": (LIBRARY + "brgemm/families/q4_k/", LIBRARY + "formats/q4_k/", LIBRARY + "formats/s4/",
+             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/q4_k.py"),
 }
 # The schema fixture, whose change counts for the families whose keys or formats' entries (but for their routes
 # and DRAWN fields) it changes alone (schema_parts).
@@ -684,7 +793,7 @@ SCHEMA_FIXTURE = TUNER + "fixtures/schema_dump.json"
 # plan.
 CORE_FILES = (LIBRARY + "brgemm/planner/", LIBRARY + "brgemm/kernel/", LIBRARY + "brgemm/families/",
               LIBRARY + "common/", LIBRARY + "formats/native_formats.hpp", LIBRARY + "formats/native_decodes.hpp",
-              LIBRARY + "native_layout_policy.",
+              LIBRARY + "formats/native_ggml_formats.hpp", LIBRARY + "native_layout_policy.",
               LIBRARY + "brgemm/looper/native_exec_traits.hpp", LIBRARY + "brgemm/looper/native_family_traits.hpp",
               TUNER + "__init__.py", TUNER + "plan/", TUNER + "cost/", TUNER + "schema.py", TUNER + "problems.py",
               TUNER + "candidates.py", TUNER + "tests/plan_cases.py", TUNER + "plan_dump/",
@@ -859,8 +968,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     cs = domain_cases(seed, count) if a.domains else cases(seed, count, parse_machine(a.machine) if a.machine else None,
                                                            a.nb)
     main_draw = not a.nb and not a.domains and a.machine is None and a.seed is None and a.count is None
+    nb_draw = a.nb and a.machine is None and a.seed is None and a.count is None
+    # The GGML formats' cases follow the fixtures' draws (after the cores draw of the main one).
+    ggml = list(ggml_cases(GGML_NB_SEED, GGML_NB_COUNT, True) if a.nb else ggml_cases()) \
+        if main_draw or nb_draw else []
     if a.command in ("cases", "compare") and main_draw:
         cs = cs + list(cores_cases())
+    if a.command in ("cases", "compare"):
+        cs = cs + ggml
     if a.command == "cases":
         sys.stdout.write("".join(c.line() + "\n" for c in cs))
         return 0
@@ -868,6 +983,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("%s needs the dump's output" % a.command)
     with open(a.dump, encoding="utf-8") as f:
         dump = [x for x in f.read().splitlines() if x.strip()]
+    ggml_dump: List[str] = []
+    if a.command == "fixture" and ggml:
+        if len(dump) < len(ggml):
+            raise SystemExit("the dump holds %d lines, fewer than the %d GGML cases" % (len(dump), len(ggml)))
+        dump, ggml_dump = dump[:len(dump) - len(ggml)], dump[len(dump) - len(ggml):]
     if a.command == "fixture" and main_draw:
         dump = fixture_dump(dump, len(cs))
     schema = schema_mod.load_schema(a.schema)
@@ -881,7 +1001,12 @@ def main(argv: Optional[List[str]] = None) -> int:
               "mismatches %d" % (len(cs), counts["no_config"], counts["rules_off"], blocks, bad))
         return 1 if bad else 0
     out = a.out or FIXTURES
-    for family, n, changed in write_fixtures(cs, dump, schema, seed, count, a.chunk, a.nb, out):
+    written = write_fixtures(cs, dump, schema, seed, count, a.chunk, a.nb, out,
+                             [f for f in FAMILIES if f not in GGML_FAMILIES])
+    if ggml:
+        written += write_fixtures(ggml, ggml_dump, schema, GGML_NB_SEED if a.nb else GGML_SEED,
+                                  GGML_NB_COUNT if a.nb else GGML_COUNT, a.chunk, a.nb, out, GGML_FAMILIES, "ggml")
+    for family, n, changed in written:
         print("%s: %s set, %d cases, %s" % (os.path.basename(fixture_path(family, out)),
                                             SETS[1] if a.nb else SETS[0], n, "rewritten" if changed else "unchanged"))
     return 0

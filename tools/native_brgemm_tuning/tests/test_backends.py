@@ -410,6 +410,12 @@ class TestReplay(unittest.TestCase):
         self.assertIsNotNone(be.supports(Problem("s4", 8, 4096, 4096, group=128, scale_bytes=4)))
         self.assertIsNone(ReplayBackend(scale_dt="f32").supports(Problem("s4", 8, 4096, 4096, group=128,
                                                                          scale_bytes=4)))
+        # No weight of a GGML format, whatever the backend's scale type: the driver does not mark weights.
+        for b in (be, ReplayBackend(scale_dt="f32")):
+            for p in (Problem("q4_0", 8, 4096, 4096, group=32), Problem("q4_k", 8, 4096, 4096, group=32,
+                                                                       scale_bytes=4),
+                      Problem("q8_0", 8, 4096, 4096, int8_scheme="per_group", group=32, scale_bytes=2)):
+                self.assertIn("GGML", b.supports(p) or "", p)
 
     def test_s4_and_f16_commands(self):
         be = ReplayBackend()

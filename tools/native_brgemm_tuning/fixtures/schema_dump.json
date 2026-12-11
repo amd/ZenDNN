@@ -139,7 +139,11 @@
     {"name": "gemv_blocks", "type": "int", "default": "auto", "auto": 0, "min": 1, "max": 4, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "pin"},
     {"name": "gemv_one_thread_pct", "type": "int", "default": 25, "min": 0, "max": 1000, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "int8_wide_min_m", "type": "int", "default": "int8_dot", "auto": -1, "min": -1, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_channel"], "families": ["int8", "int4"], "bits": "same", "kind": "param"},
-    {"name": "int8_u8_src", "type": "int", "default": "int8_dot", "auto": -1, "min": -1, "max": 1, "applies": "int8", "int8_schemes": ["per_channel"], "families": ["int8", "int4"], "bits": "same", "kind": "param"}
+    {"name": "int8_u8_src", "type": "int", "default": "int8_dot", "auto": -1, "min": -1, "max": 1, "applies": "int8", "int8_schemes": ["per_channel"], "families": ["int8", "int4"], "bits": "same", "kind": "param"},
+    {"name": "q4_0_l1_pct", "type": "int", "default": "thread_l2", "auto": -1, "min": -1, "max": 1000, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
+    {"name": "cm_q4_0_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
+    {"name": "q4_k_l1_pct", "type": "int", "default": "thread_l2", "auto": -1, "min": -1, "max": 1000, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
+    {"name": "cm_q4_k_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"}
   ],
   "match_keys": {
     "m": "range",
@@ -148,7 +152,7 @@
     "threads": "range",
     "pack_nr": "range",
     "group": "range",
-    "dtype": ["bf16", "s8", "f32", "s4", "f16"],
+    "dtype": ["bf16", "s8", "f32", "s4", "f16", "q4_0", "q8_0", "q4_k"],
     "src": ["bf16", "f32", "u8", "s8", "f16"],
     "dst": ["f32", "bf16", "f16", "u8", "s8", "s32"],
     "epilogue": ["store", "bias", "postops", "gated"],
@@ -160,7 +164,7 @@
   "features": [
     "m", "n", "k", "threads", "pack_nr", "bf16", "dynamic", "trans_a", "has_bias", "epilogue", "dst_bytes",
     "esz", "a_bytes", "b_bytes", "col_tiles", "m_per_thread", "n_per_thread", "flops_per_thread", "l2", "l3",
-    "l3_threads", "smt", "cores", "a_l3", "b_l3", "slab_l2", "group"
+    "l3_threads", "smt", "cores", "a_l3", "b_l3", "slab_l2", "group", "ggml"
   ],
   "rule_ops": [
     "<", "<=", ">", ">=", "==", "!="
@@ -171,6 +175,11 @@
     {"name": "s4", "elem_bits": 4, "k_per_word": 8, "planes": 2, "src_bits": 8, "quantized": true, "grouped": true, "scale_bytes": [2, 4], "routes": [{"family": "int4", "int8_schemes": ["per_group"], "class": "group", "priced": true, "gemv": "s4", "rows": "f32", "base": 0}, {"family": "int4", "int8_schemes": ["per_channel"], "class": "group", "priced": true, "gemv": "s4", "rows": "f32", "base": 1}]},
     {"name": "f32", "elem_bits": 32, "k_per_word": 1, "planes": 1, "src_bits": 32, "quantized": false, "grouped": false, "scale_bytes": [], "routes": [{"family": "f32", "int8_schemes": [], "class": "rows", "priced": false, "gemv": "f32", "rows": "f32", "base": 0}]},
     {"name": "f16", "elem_bits": 16, "k_per_word": 1, "planes": 1, "src_bits": 16, "quantized": false, "grouped": false, "scale_bytes": [], "routes": [{"family": "f16", "int8_schemes": [], "class": "rows", "priced": true, "gemv": "f16", "rows": "f32", "base": 0}, {"family": "f16_ph", "int8_schemes": [], "class": "rows", "priced": true, "gemv": "f16_ph", "rows": "f32", "base": 1}]}
+  ],
+  "ggml": [
+    {"name": "q4_0", "id": 1, "storage": "s4", "family": "q4_0", "block": 32, "group": 32, "scale_bytes": 2, "offset": "none"},
+    {"name": "q8_0", "id": 2, "storage": "s8", "family": "q8_0", "block": 32, "group": 32, "scale_bytes": 2, "offset": "none"},
+    {"name": "q4_k", "id": 3, "storage": "s4", "family": "q4_k", "block": 256, "group": 32, "scale_bytes": 4, "offset": "f32"}
   ],
   "families": [
     {"name": "bf16", "isa": "avx512bf16", "k_step": 2, "k_block": 0, "slab_cols": 32, "operand_bits": 16, "vector_cols": 16, "path": "bf16", "engine": "vec", "acc": "regs", "a_layout": "rows", "accel_ops": [], "row_groups_any_team": true},

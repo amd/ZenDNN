@@ -18,20 +18,25 @@ hooks (`int4_plan.hpp`, `int4_plan.cpp`):
 
 | Hook | Step |
 |---|---|
-| `native_int4_fields` | up to `decode_m` rows, the share of L1 the batches of the groups take (`int4_l1_pct`; at -1 `kInt4FitL1Pct` where the weight fits the L2 caches of the plan's threads and the source rows of its row block fit one L2, else `kInt4StreamL1Pct`), and the copy threshold of the INT8 source (`int8_copy_par_min`) |
-| `native_int4_model_plan` | the M blocks of a single row block of `cm_int4_min_m` rows or more whose slice does not divide its column tiles over the threads (2 to `kInt4RowBlocks` blocks), then the K passes of one group over K |
+| `native_int4_fields` | `native_int8_s4_fields` at `int4_l1_pct`: up to `decode_m` rows, the share of L1 the batches of the groups take (at -1 `kInt4FitL1Pct` where the weight fits the L2 caches of the plan's threads and the source rows of its row block fit one L2, else `kInt4StreamL1Pct`), and the copy threshold of the INT8 source (`int8_copy_par_min`) |
+| `native_int4_model_plan` | `native_int8_s4_model_plan` at `cm_int4_min_m`: the M blocks of a single row block of that many rows or more whose slice does not divide its column tiles over the threads (2 to `kInt4RowBlocks` blocks), then the K passes of one group over K |
 | `native_int4_validate` | `native_int8_tile_misfit` with the message of the INT4 kernels |
 | `native_int4_plan_line_tile` | `native_int8_plan_line_head`, then the weight's format, its group size, the order of the group finish and the pass budget |
 
-`native_int4_pass_quads` (`int4_plan.cpp`, declared in
-`int4_tile_plan.hpp`) gives the quads of a K pass of the one group; the
+The rules are the INT8 module's rules of an s4 weight
+(`families/int8/int8_s4_plan.hpp`), which the families of the GGML formats
+stored as s4 (`families/q4_0/`, `families/q4_k/`) call with their own keys:
+this module's hooks and keys change none of their plans.
+`native_int4_pass_quads` (`int8_s4_plan.cpp`, declared in
+`int8_tile_plan.hpp`) gives the quads of a K pass of the one group; the
 INT4 tile (`families/int8/int8_group_tile.cpp`) calls it per tile.
 
 ## Keys
 
 `int4_keys.hpp` (`native_int4_params_t`, `heuristic_params_t::int4`):
 `int4_l1_pct` and `cm_int4_min_m`, both of a per-group call (every s4
-call). The INT4 tile also reads the INT8 tile's keys of every scheme
+call but those of a GGML weight, whose family has keys of its own). The
+INT4 tile also reads the INT8 tile's keys of every scheme
 (`int8_mr`, `int8_cw`, `direct_store`, `int8_copy_par_min`,
 `int8_blocks_min_m`). The INT8 keys of a per-channel call (`int8_l2_pct`,
 `int8_kc`, `bias_in_dequant`, `cm_int8_l1_pct`) are dropped from the
