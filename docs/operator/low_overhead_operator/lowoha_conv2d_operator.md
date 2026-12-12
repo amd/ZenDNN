@@ -188,6 +188,8 @@ at the defaults, enters as it is.
 | `post_op_type_t::tanh` | Hyperbolic Tangent | No |
 | `post_op_type_t::leaky_relu` | Leaky ReLU (slope alpha) | No |
 | `post_op_type_t::elu` | ELU (alpha) | No |
+| `post_op_type_t::hardswish` | x · max(0, min(1, alpha · x + beta)); alpha 0 (or NaN) is PyTorch's, alpha 1/6 and beta 1/2 | No |
+| `post_op_type_t::hardsigmoid` | max(0, min(1, alpha · x + beta)), of the same default | No |
 | `post_op_type_t::binary_add` | Element-wise Add | Yes |
 | `post_op_type_t::binary_mul` | Element-wise Multiply | Yes |
 | `post_op_type_t::sum` | Adds the output as it was before the call | No (reads the output) |
@@ -253,7 +255,10 @@ Each output element is y = src_scale · wei_scale[c] · Σ (x − src_zp) · w, 
 then the post-ops; a u8 or s8 output is requantized as
 saturate(round_half_even(y · (1 / dst_scale)) + dst_zp), the order and rounding of
 `quantize_per_tensor`; a NaN saturates to the type's largest value unless a post-op maps it first
-(relu takes it to zero). INT8 convolutions take `groups = 1`.
+(relu and hardsigmoid take it to zero; hardswish keeps it, as x · 0). INT8 grouped and depthwise
+convolutions run on the reference. The sum Σ (x − src_zp) · w is exact: a call whose reduction
+(kernel height × width × input channels per group) could take it past 64 bits, at its input zero
+point, is refused.
 
 An f32 input with `src_dt` u8 or s8 is quantized first, as `quantize_per_tensor` of `src_scale` and
 `src_zp` over the type's whole range: x = saturate(round_half_even(x_f32 · (1 / src_scale)) +
@@ -272,6 +277,11 @@ plans, quantize it into a buffer first.
 | `oihw` | [C_out, C_in, KH, KW] | PyTorch's contiguous weight |
 | `ohwi` | [C_out, KH, KW, C_in] | PyTorch's channels-last weight |
 | `native` | A buffer `conv_native_prepack` wrote | `native_direct` only |
+
+A grouped filter of G groups is [G, KH, KW, C_in / G, C_out / G] in `hwio`, [C_out, C_in / G, KH,
+KW] in `oihw` (PyTorch's weight) and [C_out, KH, KW, C_in / G] in `ohwi`; output channel c belongs
+to group c / (C_out / G). A depthwise filter is [KH, KW, C_in, multiplier] in `hwio` and
+[C_out, KH, KW] in `oihw` and `ohwi`, output channel c reading input channel c / multiplier.
 
 
 ## Usage Examples
@@ -479,11 +489,11 @@ int lowoha_depthwise_conv2d_example() {
   params.dtypes.bias = data_type_t::f32;
   params.dtypes.output = data_type_t::f32;
   
-  // Add ReLU6 post-op (common in MobileNet)
+  // Add ReLU6 post-op (common in MobileNet): a clip to [0, 6]
   conv_postop relu6_op;
-  relu6_op.po_type = post_op_type_t::relu6;
-  relu6_op.buff = nullptr;
-  relu6_op.dtype = data_type_t::none;
+  relu6_op.po_type = post_op_type_t::clip;
+  relu6_op.alpha = 0.0f;
+  relu6_op.beta = 6.0f;
   params.postop_.push_back(relu6_op);
   
   // Execute Depthwise Conv2D
@@ -684,8 +694,8 @@ One of the key features of LOWOHA Conv2D is **automatic filter reordering and ca
 `conv_algo_t::native_direct` (algo 10) runs ZenDNN's own direct convolution of NHWC tensors: BF16
 (f32 accumulation, a bf16 or f32 output) and INT8 (int32 accumulation, a u8, s8, f32 or bf16
 output), on CPUs with AVX512-BF16 and AVX512-VNNI respectively, `groups = 1`, any stride, padding
-and dilation. A call it does not take (other types, grouped convolutions, an unsupported post-op)
-runs on oneDNN, or the reference without oneDNN; the API log gives the reason. A call over a
+and dilation. A call it does not take (other types, grouped and depthwise convolutions, an
+unsupported post-op) runs on the reference; the API log gives the reason. A call over a
 natively packed filter (`weight_layout = native`) that it does not take has no other algorithm and
 returns `status_t::unimplemented`.
 
@@ -798,10 +808,14 @@ returns `status_t::unimplemented`.
   still running at exit, finds them. A process forked while another thread is inside a
   convolution may inherit a held mutex: fork only while no convolution runs, as for OpenMP
   itself.
-- **Kernels.** Tiles of up to 12 output pixels by 32 output channels, or (INT8) of up to 6 by 64,
-  two blocks, sum every filter tap in registers (u8 × s8 dot products, or bf16 pairs), and finish
-  a residual add, relu and the requantization in registers, a full 64-channel u8 or s8 row in one
-  store; other post-op chains run after each tile. One kernel call takes a run of pixels, a row's
+- **Kernels.** Tiles of up to 12 output pixels by 32 output channels, or of up to 6 by 64, two
+  blocks (the heuristic's tile over two blocks or more, INT8 and BF16), sum every filter tap in
+  registers (u8 × s8 dot products, or bf16 pairs), and finish a residual add, relu and the
+  requantization in registers: a full 64-channel u8 or s8 row in one store, and a full 32 or
+  64-channel bf16 row in 64-byte stores. Where the call's input and output, and a residual it
+  reads from another buffer, exceed the L3 of its threads' domains (the plan's `stream`), those bf16 rows that start on a 64-byte
+  boundary are streaming stores, which bypass the caches, each thread fencing its own before the
+  call returns. Other post-op chains run after each tile, with cached stores. One kernel call takes a run of pixels, a row's
   or a chunk's, in tiles of balanced height. Border pixels, whose taps the padding cuts, run over
   the taps inside the input: down a group of output rows at once, a border column a run of its
   own, or, on rows too few for groups, in tiles of their own.
@@ -862,9 +876,12 @@ conv_direct(input, buffer, bias, output, true, params);  // reads the packed fil
 
 LowOHA Conv2D supports multiple backends. The backend is selected via `conv_params`, or for a
 call that sets `conv_algo_t::none`, by `ZENDNNL_CONV_ALGO` (or the JSON configuration's
-`runtime_variables.conv.algo`); without either, oneDNN. On oneDNN a grouped convolution (not
-depthwise), a sum of a zero point into a float output, and an INT8 sum beside a quantized residual
-run on the reference. oneDNN's primitives are kept by their whole configuration (shapes, types,
+`runtime_variables.conv.algo`); without either, the native direct convolution, which hands the
+calls it declines (f32, grouped and depthwise convolutions, and INT8 ones whose input or output zero
+point lies outside its type, among others) to the reference. On
+oneDNN a grouped convolution (not depthwise), an INT8 depthwise one, a depthwise filter of another
+layout than `hwio`, a sum of a zero point into a float output, and an INT8 sum beside a quantized
+residual run on the reference. oneDNN's primitives are kept by their whole configuration (shapes, types,
 post-ops and their exact values, quantization and the call's thread count), up to 4096, after which
 the set starts over:
 
@@ -874,12 +891,12 @@ params.algo = conv_algo_t::onednn_blocked;
 ```
 
 **Available Algorithms:**
-- `conv_algo_t::dynamic_dispatch` - Automatic backend selection based on heuristics
-- `conv_algo_t::aocl_dlp_blocked` - Blocked AOCL DLP backend (not implemented)
+- `conv_algo_t::dynamic_dispatch` - Automatic backend selection (not implemented: runs the reference)
+- `conv_algo_t::aocl_dlp_blocked` - Blocked AOCL DLP backend (not implemented: runs the reference)
 - `conv_algo_t::onednn_blocked` - Blocked OneDNN backend
-- `conv_algo_t::aocl_dlp` - AOCL DLP backend (not implemented)
+- `conv_algo_t::aocl_dlp` - AOCL DLP backend (not implemented: runs the reference)
 - `conv_algo_t::onednn` - OneDNN backend
-- `conv_algo_t::auto_tuner` - Auto Tuner (not implemented)
+- `conv_algo_t::auto_tuner` - Auto Tuner (not implemented: runs the reference)
 - `conv_algo_t::reference` - Reference implementation
 - `conv_algo_t::native_direct` - Native direct convolution (BF16 and INT8)
 

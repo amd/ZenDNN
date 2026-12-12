@@ -35,8 +35,11 @@ namespace conv {
  * @param input            Input tensor [N, H, W, C] (NHWC format)
  * @param filter           Filter tensor of params.weight_layout: hwio
  *                         [KH, KW, C_in, C_out] (the default), oihw or ohwi;
- *                         grouped [G][KH][KW][C_in / G][C_out / G] and
- *                         depthwise [KH][KW][C_in][multiplier], hwio only
+ *                         grouped, hwio [G][KH][KW][C_in / G][C_out / G],
+ *                         oihw [C_out][C_in / G][KH][KW] or ohwi
+ *                         [C_out][KH][KW][C_in / G]; depthwise, hwio
+ *                         [KH][KW][C_in][multiplier], or oihw and ohwi
+ *                         [C_out][KH][KW]
  * @param bias             Optional bias [C_out]
  * @param output           Output tensor [N, H_out, W_out, C_out]
  * @param is_weights_const Flag indicating if weights are constant (enables
@@ -45,7 +48,11 @@ namespace conv {
  *                         buffer holds its packed layout,
  *                         params.wei_buffer_capacity_bytes, is rewritten in
  *                         place by the native direct convolution)
- * @param params           Convolution parameters
+ * @param params           Convolution parameters; params.algo is left as the
+ *                         caller set it (the API log names the algorithm the
+ *                         call resolves, the profile line also the one that
+ *                         ran: ran=9 for a call the native convolution or
+ *                         oneDNN hands to the reference)
  *
  * @return status_t::success; status_t::failure for an invalid call or a
  *         failed kernel; status_t::unimplemented for a call over a natively

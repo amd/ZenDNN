@@ -112,28 +112,37 @@ const void *conv_quantize_input(
         const void *input, conv_params &params, uint8_t *dst);
 
 /**
- * @brief Index of filter element (kh, kw, ic, oc) of a standard convolution
- * in the filter's layout (hwio, oihw or ohwi)
- */
-inline uint64_t conv_filter_index(conv_weight_layout_t layout,
-        const conv_dims_t &d, uint64_t kh, uint64_t kw, uint64_t ic,
-        uint64_t oc) {
-    const uint64_t KH = d.filter_height, KW = d.filter_width;
-    const uint64_t IC = d.in_channels, OC = d.out_channels;
-    switch (layout) {
-        case conv_weight_layout_t::oihw:
-            return ((oc * IC + ic) * KH + kh) * KW + kw;
-        case conv_weight_layout_t::ohwi:
-            return ((oc * KH + kh) * KW + kw) * IC + ic;
-        default: return ((kh * KW + kw) * IC + ic) * OC + oc;
-    }
-}
-
-/**
  * @brief The algorithm ZENDNNL_CONV_ALGO (or the JSON config) selects for a
  * call that sets none; conv_algo_t::none when neither does
  */
 conv_algo_t conv_configured_algo();
+
+/**
+ * @brief The algorithm a call that sets none runs on: the configured one
+ * (conv_configured_algo), else the native direct convolution, which hands
+ * the calls it declines to the reference
+ */
+conv_algo_t conv_default_algo();
+
+/**
+ * @brief The type of a binary post-op's operand: po.dtype, else the output's
+ * in an INT8 convolution (or one that quantizes its input) and the input's in
+ * a float one, the type conv_direct gives an operand of none
+ */
+data_type_t conv_operand_dt(const conv_params &params, const conv_postop &po);
+
+/**
+ * @brief The threads a call runs on: params.num_threads, else the calling
+ * task's count (effective_num_threads), which a call nested in a parallel
+ * region holds apart from the process's
+ */
+int32_t conv_threads(const conv_params &params);
+
+/**
+ * @brief The threads the calling thread's last reference call asked of
+ * OpenMP (0 before its first)
+ */
+int32_t conv_reference_threads();
 
 #if ZENDNNL_DEPENDS_ONEDNN
 /**

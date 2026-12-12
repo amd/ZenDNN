@@ -11,15 +11,23 @@ Reference: `docs/operator/low_overhead_operator/lowoha_conv2d_operator.md`.
 
 ## Functional correctness
 
-- `native_direct` declines, and the call runs on oneDNN or the reference,
-  every call its kernels do not cover: grouped and depthwise filters, a width
-  dilation over a filter of few input channels (its rows folded into the
-  reduction, `fold_kw`), types other than the INT8 and BF16 families, and an
-  INT8 reduction past the exact int32 range. A declined call is never timed or
-  logged as native: benchdnn's row reads `native(declined)` and plan-only
-  mode prints `[CONV.NATIVE] declined: <why>` (#968).
-- Grouped and depthwise filters take `hwio` only, and INT8 grouped and
-  depthwise calls are refused by `validate_conv_types` on every algorithm.
+- `native_direct` declines, and the call runs on the reference, every call
+  its kernels do not cover: grouped and depthwise filters, a width dilation
+  over a filter of few input channels (its rows folded into the reduction,
+  `fold_kw`), types other than the INT8 and BF16 families, and an INT8
+  reduction past the exact int32 range. A call of no algorithm takes
+  `conv_default_algo()` (the configured one, else `native_direct`): only a
+  call that names oneDNN runs on it. A declined call is never timed or logged
+  as native: benchdnn's row reads `native(declined)` (`env(declined)` for an
+  empty `algo`) and plan-only mode prints `[CONV.NATIVE] declined: <why>`
+  (#968).
+- A call's groups are positive and divide its input and output channels
+  (`validate_conv_inputs`). Grouped and depthwise filters take `hwio`, `oihw`
+  or `ohwi`; INT8 grouped and depthwise calls run on the reference, and
+  oneDNN hands them, and depthwise filters outside `hwio`, to it too.
+- Streaming stores (`conv_plan_t::stream`: the whole rows of a bf16 output of
+  a call past its threads' L3) are weakly ordered: every thread that writes
+  them fences them before the call returns.
 - A natively packed filter (`conv_weight_layout_t::native`) is accepted by
   `native_direct` only. Its header (magic, version, family, fold, dims) is
   checked against the call before any byte of it is read.

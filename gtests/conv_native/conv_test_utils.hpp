@@ -61,6 +61,10 @@ struct conv_case {
     data_type_t residual = data_type_t::none;
     data_type_t bias_dt = data_type_t::f32; ///< none: no bias
     conv_weight_layout_t layout = conv_weight_layout_t::oihw;
+    /// Groups of ic / groups input and oc / groups output channels; a
+    /// depthwise case has one per input channel, whatever groups holds.
+    int64_t groups = 1;
+    bool depthwise = false;
     bool per_channel = true; ///< INT8: weight scales per output channel
     fusion_t fusion = fusion_t::relu;
     std::vector<post_t> chain; ///< post-ops after the fusion's, in order
@@ -69,6 +73,7 @@ struct conv_case {
 
     int64_t oh() const { return (ih + pt + pb - dh * (kh - 1) - 1) / sh + 1; }
     int64_t ow() const { return (iw + pl + pr - dw * (kw - 1) - 1) / sw + 1; }
+    int64_t g() const { return depthwise ? ic : groups; }
     bool int8() const {
         return src == data_type_t::u8 || src == data_type_t::s8;
     }
@@ -177,6 +182,15 @@ std::vector<conv_case> bf16_cases();
 /// (relu before an add, an activation after a residual), over u8, s8, f32
 /// and bf16 outputs of INT8 and BF16 convolutions.
 std::vector<conv_case> chain_cases();
+
+/// Grouped and depthwise convolutions of popular CNNs' shapes, INT8 and
+/// float, in each filter layout.
+std::vector<conv_case> grouped_cases();
+
+/// Whole 64-column rows of a bf16 output after a residual, the default tile
+/// of a residual layer: two tiles (OC 128, a residual add and a sum), a pair
+/// and a lone block (OC 96), and an INT8 call's bf16 output (OC 64).
+std::vector<conv_case> bf16_row_cases();
 
 /// The environment variable name set to value (unset for nullptr) while it
 /// lives; its earlier value afterwards.

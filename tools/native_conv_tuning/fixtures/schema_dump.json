@@ -77,6 +77,9 @@
     "staged": {
       "type": "flag"
     },
+    "stream": {
+      "type": "flag"
+    },
     "tiles_outer": {
       "type": "flag"
     },
@@ -112,7 +115,7 @@
       ],
       "src_zp": false,
       "wei": "bf16",
-      "wide_nr": 32
+      "wide_nr": 64
     },
     {
       "a_layout": "rows",
@@ -282,6 +285,7 @@
     "mode",
     "staged",
     "tiles_outer",
+    "stream",
     "nr",
     "mr",
     "oc_threads",

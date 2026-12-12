@@ -23,7 +23,6 @@
 #include <vector>
 #include "common/bfloat16.hpp"
 #include "common/zendnnl_compat.hpp"
-#include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_epilogue.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_families.hpp"
 #include "lowoha_operators/conv/conv_native/common/conv_native_pack.hpp"
@@ -139,6 +138,13 @@ const char *refusal(const conv_params &params, conv_family_t family,
         if (zp < (s8 ? -128 : 0) || zp > (s8 ? 127 : 255))
             return "an input zero point outside the input type";
     }
+    // The finishes add an output's zero point in 32 bits before they clamp.
+    if (out == data_type_t::u8 || out == data_type_t::s8) {
+        const int32_t zp = conv_zp_value(params.quant.dst_zp);
+        const bool s8 = out == data_type_t::s8;
+        if (zp < (s8 ? -128 : 0) || zp > (s8 ? 127 : 255))
+            return "an output zero point outside the output type";
+    }
     const int64_t elems = static_cast<int64_t>(
             d.batch * d.out_height * d.out_width * d.out_channels);
     for (const conv_postop &po : params.postop_) {
@@ -155,10 +161,17 @@ const char *refusal(const conv_params &params, conv_family_t family,
     return nullptr;
 }
 
+/// params' post-ops, appended to e's.
+void append_postops(const conv_params &params, conv_epilogue_t &e) {
+    for (const conv_postop &po : params.postop_)
+        e.ops.push_back({po.po_type, po.alpha, po.beta, po.buff, po.dtype,
+                po.scale, po.zero_point});
+}
+
 /// The planner's problem of params, of family and packed geometry g, on
-/// threads threads.
+/// threads threads; fuses: whether conv_fuse_epilogue takes its post-ops.
 conv_problem_t make_problem(const conv_params &params, conv_family_t family,
-        const conv_pack_geom_t &g, int threads) {
+        const conv_pack_geom_t &g, int threads, bool fuses) {
     const conv_dims_t &d = params.dims;
     conv_problem_t p;
     p.family = family;
@@ -184,6 +197,16 @@ conv_problem_t make_problem(const conv_params &params, conv_family_t family,
     p.fold_kw = g.fold_kw;
     p.ic_pad = g.ic_pad;
     p.threads = threads;
+    // The bytes the call reads (an f32 input it quantizes is read as f32;
+    // an operand of no type at the type conv_direct gives it; a sum reads
+    // the output, which the planner counts already).
+    p.src_bytes = static_cast<int64_t>(common::size_of(params.dtypes.input));
+    for (const conv_postop &po : params.postop_)
+        if (po.po_type == post_op_type_t::binary_add
+                || po.po_type == post_op_type_t::binary_mul)
+            p.operand_bytes += static_cast<int64_t>(
+                    common::size_of(conv_operand_dt(params, po)));
+    p.fuses = fuses;
     return p;
 }
 
@@ -326,8 +349,7 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
         apilog_info("conv native: declined: ", why);
         return status_t::unimplemented;
     }
-    const int threads = params.num_threads > 0 ? params.num_threads
-                                               : effective_num_threads();
+    const int threads = conv_threads(params);
 
     conv_packed_view_t view;
     std::shared_ptr<const conv_packed_buffer_t> held;
@@ -352,20 +374,20 @@ status_t native_conv(const void *input, const void *filter, const void *bias,
                 1.0 / conv_scale_value(params.quant.dst_scale, 0));
         epi.zp = conv_zp_value(params.quant.dst_zp);
     }
-    for (const conv_postop &po : params.postop_)
-        epi.ops.push_back({po.po_type, po.alpha, po.beta, po.buff, po.dtype,
-                po.scale, po.zero_point});
+    append_postops(params, epi);
     args.epi = &epi;
 
-    const conv_problem_t p = make_problem(params, family, g, threads);
+    // fused is read only where the plan's kernel fuses it (fuse below).
+    conv_fused_epi_t fused;
+    const bool fusable = conv_fuse_epilogue(epi, fused);
+    const conv_problem_t p = make_problem(params, family, g, threads, fusable);
     bool created = false;
     const conv_plan_t plan = conv_native_plan(p, &created);
     if (created) log_info(conv_native_plan_line(p, plan));
 
     // The per-channel factors, which the threads compute for their blocks.
-    conv_fused_epi_t fused;
-    const bool fuse = plan.kernel == conv_kernel_kind_t::brgemm
-            && conv_fuse_epilogue(epi, fused);
+    const bool fuse = plan.kernel == conv_kernel_kind_t::brgemm && fusable;
+    fused.stream = plan.stream;
     conv_channels_t &ch = args.ch;
     if (fuse) conv_fold_factors(fused, ch.inv, ch.shift);
     if (calls.quantization != nullptr) calls.quantization(params, args);
@@ -439,9 +461,12 @@ std::string native_plan_line(const conv_params &params) {
         return "";
     if (const char *why = refusal(params, family, g))
         return std::string("[CONV.NATIVE] declined: ") + why;
-    const int threads = params.num_threads > 0 ? params.num_threads
-                                               : effective_num_threads();
-    const conv_problem_t p = make_problem(params, family, g, threads);
+    const int threads = conv_threads(params);
+    conv_epilogue_t chain;
+    append_postops(params, chain);
+    conv_fused_epi_t fused;
+    const conv_problem_t p = make_problem(
+            params, family, g, threads, conv_fuse_epilogue(chain, fused));
     return conv_native_plan_line(p, conv_native_plan(p));
 }
 
@@ -473,8 +498,7 @@ status_t native_prepack(
                     static_cast<int64_t>(d.filter_width), g)
             || filter_refusal(params, family, g) != nullptr)
         return status_t::failure;
-    const int threads = params.num_threads > 0 ? params.num_threads
-                                               : effective_num_threads();
+    const int threads = conv_threads(params);
     // The raw bytes, held from a rewrite in place while they are packed; a
     // rewrite that came first left its image, copied as a prepacked filter.
     const int64_t bytes = conv_filter_bytes(g);
@@ -564,8 +588,7 @@ status_t native_raw_filter(const conv_params &params, const void *filter,
         log_error(kDamagedImage);
         return status_t::failure;
     }
-    const int threads = params.num_threads > 0 ? params.num_threads
-                                               : effective_num_threads();
+    const int threads = conv_threads(params);
     raw.rebuilt = true;
     // An image written in place has a digest, which tells a later one at
     // the address apart; one conv_native_prepack wrote is rebuilt per call.

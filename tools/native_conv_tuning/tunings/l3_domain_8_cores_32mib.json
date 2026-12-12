@@ -392,7 +392,7 @@
     "pr": 0,
     "threads": 32
    },
-   "config": "row_chunks=1"
+   "config": "nr=32:mr=12:row_chunks=1:stream=0"
   },
   {
    "match": {
@@ -418,7 +418,7 @@
     "pr": 1,
     "threads": 32
    },
-   "config": "row_chunks=2"
+   "config": "nr=32:mr=12:row_chunks=2:stream=0"
   },
   {
    "match": {
@@ -496,7 +496,7 @@
     "pr": 0,
     "threads": 32
    },
-   "config": "row_chunks=1"
+   "config": "nr=32:mr=12:row_chunks=1:stream=0"
   },
   {
    "match": {
@@ -626,7 +626,7 @@
     "pr": 1,
     "threads": 32
    },
-   "config": "oc_threads=2"
+   "config": "nr=32:mr=12:oc_threads=2:stream=0"
   },
   {
    "match": {
@@ -678,7 +678,7 @@
     "pr": 1,
     "threads": 32
    },
-   "config": "oc_threads=2"
+   "config": "nr=32:mr=12:oc_threads=2:stream=0"
   },
   {
    "match": {

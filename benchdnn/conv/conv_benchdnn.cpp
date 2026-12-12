@@ -187,6 +187,34 @@ conv_weight_layout_t parse_layout(const std::string &s) {
     return conv_weight_layout_t::oihw;
 }
 
+/// The activation a line's post ends in (type none for none); false for an
+/// unknown post.
+bool post_activation(const std::string &post, conv_postop &po) {
+    po = conv_postop {};
+    if (post == "none" || post == "add" || post == "sum") return true;
+    if (post == "relu" || post == "add_relu" || post == "sum_relu") {
+        po.po_type = post_op_type_t::relu;
+    } else if (post == "relu6") {
+        po.po_type = post_op_type_t::clip;
+        po.beta = 6.0f;
+    } else if (post == "silu") {
+        po.po_type = post_op_type_t::swish;
+    } else if (post == "gelu_erf") {
+        po.po_type = post_op_type_t::gelu_erf;
+    } else if (post == "gelu_tanh") {
+        po.po_type = post_op_type_t::gelu_tanh;
+    } else if (post == "sigmoid") {
+        po.po_type = post_op_type_t::sigmoid;
+    } else if (post == "hardswish") {
+        po.po_type = post_op_type_t::hardswish;
+    } else if (post == "hardsigmoid") {
+        po.po_type = post_op_type_t::hardsigmoid;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 std::string trim(const std::string &s) {
     const size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return "";
@@ -362,7 +390,7 @@ void parse_file(std::ifstream &in, std::vector<ConvConfig> &configs,
             if (has(0)) c.dt = o[0];
             if (has(1)) c.post = o[1];
             if (has(2)) c.algo = o[2];
-            // Grouped and depthwise filters take hwio only.
+            // A grouped or depthwise filter is hwio unless the line says.
             if (has(3))
                 c.layout = o[3];
             else if (c.groups > 1 || c.depthwise)
@@ -406,7 +434,8 @@ ConvResult run_one(
     buffer bias(c.oc * 4);
     buffer output(
             c.n * OH * OW * c.oc * elem_size(dst_dt), "CONV_BENCH_OFFSET_OUT");
-    const bool residual = c.post != "none" && c.post != "relu";
+    const bool residual = c.post == "add" || c.post == "add_relu"
+            || c.post == "sum" || c.post == "sum_relu";
     buffer res(residual ? output.bytes : 64);
     if (!input.p || !filter.p || !bias.p || !output.p || !res.p) {
         testlog_error("conv: cannot allocate the buffers of ", c.name);
@@ -478,15 +507,13 @@ ConvResult run_one(
         po.scale = res_scale;
         po.zero_point = res_zp;
         p.postop_.push_back(po);
-    } else if (c.post != "none" && c.post != "relu") {
+    }
+    conv_postop act;
+    if (!post_activation(c.post, act)) {
         commonlog_error("conv: unknown post '", c.post, "'");
         return r;
     }
-    if (c.post == "relu" || c.post == "add_relu" || c.post == "sum_relu") {
-        conv_postop po;
-        po.po_type = post_op_type_t::relu;
-        p.postop_.push_back(po);
-    }
+    if (act.po_type != post_op_type_t::none) p.postop_.push_back(act);
     if (c.wcache >= 0) p.weight_cache_type = c.wcache;
     // inplace: the filter copied into a buffer that holds its packed layout,
     // at the filter's offset.
@@ -516,7 +543,7 @@ ConvResult run_one(
     // kernels of these types).
     conv_params planned = p;
     if (planned.algo == conv_algo_t::none)
-        planned.algo = zendnnl::lowoha::conv::conv_configured_algo();
+        planned.algo = zendnnl::lowoha::conv::conv_default_algo();
     const bool native = planned.algo == conv_algo_t::native_direct;
     const char *plan_env = std::getenv("CONV_BENCH_PLAN_ONLY");
     const bool plan_only = plan_env != nullptr && std::string(plan_env) == "1";

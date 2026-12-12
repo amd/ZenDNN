@@ -16,6 +16,7 @@
 
 #include "lowoha_conv.hpp"
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -65,8 +66,10 @@ status_t other_kernels(const void *input, const void *filter, const void *bias,
         }
         conv_params quantized = params;
         const void *q = conv_quantize_input(input, quantized, buf);
-        return other_kernels(q, filter, bias, output, weights_const, quantized,
-                rebuilt_filter);
+        const status_t status = other_kernels(q, filter, bias, output,
+                weights_const, quantized, rebuilt_filter);
+        params.algo = quantized.algo;
+        return status;
     }
 
 #if ZENDNNL_DEPENDS_ONEDNN
@@ -84,6 +87,7 @@ status_t other_kernels(const void *input, const void *filter, const void *bias,
             }
             // Fallback to reference implementation
             log_info("Conv: Falling back to reference implementation");
+            params.algo = conv_algo_t::reference;
             return conv_reference_wrapper(
                     input, filter, bias, output, weights_const, params);
         }
@@ -104,6 +108,7 @@ status_t other_kernels(const void *input, const void *filter, const void *bias,
     // If we reach here, no backend was explicitly selected or available
     // Use reference as universal fallback
     log_info("Conv: Using reference implementation as fallback");
+    params.algo = conv_algo_t::reference;
     return conv_reference_wrapper(
             input, filter, bias, output, weights_const, params);
 }
@@ -124,11 +129,9 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
                     "over a natively packed filter");
             return status;
         }
-        // The native direct convolution hands the calls it refuses back.
-        params.algo = conv_algo_t::none;
-#if ZENDNNL_DEPENDS_ONEDNN
-        params.algo = conv_algo_t::onednn;
-#endif
+        // The native direct convolution hands the calls it refuses to the
+        // reference.
+        params.algo = conv_algo_t::reference;
     }
 
     // The other kernels read the raw filter: a filter's buffer that a native
@@ -149,6 +152,14 @@ status_t conv_kernel_wrapper(const void *input, const void *filter,
 status_t conv_direct(const void *input, const void *filter, const void *bias,
         void *output, const bool is_weights_const, conv_params &params) {
     const conv_dims_t &dims = params.dims;
+    // The call resolves its algorithm, and the one that runs, in params; the
+    // caller finds its own choice there again, so that a call of none stays
+    // one of none whatever ran.
+    struct algo_restore_t {
+        conv_params &p;
+        const conv_algo_t algo;
+        ~algo_restore_t() { p.algo = algo; }
+    } restore {params, params.algo};
 
     // Create profiler instance for timing
     zendnnl::profile::profiler_t profiler;
@@ -182,13 +193,19 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
     // of the input's type in a float convolution (as before INT8 support)
     // and of the output's in an INT8 one; a bias is f32 in an INT8
     // convolution and of the input's type in a float one. Post-ops of no
-    // type are dropped.
+    // type are dropped, and a hardswish or hardsigmoid of alpha 0 or NaN is
+    // the standard one, alpha 1 / 6 and beta 1 / 2.
     const bool int8 = conv_is_int8(dtypes) || conv_quantizes_input(params);
     for (conv_postop &po : params.postop_) {
-        if ((po.po_type == post_op_type_t::binary_add
-                    || po.po_type == post_op_type_t::binary_mul)
-                && po.dtype == data_type_t::none) {
-            po.dtype = int8 ? dtypes.output : dtypes.input;
+        if (po.po_type == post_op_type_t::binary_add
+                || po.po_type == post_op_type_t::binary_mul) {
+            po.dtype = conv_operand_dt(params, po);
+        }
+        if ((po.po_type == post_op_type_t::hardswish
+                    || po.po_type == post_op_type_t::hardsigmoid)
+                && (po.alpha == 0.0f || std::isnan(po.alpha))) {
+            po.alpha = 1.0f / 6.0f;
+            po.beta = 0.5f;
         }
     }
     params.postop_.erase(
@@ -200,9 +217,7 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
     if (bias != nullptr && dtypes.bias == data_type_t::none) {
         dtypes.bias = int8 ? data_type_t::f32 : dtypes.input;
     }
-    if (params.algo == conv_algo_t::none) {
-        params.algo = conv_configured_algo();
-    }
+    if (params.algo == conv_algo_t::none) { params.algo = conv_default_algo(); }
     if (validate_conv_types(params) != status_t::success) {
         return status_t::failure;
     }
@@ -270,6 +285,12 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
                     ss << "binary_mul";
                     break;
                 case zendnnl::common::post_op_type_t::mish: ss << "mish"; break;
+                case zendnnl::common::post_op_type_t::hardswish:
+                    ss << "hardswish";
+                    break;
+                case zendnnl::common::post_op_type_t::hardsigmoid:
+                    ss << "hardsigmoid";
+                    break;
                 case zendnnl::common::post_op_type_t::sum: ss << "sum"; break;
                 default: ss << "unknown"; break;
             }
@@ -284,22 +305,13 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
         if (params.depthwise.is_depthwise) {
             ss << ", groups=" << params.depthwise.groups
                << ", depth_multiplier=" << params.depthwise.depth_multiplier;
+        } else if (params.depthwise.groups > 1) {
+            ss << ", groups=" << params.depthwise.groups;
         }
         ss << ", bias=" << (bias != nullptr ? "true" : "false")
            << ", is_weights_const=" << (is_weights_const ? "true" : "false");
         call_info = ss.str();
         apilog_info(call_info);
-    }
-
-    // Select kernel algorithm
-    // If algo is not set (none), choose default based on available backends
-    if (params.algo == conv_algo_t::none) {
-        // Default to OneDNN if available, otherwise reference
-#if ZENDNNL_DEPENDS_ONEDNN
-        params.algo = conv_algo_t::onednn;
-#else
-        params.algo = conv_algo_t::reference;
-#endif
     }
 
     // Execute convolution on the call's threads; the guard restores the
@@ -313,8 +325,10 @@ status_t conv_direct(const void *input, const void *filter, const void *bias,
 
     if (is_profile) {
         profiler.tbp_stop();
-        profilelog_verbose(call_info, ", time=", profiler.tbp_elapsedtime(),
-                profiler.get_res_str());
+        // algo= names the algorithm the call asked; ran= the one that ran
+        // (the reference, for a call the native convolution declines).
+        profilelog_verbose(call_info, ", ran=", static_cast<int>(params.algo),
+                ", time=", profiler.tbp_elapsedtime(), profiler.get_res_str());
     }
 
     return exec_status;

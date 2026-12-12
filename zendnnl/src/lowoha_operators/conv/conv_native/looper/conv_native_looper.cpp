@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <omp.h>
 #include <vector>
 #include "common/zendnnl_compat.hpp"
@@ -114,13 +115,17 @@ struct run_t {
 
 /// The lists a thread keeps between calls: as the calling thread, the taps
 /// of each row and column class; as a thread of a call, its tile scratch
-/// and per-channel factors.
-struct thread_lists_t {
+/// and per-channel factors. Whole lines: every thread of a call reads the
+/// calling thread's class lists while each writes its own scratch's, the
+/// calling thread too, so the two sit on lines apart, and apart from
+/// another thread's lists that an allocator places alongside.
+struct alignas(64) thread_lists_t {
     line_vector<span_t> khs;
     line_vector<int> row_class;
     line_vector<segment_t> segs;
     line_vector<char> full;
-    line_vector<const void *> ap, bp;
+    alignas(64) line_vector<const void *> ap;
+    line_vector<const void *> bp;
     line_vector<int64_t> list_off;
     line_vector<int> list_n;
     line_vector<run_t> runs;
@@ -586,6 +591,9 @@ status_t execute(const conv_problem_t &p, const conv_plan_t &plan,
                 }
             }
         if constexpr (kConvHasAccelFamilies) conv_engine_release(plan.engine);
+        // Streaming stores are weakly ordered: each thread fences its own
+        // before the region's end publishes the output.
+        if (fuse && fused_local.stream) _mm_sfence();
     }
     return status_t::success;
 }

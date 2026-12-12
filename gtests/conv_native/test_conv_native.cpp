@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -88,11 +89,11 @@ const std::vector<std::string> &plan_configs() {
     static const std::vector<std::string> v {"", "kernel=per_tap", "staged=1",
             "staged=0", "mode=rows", "mode=flat",
             "mr=5:oc_blocks=1:row_chunks=3:tiles_outer=1", "mr=1:tiles_outer=0",
-            "kernel=per_tap:staged=1:mr=7", "chunk_pixels=13:mr=12",
+            "kernel=per_tap:staged=1:mr=7", "chunk_pixels=13:nr=32:mr=12",
             "oc_threads=2:tiles_outer=1", "oc_threads=4:oc_blocks=1:mr=3",
-            "nr=32", "nr=64:mr=3:tiles_outer=1",
-            "nr=64:oc_threads=2:oc_blocks=2", "nr=64:mode=flat:mr=5",
-            "row_group=1", "row_group=3:staged=0",
+            "nr=32", "nr=64:mr=3:tiles_outer=1", "stream=1",
+            "stream=1:nr=32:mr=4", "nr=64:oc_threads=2:oc_blocks=2",
+            "nr=64:mode=flat:mr=5", "row_group=1", "row_group=3:staged=0",
             "row_group=4:mr=2:row_chunks=2:staged=0",
             "row_group=6:nr=32:mr=4:staged=0:tiles_outer=1",
             "row_group=5:kernel=per_tap:staged=0",
@@ -222,6 +223,8 @@ TEST_P(ConvNativeBf16, EveryPlanMatchesOracle) {
 
 INSTANTIATE_TEST_SUITE_P(
         Sweep, ConvNativeBf16, ::testing::ValuesIn(bf16_cases()), case_name);
+INSTANTIATE_TEST_SUITE_P(
+        Rows, ConvNativeBf16, ::testing::ValuesIn(bf16_row_cases()), case_name);
 
 // Every post-op chain on the native convolution, under the heuristic's plan
 // and the per-tap kernels'.
@@ -386,7 +389,8 @@ TEST(ConvNative, PackedSizeOfHugeDimsIsRefused) {
 // A call the native convolution refuses runs on another algorithm and still
 // matches: a 3-channel filter folded along its width under a width
 // dilation, an INT8 reduction past 65793 elements (65792 still runs
-// natively), and an input zero point outside the input type.
+// natively), and an input or output zero point outside its type (an output
+// one of INT32_MAX saturates a u8 output, whose finish would wrap it).
 TEST(ConvNative, RefusedCallsRunOnAnotherAlgorithm) {
     conv_case base;
     if (!native_isa(base)) GTEST_SKIP() << "no AVX512-VNNI";
@@ -417,14 +421,288 @@ TEST(ConvNative, RefusedCallsRunOnAnotherAlgorithm) {
         EXPECT_EQ(nat::native_conv_runs(), before + (t.second ? 1 : 0));
         EXPECT_EQ(check_output(c, d), "");
     }
-    conv_data d = make_data(base);
-    d.src_zp[0] = 300;
-    conv_data ref = d;
-    ASSERT_EQ(run_conv(base, ref, conv_algo_t::reference), status_t::success);
-    const uint64_t before = nat::native_conv_runs();
-    ASSERT_EQ(run_conv(base, d, conv_algo_t::native_direct), status_t::success);
-    EXPECT_EQ(nat::native_conv_runs(), before);
-    EXPECT_EQ(compare_outputs(base, ref.output, d.output), "");
+    for (const bool dst : {false, true}) {
+        SCOPED_TRACE(dst ? "output zero point" : "input zero point");
+        conv_data d = make_data(base);
+        if (dst)
+            d.dst_zp[0] = std::numeric_limits<int32_t>::max();
+        else
+            d.src_zp[0] = 300;
+        conv_data ref = d;
+        ASSERT_EQ(
+                run_conv(base, ref, conv_algo_t::reference), status_t::success);
+        const uint64_t before = nat::native_conv_runs();
+        ASSERT_EQ(run_conv(base, d, conv_algo_t::native_direct),
+                status_t::success);
+        EXPECT_EQ(nat::native_conv_runs(), before);
+        EXPECT_EQ(compare_outputs(base, ref.output, d.output), "");
+        if (dst) {
+            EXPECT_TRUE(std::all_of(d.output.begin(),
+                    d.output.begin()
+                            + static_cast<std::ptrdiff_t>(
+                                    base.n * base.oh() * base.ow() * base.oc),
+                    [](uint8_t v) { return v == 255; }));
+        }
+    }
+}
+
+// An output zero point is added exactly: with zero dot products, a bias of
+// -2^24 and zero point 2^24 + 1 at scale 1, a u8 output is 1 on the
+// reference and on a native_direct call, which declines the zero point.
+TEST(ConvNative, AnOutputZeroPointPast2To24IsAddedExactly) {
+    conv_case c;
+    c.fusion = fusion_t::none;
+    for (const conv_algo_t algo :
+            {conv_algo_t::reference, conv_algo_t::native_direct}) {
+        SCOPED_TRACE(static_cast<int>(algo));
+        conv_data d = make_data(c);
+        std::fill(d.filter.begin(), d.filter.end(), uint8_t {0});
+        const float bias = -16777216.0f;
+        for (int64_t oc = 0; oc < c.oc; ++oc)
+            std::memcpy(
+                    d.bias.data() + oc * sizeof(float), &bias, sizeof(float));
+        d.dst_scale[0] = 1.0f;
+        d.dst_zp[0] = 16777217;
+        ASSERT_EQ(run_conv(c, d, algo), status_t::success);
+        const auto n
+                = static_cast<std::ptrdiff_t>(c.n * c.oh() * c.ow() * c.oc);
+        EXPECT_TRUE(std::all_of(d.output.begin(), d.output.begin() + n,
+                [](uint8_t v) { return v == 1; }));
+    }
+}
+
+// The heuristic streams the bf16 output of a call whose input, output and
+// operands exceed the L3 of its threads, at their own element sizes, and no
+// other: not where the CPU reports no L3, nor a chain the kernels do not
+// fuse, nor on the per-tap kernels; an override sets it where it applies.
+TEST(ConvNative, StreamsABf16OutputPastTheL3) {
+    using zendnnl::common::post_op_type_t;
+    conv_case bf16;
+    bf16.src = bf16.dst = data_type_t::bf16;
+    if (!native_isa(bf16)) GTEST_SKIP() << "no AVX512-BF16";
+    {
+        // The heuristic's own plans: no tuning file and no config.
+        env_scope_t no_tuning("ZENDNNL_CONV_NATIVE_TUNING_FILE", nullptr);
+        config_scope_t no_config("");
+        enum class post_t { none, sum, add, add_f32, gelu, mul };
+        // A 1x1 convolution of 64 to 256 channels over n x h x w pixels:
+        // 128 and 512 bytes a pixel of input and output, and 512 (bf16) or
+        // 1024 (f32) of another operand; a sum reads the output itself.
+        // Planning reads no data.
+        const auto line = [](int64_t n, int64_t h, int64_t w, data_type_t dst,
+                                  post_t post) {
+            conv_params p;
+            p.dims.batch = n;
+            p.dims.in_height = p.dims.out_height = h;
+            p.dims.in_width = p.dims.out_width = w;
+            p.dims.in_channels = 64;
+            p.dims.out_channels = 256;
+            p.dims.filter_height = p.dims.filter_width = 1;
+            p.pad_top = p.pad_left = p.pad_bottom = p.pad_right = 0;
+            p.algo = conv_algo_t::native_direct;
+            p.dtypes.input = p.dtypes.filter = data_type_t::bf16;
+            p.dtypes.output = dst;
+            p.dtypes.bias = data_type_t::f32;
+            p.weight_layout = conv_weight_layout_t::oihw;
+            p.num_threads = 8;
+            static float operand = 0.0f; // planning reads no operand
+            lc::conv_postop po;
+            po.buff = &operand;
+            switch (post) {
+                case post_t::sum: po.po_type = post_op_type_t::sum; break;
+                case post_t::add: // no type: the input's, bf16
+                    po.po_type = post_op_type_t::binary_add;
+                    break;
+                case post_t::add_f32:
+                    po.po_type = post_op_type_t::binary_add;
+                    po.dtype = data_type_t::f32;
+                    break;
+                case post_t::gelu: po.po_type = post_op_type_t::gelu_erf; break;
+                case post_t::mul:
+                    po.po_type = post_op_type_t::binary_mul;
+                    po.dtype = dst;
+                    break;
+                default: break;
+            }
+            if (post != post_t::none) p.postop_.push_back(po);
+            return lc::conv_native_plan_line(p);
+        };
+        const auto streams = [](const std::string &l) {
+            return l.find(" stream=1 ") != std::string::npos;
+        };
+        const data_type_t b = data_type_t::bf16;
+        const int64_t l3 = nat::conv_native_team_l3_bytes(8);
+        // Gigabytes, past any L3, of a chain the kernels fuse and of ones they
+        // do not; kilobytes, inside any.
+        EXPECT_EQ(streams(line(4096, 56, 56, b, post_t::none)), l3 > 0);
+        EXPECT_EQ(streams(line(4096, 56, 56, b, post_t::sum)), l3 > 0);
+        EXPECT_FALSE(streams(line(4096, 56, 56, b, post_t::gelu)));
+        EXPECT_FALSE(streams(line(4096, 56, 56, b, post_t::mul)));
+        EXPECT_FALSE(
+                streams(line(4096, 56, 56, data_type_t::f32, post_t::none)));
+        EXPECT_FALSE(streams(line(1, 7, 7, b, post_t::sum)));
+        if (l3 > 0) {
+            // Input and output inside the L3 and a bf16 operand past it (an
+            // add of no type, planned at the type conv_direct gives it), then
+            // an f32 operand past it where a bf16 one would not be: the
+            // operand counts at its own size, and the plan cache keys it. A
+            // sum, which reads the output, stays inside until the input and
+            // output alone are past it.
+            const int64_t rows = l3 / 896, rows_f32 = l3 / 1400;
+            const int64_t rows_out = l3 / 560;
+            EXPECT_FALSE(streams(line(1, rows, 1, b, post_t::none)));
+            EXPECT_FALSE(streams(line(1, rows, 1, b, post_t::sum)));
+            EXPECT_TRUE(streams(line(1, rows, 1, b, post_t::add)));
+            EXPECT_FALSE(streams(line(1, rows, 1, b, post_t::none)));
+            EXPECT_FALSE(streams(line(1, rows_f32, 1, b, post_t::sum)));
+            EXPECT_FALSE(streams(line(1, rows_f32, 1, b, post_t::add)));
+            EXPECT_TRUE(streams(line(1, rows_f32, 1, b, post_t::add_f32)));
+            EXPECT_TRUE(streams(line(1, rows_out, 1, b, post_t::sum)));
+        }
+        {
+            config_scope_t scope("stream=0");
+            EXPECT_FALSE(streams(line(4096, 56, 56, b, post_t::none)));
+        }
+        {
+            config_scope_t scope("stream=1");
+            EXPECT_TRUE(streams(line(1, 7, 7, b, post_t::sum)));
+            EXPECT_FALSE(streams(line(1, 7, 7, data_type_t::f32, post_t::sum)));
+            EXPECT_FALSE(streams(line(1, 7, 7, b, post_t::gelu)));
+        }
+        {
+            config_scope_t scope("kernel=per_tap:stream=1");
+            EXPECT_FALSE(streams(line(1, 7, 7, b, post_t::sum)));
+        }
+    }
+    nat::conv_native_reload_config(); // the caller's settings again
+}
+
+// Streaming stores write the bytes of plain ones: whole rows of a bf16
+// output of 32 and 64-column tiles, alone, after a residual operand and
+// after a sum of the output, on a team of 16 and an odd one.
+TEST(ConvNative, StreamingStoresWriteTheBytesOfPlainStores) {
+    conv_case c;
+    c.src = c.dst = data_type_t::bf16;
+    if (!native_isa(c)) GTEST_SKIP() << "no AVX512-BF16";
+    c.oc = 64;
+    for (const fusion_t f :
+            {fusion_t::relu, fusion_t::add_relu, fusion_t::sum_relu})
+        for (const std::string tile :
+                {"kernel=brgemm:nr=64", "kernel=brgemm:nr=32"})
+            for (const int threads : kSweepThreads) {
+                c.fusion = f;
+                c.threads = threads;
+                SCOPED_TRACE(tile + " fusion " + std::to_string(int(f))
+                        + " threads " + std::to_string(threads));
+                conv_data d = make_data(c);
+                bytes_t plain;
+                {
+                    config_scope_t scope(tile + ":stream=0");
+                    ASSERT_TRUE(run_native(c, d));
+                    EXPECT_EQ(check_output(c, d), "");
+                    plain = d.output;
+                }
+                config_scope_t scope(tile + ":stream=1");
+                const std::string line = lc::conv_native_plan_line(
+                        make_params(c, d, conv_algo_t::native_direct));
+                EXPECT_NE(line.find(" stream=1 "), std::string::npos) << line;
+                ASSERT_TRUE(run_native(c, d));
+                EXPECT_TRUE(d.output == plain);
+            }
+}
+
+// A streaming plan writes an output whose rows do not start on a 64-byte
+// boundary (its base 2 or 32 bytes past one) with plain stores: the bytes of
+// the aligned output, of 32 and 64-column tiles.
+TEST(ConvNative, StreamingPlansTakeUnalignedOutputs) {
+    conv_case c;
+    c.src = c.dst = data_type_t::bf16;
+    if (!native_isa(c)) GTEST_SKIP() << "no AVX512-BF16";
+    c.fusion = fusion_t::add_relu;
+    for (const int64_t oc : {32, 64}) {
+        c.oc = oc;
+        conv_data d = make_data(c);
+        const size_t bytes = d.expected.size() * sizeof(uint16_t);
+        bytes_t aligned;
+        {
+            config_scope_t scope("stream=0");
+            ASSERT_TRUE(run_native(c, d));
+            EXPECT_EQ(check_output(c, d), "");
+            aligned = d.output;
+        }
+        config_scope_t scope("kernel=brgemm:stream=1");
+        for (const size_t shift : {size_t {2}, size_t {32}}) {
+            SCOPED_TRACE("oc " + std::to_string(oc) + " shift "
+                    + std::to_string(shift));
+            bytes_t out(bytes + 64, 0);
+            conv_params p = make_params(c, d, conv_algo_t::native_direct);
+            const uint64_t before = nat::native_conv_runs();
+            ASSERT_EQ(lc::conv_direct(d.input.data(), d.filter.data(),
+                              d.bias.data(), out.data() + shift, false, p),
+                    status_t::success);
+            EXPECT_EQ(nat::native_conv_runs(), before + 1);
+            EXPECT_TRUE(std::equal(aligned.begin(), aligned.begin() + bytes,
+                    out.begin() + shift));
+        }
+    }
+}
+
+// The hard activations round as the reference does where alpha * x and beta
+// cancel, which a fused multiply-add would not: every output is 1.0078125,
+// which 1e8 * x - 100781248 takes to 2 fused and to 0 rounded (1.0078125e8
+// is 100781248 in f32).
+TEST(ConvNative, HardActivationsRoundAsTheReference) {
+    using zendnnl::common::post_op_type_t;
+    conv_case c;
+    c.src = data_type_t::bf16;
+    c.dst = data_type_t::f32;
+    if (!native_isa(c)) GTEST_SKIP() << "no AVX512-BF16";
+    c.kh = c.kw = 1;
+    c.pt = c.pl = c.pb = c.pr = 0;
+    c.bias_dt = data_type_t::none;
+    c.fusion = fusion_t::none;
+    for (const post_op_type_t t :
+            {post_op_type_t::hardsigmoid, post_op_type_t::hardswish}) {
+        SCOPED_TRACE(static_cast<int>(t));
+        c.chain = {{t, 1e8f, -100781248.0f}};
+        conv_data d = make_data(c);
+        // Input channel 0 holds 1.0078125 (bf16 0x3f81), the filter 1 (0x3f80)
+        // over input channel 0 of every output channel (oihw, 1x1).
+        auto *x = reinterpret_cast<uint16_t *>(d.input.data());
+        auto *w = reinterpret_cast<uint16_t *>(d.filter.data());
+        for (int64_t i = 0; i < c.n * c.ih * c.iw * c.ic; ++i)
+            x[i] = i % c.ic == 0 ? 0x3f81 : 0;
+        for (int64_t i = 0; i < c.oc * c.ic; ++i)
+            w[i] = i % c.ic == 0 ? 0x3f80 : 0;
+        ASSERT_TRUE(run_native(c, d));
+        const bytes_t native = d.output;
+        ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+        EXPECT_TRUE(d.output == native);
+        float first;
+        std::memcpy(&first, native.data(), sizeof(first));
+        EXPECT_EQ(first, 0.0f);
+    }
+}
+
+// A NaN a post-op makes saturates an INT8 output to its largest value on the
+// reference as on the native convolution: hardswish of outputs the bias takes
+// to -infinity.
+TEST(ConvNative, NanSaturatesAnInt8OutputOnBothAlgorithms) {
+    using zendnnl::common::post_op_type_t;
+    conv_case c; // u8 to u8
+    if (!native_isa(c)) GTEST_SKIP() << "no AVX512-VNNI";
+    c.fusion = fusion_t::none;
+    c.chain = {{post_op_type_t::hardswish}};
+    conv_data d = make_data(c);
+    const float minus_inf = -std::numeric_limits<float>::infinity();
+    std::memcpy(d.bias.data(), &minus_inf, sizeof(minus_inf)); // channel 0
+    ASSERT_TRUE(run_native(c, d));
+    const bytes_t native = d.output;
+    ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+    for (int64_t px = 0; px < c.n * c.oh() * c.ow(); ++px) {
+        EXPECT_EQ(native[px * c.oc], 255) << px;
+        EXPECT_EQ(d.output[px * c.oc], 255) << px;
+    }
 }
 
 // Grouped and depthwise filters, which no packed filter holds, have no packed

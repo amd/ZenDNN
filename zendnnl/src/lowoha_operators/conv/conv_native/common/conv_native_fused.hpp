@@ -51,6 +51,10 @@ struct conv_fused_epi_t {
     data_type_t dst_dt = data_type_t::f32;
     float inv_scale = 1.0f;
     int32_t zp = 0;
+    /// Whole 64-byte aligned rows of a bf16 output are streaming stores
+    /// (conv_plan_t::stream), weakly ordered: every thread that writes them
+    /// fences them (_mm_sfence) before the call returns.
+    bool stream = false;
 };
 
 /// The factors folded into each channel's scale and bias: scale * inv and
@@ -93,6 +97,16 @@ inline __m512 conv_load_f32(
     }
 }
 
+/// The 16 bytes of v at dst that mask holds: a plain store when it holds
+/// them all, which a masked store of every lane is slower than.
+ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
+inline void conv_store16(void *dst, __mmask16 mask, __m128i v) {
+    if (mask == static_cast<__mmask16>(0xffff))
+        _mm_storeu_si128(static_cast<__m128i *>(dst), v);
+    else
+        _mm_mask_storeu_epi8(dst, mask, v);
+}
+
 template <typename Q>
 ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
 inline void conv_store_quantized(
@@ -104,8 +118,7 @@ inline void conv_store_quantized(
     q = _mm512_add_ps(q, _mm512_set1_ps(static_cast<float>(zp)));
     // min first: a NaN takes the upper bound, as in conv_fused_finish.
     q = _mm512_max_ps(_mm512_min_ps(q, _mm512_set1_ps(hi)), _mm512_set1_ps(lo));
-    _mm_mask_storeu_epi8(
-            dst, mask, _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q)));
+    conv_store16(dst, mask, _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q)));
 }
 
 /// Stores y as elements off .. off + 15 (lanes of mask) of dst (dt).
@@ -121,13 +134,23 @@ inline void conv_store(void *dst, data_type_t dt, float inv_scale, int32_t zp,
             conv_store_quantized(
                     static_cast<int8_t *>(dst) + off, y, inv_scale, zp, mask);
             break;
-        case data_type_t::bf16:
-            _mm256_mask_storeu_epi16(static_cast<uint16_t *>(dst) + off, mask,
-                    matmul::native::avx512_f32_to_bf16_rne(y));
+        case data_type_t::bf16: {
+            uint16_t *p = static_cast<uint16_t *>(dst) + off;
+            const __m256i h = matmul::native::avx512_f32_to_bf16_rne(y);
+            if (mask == static_cast<__mmask16>(0xffff))
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(p), h);
+            else
+                _mm256_mask_storeu_epi16(p, mask, h);
             break;
-        default:
-            _mm512_mask_storeu_ps(static_cast<float *>(dst) + off, mask, y);
+        }
+        default: {
+            float *p = static_cast<float *>(dst) + off;
+            if (mask == static_cast<__mmask16>(0xffff))
+                _mm512_storeu_ps(p, y);
+            else
+                _mm512_mask_storeu_ps(p, mask, y);
             break;
+        }
     }
 }
 
@@ -148,7 +171,7 @@ inline void conv_fused_finish(
                     _mm512_cvtps_epi32(_mm512_min_ps(y, big)),
                     _mm512_set1_epi32(e.zp));
             q = _mm512_max_epi32(q, _mm512_setzero_si512());
-            _mm_mask_storeu_epi8(static_cast<uint8_t *>(e.dst) + off, mask,
+            conv_store16(static_cast<uint8_t *>(e.dst) + off, mask,
                     _mm512_cvtusepi32_epi8(q));
             break;
         }
@@ -157,7 +180,7 @@ inline void conv_fused_finish(
                     _mm512_sub_ps(_mm512_setzero_ps(), big));
             const __m512i q = _mm512_add_epi32(
                     _mm512_cvtps_epi32(y), _mm512_set1_epi32(e.zp));
-            _mm_mask_storeu_epi8(static_cast<int8_t *>(e.dst) + off, mask,
+            conv_store16(static_cast<int8_t *>(e.dst) + off, mask,
                     _mm512_cvtsepi32_epi8(q));
             break;
         }

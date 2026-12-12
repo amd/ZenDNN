@@ -86,10 +86,9 @@ struct conv_family_desc_t {
     /// sums hold exactly; 0: no bound.
     int64_t max_k;
     const char *max_k_refusal; ///< the refusal of a longer one
-    /// The tile the heuristic takes over two blocks or more: 64 columns for
-    /// INT8 (half the broadcasts per dot product, whole 64-byte output rows),
-    /// 32 for BF16 (twice the filter bytes per product, which a wider tile
-    /// doubles again per broadcast).
+    /// The tile the heuristic takes over two blocks or more: 64 columns, half
+    /// the broadcasts per dot product of 32 (and whole 64-byte output rows of
+    /// INT8), for both families.
     int wide_nr;
 };
 
@@ -100,7 +99,7 @@ inline constexpr conv_family_desc_t kConvFamilies[] = {
                 {"avx512bf16", &matmul::native::UarchParams::avx512bf16,
                         "no AVX512-BF16"},
                 matmul::native::native_dot_path_t::bf16, 0, nullptr,
-                kConvBlockN},
+                2 * kConvBlockN},
         {conv_family_t::int8, "int8",
                 conv_type_bit(data_type_t::u8) | conv_type_bit(data_type_t::s8),
                 data_type_t::s32, 1, 4, conv_format_t::s8, true, {"u8", "s8"},

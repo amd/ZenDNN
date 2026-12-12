@@ -32,6 +32,7 @@
 
 #include "common/op_config.hpp"
 #include "conv_test_utils.hpp"
+#include "lowoha_operators/common/omp_thread_control.hpp"
 #include "lowoha_operators/conv/conv_native/native_conv.hpp"
 #include "lowoha_operators/conv/lowoha_conv_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
@@ -50,8 +51,22 @@ std::string case_name(const ::testing::TestParamInfo<conv_case> &info) {
 class ConvInt8 : public ::testing::TestWithParam<conv_case> {};
 class ConvBf16 : public ::testing::TestWithParam<conv_case> {};
 class ConvChain : public ::testing::TestWithParam<conv_case> {};
+class ConvGroupedSweep : public ::testing::TestWithParam<conv_case> {};
 
 namespace nat = zendnnl::lowoha::conv::native;
+
+/// conv_config_t's algorithm, which a call of none takes, set for a scope
+/// (-1: none) and restored after it.
+struct conv_algo_scope_t {
+    explicit conv_algo_scope_t(int32_t algo) {
+        // The configuration is read before it is set, not over it after.
+        zendnnl::lowoha::conv::conv_configured_algo();
+        saved = conv_config_t::instance().get_algo();
+        conv_config_t::instance().set_algo(algo);
+    }
+    ~conv_algo_scope_t() { conv_config_t::instance().set_algo(saved); }
+    int32_t saved = -1;
+};
 
 bool has_vnni() {
     const auto &hw = zendnnl::lowoha::matmul::native::native_hw();
@@ -76,10 +91,11 @@ onednn_run_t run_on_onednn(const conv_case &c, conv_data &d) {
 }
 
 /// Whether the oneDNN wrapper takes p, by its rules (onednn_kernel.cpp): not
-/// a grouped filter, a sum of a zero point into a float output, a sum beside
-/// a quantized residual, nor a binary operand other than an INT8 call's
-/// first quantized residual of the output's type or a float operand of scale
-/// 1 and zero point 0.
+/// a grouped filter, an INT8 depthwise one or one of another layout than
+/// hwio, a sum of a zero point into a float output, a sum beside a quantized
+/// residual, nor a binary operand other than an INT8 call's first quantized
+/// residual of the output's type or a float operand of scale 1 and zero
+/// point 0.
 bool onednn_takes(const conv_params &p) {
     using zendnnl::common::post_op_type_t;
     if (p.depthwise.groups > 1 && !p.depthwise.is_depthwise) return false;
@@ -87,6 +103,9 @@ bool onednn_takes(const conv_params &p) {
         return t == data_type_t::u8 || t == data_type_t::s8;
     };
     const bool int8 = zendnnl::lowoha::conv::conv_is_int8(p.dtypes);
+    if (p.depthwise.is_depthwise
+            && (int8 || p.weight_layout != conv_weight_layout_t::hwio))
+        return false;
     bool sum = false, residual = false;
     for (const auto &po : p.postop_) {
         if (po.po_type == post_op_type_t::sum) {
@@ -142,6 +161,20 @@ TEST(ConvConfig, AlgoNamesAndNumbers) {
     EXPECT_EQ(conv_config_t::str_to_conv_algo("brgemm"), -1);
 }
 
+// A call that sets none runs on the configured algorithm, else the native
+// one.
+TEST(ConvConfig, DefaultAlgoIsTheConfiguredOneElseNative) {
+    namespace lc = zendnnl::lowoha::conv;
+    const std::pair<int32_t, conv_algo_t> cases[]
+            = {{-1, conv_algo_t::native_direct}, {9, conv_algo_t::reference},
+                    {10, conv_algo_t::native_direct}, {5, conv_algo_t::onednn}};
+    for (const auto &[algo, want] : cases) {
+        SCOPED_TRACE(algo);
+        conv_algo_scope_t scope(algo);
+        EXPECT_EQ(lc::conv_default_algo(), want);
+    }
+}
+
 TEST(ConvConfig, ConfiguredAlgoReachesACallThatSetsNone) {
     conv_config_t &cfg = conv_config_t::instance();
     const int32_t saved = cfg.get_algo();
@@ -160,8 +193,9 @@ TEST(ConvConfig, ConfiguredAlgoReachesACallThatSetsNone) {
 }
 
 // ZENDNNL_CONV_ALGO picks the algorithm of a call that sets none, an unknown
-// name is ignored, and a config file's runtime_variables.conv.algo replaces
-// it. Both are read once, so each runs in a fresh process.
+// name is ignored (the call takes the default, the native convolution), and
+// a config file's runtime_variables.conv.algo replaces it. Both are read
+// once, so each runs in a fresh process.
 TEST(ConvConfig, AlgoOfTheEnvironmentAndOfAConfigFile) {
     if (!has_vnni()) GTEST_SKIP() << "no AVX512-VNNI";
     testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -173,8 +207,8 @@ TEST(ConvConfig, AlgoOfTheEnvironmentAndOfAConfigFile) {
         const char *file;
         bool native;
     };
-    for (const setting_t &s : {setting_t {"native", nullptr, true},
-                 setting_t {"bogus", nullptr, false},
+    for (const setting_t &s : {setting_t {"reference", nullptr, false},
+                 setting_t {"bogus", nullptr, true},
                  setting_t {"native", file.c_str(), false}}) {
         SCOPED_TRACE(std::string(s.algo) + (s.file ? " with a file" : ""));
         env_scope_t algo("ZENDNNL_CONV_ALGO", s.algo);
@@ -285,21 +319,165 @@ TEST(ConvValidation, ScalesAreFiniteAndPositive) {
     }
 }
 
-// A depthwise filter takes the hwio layout, of one input channel too.
-TEST(ConvValidation, DepthwiseFiltersTakeHwio) {
+// A depthwise filter takes the hwio, oihw and ohwi layouts, of one input
+// channel too, and not the native one.
+TEST(ConvValidation, DepthwiseFiltersTakeTheRawLayouts) {
     conv_case c;
     c.src = c.dst = data_type_t::bf16;
     c.ic = 1;
     c.oc = 2;
+    c.depthwise = true;
     c.fusion = fusion_t::none;
+    for (const conv_weight_layout_t layout : {conv_weight_layout_t::hwio,
+                 conv_weight_layout_t::oihw, conv_weight_layout_t::ohwi}) {
+        SCOPED_TRACE(static_cast<int>(layout));
+        c.layout = layout;
+        conv_data d = make_data(c);
+        ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+        EXPECT_EQ(check_output(c, d), "");
+    }
     conv_data d = make_data(c);
-    conv_params p = make_params(c, d, conv_algo_t::reference);
-    p.depthwise.is_depthwise = true;
-    p.depthwise.depth_multiplier = 2;
+    conv_params p = make_params(c, d, conv_algo_t::native_direct);
+    p.weight_layout = conv_weight_layout_t::native;
     EXPECT_EQ(
             zendnnl::lowoha::conv::conv_direct(d.input.data(), d.filter.data(),
                     d.bias.data(), d.output.data(), false, p),
             status_t::failure);
+}
+
+// A call's groups are positive and divide its input and output channels,
+// INT8 or float.
+TEST(ConvValidation, GroupsDivideTheChannels) {
+    for (const data_type_t src : {data_type_t::u8, data_type_t::bf16}) {
+        conv_case c;
+        c.src = c.dst = src;
+        c.oc = 24;
+        c.groups = 4;
+        c.layout = conv_weight_layout_t::hwio;
+        conv_data d = make_data(c);
+        // None, the output's only, the input's only, neither.
+        for (const uint32_t g : {0u, 3u, 16u, 48u}) {
+            SCOPED_TRACE(std::string(zendnnl::common::dtype_info(src))
+                    + " groups " + std::to_string(g));
+            conv_params p = make_params(c, d, conv_algo_t::reference);
+            p.depthwise.groups = g;
+            EXPECT_EQ(zendnnl::lowoha::conv::conv_direct(d.input.data(),
+                              d.filter.data(), d.bias.data(), d.output.data(),
+                              false, p),
+                    status_t::failure);
+        }
+        ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+        EXPECT_EQ(check_output(c, d), "");
+    }
+}
+
+// A hardswish or hardsigmoid post-op takes a finite alpha and beta; alpha 0
+// or NaN is PyTorch's, 1 / 6 and 1 / 2.
+TEST(ConvValidation, HardActivationsTakeFiniteFactors) {
+    using zendnnl::common::post_op_type_t;
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    struct factors_t {
+        float alpha, beta;
+        bool valid;
+    };
+    for (const post_op_type_t type :
+            {post_op_type_t::hardswish, post_op_type_t::hardsigmoid})
+        for (const factors_t &f :
+                {factors_t {kNaN, kNaN, true}, factors_t {0.0f, kInf, true},
+                        factors_t {kInf, 0.5f, false},
+                        factors_t {0.25f, kNaN, false}}) {
+            SCOPED_TRACE(std::to_string(static_cast<int>(type)) + " alpha "
+                    + std::to_string(f.alpha) + " beta "
+                    + std::to_string(f.beta));
+            conv_case c;
+            c.src = c.dst = data_type_t::bf16;
+            c.fusion = fusion_t::none;
+            c.chain = {{type, f.alpha, f.beta}};
+            conv_data d = make_data(c);
+            const status_t s = run_conv(c, d, conv_algo_t::reference);
+            EXPECT_EQ(s, f.valid ? status_t::success : status_t::failure);
+            if (f.valid) { EXPECT_EQ(check_output(c, d), ""); }
+        }
+}
+
+// A call of no algorithm, and one asked of the native convolution, run on
+// the native convolution, and those it declines (f32, grouped, depthwise)
+// on the reference: none reaches oneDNN, and the caller's params.algo stays
+// as it set it.
+TEST(ConvRouting, DeclinedCallsRunOnTheReference) {
+    conv_algo_scope_t unset(-1);
+    conv_case dense;
+    conv_case f32 = dense;
+    f32.src = f32.dst = data_type_t::f32;
+    conv_case grouped = dense;
+    grouped.groups = 4;
+    conv_case depthwise = dense;
+    depthwise.src = depthwise.dst = data_type_t::bf16;
+    depthwise.oc = depthwise.ic;
+    depthwise.depthwise = true;
+    struct route_t {
+        conv_case c;
+        bool native;
+    };
+    for (const conv_algo_t algo :
+            {conv_algo_t::none, conv_algo_t::native_direct})
+        for (const route_t &r :
+                {route_t {dense, has_vnni()}, route_t {f32, false},
+                        route_t {grouped, false}, route_t {depthwise, false}}) {
+            SCOPED_TRACE(r.c.name() + " algo "
+                    + std::to_string(static_cast<int>(algo)));
+            conv_data d = make_data(r.c);
+            const uint64_t native = nat::native_conv_runs();
+#if ZENDNNL_DEPENDS_ONEDNN
+            namespace lc = zendnnl::lowoha::conv;
+            const uint64_t onednn
+                    = lc::conv_onednn_runs() + lc::conv_onednn_refusals();
+#endif
+            reset_output(r.c, d);
+            conv_params p = make_params(r.c, d, algo);
+            ASSERT_EQ(zendnnl::lowoha::conv::conv_direct(d.input.data(),
+                              d.filter.data(), d.bias.data(), d.output.data(),
+                              false, p),
+                    status_t::success);
+            EXPECT_EQ(check_output(r.c, d), "");
+            EXPECT_EQ(nat::native_conv_runs(), native + (r.native ? 1 : 0));
+            // The caller's algorithm stays as it set it, whatever ran.
+            EXPECT_EQ(p.algo, algo);
+#if ZENDNNL_DEPENDS_ONEDNN
+            EXPECT_EQ(lc::conv_onednn_runs() + lc::conv_onednn_refusals(),
+                    onednn);
+#endif
+        }
+}
+
+// conv_kernel_wrapper leaves params.algo naming the algorithm that ran, which
+// conv_direct's profile line prints as ran=.
+TEST(ConvRouting, TheWrapperNamesTheAlgorithmThatRan) {
+    conv_case c;
+    c.src = c.dst = data_type_t::f32;
+    for (const conv_algo_t algo :
+            {conv_algo_t::dynamic_dispatch, conv_algo_t::aocl_dlp_blocked,
+                    conv_algo_t::onednn_blocked, conv_algo_t::aocl_dlp,
+                    conv_algo_t::onednn, conv_algo_t::auto_tuner,
+                    conv_algo_t::reference, conv_algo_t::native_direct}) {
+        SCOPED_TRACE("algo " + std::to_string(static_cast<int>(algo)));
+        conv_data d = make_data(c);
+        reset_output(c, d);
+        conv_params p = make_params(c, d, algo);
+        ASSERT_EQ(zendnnl::lowoha::conv::conv_kernel_wrapper(d.input.data(),
+                          d.filter.data(), d.bias.data(), d.output.data(),
+                          false, p),
+                status_t::success);
+        EXPECT_EQ(check_output(c, d), "");
+#if ZENDNNL_DEPENDS_ONEDNN
+        const bool onednn = algo == conv_algo_t::onednn
+                || algo == conv_algo_t::onednn_blocked;
+        EXPECT_EQ(p.algo, onednn ? algo : conv_algo_t::reference);
+#else
+        EXPECT_EQ(p.algo, conv_algo_t::reference);
+#endif
+    }
 }
 
 // A call of its own num_threads leaves the calling task's thread setting as
@@ -325,6 +503,61 @@ TEST(ConvApi, CallLeavesTheCallerThreadSetting) {
     EXPECT_EQ(s, status_t::success);
     EXPECT_EQ(inner, set);
     EXPECT_EQ(omp_get_max_threads(), outer);
+}
+
+// A call of no num_threads runs on the calling task's thread count: in a team
+// of two, the count a thread_guard there set, not the process's. A call the
+// native convolution declines asks it of OpenMP on the reference.
+TEST(ConvApi, CallOfNoThreadsTakesTheCallerThreadCount) {
+    namespace lc = zendnnl::lowoha::conv;
+    conv_algo_scope_t unset(-1);
+    conv_params p;
+    p.num_threads = 3;
+    EXPECT_EQ(lc::conv_threads(p), 3);
+    p.num_threads = 0;
+    EXPECT_EQ(lc::conv_threads(p), zendnnl::lowoha::effective_num_threads());
+    const int32_t want
+            = zendnnl::lowoha::thread_guard::max_threads() == 3 ? 2 : 3;
+    conv_case c;
+    c.src = c.dst = data_type_t::f32;
+    conv_data d[2] = {make_data(c), make_data(c)};
+    int32_t resolved[2] = {0, 0}, asked[2] = {0, 0}, team[2] = {0, 0};
+    status_t s[2] = {status_t::failure, status_t::failure};
+#pragma omp parallel num_threads(2)
+    {
+        const int t = omp_get_thread_num();
+        team[t] = omp_get_num_threads();
+        zendnnl::lowoha::thread_guard guard(want);
+        resolved[t] = lc::conv_threads(p);
+        s[t] = run_conv(c, d[t], conv_algo_t::none);
+        asked[t] = lc::conv_reference_threads();
+    }
+    for (int t = 0; t < (team[0] > 1 ? 2 : 1); ++t) {
+        SCOPED_TRACE("thread " + std::to_string(t));
+        EXPECT_EQ(resolved[t], want);
+        EXPECT_EQ(asked[t], want);
+        EXPECT_EQ(s[t], status_t::success);
+        EXPECT_EQ(check_output(c, d[t]), "");
+    }
+}
+
+// The reference sums an INT8 reduction exactly in 64 bits, so a reduction
+// whose largest sum could pass them is refused: at a u8 input's zero point
+// INT32_MIN, 33554428 elements are the most; at zero point 0, far more.
+TEST(ConvValidation, Int8SumsPast64BitsAreRefused) {
+    namespace lc = zendnnl::lowoha::conv;
+    conv_case c;
+    conv_data d = make_data(c);
+    conv_params p = make_params(c, d, conv_algo_t::reference);
+    int32_t zp = std::numeric_limits<int32_t>::min();
+    p.quant.src_zp = {&zp, data_type_t::s32, {1}};
+    p.dims.filter_height = p.dims.filter_width = 1;
+    p.dims.in_channels = 33554428;
+    EXPECT_EQ(lc::validate_conv_types(p), status_t::success);
+    p.dims.in_channels = 33554429;
+    EXPECT_EQ(lc::validate_conv_types(p), status_t::failure);
+    zp = 0;
+    EXPECT_EQ(lc::validate_conv_types(p), status_t::success);
 }
 
 // An INT8 bias of no type is f32 on every algorithm.
@@ -589,3 +822,27 @@ TEST_P(ConvChain, OneDnnMatchesOracle) {
 
 INSTANTIATE_TEST_SUITE_P(
         Chains, ConvChain, ::testing::ValuesIn(chain_cases()), case_name);
+
+// Grouped and depthwise convolutions, INT8 and float, in each filter layout,
+// on the reference and as calls of no algorithm, which the native
+// convolution hands to the reference.
+TEST_P(ConvGroupedSweep, ReferenceMatchesOracle) {
+    const conv_case &c = GetParam();
+    conv_data d = make_data(c);
+    ASSERT_EQ(run_conv(c, d, conv_algo_t::reference), status_t::success);
+    EXPECT_EQ(check_output(c, d), "");
+    conv_algo_scope_t unset(-1);
+    ASSERT_EQ(run_conv(c, d, conv_algo_t::none), status_t::success);
+    EXPECT_EQ(check_output(c, d), "");
+}
+
+#if ZENDNNL_DEPENDS_ONEDNN
+TEST_P(ConvGroupedSweep, OneDnnMatchesOracle) {
+    // oneDNN takes float depthwise hwio filters; it hands the others to the
+    // reference.
+    onednn_matches_oracle(GetParam());
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(Sweep, ConvGroupedSweep,
+        ::testing::ValuesIn(grouped_cases()), case_name);

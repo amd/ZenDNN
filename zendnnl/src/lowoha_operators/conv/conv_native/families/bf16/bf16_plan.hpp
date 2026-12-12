@@ -24,9 +24,8 @@ namespace lowoha {
 namespace conv {
 namespace native {
 
-/// The BF16 row of the planner: tiles of 32 columns (its family's wide
-/// tile), twice the filter bytes per product of INT8's, which a wider tile
-/// would double again per broadcast.
+/// The BF16 row of the planner: tiles of 64 columns over two blocks or more
+/// (its family's wide tile), as INT8's.
 constexpr conv_family_plan_t conv_bf16_family_plan() {
     return {conv_family_t::bf16, &conv_wide_tile_nr};
 }

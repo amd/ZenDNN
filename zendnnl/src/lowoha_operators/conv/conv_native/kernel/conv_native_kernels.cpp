@@ -93,6 +93,37 @@ inline void finish_packed64(
         store_packed64<false>(dst, q);
 }
 
+/// The fused chain of a whole row of NV vectors of a bf16 output at element
+/// off, as conv_fused_finish converts them, in 64-byte stores: streaming
+/// ones for stream (a 64-byte aligned row).
+template <int NV>
+ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
+inline void finish_bf16_row(const conv_fused_epi_t &e, int64_t off,
+        const __m512 (&y)[NV], bool stream) {
+    uint16_t *dst = static_cast<uint16_t *>(e.dst) + off;
+    CONV_UNROLL(2)
+    for (int v = 0; v < NV; v += 2) {
+        __m256i h[2];
+        for (int k = 0; k < 2; ++k) {
+            __m512 r = y[v + k];
+            if (e.res != nullptr)
+                r = _mm512_fmadd_ps(
+                        conv_load_f32(e.res, e.res_dt, off + 16 * (v + k),
+                                static_cast<__mmask16>(0xffff)),
+                        _mm512_set1_ps(e.res_scale), r);
+            if (e.relu) r = _mm512_max_ps(r, _mm512_setzero_ps());
+            h[k] = matmul::native::avx512_f32_to_bf16_rne(r);
+        }
+        const __m512i bits
+                = _mm512_inserti64x4(_mm512_castsi256_si512(h[0]), h[1], 1);
+        if (stream)
+            _mm512_stream_si512(
+                    reinterpret_cast<__m512i *>(dst + 16 * v), bits);
+        else
+            _mm512_storeu_si512(dst + 16 * v, bits);
+    }
+}
+
 /// Row m of a finished tile: its nv vectors through out.
 template <int NV>
 ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
@@ -107,6 +138,17 @@ inline void emit_row(const conv_tile_out_t &out, int m, const __m512 (&y)[NV]) {
     if (px < 0) return;
     const int64_t off = px * out.ldd + out.col0;
     const conv_fused_epi_t &e = *out.fused;
+    if constexpr (NV == 2 || NV == 4) {
+        if (e.dst_dt == data_type_t::bf16 && out.ncols == 16 * NV) {
+            const bool aligned
+                    = (reinterpret_cast<uintptr_t>(
+                               static_cast<const uint16_t *>(e.dst) + off)
+                              & 63)
+                    == 0;
+            finish_bf16_row<NV>(e, off, y, e.stream && aligned);
+            return;
+        }
+    }
     if constexpr (NV == 4) {
         const bool bytes
                 = e.dst_dt == data_type_t::u8 || e.dst_dt == data_type_t::s8;

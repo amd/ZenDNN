@@ -64,7 +64,7 @@ bool vnni() {
 }
 
 /// The stem (3 channels, 7x7 / 2, padded: always staged), a 3x3 and a 1x1
-/// of 64 channels; u8 and s8.
+/// of 64 channels, grouped and depthwise 3x3s; u8 and s8.
 std::vector<conv_case> cases() {
     std::vector<conv_case> v;
     conv_case stem;
@@ -89,6 +89,22 @@ std::vector<conv_case> cases() {
     k1.oc = 64;
     k1.ih = k1.iw = 9;
     v.push_back(k1);
+    // Grouped filters (hwio and oihw) and a depthwise one of multiplier 2
+    // (ohwi), which run on the reference on every algorithm.
+    conv_case g;
+    g.ic = 16;
+    g.oc = 32;
+    g.ih = g.iw = 9;
+    g.groups = 4;
+    g.layout = conv_weight_layout_t::hwio;
+    v.push_back(g);
+    g.layout = conv_weight_layout_t::oihw;
+    v.push_back(g);
+    conv_case dw = g;
+    dw.groups = 1;
+    dw.depthwise = true;
+    dw.layout = conv_weight_layout_t::ohwi;
+    v.push_back(dw);
     for (size_t i = 0, n = v.size(); i < n; ++i) {
         conv_case s = v[i];
         s.src = data_type_t::s8;
@@ -161,7 +177,10 @@ TEST(ConvQuantizeInput, EveryAlgorithmWritesTheBytesOfTheQuantizedInput) {
                 conv_params params;
                 ASSERT_EQ(run_f32(c, d, x, algo, params), status_t::success);
                 if (algo == conv_algo_t::native_direct) {
-                    EXPECT_EQ(nat::native_conv_runs(), before + 1);
+                    // The native convolution declines grouped filters.
+                    const bool dense = c.groups == 1 && !c.depthwise;
+                    EXPECT_EQ(
+                            nat::native_conv_runs(), before + (dense ? 1 : 0));
                 }
                 EXPECT_EQ(d.output, expected);
                 // The caller's parameters keep describing its f32 input.

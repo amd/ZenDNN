@@ -52,6 +52,15 @@ status_t validate_conv_inputs(const void *input, const void *filter,
         return status_t::failure;
     }
 
+    const uint64_t groups = params.depthwise.groups;
+    if (groups == 0 || dims.in_channels % groups != 0
+            || dims.out_channels % groups != 0) {
+        log_error("Conv validation failed: groups (", groups,
+                ") must be positive and divide the input (", dims.in_channels,
+                ") and output (", dims.out_channels, ") channels");
+        return status_t::failure;
+    }
+
     // Validate strides are non-zero
     if (params.stride_h == 0 || params.stride_w == 0) {
         log_error("Conv validation failed: strides cannot be zero");
@@ -223,12 +232,13 @@ status_t validate_conv_types(const conv_params &params) {
         return status_t::failure;
     }
     if (params.weight_layout != conv_weight_layout_t::hwio
+            && params.weight_layout != conv_weight_layout_t::oihw
+            && params.weight_layout != conv_weight_layout_t::ohwi
             && (params.depthwise.groups != 1
                     || params.depthwise.is_depthwise)) {
         log_error(
                 "Conv validation failed: grouped and depthwise filters "
-                "take the hwio layout only ([G][KH][KW][C_in / G][C_out / G] "
-                "grouped, [KH][KW][C_in][multiplier] depthwise)");
+                "take the hwio, oihw or ohwi layout");
         return status_t::failure;
     }
     const auto valid_scale = [OC](const conv_quant_t &s, bool channel_ok) {
@@ -300,6 +310,25 @@ status_t validate_conv_types(const conv_params &params) {
                 return status_t::failure;
             }
         }
+        // The reference sums (x - zp) * w exactly in 64 bits: a reduction
+        // whose largest sum could pass them is refused.
+        const conv_dims_t &d = params.dims;
+        const uint64_t g
+                = std::max<uint64_t>(params.depthwise.groups, uint64_t {1});
+        const uint64_t k = static_cast<uint64_t>(d.filter_height)
+                * d.filter_width * (d.in_channels / g);
+        const data_type_t in = quantizes_input ? q.src_dt : dt.input;
+        const int64_t zp = conv_zp_value(q.src_zp);
+        const uint64_t term = ((in == data_type_t::s8 ? 128u : 255u)
+                                      + static_cast<uint64_t>(std::llabs(zp)))
+                * 128u;
+        if (k > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                        / term) {
+            log_error("Conv validation failed: an INT8 reduction of ", k,
+                    " elements at input zero point ", zp,
+                    " could pass the 64-bit sums");
+            return status_t::failure;
+        }
         const bool wei_zp_per_channel = q.wei_zp.dims.size() == 1
                 && static_cast<uint64_t>(q.wei_zp.dims[0]) == OC;
         if (q.wei_zp.buff != nullptr
@@ -322,12 +351,6 @@ status_t validate_conv_types(const conv_params &params) {
                     return status_t::failure;
                 }
             }
-        }
-        if (params.depthwise.groups != 1) {
-            log_error(
-                    "Conv validation failed: INT8 grouped and depthwise "
-                    "convolutions are not supported");
-            return status_t::failure;
         }
     } else {
         if (!float_type(dt.input) || dt.filter != dt.input) {
@@ -358,6 +381,8 @@ status_t validate_conv_types(const conv_params &params) {
             case post_op_type_t::swish:
             case post_op_type_t::sigmoid:
             case post_op_type_t::tanh:
+            case post_op_type_t::hardswish:
+            case post_op_type_t::hardsigmoid:
             case post_op_type_t::binary_add:
             case post_op_type_t::binary_mul:
             case post_op_type_t::sum: break;
@@ -365,6 +390,14 @@ status_t validate_conv_types(const conv_params &params) {
                 log_error("Conv validation failed: unsupported post-op type ",
                         static_cast<int>(po.po_type));
                 return status_t::failure;
+        }
+        if ((po.po_type == post_op_type_t::hardswish
+                    || po.po_type == post_op_type_t::hardsigmoid)
+                && !(std::isfinite(po.alpha) && std::isfinite(po.beta))) {
+            log_error(
+                    "Conv validation failed: a hardswish or hardsigmoid "
+                    "post-op takes a finite alpha and beta");
+            return status_t::failure;
         }
         const bool binary = po.po_type == post_op_type_t::binary_add
                 || po.po_type == post_op_type_t::binary_mul;
@@ -407,8 +440,7 @@ const void *conv_quantize_input(
     const int32_t zp = conv_zp_value(params.quant.src_zp);
     const bool sgn = params.quant.src_dt == data_type_t::s8;
     const float *x = static_cast<const float *>(input);
-    const int threads = params.num_threads > 0 ? params.num_threads
-                                               : effective_num_threads();
+    const int threads = conv_threads(params);
 #pragma omp parallel for num_threads(threads) schedule(static)
     for (int64_t i = 0; i < n; ++i)
         dst[i] = static_cast<uint8_t>(conv_quantize_value(x[i], inv, zp, sgn));
@@ -429,6 +461,23 @@ conv_algo_t conv_configured_algo() {
         case 10: return conv_algo_t::native_direct;
         default: return conv_algo_t::none;
     }
+}
+
+conv_algo_t conv_default_algo() {
+    const conv_algo_t algo = conv_configured_algo();
+    return algo == conv_algo_t::none ? conv_algo_t::native_direct : algo;
+}
+
+data_type_t conv_operand_dt(const conv_params &params, const conv_postop &po) {
+    if (po.dtype != data_type_t::none) return po.dtype;
+    const bool int8
+            = conv_is_int8(params.dtypes) || conv_quantizes_input(params);
+    return int8 ? params.dtypes.output : params.dtypes.input;
+}
+
+int32_t conv_threads(const conv_params &params) {
+    return params.num_threads > 0 ? params.num_threads
+                                  : effective_num_threads();
 }
 
 int32_t conv_weight_cache_mode() {

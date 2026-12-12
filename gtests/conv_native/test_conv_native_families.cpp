@@ -107,7 +107,7 @@ TEST(ConvNativeFamilies, SchemaListsTheFamiliesAndRoutes) {
     const nlohmann::json want_families = nlohmann::json::parse(R"([
         {"name": "bf16", "src": ["bf16"], "wei": "bf16", "acc": "f32",
          "elem_bytes": 2, "k_step": 2, "format": "bf16", "src_zp": false,
-         "isa": "avx512bf16", "path": "bf16", "max_k": 0, "wide_nr": 32,
+         "isa": "avx512bf16", "path": "bf16", "max_k": 0, "wide_nr": 64,
          "engine": "vec", "acc_home": "regs", "a_layout": "rows",
          "accel_ops": []},
         {"name": "int8", "src": ["u8", "s8"], "wei": "s8", "acc": "s32",

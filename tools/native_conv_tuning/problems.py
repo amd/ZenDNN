@@ -134,8 +134,8 @@ class Problem:
         return any((self.pt, self.pb, self.pl, self.pr))
 
     def line(self, algo="native"):
-        """The benchdnn line of the problem on algo (its filter layout, where not the line's
-        default, kept: a grouped line asking oihw is refused as benchdnn's would be)."""
+        """The benchdnn line of the problem on algo (its filter layout written where it is not
+        the line's default: hwio for a grouped or depthwise line, oihw otherwise)."""
         fields = [self.name, self.n, self.ic, self.ih, self.iw, self.oc, self.kh, self.kw,
                   self.sh, self.sw, _pair_text(self.pt, self.pb), _pair_text(self.pl, self.pr),
                   self.dt, self.post, algo]

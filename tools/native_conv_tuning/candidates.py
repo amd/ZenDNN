@@ -4,11 +4,11 @@
 """Candidate plans of a problem: ZENDNNL_CONV_NATIVE_CONFIG clause strings.
 
 A candidate sets some of the schema's config keys and the planner's heuristic the rest. The keys:
-tile shape (nr columns, mr rows: 32 by up to 12, or for INT8 64 by up to 6), the threads across
-output channels (oc_threads, divisors of the threads up to the channel blocks), blocks outer or
-inner (tiles_outer), runs per output row (row_chunks), rows per item on a padded, unstaged
-problem (row_group), and the modes: rows, rows over a staged input and flat (a padded problem),
-gemm (a 1x1 convolution of stride 1 and no padding).
+tile shape (nr columns, mr rows: 32 by up to 12, or 64 by up to 6, the heuristic's over two
+blocks or more), the threads across output channels (oc_threads, divisors of the threads up to
+the channel blocks), blocks outer or inner (tiles_outer), runs per output row (row_chunks), rows
+per item on a padded, unstaged problem (row_group), and the modes: rows, rows over a staged
+input and flat (a padded problem), gemm (a 1x1 convolution of stride 1 and no padding).
 
 sample() takes first the candidates that change one key of the heuristic's plan, then
 combinations of keys.

@@ -245,10 +245,21 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
         const conv_dims_t &dims = params.dims;
         const conv_data_types &dtypes = params.dtypes;
         const bool int8 = conv_is_int8(dtypes);
-        // A grouped filter (not depthwise) runs on the reference: this
-        // wrapper describes only dense and depthwise filters.
+        // A grouped filter (not depthwise), a depthwise one of another
+        // layout than hwio and an INT8 one of either run on the reference:
+        // this wrapper describes only dense filters and float depthwise
+        // hwio ones.
         if (params.depthwise.groups > 1 && !params.depthwise.is_depthwise) {
             log_info("Conv OneDNN: a grouped convolution; using the reference");
+            return status_t::unimplemented;
+        }
+        if (params.depthwise.is_depthwise
+                && (int8
+                        || params.weight_layout
+                                != conv_weight_layout_t::hwio)) {
+            log_info(
+                    "Conv OneDNN: an INT8 depthwise convolution or a "
+                    "depthwise filter outside hwio; using the reference");
             return status_t::unimplemented;
         }
         const bool quantized_dst = dtypes.output == data_type_t::u8
@@ -380,6 +391,12 @@ status_t conv_onednn_wrapper(const void *input, const void *filter,
                     return true;
                 case post_op_type_t::swish:
                     alg = dnnl::algorithm::eltwise_swish;
+                    return true;
+                case post_op_type_t::hardswish:
+                    alg = dnnl::algorithm::eltwise_hardswish;
+                    return true;
+                case post_op_type_t::hardsigmoid:
+                    alg = dnnl::algorithm::eltwise_hardsigmoid;
                     return true;
                 default: return false;
             }

@@ -45,6 +45,15 @@ struct conv_problem_t {
     bool fold_kw = false;
     int64_t ic_pad = 0;
     int threads = 1;
+    /// Bytes of an input element as the call reads it (an f32 input the call
+    /// quantizes: 4), and of an element of the other operands of the
+    /// output's shape it reads (binary_add, binary_mul; a sum reads the
+    /// output itself; 0 for none).
+    int64_t src_bytes = 1;
+    int64_t operand_bytes = 0;
+    /// The kernels fuse the call's post-ops (conv_fuse_epilogue: a residual
+    /// add or sum, then relu), whose rows the plan may stream.
+    bool fuses = false;
 };
 
 /// How a plan runs through the output pixels.
@@ -102,6 +111,12 @@ struct conv_plan_t {
     int64_t chunk_pixels = 0;
     int64_t items = 0;
     int threads = 1;
+    /// The whole 64-byte aligned rows of a bf16 output the fused epilogue
+    /// writes are streaming stores, which bypass the caches: on the
+    /// batch-reduce kernels, for a chain they fuse (conv_problem_t::fuses),
+    /// where the call's input, output and operands exceed the L3 of its
+    /// threads (conv_native_team_l3_bytes).
+    bool stream = false;
     const char *source = "heuristic";
 };
 static_assert(
@@ -152,7 +167,9 @@ inline constexpr int64_t kConvTuningUncheckedVersion = 1;
 /// kernel (per_tap or brgemm), mode (rows, flat or gemm, where the problem
 /// allows it: flat needs stride 1 along both axes, gemm a 1x1 filter of
 /// stride 1 and no padding, unstaged), staged (0 or 1; 0 only where the
-/// problem need not stage), tiles_outer (0 or 1), nr (32 or 64), mr (1 .. 12;
+/// problem need not stage), tiles_outer (0 or 1), stream (0 or 1; 1 only
+/// for a bf16 output on the brgemm kernels, of post-ops they fuse), nr (32
+/// or 64), mr (1 .. 12;
 /// at most 6 at nr 64), oc_threads (a divisor of the threads), and
 /// oc_blocks, row_group, row_chunks and chunk_pixels (at least 1; each at
 /// most what the problem holds); and the heuristic's constants:
@@ -197,6 +214,12 @@ std::string conv_native_tuning_schema();
 /// One log line of the plan of p.
 std::string conv_native_plan_line(
         const conv_problem_t &p, const conv_plan_t &plan);
+
+/// The L3 a team of threads threads spans, against which the plan weighs a
+/// call's bytes for its stream: one domain per domain's cores of the cores
+/// the team runs on, as the native BRGEMM plans a team (native_team_uarch,
+/// the process's CPU set where it is read); 0 where the CPU reports no L3.
+int64_t conv_native_team_l3_bytes(int threads);
 
 } // namespace native
 } // namespace conv

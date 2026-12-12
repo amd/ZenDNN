@@ -102,9 +102,15 @@ bool binary(post_op_type_t t) {
 }
 
 /// Activation po of v, in f64, as the post-ops are defined (swish of alpha
-/// 0 is of alpha 1).
+/// 0 is of alpha 1; hardswish and hardsigmoid of alpha 0 or NaN are of alpha
+/// 1 / 6 and beta 1 / 2).
 double activation(const post_t &po, double v) {
     const double a = po.alpha, b = po.beta;
+    const bool standard = a == 0.0 || std::isnan(a);
+    const double hard = std::min(
+            std::max(
+                    (standard ? 1.0 / 6.0 : a) * v + (standard ? 0.5 : b), 0.0),
+            1.0);
     switch (po.type) {
         case post_op_type_t::relu: return std::max(0.0, v);
         case post_op_type_t::leaky_relu: return v >= 0.0 ? v : v * a;
@@ -120,6 +126,8 @@ double activation(const post_t &po, double v) {
             return v / (1.0 + std::exp(-(a == 0.0 ? 1.0 : a) * v));
         case post_op_type_t::sigmoid: return 1.0 / (1.0 + std::exp(-v));
         case post_op_type_t::tanh: return std::tanh(v);
+        case post_op_type_t::hardswish: return v * hard;
+        case post_op_type_t::hardsigmoid: return hard;
         default: return v;
     }
 }
@@ -134,6 +142,9 @@ std::string conv_case::name() const {
       << zendnnl::common::dtype_info(dst) << "_L" << static_cast<int>(layout)
       << (dh * dw > 1 ? "_d" + std::to_string(dh) + "x" + std::to_string(dw)
                       : std::string())
+      << (depthwise                   ? std::string("_dw")
+                         : groups > 1 ? "_g" + std::to_string(groups)
+                                      : std::string())
       << (per_channel ? "_pc" : "_pt") << "_f" << static_cast<int>(fusion)
       << "_b" << static_cast<int>(bias_dt);
     for (size_t i = 0; i < chain.size(); ++i)
@@ -145,8 +156,9 @@ conv_data make_data(const conv_case &c) {
     conv_data d;
     std::mt19937 rng(c.seed);
     const int64_t OH = c.oh(), OW = c.ow();
+    const int64_t icg = c.ic / c.g(), ocg = c.oc / c.g();
     const size_t n_in = static_cast<size_t>(c.n * c.ih * c.iw * c.ic);
-    const size_t n_w = static_cast<size_t>(c.oc * c.ic * c.kh * c.kw);
+    const size_t n_w = static_cast<size_t>(c.oc * icg * c.kh * c.kw);
     const size_t n_out = static_cast<size_t>(c.n * OH * OW * c.oc);
     const data_type_t wei_dt = c.int8() ? data_type_t::s8 : c.src;
     d.input.resize(n_in * elem_size(c.src));
@@ -188,15 +200,19 @@ conv_data make_data(const conv_case &c) {
             put(d.bias, bias_dt, oc, 0.5 * uf(rng));
     }
     // The oracle before post-ops and requantization, in f64. Its filter
-    // index is its own, not the library's conv_filter_index.
+    // index is its own, not the library's: element (kh, kw, i) of output
+    // channel oc, i the input channel within oc's group.
     const auto filter_at
-            = [&c](int64_t kh, int64_t kw, int64_t ic, int64_t oc) {
+            = [&c, icg, ocg](int64_t kh, int64_t kw, int64_t i, int64_t oc) {
+        const int64_t g = oc / ocg, o = oc % ocg;
         switch (c.layout) {
             case conv_weight_layout_t::oihw:
-                return ((oc * c.ic + ic) * c.kh + kh) * c.kw + kw;
+                return ((oc * icg + i) * c.kh + kh) * c.kw + kw;
             case conv_weight_layout_t::ohwi:
-                return ((oc * c.kh + kh) * c.kw + kw) * c.ic + ic;
-            default: return ((kh * c.kw + kw) * c.ic + ic) * c.oc + oc;
+                return ((oc * c.kh + kh) * c.kw + kw) * icg + i;
+            default:
+                if (c.depthwise) return ((kh * c.kw + kw) * c.ic + g) * ocg + o;
+                return (((g * c.kh + kh) * c.kw + kw) * icg + i) * ocg + o;
         }
     };
     std::vector<double> y(n_out, 0.0);
@@ -211,12 +227,13 @@ conv_data make_data(const conv_case &c) {
                         for (int64_t kw = 0; kw < c.kw; ++kw) {
                             const int64_t iw = ow * c.sw + kw * c.dw - c.pl;
                             if (iw < 0 || iw >= c.iw) continue;
-                            for (int64_t ic = 0; ic < c.ic; ++ic) {
+                            for (int64_t i = 0; i < icg; ++i) {
+                                const int64_t ic = oc / ocg * icg + i;
                                 const size_t xi = static_cast<size_t>(
                                         ((n * c.ih + ih) * c.iw + iw) * c.ic
                                         + ic);
                                 const size_t wi = static_cast<size_t>(
-                                        filter_at(kh, kw, ic, oc));
+                                        filter_at(kh, kw, i, oc));
                                 acc += (x[xi] - src_zp) * w[wi];
                             }
                         }
@@ -325,6 +342,10 @@ conv_params make_params(const conv_case &c, conv_data &d, conv_algo_t algo) {
     p.pad_right = static_cast<uint32_t>(c.pr);
     p.dilation_h = static_cast<uint32_t>(c.dh);
     p.dilation_w = static_cast<uint32_t>(c.dw);
+    p.depthwise.groups = static_cast<uint32_t>(c.g());
+    p.depthwise.is_depthwise = c.depthwise;
+    p.depthwise.depth_multiplier
+            = static_cast<uint32_t>(c.depthwise ? c.oc / c.ic : 1);
     p.dims.batch = c.n;
     p.dims.in_height = c.ih;
     p.dims.in_width = c.iw;
@@ -657,18 +678,98 @@ std::vector<conv_case> chain_cases() {
                     {data_type_t::s8, data_type_t::s8},
                     {data_type_t::bf16, data_type_t::bf16},
                     {data_type_t::bf16, data_type_t::f32}};
+    // Hardswish and hardsigmoid of PyTorch's alpha and beta (alpha 0), of
+    // their own, and after a residual.
+    const chain_t hard[] = {{fusion_t::none, {{t::hardswish}}},
+            {fusion_t::none, {{t::hardsigmoid}}},
+            {fusion_t::none, {{t::hardswish, 0.25f, 0.375f}}},
+            {fusion_t::add, {{t::hardsigmoid, 0.125f, 0.375f}}}};
     std::vector<conv_case> v;
+    const auto add = [&v](data_type_t src, data_type_t dst, const chain_t &ch) {
+        conv_case c;
+        c.src = src;
+        c.dst = dst;
+        c.oc = 48; // a block and a part
+        c.fusion = ch.fusion;
+        c.chain = ch.steps;
+        c.seed = static_cast<uint32_t>(500 + v.size());
+        v.push_back(c);
+    };
     for (const auto &[src, dst] : types)
-        for (const chain_t &ch : chains) {
-            conv_case c;
-            c.src = src;
-            c.dst = dst;
-            c.oc = 48; // a block and a part
-            c.fusion = ch.fusion;
-            c.chain = ch.steps;
-            c.seed = static_cast<uint32_t>(500 + v.size());
-            v.push_back(c);
-        }
+        for (const chain_t &ch : chains)
+            add(src, dst, ch);
+    for (const auto &[src, dst] : types)
+        for (const chain_t &ch : hard)
+            add(src, dst, ch);
+    return v;
+}
+
+std::vector<conv_case> bf16_row_cases() {
+    struct row_t {
+        data_type_t src;
+        int64_t oc;
+        fusion_t fusion;
+    };
+    const row_t rows[] = {{data_type_t::bf16, 128, fusion_t::add_relu},
+            {data_type_t::bf16, 128, fusion_t::sum_relu},
+            {data_type_t::bf16, 96, fusion_t::add_relu},
+            {data_type_t::u8, 64, fusion_t::add_relu}};
+    std::vector<conv_case> v;
+    for (const row_t &r : rows) {
+        conv_case c;
+        c.src = r.src;
+        c.dst = data_type_t::bf16;
+        c.oc = r.oc;
+        c.fusion = r.fusion;
+        c.seed = static_cast<uint32_t>(1200 + v.size());
+        v.push_back(c);
+    }
+    return v;
+}
+
+std::vector<conv_case> grouped_cases() {
+    struct shape_t {
+        int64_t ic, oc, groups;
+        bool depthwise;
+        int64_t k, s, d;
+    };
+    // ResNeXt's and RegNet's grouped 3x3, ShuffleNet's grouped 1x1,
+    // MobileNet's and EfficientNet's depthwise 3x3 and 5x5 (of stride 2 and
+    // a multiplier of 2), and a dilated depthwise one.
+    const shape_t shapes[] = {{16, 32, 4, false, 3, 1, 1},
+            {32, 32, 2, false, 1, 1, 1}, {24, 24, 1, true, 3, 1, 1},
+            {16, 32, 1, true, 5, 2, 1}, {12, 12, 1, true, 3, 1, 2}};
+    const std::pair<data_type_t, data_type_t> types[]
+            = {{data_type_t::u8, data_type_t::u8},
+                    {data_type_t::s8, data_type_t::f32},
+                    {data_type_t::u8, data_type_t::bf16},
+                    {data_type_t::bf16, data_type_t::bf16},
+                    {data_type_t::f32, data_type_t::f32}};
+    const conv_weight_layout_t layouts[] = {conv_weight_layout_t::hwio,
+            conv_weight_layout_t::oihw, conv_weight_layout_t::ohwi};
+    std::vector<conv_case> v;
+    for (const shape_t &s : shapes)
+        for (const auto &[src, dst] : types)
+            for (const conv_weight_layout_t layout : layouts) {
+                conv_case c;
+                c.ic = s.ic;
+                c.oc = s.oc;
+                c.groups = s.groups;
+                c.depthwise = s.depthwise;
+                c.kh = c.kw = s.k;
+                c.sh = c.sw = s.s;
+                c.dh = c.dw = s.d;
+                c.pt = c.pl = c.pb = c.pr = s.d * (s.k - 1) / 2;
+                c.src = src;
+                c.dst = dst;
+                c.layout = layout;
+                // A residual, as an inverted residual block's projection
+                // adds it, on every other case.
+                c.fusion = v.size() % 2 == 0 ? fusion_t::relu
+                                             : fusion_t::add_relu;
+                c.seed = static_cast<uint32_t>(900 + v.size());
+                v.push_back(c);
+            }
     return v;
 }
 

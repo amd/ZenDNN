@@ -98,6 +98,7 @@ struct conv_override_t {
     int64_t mode = -1;
     int64_t staged = -1;
     int64_t tiles_outer = -1;
+    int64_t stream = -1;
     int64_t nr = -1;
     int64_t mr = -1;
     int64_t oc_threads = -1;
@@ -179,6 +180,8 @@ constexpr conv_config_key_t kConfigKeys[] = {
                 false},
         {"tiles_outer", &co::tiles_outer, ck::flag, nullptr, 0, {}, 0, 1, -1,
                 nullptr, 0, false},
+        {"stream", &co::stream, ck::flag, nullptr, 0, {}, 0, 1, -1, nullptr, 0,
+                false},
         {"nr", &co::nr, ck::values, nullptr, 2, {32, 64}, 0, 0, -1, nullptr, 0,
                 false},
         {"mr", &co::mr, ck::range, nullptr, 0, {}, 1, kConvMaxMr, -1, nullptr,
@@ -604,6 +607,15 @@ conv_plan_t make_plan(const conv_problem_t &p, const conv_override_t &o) {
     const int64_t mr_cap = caps.max_mr;
     plan.mr = static_cast<int>(std::min(o.mr >= 0 ? o.mr : mr_cap, mr_cap));
     plan.engine = {caps.engine, caps.tile_mt, caps.tile_nt};
+    // Streaming stores where the call's tensors leave the threads' L3 anyway:
+    // cached stores would read each output line first.
+    const int64_t out_elems = p.n * p.oh * p.ow * p.oc;
+    const int64_t call_bytes = p.n * p.ih * p.iw * p.ic * p.src_bytes
+            + out_elems * (2 + p.operand_bytes);
+    const int64_t l3 = conv_native_team_l3_bytes(plan.threads);
+    plan.stream = p.dst_dt == data_type_t::bf16 && p.fuses
+            && plan.kernel == conv_kernel_kind_t::brgemm
+            && (o.stream >= 0 ? o.stream == 1 : l3 > 0 && call_bytes > l3);
 
     const int64_t T = plan.threads;
     const int64_t ocb = ceil_div(p.oc, kConvBlockN);
@@ -658,7 +670,7 @@ conv_plan_t make_plan(const conv_problem_t &p, const conv_override_t &o) {
 
 /// Every field of a problem the plan reads.
 struct plan_key_t {
-    std::array<int64_t, 22> v;
+    std::array<int64_t, 25> v;
     bool operator==(const plan_key_t &o) const { return v == o.v; }
 };
 
@@ -674,7 +686,8 @@ struct plan_key_hash_t {
 plan_key_t problem_key(const conv_problem_t &p) {
     return {{int64_t(p.family), int64_t(p.src_signed), int64_t(p.dst_dt), p.n,
             p.ih, p.iw, p.ic, p.oh, p.ow, p.oc, p.kh, p.kw, p.sh, p.sw, p.dh,
-            p.dw, p.pt, p.pl, p.pb, p.pr, int64_t(p.fold_kw), p.threads}};
+            p.dw, p.pt, p.pl, p.pb, p.pr, int64_t(p.fold_kw), p.threads,
+            p.src_bytes, p.operand_bytes, int64_t(p.fuses)}};
 }
 
 std::mutex &plan_mutex() {
@@ -1312,8 +1325,8 @@ std::string conv_native_tuning_schema() {
     doc["match_keys"] = {"family", "src", "dst", "n", "ih", "iw", "ic", "oh",
             "ow", "oc", "kh", "kw", "sh", "sw", "dh", "dw", "pt", "pl", "pb",
             "pr", "threads"};
-    doc["plan_line"] = {"kernel", "mode", "staged", "tiles_outer", "nr", "mr",
-            "oc_threads", "oc_blocks", "row_group", "row_chunks",
+    doc["plan_line"] = {"kernel", "mode", "staged", "tiles_outer", "stream",
+            "nr", "mr", "oc_threads", "oc_blocks", "row_group", "row_chunks",
             "chunk_pixels", "items", "threads", "source", "model_us"};
     doc["hardware"] = {{"l1d_kib", hw.uarch.l1d_bytes / 1024},
             {"l2_kib", hw.uarch.l2_bytes / 1024},
@@ -1323,6 +1336,22 @@ std::string conv_native_tuning_schema() {
             {"avx512vnni", hw.uarch.avx512vnni},
             {"avx512bf16", hw.uarch.avx512bf16}};
     return doc.dump(2);
+}
+
+int64_t conv_native_team_l3_bytes(int threads) {
+    namespace mn = matmul::native;
+    const mn::native_hw_t &hw = mn::native_hw();
+    const mn::UarchParams u
+            = mn::native_team_uarch(mn::native_plan_uarch(hw), hw, threads);
+    if (u.l3_domain_bytes <= 0) return 0;
+    // SMT siblings and threads past the cores share the cores' domains.
+    const int64_t team = u.physical_cores > 0
+            ? std::min<int64_t>(threads, u.physical_cores)
+            : threads;
+    const int64_t cores = u.l3_domain_cores > 0
+            ? u.l3_domain_cores
+            : std::max(1, u.family_l3_cores);
+    return ceil_div(std::max<int64_t>(team, 1), cores) * u.l3_domain_bytes;
 }
 
 std::string conv_native_plan_line(
@@ -1336,10 +1365,10 @@ std::string conv_native_plan_line(
        << p.pl << ',' << p.pb << ',' << p.pr << " fold_kw=" << p.fold_kw
        << " kernel=" << conv_kernel_name(plan.kernel)
        << " mode=" << conv_mode_name(plan.mode) << " staged=" << plan.staged
-       << " tiles_outer=" << plan.tiles_outer << " nr=" << plan.nr
-       << " mr=" << plan.mr << " oc_threads=" << plan.oc_threads
-       << " oc_blocks=" << plan.oc_blocks << " row_group=" << plan.row_group
-       << " row_chunks=" << plan.row_chunks
+       << " tiles_outer=" << plan.tiles_outer << " stream=" << plan.stream
+       << " nr=" << plan.nr << " mr=" << plan.mr
+       << " oc_threads=" << plan.oc_threads << " oc_blocks=" << plan.oc_blocks
+       << " row_group=" << plan.row_group << " row_chunks=" << plan.row_chunks
        << " chunk_pixels=" << plan.chunk_pixels << " items=" << plan.items
        << " threads=" << plan.threads << " source=" << plan.source
        << " model_us=" << conv_native_plan_cost(p, plan);

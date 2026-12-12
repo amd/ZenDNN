@@ -28,6 +28,7 @@ namespace native {
 namespace {
 
 using matmul::native::avx512_exp;
+using matmul::native::avx512_mul_unfused;
 using matmul::native::avx512_sigmoid;
 using matmul::native::avx512_store_op;
 using matmul::native::avx512_swish;
@@ -41,6 +42,18 @@ inline __m512 operand(const conv_epi_op_t &op, data_type_t dt, const void *buff,
     return _mm512_mul_ps(
             _mm512_sub_ps(v, _mm512_set1_ps(static_cast<float>(op.zp))),
             _mm512_set1_ps(op.scale));
+}
+
+/// max(0, min(1, alpha * v + beta)), the product rounded before the sum as
+/// in the reference and matmul (a fused one can differ past rounding where
+/// they cancel); NaN gives 0 (max takes its second operand).
+ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
+inline __m512 hard_sigmoid(const conv_epi_op_t &op, __m512 v) {
+    const __m512 t
+            = _mm512_add_ps(avx512_mul_unfused(v, _mm512_set1_ps(op.alpha)),
+                    _mm512_set1_ps(op.beta));
+    return _mm512_min_ps(
+            _mm512_max_ps(t, _mm512_setzero_ps()), _mm512_set1_ps(1.0f));
 }
 
 ZENDNNL_INLINE_TARGET(CONV_FUSED_TARGET)
@@ -69,6 +82,9 @@ inline __m512 apply_op(const conv_epi_op_t &op, const conv_epilogue_t &e,
             return avx512_swish(v, op.alpha == 0.0f ? 1.0f : op.alpha);
         case post_op_type_t::sigmoid: return avx512_sigmoid(v);
         case post_op_type_t::tanh: return avx512_tanh(v);
+        case post_op_type_t::hardswish:
+            return _mm512_mul_ps(v, hard_sigmoid(op, v));
+        case post_op_type_t::hardsigmoid: return hard_sigmoid(op, v);
         case post_op_type_t::binary_add:
             return _mm512_add_ps(v, operand(op, op.dt, op.buff, off, mask));
         case post_op_type_t::binary_mul:
@@ -92,6 +108,8 @@ bool conv_epilogue_takes(post_op_type_t type) {
         case post_op_type_t::swish:
         case post_op_type_t::sigmoid:
         case post_op_type_t::tanh:
+        case post_op_type_t::hardswish:
+        case post_op_type_t::hardsigmoid:
         case post_op_type_t::binary_add:
         case post_op_type_t::binary_mul:
         case post_op_type_t::sum: return true;
