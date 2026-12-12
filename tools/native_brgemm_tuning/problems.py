@@ -83,9 +83,10 @@ def _bool(v: Any) -> bool:
 class Problem:
     """One matmul as the planner sees it (native_problem_t).  dtype is the weight type
     (bf16, s8, f32, s4 or f16, or a GGML format, q4_0, q8_0 or q4_k, planned as its
-    storage format, s4 or s8, by a family of its own); n is the call's N (plan_n the width the planner and the
-    tuning file see); an s8 problem's int8_scheme is that of its weight scales, an s4
-    problem's is per_group, a GGML format's ggml_scheme (per_channel for q8_0 at K = its group).
+    storage format, s4 or s8, by a family of its own, over a K of whole blocks of the format); n is the
+    call's N (plan_n the width the planner and the tuning file see); an s8 problem's int8_scheme is that of
+    its weight scales, an s4 problem's is per_group, a GGML format's ggml_scheme (per_channel for q8_0 at
+    K = its group).
     group is an s4 or GGML weight's group size along K (K for one group
     over K: {1, N} scales), or that of a per-group s8 weight when the problem gives it, and
     scale_bytes the bytes of one of its weight scales; both are 0 for any other weight.  The
@@ -132,7 +133,8 @@ class Problem:
         # schemes of its routes, a float format none (per_channel).  A GGML format's calls are
         # over its own groups along K with scales of its own type, as the unpack leaves them
         # ({K / group, N}), whatever the defaults of an s4 or s8 weight, of the scheme the library
-        # decides for those scales (ggml_scheme).
+        # decides for those scales (ggml_scheme), and over a K of whole blocks of the format (its
+        # block), the only K the unpack takes.
         ggml = self.dtype in GGML_FAMILIES
         if ggml:
             schemes: Tuple[str, ...] = (ggml_scheme(self.dtype, self.k),)
@@ -154,6 +156,9 @@ class Problem:
             if self.group != fmt["group"]:
                 raise ValueError("a %s weight's scale groups are %d values of K, not %d" % (
                     self.dtype, fmt["group"], self.group))
+            if self.k % fmt["block"]:
+                raise ValueError("a %s weight takes a K of whole blocks of %d values, not K=%d" % (
+                    self.dtype, fmt["block"], self.k))
         if fmt["grouped"] or ggml or (fmt["quantized"] and self.int8_scheme == "per_group"
                                       and (self.group or self.scale_bytes)):
             if self.scale_bytes == 0:

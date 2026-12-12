@@ -24,10 +24,10 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/bf16/bf16_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_0/q4_0_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_keys.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_keys.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
 
 namespace zendnnl {

@@ -26,6 +26,7 @@
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
+#include "lowoha_operators/reorder/reorder_data_type/dynamic_quant_impl/dynamic_kernels.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -221,6 +222,43 @@ status_t reorder_quantize_source(const matmul_params &params, const void *rows,
     buffers = std::move(made);
     q = &quantizer;
     return st;
+}
+
+bool allocate_quant_buffers(
+        size_t row_bytes, size_t scale_bytes, native_quant_buffers_t &buffers) {
+    reorder_quant_buffers_t held;
+    if (!held.ensure_src(row_bytes)
+            || (scale_bytes != 0 && !held.ensure_scale(scale_bytes)))
+        return false;
+    native_quant_buffers_t made;
+    made.rows = std::exchange(held.src_buf, nullptr);
+    made.scales = std::exchange(held.scale_buf, nullptr);
+    held.src_cap = held.scale_cap = 0;
+    buffers = std::move(made);
+    return true;
+}
+
+bool per_token_kernels_quantize(const matmul_params &params) {
+    const int32_t algo = reorder::get_dynamic_quant_algo_override();
+    return is_dynamic_quant_config(params)
+            && params.dtypes.compute == data_type_t::s8
+            && reorder::reorder_native_isa_available()
+            && (algo == 0 || algo == 1);
+}
+
+void quantize_rows_per_token(const void *src, data_type_t src_dt, int rows,
+        int K, int8_t *dst, float *scale) {
+    const size_t k = static_cast<size_t>(K);
+    for (int m = 0; m < rows; ++m) {
+        if (src_dt == data_type_t::bf16)
+            reorder::dynamic_per_token_quant_bf16_s8_native(
+                    static_cast<const uint16_t *>(src) + m * k, dst + m * k,
+                    scale + m, 1, K);
+        else
+            reorder::dynamic_per_token_quant_f32_s8_native(
+                    static_cast<const float *>(src) + m * k, dst + m * k,
+                    scale + m, 1, K);
+    }
 }
 
 std::string post_op_names_text(const matmul_params &params) {

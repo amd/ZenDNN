@@ -21,8 +21,8 @@ run time, gradient-boosted trees when present, numpy models otherwise).
 
 | File | Role |
 |---|---|
-| `schema.py` | Loads the planner's schema: config keys (type, range, default or auto value, dtype, INT8 schemes, bits), match keys, rule features and comparisons, kernel registry (BF16, FP32, an INT8 kernel family per scheme it serves, the INT4 group kernels and the INT4 kernels of one group over K, F16 and F16_PH, each with its tile widths and rows per call), hardware, uarch, the machine's value of every version 2 hardware key (`hw_match`), the fields of the `[MATMUL.NATIVE_BRGEMM]` line (`plan_line`) and the values of its `gemv` field (`plan_line_gemv`), and the GGML formats over their storage formats (`ggml`, each with its id). The flags of the machine model (`MODEL_FLAG_KEYS`) are those of the fixture's tuning file (`uarch_keys.flags`), as each family module that mirrors the rules reading one declares it (`FLAGS`). A schema refuses the problems of weight types it does not hold (`Schema.check_problems`: the GGML formats of a dump of a library without them), naming the schema, where the campaign's commands load their problems (`tune.py init`, `space`, `check` and every command of a campaign). Reads the JSON the `SchemaDump` gtest prints between `BEGIN NATIVE TUNING SCHEMA` and `END NATIVE TUNING SCHEMA` (raw or inside a gtest log), else `fixtures/schema_dump.json`, that gtest's output. `fixtures/schema_design.json`, written from the design, is the schema of an older build, without the rule keys, the blocks schedule and `hw_match`. |
-| `problems.py` | Problems (the planner's problem, `native_problem_t`: the weight type, a format of the schema (bf16, s8, f32, s4 or f16) or a GGML format (q4_0, q8_0 or q4_k, planned as its storage format by a family of its own, whose id, the rule feature `ggml`, is that of its entry of the dump, `GGML_IDS`), a weight of N not a multiple of 32 planned and matched at N rounded up to whole 32-column blocks, `plan_n`, an s8 problem's INT8 scheme, a GGML problem's the one the library takes for the scales its unpack leaves (`ggml_scheme`: per channel for a q8_0 weight of one block, whose scales are `{1, N}`), an s4 problem's group size and scale bytes, the epilogue class), shape lists (TSV), M classes, the rule features as the loader computes them. |
+| `schema.py` | Loads the planner's schema: config keys (type, range, default or auto value, dtype, INT8 schemes, bits), match keys, rule features and comparisons, kernel registry (BF16, FP32, an INT8 kernel family per scheme it serves, the INT4 group kernels and the INT4 kernels of one group over K, F16 and F16_PH, each with its tile widths and rows per call), hardware, uarch, the machine's value of every version 2 hardware key (`hw_match`), the fields of the `[MATMUL.NATIVE_BRGEMM]` line (`plan_line`) and the values of its `gemv` field (`plan_line_gemv`), and the GGML formats over their storage formats (`ggml`, each with its id). The flags of the machine model (`MODEL_FLAG_KEYS`) are those of the fixture's tuning file (`uarch_keys.flags`), as each family module that mirrors the rules reading one declares it (`FLAGS`). A schema refuses the problems of weight types it does not hold (`Schema.check_problems`: the GGML formats of a dump of a library without them, one without the `ggml` block, even where its other formats are the fixture's), naming the schema, where the campaign's commands load their problems (`tune.py init`, `space`, `check` and every command of a campaign). Reads the JSON the `SchemaDump` gtest prints between `BEGIN NATIVE TUNING SCHEMA` and `END NATIVE TUNING SCHEMA` (raw or inside a gtest log), else `fixtures/schema_dump.json`, that gtest's output. `fixtures/schema_design.json`, written from the design, is the schema of an older build, without the rule keys, the blocks schedule and `hw_match`. |
+| `problems.py` | Problems (the planner's problem, `native_problem_t`: the weight type, a format of the schema (bf16, s8, f32, s4 or f16) or a GGML format (q4_0, q8_0 or q4_k, planned as its storage format by a family of its own, whose id, the rule feature `ggml`, is that of its entry of the dump, `GGML_IDS`, over a K of whole blocks of the format), a weight of N not a multiple of 32 planned and matched at N rounded up to whole 32-column blocks, `plan_n`, an s8 problem's INT8 scheme, a GGML problem's the one the library takes for the scales its unpack leaves (`ggml_scheme`: per channel for a q8_0 weight of one block, whose scales are `{1, N}`), an s4 problem's group size and scale bytes, the epilogue class), shape lists (TSV), M classes, the rule features as the loader computes them. |
 | `plan/` | The built-in planner (`native_planner.cpp` and the family modules of `matmul_native/brgemm/families`) line for line: the rules' plan (the tile grid, the rules behind the switches `makespan`, `l1_pass`, `traffic_groups`, `bf16_alias`, `bf16_narrow_n`, `bf16_traversal` and `blocks`, the L3 rules only with an L3, BF16 tiles of 64 and 128 columns and every type's when pinned (slabs of each kernel kind's widest call, the INT8 K pass at the tile's width), the blocks schedule, the tiles of per-group INT8 and of s4 calls with their pass budget (12 rows per call at both widths for an s4 weight of one group over K), the F16_PH tiles of two blocks and K passes of whole blocks), then with `cost_model` the model's choice among the rules' variants (rows per call and row groups for BF16 and F16, the long K pass and short M blocks of long weight streams (where one core streams slower than its share of the link, the M blocks of a BF16 team that fills its L3 domains only over a K above `cm_block_k`), INT8 row groups and blocks of three calls, s4 M blocks (weighed at the group kernel's rows per call) and the K passes of one group) and its rule of 8 rows per call for a BF16 plan of fewer column tiles than threads where an L3 domain holds more than 16 cores, which the model does not price; plan validation, single-override resolution, plan signature (the K passes the calls of each INT8 tile take, in turn or one at a time, the tail tile's among them), the plan fields of the log line (a gated call's of the tiles it runs: the width they pair its halves at, `native_paired_width`, and their plan), and an M = 1 call's fields: the GEMV kernels or the tiles (`gemv`), whether it runs on the calling thread (`gemv_one_thread_pct`), and on the GEMV kernels its threads and blocks per kernel call over the units of its columns (`gemv_blocks`, the rules of `native_gemv_threads` and `native_gemv_call_blocks`). The built-in plan has each key at the schema's default; a rule whose switch or bound the schema lacks is one its build does not have, and a schema whose `l1_pct` has no auto value is a build whose single row block of more than `l1_pass_max_mb` rows keeps all of K. `core.py` holds the core: the pipeline of the rules' plan (`rules_plan`, the library's steps in its order), the grid, the K passes, the schedule, the cost-model search of the rows routes, validation, resolution, the M = 1 fields, the pairing, signatures and the line's fields, and `FAMILY`, the table of the family plans (`kNativeFamilyPlans`: a family's data members and the functions it adds at the hook points, each the C++ name without `native_`), merged from the family modules' rows. `families/` holds one module per data type: `bf16.py` (its K passes, schedule terms and rules, traversal and superblocks, narrow-N tiles, model plan), `f32.py` (its row only), `f16.py` (the F16 and F16_PH kernels: the F16_PH wide tile, its GEMV kernels, the line's kernels), `int8.py` (the INT8 tile's fields, schedule terms, L1 pass, model plan, checks, cost terms, line fields and signature, per-channel and per-group) and `int4.py` (its batch budget, row blocks and K passes of one group, on the INT8 tile). Each also holds its keys (`KEYS`), the values the search tries for them (`SEARCH_VALUES`) and those the cases of `tests/plan_cases.py` draw (`CASE_KEYS`); `BUILTIN_PARAMS` holds every key at the schema's default (`fixtures/schema_dump.json`). |
 | `cost/` | The planner's cost model (`native_cost_model.cpp` and the families' cost hooks: the INT8 and INT4 tile terms of `families/int8/int8_cost.cpp`, the `model_plan` hooks) line for line: the modeled cycles of a plan's busiest worker, with every floating-point expression in the library's order; `core.py` holds the framework and the rows routes' tile terms, gives a family's terms the core's inputs of the tile (`TileInputs`, as `native_tile_inputs_t`) and takes the family's accumulator sets and K passes by rows through the terms it gives (`TileTerms.kernel_sets` and `row_passes`, as `native_tile_terms_t`); the INT8 tile's terms, its kernels' accumulator sets and its pass quads are the int8 family's (`tile_terms`, `int8_kernel_sets`, `int8_pass_quads`), the s4 tile's pass quads the int4 family's (`int4_pass_quads`). |
 | `candidates.py` | Override text (format, parse, clauses), static checks, the default search space, per-problem candidate spaces, de-duplication. |
@@ -41,7 +41,7 @@ run time, gradient-boosted trees when present, numpy models otherwise).
 ## Families
 
 The planner's data-type modules (`matmul_native/brgemm/families/<type>/`,
-see `matmul_native/README.md`) each have a module here, a plan fixture and
+the GGML formats' in `ggml/`, see `matmul_native/README.md`) each have a module here, a plan fixture and
 tests, so a change of one family's rules rewrites its own files only:
 
 | Family | Weights | Library module | Format module | Tuner module | Fixture | Tests |
@@ -51,11 +51,12 @@ tests, so a change of one family's rules rewrites its own files only:
 | f16 | f16, on the F16 or the F16_PH kernels | `families/f16/` | `formats/f16/` | `plan/families/f16.py` | `fixtures/plan_check_f16.json` | `tests/families/test_f16.py` |
 | int8 | s8, per channel and per group | `families/int8/` | `formats/s8/` | `plan/families/int8.py` | `fixtures/plan_check_int8.json` | `tests/families/test_int8.py` |
 | int4 | s4, in groups along K or of one group; on the INT8 tile (`BUILDS_ON` int8) | `families/int4/` | `formats/s4/` | `plan/families/int4.py` | `fixtures/plan_check_int4.json` | `tests/families/test_int4.py` |
-| q4_0 | GGML Q4_0, stored as s4; on the INT8 tile (`BUILDS_ON` int8) | `families/q4_0/` | `formats/q4_0/` | `plan/families/q4_0.py` | `fixtures/plan_check_q4_0.json` | `tests/families/test_q4_0.py` |
-| q8_0 | GGML Q8_0, stored as s8 (`BUILDS_ON` int8) | `families/q8_0/` | `formats/q8_0/` | `plan/families/q8_0.py` | `fixtures/plan_check_q8_0.json` | `tests/families/test_q8_0.py` |
-| q4_k | GGML Q4_K, stored as s4 with its offsets; on the INT8 tile (`BUILDS_ON` int8) | `families/q4_k/` | `formats/q4_k/` | `plan/families/q4_k.py` | `fixtures/plan_check_q4_k.json` | `tests/families/test_q4_k.py` |
+| q4_0 | GGML Q4_0, stored as s4; on the INT8 tile (`BUILDS_ON` int8) | `families/ggml/q4_0/` | `formats/ggml/q4_0/` | `plan/families/ggml/q4_0.py` | `fixtures/plan_check_q4_0.json` | `tests/families/ggml/test_q4_0.py` |
+| q8_0 | GGML Q8_0, stored as s8 (`BUILDS_ON` int8) | `families/ggml/q8_0/` | `formats/ggml/q8_0/` | `plan/families/ggml/q8_0.py` | `fixtures/plan_check_q8_0.json` | `tests/families/ggml/test_q8_0.py` |
+| q4_k | GGML Q4_K, stored as s4 with its offsets; on the INT8 tile (`BUILDS_ON` int8) | `families/ggml/q4_k/` | `formats/ggml/q4_k/` | `plan/families/ggml/q4_k.py` | `fixtures/plan_check_q4_k.json` | `tests/families/ggml/test_q4_k.py` |
 
-The format module (`matmul_native/formats/<fmt>/`: the weight format's
+The format module (`matmul_native/formats/<fmt>/`, a GGML format's in
+`formats/ggml/`: the weight format's
 descriptor and decode, see its README) is a file of the family that plans
 the format. A GGML format's weights are those the unpack normalized into
 its storage format (s4, s8) and marked: the schema dump lists the GGML
@@ -179,7 +180,8 @@ The checks that hold the families apart:
    decode: half of L1 where the weight fits the L2 of the plan's threads,
    one L2 a physical core, and the source rows of its row block fit one L2,
    else 125 percent of it, F16_PH tiles of two blocks from `f16_wide_min_m`
-   rows), then the cost model's choice (`cost_model`, its margin
+   rows, the quantization of a source quantized per token in the tile region
+   from 2 to 256 rows, see The quantization of the source), then the cost model's choice (`cost_model`, its margin
    `cm_gain_pct` and its inputs `cm_*`, the hardware ones derived from the L3
    domain unless set), and under the same switch a rule the model does not
    price: 8 rows per call for a BF16 plan of fewer column tiles than threads
@@ -187,7 +189,7 @@ The checks that hold the families apart:
    Each rule's switch defaults to 1 (on), and setting it to 0 leaves the rule
    out. A key whose auto value is a legal setting (`row_unit` 12,
    `int4_l1_pct` -1, `l1_pct` -1, `int8_blocks_min_m` -1, `int8_wide_min_m`
-   -1, `int8_u8_src` -1,
+   -1, `int8_u8_src` -1, `int8_dq_fuse` -1, `int8_dq_fuse_max_m` -1,
    `cm_tall_pct` -1,
    `cm_mem_cycles` 0, `cm_stream_cycles` -1, `cm_fma_pipes` 0) set to it is
    the same as left unset, so a candidate never sets it so. The tuner's
@@ -198,7 +200,10 @@ The checks that hold the families apart:
    for its plans.
 2. **Problems.** A shapes TSV (`model name N K wei calls m_lo m_hi [group]`,
    one row per weight; `wei` is bf16, s8, s4, f16 or f32, or a GGML format,
-   q4_0, q8_0 or q4_k, whose group is its format's, and an s4 row's
+   q4_0, q8_0 or q4_k, whose group is its format's and whose K is whole
+   blocks of it (the `block` of its entry of the dump's `ggml`: 256 values
+   of K for q4_k, 32 for the others; a problem of another K is refused, as
+   the library's unpack refuses its weight), and an s4 row's
    `group` its group size along K, -1 for one group over K, `--s4-group`
    when the row names none; another row's group column is not read) and
    M classes give one problem per shape and
@@ -243,7 +248,9 @@ The checks that hold the families apart:
    its wide calls apply, so only a pin reaches the others. A per-channel
    INT8 problem also takes the keys of its tile: wide calls off and on
    (`int8_wide_min_m` 0 and 1), and the u8 view of an s8 source off and on
-   (`int8_u8_src`).
+   (`int8_u8_src`). A per-channel s8 or an s4 problem takes where its call
+   quantizes its source: each mode of `int8_dq_fuse` (0, 1, 2), and
+   `int8_dq_fuse_max_m` at 0 and at the problem's rows.
    The schedules take
    `schedule=blocks` and units of 64, 128 and 256 columns (`nb`, the N
    block, a pin of that schedule: the unit takes `nb` / `nr` column tiles,
@@ -493,6 +500,34 @@ part of these settings; nor is a u8 view below 64 rows (1 to 4 percent
 faster from most paths, 8 to 26 percent slower from others). A campaign
 there should repeat a candidate from several launch paths before it keeps a
 gain at these sizes.
+
+## The quantization of the source
+
+A call that quantizes a bf16 or f32 source per token to s8 (DA8W8 over an s8
+weight with per-channel scales, DA8W4 over an s4 weight in groups or of one
+group over K) quantizes it in a pass before its tile region, which opens
+regions of its own, or in the tile region itself. Where is a field of the
+plan (`int8_dq`: `separate`, `worker` or `shared`, in the plan dump as
+`dq=`), and every mode gives the bits of the others:
+
+| Key | What it sets | -1 |
+|---|---|---|
+| `int8_dq_fuse` | 0: the pass before the region. 1: each worker of the region quantizes the whole source into buffers of its own before its units. 2: every thread of the region quantizes a share of the rows into the call's buffers, then the threads meet at one barrier before any unit. | 2 |
+| `int8_dq_fuse_max_m` | The most rows of a call whose region quantizes its source; 0: none. | 256 |
+
+A call of one row (the GEMV kernels), a transposed source, a per-group s8
+weight and a GGML weight quantize first at any setting, as does a call
+whose source the region cannot take (a scale other than one per row, a
+zero point, rows other than K apart, a tile of a batched call, a call
+inside a parallel region, the u8 view of a per-channel plan) or whose
+buffers find no memory. The plan line names the mode each call took
+(`int8_dq=`): the plan's, or `separate` where the region could not. By
+the rule a call of 2 to 256 rows quantizes in shares (`shared`): on 32
+and 64 threads it ran as fast as the pass or faster at every M up to 512,
+most at the fewest rows, its gain shrinking with M; above 256 rows a
+prefill's calls keep the pass. Each worker quantizing the whole source
+(`int8_dq_fuse=1`) beat the shares only for the smallest sources, by a few
+percent with the weights streamed from memory, and lost from a few rows on.
 
 ## Machine ceilings, headroom and calibration
 
@@ -933,7 +968,8 @@ prepack timing on stand-in binaries. `test_tunings.py` checks the files of
 gives its entries on its machine (the hardware block's caches and L3 domain)
 are its `meta.plans`, so a planner change that moves an entry's plan fails it.
 
-`test_plan.py` and the tests of each family (`tests/families/test_<type>.py`)
+`test_plan.py` and the tests of each family (`tests/families/test_<type>.py`,
+the GGML formats' in `tests/families/ggml/`)
 check the plan mirror against the library's plans, family by family: each
 family of weight types (`bf16`, `f32`, `f16`, `int8` of s8 weights,
 `int4` of s4 weights, and `q4_0`, `q8_0` and `q4_k` of the GGML weights)
@@ -1058,7 +1094,7 @@ the names left and a name removed cannot be spent again. No such file names
 a GGML format (`native_ggml_t::<fmt>`, `none` and `count` aside), nor
 does any other file of the matmul operators (`lowoha_operators/matmul/`,
 group matmul and the unpack among them); within `matmul_native` no file
-but the GGML formats' registry (`formats/native_ggml_formats.hpp`) reads
+but the GGML formats' registry (`formats/ggml/native_ggml_formats.hpp`) reads
 the mark of a GGML weight (`ggml_type`), which outside it is the operator's
 public field. A flag of the machine model (`native_uarch_flag_t::<flag>`
 or a module's descriptor, `kNative<Flag>Flag`) is named by no file of the

@@ -74,6 +74,8 @@ IDENTITY_MATCHING = ("brgemm/planner/native_tuning_file.cpp", "brgemm/planner/na
 CPUID_FILES = ("common/native_hw.cpp", "common/cost_model.cpp")
 IDENTITY_FIELDS = r"(?:vendor|vendor_ebx|family|model|stepping)"
 
+# A family module's folder (the family by its name): brgemm/families/<type>/, a GGML format's in the group ggml/.
+FAMILY_DIR = r"brgemm/families/(?:ggml/)?(?!ggml/)(\w+)/"
 # Where the weight formats are named: the formats' modules and registry and the headers of the format tables.
 FORMAT_PLACES = ("formats/*", "common/native_format*.hpp")
 # The names of formats (native_format_t::<fmt>; count, which is no format, aside) a file outside FORMAT_PLACES
@@ -93,7 +95,7 @@ _FORMAT_NAME = re.compile(r"\bnative_format_t\s*::\s*(?!count\b)\w+")
 # GGML format is in its module and its family's.  Outside matmul_native the mark is the operator's public field,
 # which the unpack sets and the routes of matmul and group matmul read.  The id enum (native_types.hpp) lists the
 # formats without ::, the one shared declaration the rule leaves to them.
-GGML_MARK_READER = "formats/native_ggml_formats.hpp"
+GGML_MARK_READER = "formats/ggml/native_ggml_formats.hpp"
 _GGML_NAME = re.compile(r"\bnative_ggml_t\s*::\s*(?!(?:none|count)\b)\w+")
 _GGML_MARK = re.compile(r"\bggml_type\b")
 # A flag of the machine model (native_uarch_flag_t::<flag>, count aside, and a module's descriptor,
@@ -176,7 +178,7 @@ def family_tables(src):
     key = re.compile(r'\{\s*\d+\s*,\s*\{\s*"(\w+)"')
     tables = {}
     for path in src.paths():
-        m = re.match(r"brgemm/families/(\w+)/\w+_keys\.hpp$", path)
+        m = re.match(FAMILY_DIR + r"\w+_keys\.hpp$", path)
         if m:
             for t in re.finditer(r"\bkNative\w+Keys\[\]\s*=\s*\{(.*?)\n\};", src.text(path), re.S):
                 tables[m.group(1)] = (path, key.findall(t.group(1)))
@@ -185,7 +187,7 @@ def family_tables(src):
 
 
 def family_names(src):
-    return sorted({p.split("/")[2] for p in src.paths() if p.startswith("brgemm/families/") and p.count("/") == 3})
+    return sorted({m.group(1) for m in (re.match(FAMILY_DIR + r"[^/]+$", p) for p in src.paths()) if m})
 
 
 def key_prefix_breaks(src):
@@ -213,7 +215,7 @@ def planning_tus(src):
     machine's cost model."""
     return [p for p in src.paths() if p == "common/cost_model.cpp"
             or (p.startswith("brgemm/planner/") and p.endswith(".cpp") and p not in NOT_PLANNING)
-            or re.match(r"brgemm/families/\w+/\w+_(?:plan|cost)\.cpp$", p)]
+            or re.match(FAMILY_DIR + r"\w+_(?:plan|cost)\.cpp$", p)]
 
 
 def numerics_breaks(src):
@@ -248,7 +250,7 @@ def family_table_breaks(src):
             if path not in reach:
                 reach.add(path)
                 todo.append(path)
-    planning = re.compile(r"brgemm/planner/|brgemm/families/\w+/\w+_(?:plan|cost)\.[ch]pp$")
+    planning = re.compile(r"brgemm/planner/|" + FAMILY_DIR + r"\w+_(?:plan|cost)\.[ch]pp$")
     return ["%s: reaches native_family_plan.hpp (the planner's family table)" % p for p in sorted(reach)
             if not planning.match(p)]
 
@@ -262,15 +264,15 @@ def exec_header_breaks(src):
     for path in src.paths():
         for inc in _INCLUDE.findall(src.code(path, strings=True)):
             target = inc[len(prefix):] if inc.startswith(prefix) else ""
-            family = re.match(r"brgemm/families/(\w+)/\w+_exec\.hpp$", target)
+            family = re.match(FAMILY_DIR + r"\w+_exec\.hpp$", target)
             if family and path != EXEC_GATHER and not re.match(
-                    r"brgemm/families/%s/\w+_exec\.cpp$" % family.group(1), path):
+                    r"brgemm/families/(?:ggml/)?%s/\w+_exec\.cpp$" % family.group(1), path):
                 out.append("%s: includes %s, the per-call code of a family (only %s and the family's exec TUs)" % (
                     path, target, EXEC_GATHER))
             if target == EXEC_GATHER and path != EXEC_TU:
                 out.append("%s: includes %s (only %s)" % (path, EXEC_GATHER, EXEC_TU))
             if target == EXEC_CORE and path not in (EXEC_GATHER, EXEC_TU) and not re.match(
-                    r"brgemm/families/\w+/\w+_exec\.hpp$", path):
+                    FAMILY_DIR + r"\w+_exec\.hpp$", path):
                 out.append("%s: includes %s, the core's per-call code (only the families' exec headers, %s and %s)" % (
                     path, EXEC_CORE, EXEC_GATHER, EXEC_TU))
     return out
@@ -395,7 +397,7 @@ def ggml_name_breaks(tree):
             names = sorted({re.sub(r"\s+", "", n) for n in _GGML_NAME.findall(text)})
             if names:
                 out.append("%s: names GGML formats (%s): the code of a GGML format belongs in its module "
-                           "(formats/<fmt>/) and its family's (brgemm/families/<fmt>/), which the problem's ggml "
+                           "(formats/ggml/<fmt>/) and its family's (brgemm/families/ggml/<fmt>/), which the problem's ggml "
                            "selects" % (path, ", ".join(names)))
         if path.startswith(NATIVE) and path != NATIVE + GGML_MARK_READER:
             for m in _GGML_MARK.finditer(text):
@@ -554,7 +556,7 @@ class TestSourceRules(unittest.TestCase):
             self.assertIn(path, paths)
         # The registry reads the mark, the modules name their formats, and "no GGML format" is named anywhere.
         self.assertTrue(_GGML_MARK.search(self.tree.code(NATIVE + GGML_MARK_READER)))
-        for path in ("formats/q4_0/q4_0_format.hpp", "formats/q8_0/q8_0_format.hpp", "formats/q4_k/q4_k_format.hpp"):
+        for path in ("formats/ggml/q4_0/q4_0_format.hpp", "formats/ggml/q8_0/q8_0_format.hpp", "formats/ggml/q4_k/q4_k_format.hpp"):
             self.assertTrue(_GGML_NAME.search(self.tree.code(NATIVE + path)), path)
         self.assertIn("native_ggml_t::none", self.tree.code(NATIVE + "brgemm/planner/native_planner.hpp"))
         # The unpack sets the mark, the operator's public field, outside matmul_native.

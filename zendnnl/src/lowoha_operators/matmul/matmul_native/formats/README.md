@@ -9,8 +9,9 @@ How the kernels multiply is a compute family's (`brgemm/families/`), and
 the planning of a format on a compute family a format family's (int4, of the
 s4 format on int8); see `matmul_native/README.md`, Weight formats, compute
 families and format families. A module per GGML format the unpack normalizes
-(`q4_0/`, `q8_0/`, `q4_k/`) describes the weights of that format over the
-format they are stored as (below, The GGML formats).
+(`ggml/q4_0/`, `ggml/q8_0/`, `ggml/q4_k/`, beside their registry in `ggml/`)
+describes the weights of that format over the format they are stored as
+(below, The GGML formats).
 
 ## What a module holds
 
@@ -111,7 +112,7 @@ format's; what is the GGML format's own:
   BRGEMM serves a single call over its packs (`dense_native`: Q4_0 and Q4_K
   yes, Q8_0 not yet). Its module pins its id (`static_assert`): a tuning
   file stores it (the rule feature `ggml`).
-- `native_ggml_formats.hpp`, their registry: `kNativeGgmlFormats` in
+- `ggml/native_ggml_formats.hpp`, their registry: `kNativeGgmlFormats` in
   `native_ggml_t` order, with checks that a row is the format of its id, that
   every format has its row, that each mark is its own, that each format's
   scales and groups are of its storage format's contract and its affine
@@ -135,7 +136,7 @@ format's; what is the GGML format's own:
 
 `make_native_problem` sets the problem's `ggml` (`native_problem_t::ggml`)
 from the mark; it selects the format's planner family
-(`brgemm/families/<fmt>/`, a row of the family table after the kernels'),
+(`brgemm/families/ggml/<fmt>/`, a row of the family table after the kernels'),
 its keys and its name in the tuning file's dtype key, so each GGML format is
 planned and tuned apart from its storage format and from the others. The
 plan line of a GGML weight is its storage format's (`wei=s4` for Q4_0 and
@@ -173,7 +174,7 @@ Q4_K).
 - No file of the matmul operators (`lowoha_operators/matmul/`, group matmul
   and the unpack among them) outside the modules and the registry names a
   GGML format (`native_ggml_t::<fmt>`; `none` and `count` aside), and no
-  file of `matmul_native` but `native_ggml_formats.hpp` reads the mark
+  file of `matmul_native` but `ggml/native_ggml_formats.hpp` reads the mark
   (`pack_format::ggml_type`), which outside `matmul_native` is the
   operator's public field: code over the GGML formats reads their
   descriptors (`native_ggml`, `native_ggml_has_offset`,
@@ -262,20 +263,20 @@ so that it is tuned apart from the other types.
 2. **The enumerator**: its id in `native_ggml_t`, the next value, just
    before `count` (`common/native_types.hpp`, the one shared file it
    edits); the values are append-only, as tuning files store them.
-3. **The module folder** `formats/<fmt>/`: `<fmt>_format.hpp` with the
+3. **The module folder** `formats/ggml/<fmt>/`: `<fmt>_format.hpp` with the
    descriptor over its storage format (its name, other than every format's
    and GGML format's; `block_k` and `block_bytes`, the bytes of one block of
    a column in the pack, which the hand-back holds; its affine term, only
    over a storage format whose kernels apply it, `native_contract_t::offsets`)
    and a `static_assert` that pins its id, in `formats/CMakeLists.txt`, and
-   its row in `kNativeGgmlFormats` (`native_ggml_formats.hpp`), which checks
+   its row in `kNativeGgmlFormats` (`ggml/native_ggml_formats.hpp`), which checks
    them. Its `dense_native` turns on the native BRGEMM for its single calls;
    where its storage format's weights are rewritten in place
    (`cache.in_place`), the unpack's buffer holds the native image as the
    descriptors give it (`ggml_unpack_weight_capacity`: the storage format's
    `native_packed_bytes` at `kNativeLayoutPackNr`), so the image is written
    in place.
-4. **Its planner family** under `brgemm/families/<fmt>/`: its row of the
+4. **Its planner family** under `brgemm/families/ggml/<fmt>/`: its row of the
    family table after the other GGML formats' (`native_family_plan.cpp`),
    built on its storage format's compute family, whose kernels every route
    of the storage format must run on (`native_routes_on_family`, checked at
@@ -285,14 +286,14 @@ so that it is tuned apart from the other types.
    masks of the tuning file's named keys hold sixteen names).
 5. **Its tuner module and fixture**: the dump of the schema gives the GGML
    formats (`ggml`, with the id the tuner's rule feature takes);
-   `plan/families/<fmt>.py` and
+   `plan/families/ggml/<fmt>.py` and
    `fixtures/plan_check_<fmt>.json` of `tools/native_brgemm_tuning`, its
    files in `FAMILY_FILES` and its cases in the GGML draw (`ggml_cases` of
    `tests/plan_cases.py`).
 6. **Its tests**: its numerics against a dequantization of the GGML blocks
    and its block size (`gtests/matmul_native/test_native_brgemm_ggml.cpp`),
    its keys in `NativeConfigSchema.FamilyKeys*`, and
-   `tests/families/test_<fmt>.py` (its plans those of its storage format
+   `tests/families/ggml/test_<fmt>.py` (its plans those of its storage format
    at its keys).
 7. **The docs that name the weight types**: the dtype names of
    `docs/operator/low_overhead_operator/lowoha_matmul_operator.md` (Native

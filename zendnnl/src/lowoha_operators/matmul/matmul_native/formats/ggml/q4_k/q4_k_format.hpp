@@ -14,8 +14,8 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_FORMATS_Q4_K_Q4_K_FORMAT_HPP
-#define MATMUL_NATIVE_FORMATS_Q4_K_Q4_K_FORMAT_HPP
+#ifndef MATMUL_NATIVE_FORMATS_GGML_Q4_K_Q4_K_FORMAT_HPP
+#define MATMUL_NATIVE_FORMATS_GGML_Q4_K_Q4_K_FORMAT_HPP
 
 #include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format_desc.hpp"
@@ -42,4 +42,4 @@ static_assert(static_cast<int>(native_ggml_t::q4_k) == 3,
 } // namespace lowoha
 } // namespace zendnnl
 
-#endif // MATMUL_NATIVE_FORMATS_Q4_K_Q4_K_FORMAT_HPP
+#endif // MATMUL_NATIVE_FORMATS_GGML_Q4_K_Q4_K_FORMAT_HPP

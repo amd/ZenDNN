@@ -41,12 +41,13 @@ namespace {
 /// wei_scale[j] + beta * C into an f32, bf16 or f16 destination, ((alpha *
 /// S + beta * C + Z) * src_scale) * wei_scale[j] into an integer one; beta
 /// reads C at those columns.  Tail: only the first cols columns lie below the weight's
-/// N; beta reads no column past it.
+/// N; beta reads no column past it.  src_scale: the source scales the tile
+/// reads (native_int8_source).
 template <bool Tail>
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq")
-void finish_in_reference_order(const native_int8_call_t &call, int m0, int mr,
-        int p0, int nr, int cols, const int32_t *col_sum,
-        const float *wei_scale, float *C, int ldc) {
+void finish_in_reference_order(const native_int8_call_t &call,
+        const float *src_scale, int m0, int mr, int p0, int nr, int cols,
+        const int32_t *col_sum, const float *wei_scale, float *C, int ldc) {
     const bool scale_alpha = call.alpha != 1.0f;
     const bool beta_last
             = call.beta != 0.0f && native_int8_beta_after_scales(call.dst_dt);
@@ -58,8 +59,7 @@ void finish_in_reference_order(const native_int8_call_t &call, int m0, int mr,
         const int64_t zp = call.src_zp != nullptr
                 ? call.src_zp[call.src_zp_stride * row]
                 : 0;
-        const __m512 a
-                = _mm512_set1_ps(call.src_scale[call.src_scale_stride * row]);
+        const __m512 a = _mm512_set1_ps(src_scale[call.src_scale_stride * row]);
         const __m512i neg_zp = _mm512_set1_epi64(-zp);
         float *c = C + static_cast<size_t>(r) * ldc;
         for (int j = 0; j < nr; j += 16) {
@@ -112,6 +112,7 @@ void compute_channel_tile(const native_plan_t &plan,
     assert(out == nullptr || !w.paired);
     const size_t out_esz = out != nullptr && out->bf16 ? 2 : 4;
     const native_format_t format = native_route(call.route).format;
+    const native_int8_source_t src = native_int8_source(call);
 
     alignas(64) float scale_buf[kNativeMaxTileCols];
     alignas(64) float bias_buf[kNativeMaxTileCols];
@@ -238,9 +239,9 @@ void compute_channel_tile(const native_plan_t &plan,
                                       static_cast<uint32_t>(z) + zp_shift);
                     src_scale[r] = reference_order
                             ? 1.0f
-                            : call.src_scale[call.src_scale_stride * row];
+                            : src.scale[call.src_scale_stride * row];
                 }
-                args.A = call.A + static_cast<size_t>(m0 + i) * call.lda
+                args.A = src.A + static_cast<size_t>(m0 + i) * call.lda
                         + static_cast<size_t>(kq) * 4;
                 for (int j = 0; j < in_turn; ++j) {
                     const call_t &k = calls[j];
@@ -263,15 +264,15 @@ void compute_channel_tile(const native_plan_t &plan,
                     select_native_int8_ukernel(format, rows, nv, kernel_signed)(
                             args);
                     if (reference_order && args.last_pass && k.apart) {
-                        finish_in_reference_order<Tail>(call, m0 + i, rows,
-                                k.p0, 16, 16, k.col_sum, k.col_scale, args.C,
-                                ldc);
-                        finish_in_reference_order<Tail>(call, m0 + i, rows,
-                                k.p1, 16, 16, k.col_sum + 16, k.col_scale + 16,
-                                args.C + 16, ldc);
+                        finish_in_reference_order<Tail>(call, src.scale, m0 + i,
+                                rows, k.p0, 16, 16, k.col_sum, k.col_scale,
+                                args.C, ldc);
+                        finish_in_reference_order<Tail>(call, src.scale, m0 + i,
+                                rows, k.p1, 16, 16, k.col_sum + 16,
+                                k.col_scale + 16, args.C + 16, ldc);
                     } else if (reference_order && args.last_pass) {
-                        finish_in_reference_order<Tail>(call, m0 + i, rows,
-                                k.p0, cw, k.cols, k.col_sum, k.col_scale,
+                        finish_in_reference_order<Tail>(call, src.scale, m0 + i,
+                                rows, k.p0, cw, k.cols, k.col_sum, k.col_scale,
                                 args.C, ldc);
                     }
                 }

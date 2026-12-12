@@ -38,6 +38,7 @@ target_sources(gtests
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int8.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int8_group.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int8_scales.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int8_fused_dq.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_ggml.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_int4.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_native_brgemm_epilogue.cpp

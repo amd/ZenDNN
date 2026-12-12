@@ -1,4 +1,4 @@
-# `families/q8_0/`: the Q8_0 module
+# `families/ggml/q8_0/`: the Q8_0 module
 
 The calls over a GGML Q8_0 weight that the unpack normalized
 (`lowoha_operators/matmul/ggml_weight_unpack.cpp`) and marked
@@ -6,7 +6,7 @@ The calls over a GGML Q8_0 weight that the unpack normalized
 scales per group of 32 along K, on the INT8 tile and the INT8 kernels, as
 the calls of the s8 format (`families/int8/`). A dense Q8_0 call goes to the
 default route, as before; the family plans the marked calls that reach the
-native BRGEMM. The GGML format is its module in `formats/q8_0/` over the
+native BRGEMM. The GGML format is its module in `formats/ggml/q8_0/` over the
 storage format `formats/s8/`. It builds on the INT8 module. How the core
 calls a module: `matmul_native/README.md`.
 
@@ -30,6 +30,6 @@ prefix `q8_0_` (`matmul_native/README.md`, The keys).
 
 The numerics of a marked Q8_0 weight against a dequantization of the GGML
 blocks in `gtests/matmul_native/test_native_brgemm_ggml.cpp`. The tuner's
-module `tools/native_brgemm_tuning/plan/families/q8_0.py` (`BUILDS_ON`
-int8), its tests `tests/families/test_q8_0.py` and its fixture
+module `tools/native_brgemm_tuning/plan/families/ggml/q8_0.py` (`BUILDS_ON`
+int8), its tests `tests/families/ggml/test_q8_0.py` and its fixture
 `fixtures/plan_check_q8_0.json`, of the GGML draw.

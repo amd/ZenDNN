@@ -151,21 +151,36 @@ struct native_team_step_t {
     const void *ctx = nullptr;
 };
 
+/// A step of a team region before any unit: run(ctx, i, n) on each worker
+/// i of the region's n workers, before its first unit; with all, on every
+/// thread i of the region's n threads (also those that run no unit), after
+/// which they meet at a barrier before any of them runs a unit.
+struct native_entry_step_t {
+    void (*run)(const void *ctx, int i, int n) = nullptr;
+    const void *ctx = nullptr;
+    bool all = false;
+};
+
 /// The call's OpenMP team: a region of team threads, the caller's team, of
 /// which the first workers (at most the threads the runtime gives) run the
 /// units of part, worker tid of workers, with their thread-local scratch of
 /// scratch_floats floats; the other threads only meet them at the end of the
 /// region.  Opening every region with the caller's team keeps one team size
-/// across calls, so the runtime never resizes its team between them.  One
-/// worker or a team of 1 runs inline.  team_used, when set, receives the
+/// across calls, so the runtime never resizes its team between them.  A
+/// team of 1, or one worker without a step of all the threads, runs inline;
+/// one worker with such a step opens the region, so that every thread of
+/// the team runs the step.  team_used, when set, receives the
 /// threads of the region (1 inline).  after, when set, runs on every thread
 /// of the region (inline: once, 0 of 1) after a barrier past every unit.
-/// Fails when a worker gets no scratch, after the other workers ran their
-/// units.
+/// before, when set, runs before the units (inline: once, 0 of 1): on each
+/// worker once it has its scratch, or with all on every thread of the
+/// region and then a barrier.  Fails when a worker gets no scratch, after
+/// the other workers ran their units.
 template <typename Tile>
 status_t native_run_cpu_team(const native_partition_t &part, int workers,
         int team, size_t scratch_floats, Tile &&tile, int *team_used = nullptr,
-        const native_team_step_t *after = nullptr);
+        const native_team_step_t *after = nullptr,
+        const native_entry_step_t *before = nullptr);
 
 /// The first of worker w's tiles of a superblock of n tiles over workers
 /// workers whose n % workers left-over tiles go to the workers from first
@@ -284,33 +299,44 @@ void native_partition_t::for_each(
 template <typename Tile>
 status_t native_run_cpu_team(const native_partition_t &part, int workers,
         int team, size_t scratch_floats, Tile &&tile, int *team_used,
-        const native_team_step_t *after) {
+        const native_team_step_t *after, const native_entry_step_t *before) {
     std::atomic<bool> no_scratch {false};
     // The counters of a blocks run; the static schedules leave them unset.
     native_unit_deal_t deal;
     if (part.kind(workers) == native_partition_kind_t::blocks)
         part.deal(std::max(1, workers), deal);
+    const native_entry_step_t *const each
+            = before != nullptr && !before->all ? before : nullptr;
+    const native_entry_step_t *const all
+            = before != nullptr && before->all ? before : nullptr;
     auto run = [&](int w, int n) {
         float *acc = native_thread_scratch(scratch_floats);
         if (acc == nullptr) {
             no_scratch.store(true, std::memory_order_relaxed);
             return;
         }
+        if (each != nullptr) each->run(each->ctx, w, n);
         part.for_each(w, n, [&](const native_work_unit_t &u) { tile(u, acc); },
                 &deal);
     };
-    if (workers <= 1 || team <= 1) {
+    const int wk = std::max(1, workers);
+    if (team <= 1 || (wk <= 1 && all == nullptr)) {
+        if (all != nullptr) all->run(all->ctx, 0, 1);
         run(0, 1);
         if (team_used != nullptr) *team_used = 1;
         if (after != nullptr && !no_scratch.load(std::memory_order_relaxed))
             after->run(after->ctx, 0, 1);
     } else {
-        const int threads = std::max(workers, team);
+        const int threads = std::max(wk, team);
 #pragma omp parallel num_threads(threads)
         {
             const int given = omp_get_num_threads();
-            const int n = std::min(workers, given);
+            const int n = std::min(wk, given);
             const int tid = omp_get_thread_num();
+            if (all != nullptr) {
+                all->run(all->ctx, tid, given);
+#pragma omp barrier
+            }
             if (tid < n) run(tid, n);
             if (tid == 0 && team_used != nullptr) *team_used = given;
             if (after != nullptr) {

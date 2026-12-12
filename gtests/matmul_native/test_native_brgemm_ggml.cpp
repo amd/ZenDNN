@@ -43,7 +43,7 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 #include "matmul_native/families/native_int8_fields.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
 
@@ -844,12 +844,15 @@ TEST(NativeBrgemmGgml, EachFamilyPlansAsItsStorageFormatAtEqualKeys) {
                             const nat::native_problem_t plain
                                     = problem(wei, 0, M, N, K, threads, f32);
                             ASSERT_EQ(marked.ggml, k.ggml);
+                            // But a GGML weight's calls quantize their
+                            // source before the tile region.
+                            nat::native_plan_t twin
+                                    = nat::heuristic_plan(plain, u, storage);
+                            twin.int8.dq = nat::native_int8_dq_t::separate;
                             EXPECT_EQ(plan_text(nat::heuristic_plan(
                                                         marked, u, own),
                                               marked),
-                                    plan_text(nat::heuristic_plan(
-                                                      plain, u, storage),
-                                            plain))
+                                    plan_text(twin, plain))
                                     << g.name << " " << s.first << " M=" << M
                                     << " N=" << N << " K=" << K
                                     << " threads=" << threads;

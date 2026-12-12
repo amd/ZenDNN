@@ -31,7 +31,7 @@
 #include "ggml_weight_unpack.hpp"
 #include "lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
 #else

@@ -649,16 +649,17 @@ def parse_machine(text: str) -> Tuple[Any, ...]:
     return v[0], v[1], v[2], v[3], v[4], items
 
 
-def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = True) -> str:
+def plan_line(p: Problem, q: Plan, valid: bool, m1: bool = False, sb: bool = True, dq: bool = True) -> str:
     """The dump's line of plan q of p: the INT8 tile's fields for a plan of the INT8 tile (a quantized weight)
     only; with m1 (a config that names a key of an M = 1 call) the GEMV kernels of the call, whether it runs on
     the calling thread and on the GEMV kernels its threads and blocks per kernel call.  Without sb (a build
-    before the superblocks, whose dump has no sb_blocks) the line has no sb_blocks."""
+    before the superblocks, whose dump has no sb_blocks) the line has no sb_blocks, and without dq (a build
+    before the quantization of the source in the tile region, dq_build) no dq."""
     int8 = (" rows=%d/%d cw=%d wide=%d u8=%d budget=%d quads=%d direct=%d dequant_bias=%d "
-            "scheme=%s" % (
+            "scheme=%s%s" % (
                 q.int8_rows_nv1, q.int8_rows_nv2, q.int8_cw_mask, q.int8_wide_rows, q.int8_src_u8,
                 q.int8_pass_budget, q.int8_pass_quads, q.int8_direct_store,
-                q.int8_bias_in_dequant, q.int8_scheme) if p.int8 else "")
+                q.int8_bias_in_dequant, q.int8_scheme, " dq=%s" % q.int8_dq if dq else "") if p.int8 else "")
     line = ("n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s threads=%d col_groups=%d unit_tiles=%d "
             "domain_threads=%d row_unit=%d traversal=%s%s scratch=%d%s copy_block=%d copy_par_min=%d valid=%d" % (
                 p.plan_n, q.nr, q.mr, q.mb, q.m_blocks, q.n_tiles, q.kc, q.kind, q.threads, q.col_groups,
@@ -682,7 +683,13 @@ def tuner_line(c: Case, schema: Any, model: str = "") -> str:
     u = c.uarch(model)
     q = heuristic_plan(p, u, params_from_config(cfg, schema), schema)
     return plan_line(p, q, validate_plan(q, p, schema) is None, any(k in cfg for k, _ in GEMV_KEYS),
-                     any_team_build(schema))
+                     any_team_build(schema), dq_build(schema))
+
+
+def dq_build(schema: Any) -> bool:
+    """Whether the schema's build quantizes a source in the tile region (its key int8_dq_fuse), whose dump then
+    names the mode of each INT8 plan (dq)."""
+    return "int8_dq_fuse" in schema.key_map
 
 
 def normalized(line: str) -> str:
@@ -772,13 +779,13 @@ FAMILY_FILES = {
              TUNER + "plan/families/int8.py"),
     "int4": (LIBRARY + "brgemm/families/int4/", LIBRARY + "formats/s4/",
              LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/int4.py"),
-    "q4_0": (LIBRARY + "brgemm/families/q4_0/", LIBRARY + "formats/q4_0/", LIBRARY + "formats/s4/",
-             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/q4_0.py"),
-    "q8_0": (LIBRARY + "brgemm/families/q8_0/", LIBRARY + "formats/q8_0/", LIBRARY + "formats/s8/",
+    "q4_0": (LIBRARY + "brgemm/families/ggml/q4_0/", LIBRARY + "formats/ggml/q4_0/", LIBRARY + "formats/s4/",
+             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/ggml/q4_0.py"),
+    "q8_0": (LIBRARY + "brgemm/families/ggml/q8_0/", LIBRARY + "formats/ggml/q8_0/", LIBRARY + "formats/s8/",
              LIBRARY + "brgemm/kernel/int8/native_int8_ukernel.", LIBRARY + "brgemm/kernel/gemv/native_gemv_int8.cpp",
-             TUNER + "plan/families/q8_0.py"),
-    "q4_k": (LIBRARY + "brgemm/families/q4_k/", LIBRARY + "formats/q4_k/", LIBRARY + "formats/s4/",
-             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/q4_k.py"),
+             TUNER + "plan/families/ggml/q8_0.py"),
+    "q4_k": (LIBRARY + "brgemm/families/ggml/q4_k/", LIBRARY + "formats/ggml/q4_k/", LIBRARY + "formats/s4/",
+             LIBRARY + "brgemm/kernel/int8/native_int4_ukernel.", TUNER + "plan/families/ggml/q4_k.py"),
 }
 # The schema fixture, whose change counts for the families whose keys or formats' entries (but for their routes
 # and DRAWN fields) it changes alone (schema_parts).
@@ -793,7 +800,7 @@ SCHEMA_FIXTURE = TUNER + "fixtures/schema_dump.json"
 # plan.
 CORE_FILES = (LIBRARY + "brgemm/planner/", LIBRARY + "brgemm/kernel/", LIBRARY + "brgemm/families/",
               LIBRARY + "common/", LIBRARY + "formats/native_formats.hpp", LIBRARY + "formats/native_decodes.hpp",
-              LIBRARY + "formats/native_ggml_formats.hpp", LIBRARY + "native_layout_policy.",
+              LIBRARY + "formats/ggml/native_ggml_formats.hpp", LIBRARY + "native_layout_policy.",
               LIBRARY + "brgemm/looper/native_exec_traits.hpp", LIBRARY + "brgemm/looper/native_family_traits.hpp",
               TUNER + "__init__.py", TUNER + "plan/", TUNER + "cost/", TUNER + "schema.py", TUNER + "problems.py",
               TUNER + "candidates.py", TUNER + "tests/plan_cases.py", TUNER + "plan_dump/",

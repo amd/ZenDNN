@@ -188,6 +188,7 @@ inline const char *plan_diff(
     if (a.int8.direct_store != b.int8.direct_store) return "int8_direct_store";
     if (a.int8.bias_in_dequant != b.int8.bias_in_dequant)
         return "int8_bias_in_dequant";
+    if (a.int8.dq != b.int8.dq) return "int8_dq";
     if (a.copy_block != b.copy_block) return "copy_block";
     if (a.copy_par_min != b.copy_par_min) return "copy_par_min";
     if (a.sources != b.sources) return "sources";

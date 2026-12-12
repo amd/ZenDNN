@@ -26,7 +26,7 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_planner.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 
 namespace zendnnl {
 namespace lowoha {

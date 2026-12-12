@@ -366,8 +366,9 @@ class TestFixtureIsolation(unittest.TestCase):
         breaks = plan_cases.isolation_breaks
         planned = {"bf16": ["bf16"], "f32": ["f32"], "f16": ["f16"], "s8": ["int8", "q8_0"],
                    "s4": ["int4", "q4_0", "q4_k"], "q4_0": ["q4_0"], "q8_0": ["q8_0"], "q4_k": ["q4_k"]}
+        ggml = {g["name"] for g in fixture_tables()["ggml"]}
         for fmt, families in planned.items():
-            path = self.M + "formats/%s/%s_format.hpp" % (fmt, fmt)
+            path = self.M + "formats/%s%s/%s_format.hpp" % ("ggml/" if fmt in ggml else "", fmt, fmt)
             self.assertEqual(plan_cases.changed_parts([path]), (False, families, []), path)
         s4 = self.M + "formats/s4/s4_format.hpp"
         self.assertEqual(breaks([s4, self.fixture("int4")]), [])
@@ -379,7 +380,7 @@ class TestFixtureIsolation(unittest.TestCase):
                          [])
         every = [self.fixture(f) for f in plan_cases.FAMILIES]
         for core in (self.M + "formats/native_formats.hpp", self.M + "formats/native_decodes.hpp",
-                     self.M + "formats/native_ggml_formats.hpp",
+                     self.M + "formats/ggml/native_ggml_formats.hpp",
                      self.M + "brgemm/kernel/native_decode.hpp", self.M + "common/native_format_desc.hpp",
                      self.M + "formats/CMakeLists.txt"):
             self.assertEqual(plan_cases.changed_parts([core]), (True, [], []), core)
@@ -449,8 +450,8 @@ class TestFixtureIsolation(unittest.TestCase):
         # the family (and of the families that build on it); the table that gathers the rows is the core's.
         breaks = plan_cases.isolation_breaks
         rows = {"bf16": "bf16/bf16_plan.hpp", "int8": "int8/int8_plan.hpp", "int4": "int4/int4_plan.hpp",
-                "f16": "f16/f16_plan.hpp", "q4_0": "q4_0/q4_0_plan.hpp", "q8_0": "q8_0/q8_0_plan.hpp",
-                "q4_k": "q4_k/q4_k_plan.hpp"}
+                "f16": "f16/f16_plan.hpp", "q4_0": "ggml/q4_0/q4_0_plan.hpp", "q8_0": "ggml/q8_0/q8_0_plan.hpp",
+                "q4_k": "ggml/q4_k/q4_k_plan.hpp"}
         for family, header in rows.items():
             path = self.M + "brgemm/families/" + header
             self.assertEqual(plan_cases.changed_parts([path]), (False, [family], []), path)
@@ -492,7 +493,8 @@ class TestFixtureIsolation(unittest.TestCase):
         include = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
         todo = [os.path.join(repo, self.T, "plan_dump", "plan_dump.cpp")]
         for pattern in ("brgemm/planner/*.cpp", "brgemm/families/*/*_plan.cpp", "brgemm/families/*/*_cost.cpp",
-                        "brgemm/families/*/*_keys.cpp"):
+                        "brgemm/families/*/*_keys.cpp", "brgemm/families/ggml/*/*_plan.cpp",
+                        "brgemm/families/ggml/*/*_keys.cpp"):
             todo += glob.glob(os.path.join(repo, self.M, pattern))
         seen = set()
         while todo:
@@ -520,20 +522,26 @@ class TestFixtureIsolation(unittest.TestCase):
             self.skipTest("the tuner outside its repository")
         self.assertEqual(list(plan_cases.FAMILY_FILES), list(plan_cases.FAMILIES))
         for family, paths in plan_cases.FAMILY_FILES.items():
-            self.assertIn(self.T + "plan/families/%s.py" % family, paths)
+            module = os.path.relpath(plan_cases.FAMILY_MODULE[family].__file__, repo).replace(os.sep, "/")
+            self.assertIn(module, paths)
             for path in paths:
                 if "/kernel/" in path or "/formats/" in path or path.startswith(self.T):
                     where, prefix = os.path.split(os.path.join(repo, path))
                     self.assertTrue(any(name.startswith(prefix) for name in os.listdir(where)), path)
         formats = os.path.join(repo, self.M, "formats")
-        modules = sorted(d for d in os.listdir(formats) if os.path.isdir(os.path.join(formats, d)))
+        group = os.path.join(formats, "ggml")
+        modules = sorted(d for d in os.listdir(formats) if os.path.isdir(os.path.join(formats, d)) and d != "ggml")
+        modules += sorted("ggml/" + d for d in os.listdir(group) if os.path.isdir(os.path.join(group, d)))
         self.assertIn("s4", modules)
         ggml = {g["name"]: g for g in fixture_tables()["ggml"]}
+        # The GGML formats' modules are the folders of the group ggml/, one a format.
+        self.assertEqual([m for m in modules if m.startswith("ggml/")], sorted("ggml/" + n for n in ggml))
         for module in modules:
             folder = self.M + "formats/%s/" % module
+            name = module.rsplit("/", 1)[-1]
             owners = [f for f, paths in plan_cases.FAMILY_FILES.items() if folder in paths]
-            own = ggml[module]["family"] if module in ggml else plan_cases.family_of(module)
-            want = sorted({own} | {g["family"] for g in ggml.values() if g["storage"] == module},
+            own = ggml[name]["family"] if name in ggml else plan_cases.family_of(name)
+            want = sorted({own} | {g["family"] for g in ggml.values() if g["storage"] == name},
                           key=plan_cases.FAMILIES.index)
             self.assertEqual(owners, want, "%s is the files of the families that plan its weights" % folder)
 

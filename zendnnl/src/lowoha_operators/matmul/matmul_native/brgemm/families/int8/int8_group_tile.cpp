@@ -58,13 +58,15 @@ constexpr unit_scales_t kUnitScales;
 /// Applies alpha, the scales and beta one rounding at a time, in the reference
 /// algorithm's order: (alpha * S) * scale[j] + beta * C into an f32, bf16 or
 /// f16 destination, (alpha * S + beta * C) * scale[j] into an integer one; with
-/// RowScale the source scale of row m (call.src_scale) applies before scale[j];
-/// beta reads C at those columns.  Tail: only the first cols columns lie below
-/// the weight's N; beta reads no column past it.
+/// RowScale the source scale of row m (src_scale, the tile's source scales,
+/// native_int8_source) applies before scale[j]; beta reads C at those
+/// columns.  Tail: only the first cols columns lie below the weight's N; beta
+/// reads no column past it.
 template <bool Tail, bool RowScale>
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq")
-void finish_after_groups(const native_int8_call_t &call, int m0, int mr, int p0,
-        int nr, int cols, const float *scale, float *C, int ldc) {
+void finish_after_groups(const native_int8_call_t &call, const float *src_scale,
+        int m0, int mr, int p0, int nr, int cols, const float *scale, float *C,
+        int ldc) {
     const bool scale_alpha = call.alpha != 1.0f;
     const bool beta_last
             = call.beta != 0.0f && native_int8_beta_after_scales(call.dst_dt);
@@ -83,9 +85,8 @@ void finish_after_groups(const native_int8_call_t &call, int m0, int mr, int p0,
                                 call, m0 + r, p0 + j, cols - j, beta));
             if constexpr (RowScale)
                 v = _mm512_mul_ps(v,
-                        _mm512_set1_ps(
-                                call.src_scale[static_cast<size_t>(m0 + r)
-                                        * call.src_scale_stride]));
+                        _mm512_set1_ps(src_scale[static_cast<size_t>(m0 + r)
+                                * call.src_scale_stride]));
             if (beta_last)
                 v = _mm512_add_ps(
                         avx512_mul_unfused(v, _mm512_loadu_ps(scale + j)),
@@ -103,15 +104,15 @@ void finish_after_groups(const native_int8_call_t &call, int m0, int mr, int p0,
 /// into scale_buf.
 template <bool Tail, bool RowScale>
 void finish_call_after_groups(const native_int8_call_t &call,
-        const native_weight_view_t &w, int m0, int mr, int p0, int p1, int cw,
-        int cols, float *scale_buf, float *C, int ldc) {
+        const float *src_scale, const native_weight_view_t &w, int m0, int mr,
+        int p0, int p1, int cw, int cols, float *scale_buf, float *C, int ldc) {
     if (second_apart(w, cw / 16, p0, p1)) {
         const float *scale = column_values_apart(call.wei_scale,
                 call.wei_scale_type, call.wei_scale_stride, p0, p1, scale_buf);
         finish_after_groups<Tail, RowScale>(
-                call, m0, mr, p0, 16, 16, scale, C, ldc);
+                call, src_scale, m0, mr, p0, 16, 16, scale, C, ldc);
         finish_after_groups<Tail, RowScale>(
-                call, m0, mr, p1, 16, 16, scale + 16, C + 16, ldc);
+                call, src_scale, m0, mr, p1, 16, 16, scale + 16, C + 16, ldc);
         return;
     }
     const float *scale = Tail && cols < cw
@@ -120,7 +121,7 @@ void finish_call_after_groups(const native_int8_call_t &call,
             : column_values(call.wei_scale, call.wei_scale_type,
                       call.wei_scale_stride, p0, cw, scale_buf);
     finish_after_groups<Tail, RowScale>(
-            call, m0, mr, p0, cw, cols, scale, C, ldc);
+            call, src_scale, m0, mr, p0, cw, cols, scale, C, ldc);
 }
 
 } // namespace
@@ -175,6 +176,7 @@ void compute_group_tile(const native_plan_t &plan,
     // An s8 source has the shifts of its rows; a u8 source its zero point.
     const bool src_u8 = !call.src_signed;
     if (!src_u8) ready_group_shifts(call, m0, mr);
+    const native_int8_source_t src = native_int8_source(call);
     // The scales are read in place, in their own type, in batches of
     // native_int8_group_span groups; C carries the sum between batches.
     // Weight scales that apply after the groups leave the groups unit
@@ -269,10 +271,10 @@ void compute_group_tile(const native_plan_t &plan,
             for (int k = 0, i = 0; k < calls; ++k) {
                 const int rows = mr / calls + (k < mr % calls ? 1 : 0);
                 const size_t row = static_cast<size_t>(m0 + i);
-                args.A = call.A + row * call.lda + g0 * args.a_step;
-                args.shift = src_u8 ? nullptr
-                                    : call.group_shift + row * call.groups + g0;
-                args.src_scale = call.src_scale + call.src_scale_stride * row
+                args.A = src.A + row * call.lda + g0 * args.a_step;
+                args.shift
+                        = src_u8 ? nullptr : src.shift + row * call.groups + g0;
+                args.src_scale = src.scale + call.src_scale_stride * row
                         + static_cast<size_t>(call.src_scale_group_stride) * g0;
                 for (int j = 0; j < in_turn; ++j) {
                     const call_t &t = turn[j];
@@ -297,8 +299,8 @@ void compute_group_tile(const native_plan_t &plan,
         }
         if (unit_scales)
             for (int j = 0; j < in_turn; ++j)
-                finish_call_after_groups<Tail, false>(call, w, m0, mr,
-                        turn[j].p0, turn[j].p1, cw, cols, scale_buf,
+                finish_call_after_groups<Tail, false>(call, src.scale, w, m0,
+                        mr, turn[j].p0, turn[j].p1, cw, cols, scale_buf,
                         C + c + j * cw, ldc);
         c += in_turn * cw;
     }
@@ -309,16 +311,17 @@ void finish_int8_tile_after_groups(const native_plan_t &plan,
         int mr, int n0, int nr, float *C, int ldc) {
     assert(call.scales_after_groups);
     alignas(64) float scale_buf[kMaxTileNr];
+    const float *const src_scale = native_int8_source(call).scale;
     for (int c = 0; c < nr;) {
         const int cw = native_int8_col_width(plan, nr - c);
         const int p0 = w.tile_col(n0, nr, c);
         const int p1 = second_col(w, n0, nr, c, cw / 16, p0);
         if (native_on_family<native_kernel_kind_t::int4>(call.route))
-            finish_call_after_groups<false, true>(
-                    call, w, m0, mr, p0, p1, cw, cw, scale_buf, C + c, ldc);
+            finish_call_after_groups<false, true>(call, src_scale, w, m0, mr,
+                    p0, p1, cw, cw, scale_buf, C + c, ldc);
         else
-            finish_call_after_groups<false, false>(
-                    call, w, m0, mr, p0, p1, cw, cw, scale_buf, C + c, ldc);
+            finish_call_after_groups<false, false>(call, src_scale, w, m0, mr,
+                    p0, p1, cw, cw, scale_buf, C + c, ldc);
         c += cw;
     }
 }
@@ -345,6 +348,7 @@ void compute_int4_group_tile(const native_plan_t &plan,
         const native_int8_out_t *out) {
     assert(call.src_signed);
     ready_group_shifts(call, m0, mr);
+    const native_int8_source_t src = native_int8_source(call);
     // The scales are read in place, in their own type, in batches of
     // native_int8_group_span groups; C carries the sum between batches; the
     // fused order takes a source scale per row after the last, and source
@@ -485,12 +489,12 @@ void compute_int4_group_tile(const native_plan_t &plan,
                 for (int k = 0, i = 0; k < calls; ++k) {
                     const int rows = mr / calls + (k < mr % calls ? 1 : 0);
                     const size_t row = static_cast<size_t>(m0 + i);
-                    args.A = call.A + row * call.lda + g0 * args.a_step
+                    args.A = src.A + row * call.lda + g0 * args.a_step
                             + static_cast<size_t>(k0) * 4;
-                    args.shift = call.group_shift + row * call.groups + g0;
+                    args.shift = src.shift + row * call.groups + g0;
                     args.src_scale = unit_scales
                             ? kUnitScales.v
-                            : call.src_scale + call.src_scale_stride * row
+                            : src.scale + call.src_scale_stride * row
                                     + static_cast<size_t>(
                                               call.src_scale_group_stride)
                                             * g0;
@@ -534,7 +538,7 @@ void compute_int4_group_tile(const native_plan_t &plan,
         }
         if (unit_scales)
             for (int j = 0; j < in_turn; ++j)
-                finish_call_after_groups<Tail, true>(call, w, m0, mr,
+                finish_call_after_groups<Tail, true>(call, src.scale, w, m0, mr,
                         turn[j].p0, turn[j].p1, cw, cols, scale_buf,
                         C + c + j * cw, ldc);
         c += in_turn * cw;

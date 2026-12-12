@@ -17,7 +17,7 @@
 #ifndef MATMUL_NATIVE_FAMILIES_NATIVE_Q4_0_KEY_DOCS_HPP
 #define MATMUL_NATIVE_FAMILIES_NATIVE_Q4_0_KEY_DOCS_HPP
 
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_0/q4_0_keys.hpp"
 #include "matmul_native/native_key_docs.hpp"
 
 namespace native_brgemm_test {

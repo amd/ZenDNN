@@ -40,7 +40,7 @@ class TestLibraryPlans(LibraryPlans, unittest.TestCase):
 class TestTable(FamilyTable, unittest.TestCase):
     """The family's rows of the core's table (FAMILY: kNativeFamilyPlans) and its keys."""
 
-    FAMILY, KEY_COUNT = "int8", 11
+    FAMILY, KEY_COUNT = "int8", 13
 
     def test_its_rows(self):
         family = families.int8
@@ -254,9 +254,10 @@ class TestInt8Rules(unittest.TestCase):
         # A line without them is one of a plan without them.
         self.assertEqual(PL.compare_with_log(
             plan_of("int8_wide_min_m=0,int8_u8_src=0", p, wide), p, off), [])
+        # The u8 view takes the call's source quantization out of its tile region (dq_taken).
         self.assertEqual(PL.compare_with_log(base, p, off),
-                         ["nr: model 64, log 32", "tiles: model 64, log 128", "int8_wide: model 6, log 0",
-                          "int8_src: model u8, log s8"])
+                         ["nr: model 64, log 32", "tiles: model 64, log 128", "int8_dq: model separate, log shared",
+                          "int8_wide: model 6, log 0", "int8_src: model u8, log s8"])
 
     def test_step_floor_counts_the_kernels_sets(self):
         only = "cm_call_cycles=0,cm_tall_pct=0,cm_l2_bytes=4096,cm_l3_cycles=0"
@@ -330,6 +331,95 @@ class TestInt8Rules(unittest.TestCase):
         self.assertEqual(len(C.unique([widened, wide], sp)), 2)
         d = C.Space(Problem("s8", 8, 4096, 4096, epilogue="gated"), SCHEMA, DOMAINS8)
         self.assertEqual(d.make({}).sig, d.make({"nr": 64}).sig)
+
+
+class TestSourceQuantization(unittest.TestCase):
+    """Where a call quantizes a bf16 / f32 source per token (Plan.int8_dq, int8_dq_fuse and int8_dq_fuse_max_m),
+    as the library's NativeBrgemmInt8FusedDqRule states it."""
+
+    def test_the_mode_a_call_takes(self):
+        # As the library's call takes it (native_int8_fuses_dq) and its line names it (int8_dq): the plan's mode,
+        # else separate where the region cannot take the source whatever the plan: the u8 view of a per-channel
+        # plan, a K of part of a weight word.  The logged fields compare it, and the signature follows it.
+        p = Problem("s8", 8, 4096, 4096)
+        q = builtin(p)
+        self.assertEqual((q.int8_dq, int8.dq_taken(q, p), PL.plan_log_fields(q, p)["int8_dq"]),
+                         ("shared", "shared", "shared"))
+        self.assertIn("int8_dq", PL.LOG_PLAN_FIELDS)
+        u8 = dataclasses.replace(q, int8_src_u8=True)
+        self.assertEqual(int8.dq_taken(u8, p), "separate")
+        self.assertEqual(len({PL.effective_signature(dataclasses.replace(u8, int8_dq=m), p)
+                              for m in ("separate", "worker", "shared")}), 1)
+        self.assertEqual(len({PL.effective_signature(dataclasses.replace(q, int8_dq=m), p)
+                              for m in ("separate", "worker", "shared")}), 3)
+        odd = Problem("s8", 8, 4096, 4094)
+        self.assertEqual(int8.dq_taken(dataclasses.replace(builtin(odd), int8_dq="shared"), odd), "separate")
+        # A source the call does not quantize: no int8_dq on its line.
+        pre = Problem("s8", 8, 4096, 4096, src="s8")
+        self.assertNotIn("int8_dq", PL.plan_log_fields(builtin(pre), pre))
+        # A source the library does not quantize (an integer one, whatever its dynamic flag): separate, no int8_dq.
+        ints = Problem("s8", 8, 4096, 4096, src="s8", dynamic=True)
+        self.assertEqual(builtin(ints).int8_dq, "separate")
+        self.assertNotIn("int8_dq", PL.plan_log_fields(builtin(ints), ints))
+        # A fused call reads its source in place: the copy settings leave its signature, not a separate call's.
+        self.assertEqual(len({PL.effective_signature(dataclasses.replace(q, copy_block=b, copy_par_min=c), p)
+                              for b in (16, 64) for c in (0, 1 << 30)}), 1)
+        sep = dataclasses.replace(q, int8_dq="separate")
+        self.assertEqual(len({PL.effective_signature(dataclasses.replace(sep, copy_block=b), p) for b in (16, 64)}), 2)
+        # An override of the mode alone is not the built-in plan.
+        self.assertNotEqual(PL.plan_log_fields(plan_of("int8_dq_fuse=0", p), p), PL.plan_log_fields(q, p))
+
+    def test_the_rule_and_the_keys(self):
+        self.assertEqual(int8.DQ_FUSE_MAX_M, 256)
+        s4 = {"s4g": dict(group=128, scale_bytes=2), "s4one": dict(group=0, scale_bytes=2)}
+        for dtype in ("s8", "s4g", "s4one"):
+            for k in (512, 2048, 4096, 14336):
+                for m in range(1, 265):
+                    extra = dict(s4[dtype], group=s4[dtype]["group"] or k) if dtype in s4 else {}
+                    p = Problem("s4" if dtype in s4 else "s8", m, 4096, k, **extra)
+                    rule = "shared" if 2 <= m <= 256 else "separate"
+                    self.assertEqual(builtin(p).int8_dq, rule, p)
+                    forced = 2 <= m <= 128
+                    self.assertEqual(rules_off(p, int8_dq_fuse=0).int8_dq, "separate", p)
+                    self.assertEqual(rules_off(p, int8_dq_fuse=1, int8_dq_fuse_max_m=128).int8_dq,
+                                     "worker" if forced else "separate", p)
+                    self.assertEqual(plan_of("int8_dq_fuse=2,int8_dq_fuse_max_m=128", p).int8_dq,
+                                     "shared" if forced else "separate", p)
+                    self.assertEqual(plan_of("int8_dq_fuse_max_m=0", p).int8_dq, "separate", p)
+                    self.assertEqual(plan_of("int8_dq_fuse_max_m=16", p).int8_dq,
+                                     rule if m <= 16 else "separate", p)
+        # A source the call does not quantize, a transposed one, a per-group s8 weight, a GGML weight and a
+        # float weight: none, whatever the keys say.
+        forced = "int8_dq_fuse=2"
+        for p in (Problem("s8", 8, 4096, 4096, src="s8"), Problem("s8", 8, 4096, 4096, trans_a=True),
+                  Problem("s8", 8, 4096, 4096, int8_scheme="per_group"), Problem("q4_0", 8, 4096, 4096),
+                  Problem("q8_0", 8, 4096, 4096), Problem("bf16", 8, 4096, 4096)):
+            self.assertEqual(plan_of(forced, p).int8_dq, "separate", p)
+        # The team does not move it, and every mode keeps the plan's other fields.
+        for threads in (1, 2, 7, 128):
+            p = Problem("s8", 8, 4096, 4096, threads=threads)
+            self.assertEqual(builtin(p).int8_dq, "shared", threads)
+            self.assertEqual(dataclasses.replace(plan_of("int8_dq_fuse=1", p), int8_dq=builtin(p).int8_dq),
+                             plan_of("", p))
+        # A build without the keys quantizes first.
+        before = type(SCHEMA)(dict(SCHEMA.doc, keys=[k for k in SCHEMA.doc["keys"]
+                                                    if not k["name"].startswith("int8_dq_fuse")]), "before")
+        self.assertEqual(PL.builtin_plan(Problem("s8", 8, 4096, 4096), UARCH, before).int8_dq, "separate")
+
+    def test_the_mode_is_part_of_the_work(self):
+        # Each mode is a plan of its own to the search, which tries every one and the problem's rows as the
+        # bound; the features tell them apart.
+        p = Problem("s8", 32, 4096, 4096)
+        sp = C.Space(p, SCHEMA, DOMAINS8)
+        cands = [sp.make({"int8_dq_fuse": v}) for v in (0, 1, 2)]
+        self.assertEqual([c.plan.int8_dq for c in cands], ["separate", "worker", "shared"])
+        self.assertEqual(sp.make({}).sig, cands[2].sig)
+        self.assertEqual(len(C.unique(cands, sp)), 2)
+        self.assertEqual([PL.plan_features(c.plan, p)["int8_dq"] for c in cands], [0.0, 1.0, 2.0])
+        self.assertEqual(C.value_choices("int8_dq_fuse", p, SCHEMA), [0, 1, 2])
+        self.assertEqual(C.value_choices("int8_dq_fuse_max_m", p, SCHEMA), [0, 32])
+        large = Problem("s8", 96, 4096, 4096)
+        self.assertEqual(C.Space(large, SCHEMA, DOMAINS8).make({"int8_dq_fuse_max_m": 96}).plan.int8_dq, "shared")
 
 
 class TestPerGroup(unittest.TestCase):

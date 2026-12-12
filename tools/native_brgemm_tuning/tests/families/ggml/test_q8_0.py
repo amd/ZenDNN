@@ -13,14 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""The Q8_0 family module (plan/families/q8_0.py): its row of the table, its plans equal to those of its storage
+"""The Q8_0 family module (plan/families/ggml/q8_0.py): its row of the table, its plans equal to those of its storage
 format, s8, and its cases against its fixture."""
 
+import dataclasses
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import plan_cases  # noqa: E402
 from helpers import SCHEMA, UARCH, FamilyTable, LibraryPlans, ggml_twin_plans  # noqa: E402
 
@@ -83,7 +84,9 @@ class TestOneBlock(unittest.TestCase):
         self.assertEqual(route(p), route(s8))
         self.assertIn("per_channel", SCHEMA.route(p).schemes)
         self.assertNotEqual(route(p), route(Problem("q8_0", 8, 4096, 64)))
-        self.assertEqual(builtin_plan(p, UARCH, SCHEMA), builtin_plan(s8, UARCH, SCHEMA))
+        # But its calls quantize the source before the tile region.
+        self.assertEqual(builtin_plan(p, UARCH, SCHEMA),
+                         dataclasses.replace(builtin_plan(s8, UARCH, SCHEMA), int8_dq="separate"))
         self.assertEqual(match_block(p, 2, 8)["int8_scheme"], "per_channel")
         self.assertEqual(match_block(Problem("q8_0", 8, 4096, 64), 2, 8)["int8_scheme"], "per_group")
 

@@ -211,6 +211,10 @@ class Plan:
     int8_direct_store: bool = True
     int8_bias_in_dequant: bool = True
     int8_scheme: str = "per_channel"
+    # Where the call quantizes a bf16 / f32 source per token (int8_dq_fuse): "separate", a pass before the tile
+    # region; "worker", each worker of the region all of it; "shared", every thread of the region a share of the
+    # rows before a barrier.  Permission: the call needs a source its region can quantize.
+    int8_dq: str = "separate"
     copy_block: int = 64
     copy_par_min: int = 0
     # An M = 1 call: on the GEMV kernels of its route, the blocks of their kernel call (the pin,
@@ -1765,6 +1769,7 @@ def plan_features(q: Plan, p: Problem) -> Dict[str, float]:
         "row_unit": float(q.row_unit), "calls_per_tile": part["calls_per_tile"],
         "int8_cw_mask": float(q.int8_cw_mask), "int8_wide_rows": float(q.int8_wide_rows),
         "int8_src_u8": float(q.int8_src_u8), "direct": float(q.int8_direct_store),
+        "int8_dq": float(("separate", "worker", "shared").index(q.int8_dq)),
         "pass_budget": part["pass_budget"],
         "copy_block": float(q.copy_block), "copy_parallel": float(p.m * p.k >= q.copy_par_min),
         "gemv": float(q.gemv), "gemv_threads": float(q.gemv_threads), "gemv_blocks": float(q.gemv_call_blocks),
@@ -1780,11 +1785,12 @@ CORE_LOG_FIELDS = ("nr", "mb", "kc", "tiles", "threads", "col_groups", "unit_til
 # Fields the line prints only for some plans, and their value when it does not.
 LOG_OPTIONAL_FIELDS = {"unit_tiles": "0", "sb_blocks": "0", "int8_wide": "0", "int8_src": "s8"}
 # Every field the line prints: the call, the plan, the call's choices that are not
-# plan fields (gemv, direct, dequant_bias, wei, order, team, padded_n, pairing,
-# gemv_threads, gemv_blocks), its provenance (source, cfg) and transA.
+# plan fields (gemv, int8_dq, direct, dequant_bias, wei, order, team, padded_n, pairing,
+# gemv_threads, gemv_blocks), its provenance (source, cfg) and transA.  int8_dq is the mode the call
+# quantized its source in: the plan's (Plan.int8_dq), or separate where its region could not.
 LOG_LINE_FIELDS = ("M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups",
                    "unit_tiles", "nb", "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-                   "sb_blocks", "int8_rows", "int8_cw", "int8_wide", "int8_src", "int8_scheme",
+                   "sb_blocks", "int8_rows", "int8_cw", "int8_dq", "int8_wide", "int8_src", "int8_scheme",
                    "direct", "wei", "gs", "order", "pass_budget", "int8_pass", "dequant_bias", "copy_block",
                    "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks")
 

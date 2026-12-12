@@ -498,13 +498,14 @@ ZENDNNL_NOINLINE status_t copy_pre_activation(const native_execute_call_t &c,
 }
 
 /// Runs the plan's work units on a team of up to threads threads, each by
-/// block over ops; team receives the threads of the region.  Staged gated
-/// rows pair on the same team once every unit is done, or, too few of them
-/// for the barrier that takes to pay, on the calling thread after it.
+/// block over ops; team receives the threads of the region.  before, when
+/// set, runs in the region before the units (native_run_cpu_team).  Staged
+/// gated rows pair on the same team once every unit is done, or, too few of
+/// them for the barrier that takes to pay, on the calling thread after it.
 status_t run_units(const native_execute_call_t &c, const native_plan_t &p,
         int threads, const native_weight_view_t &view,
         const native_epilogue_t &ep, unit_block_t block, const void *ops,
-        int &team) {
+        int &team, const native_entry_step_t *before = nullptr) {
     const int K = c.desc.K;
     // Every unit covers all of K and tiles column tiles of nr columns.
     auto tile = [&](const native_work_unit_t &u, float *acc) {
@@ -537,7 +538,7 @@ status_t run_units(const native_execute_call_t &c, const native_plan_t &p,
                        : static_cast<int>(
                                  std::min<int64_t>(p.threads, part.units())),
             threads, p.scratch_floats, tile, &team,
-            pair_in_team ? &pair : nullptr);
+            pair_in_team ? &pair : nullptr, before);
     // After work no status may let the call fall back to another route.
     if (st != status_t::success) {
         log_error("native BRGEMM: no accumulator scratch of ", p.scratch_floats,
@@ -560,13 +561,21 @@ status_t run_route(const native_execute_call_t &c, const native_plan_t &p,
             tail ? &route_block<R, true> : &route_block<R, false>, &op, team);
 }
 
-/// run_units on the INT8 tiles over the INT8 call's operands.
+/// run_units on the INT8 tiles over the INT8 call's operands; a source the
+/// tile region quantizes (native_int8_call_t::dq) is quantized first in it,
+/// by each worker, or by every thread of the region before a barrier
+/// (quantize_int8_source).
 status_t run_int8(const native_execute_call_t &c, const native_plan_t &p,
         int threads, const native_weight_view_t &view,
         const native_epilogue_t &ep, bool tail,
         const native_int8_operands_t &op, int &team) {
+    const native_entry_step_t quantize {[](const void *ctx, int i, int n) {
+        quantize_int8_source(
+                *static_cast<const native_int8_call_t *>(ctx), i, n);
+    }, &op.call, op.call.dq == native_int8_dq_t::shared};
     return run_units(c, p, threads, view, ep,
-            tail ? &int8_block<true> : &int8_block<false>, &op, team);
+            tail ? &int8_block<true> : &int8_block<false>, &op, team,
+            op.call.dq != native_int8_dq_t::separate ? &quantize : nullptr);
 }
 
 /// run_units of the call on the tiles of its route, chosen once: the tiles
@@ -944,20 +953,23 @@ namespace {
 
 /// The [MATMUL.NATIVE_BRGEMM] line of a call that ran; paired: its tiles
 /// paired the halves of a gated call; gemv: the schedule of a call on the
-/// GEMV kernels, null for a call on the tiles.
+/// GEMV kernels, null for a call on the tiles; dq: where an INT8 call
+/// quantized a source it quantizes.
 ZENDNNL_NOINLINE void log_plan_line(const native_execute_call_t &c,
         const native_plan_t &p, const native_int8_decision_t &decision,
-        bool bias_in_dequant, bool direct, int pack_nr, int team, bool paired,
-        const gemv_schedule_t *gemv) {
+        bool bias_in_dequant, bool direct, native_int8_dq_t dq, int pack_nr,
+        int team, bool paired, const gemv_schedule_t *gemv) {
     const GemmDescriptor &desc = c.desc;
     // The fields of the family of the plan's kernels: a BF16, FP32 or F16
-    // call's K pass, an INT8 call's shapes, passes and stores.
+    // call's K pass, an INT8 call's shapes, passes, stores and source.
     native_plan_line_t l;
     l.K = desc.K;
     l.wei_dt = desc.wei_dt;
     l.decision = decision;
     l.direct = direct;
     l.bias_in_dequant = bias_in_dequant;
+    l.quantizes = c.int8 && dynamic_source(c.params);
+    l.dq = dq;
     const std::string pass_fields = c.bf16 || c.f32 || c.f16
             ? native_plan_line_pass_fields(l, p)
             : std::string();
@@ -1082,8 +1094,10 @@ status_t run_tiles(const GemmDescriptor &desc,
     if (st != status_t::success) return st;
     std::optional<native_int8_operands_t> int8_op;
     if (c.int8) {
-        st = native_int8_prepare(c, decision, p, bias_in_dequant, ep,
-                shift_store, int8_op.emplace(), why);
+        native_int8_operands_t &op = int8_op.emplace();
+        if (!CheckOnly && !gemv && !quiet) op.call.dq = native_int8_dq(c, p);
+        st = native_int8_prepare(
+                c, decision, p, bias_in_dequant, ep, shift_store, op, why);
         if (st != status_t::success) return st;
     }
     if (CheckOnly) return status_t::success;
@@ -1149,8 +1163,9 @@ status_t run_tiles(const GemmDescriptor &desc,
 
     if (s_log && !quiet)
         log_plan_line(c, p, decision, bias_in_dequant,
-                int8_op && int8_op->direct, view.pack_nr, team, paired,
-                gemv ? &sched : nullptr);
+                int8_op && int8_op->direct,
+                int8_op ? int8_op->call.dq : native_int8_dq_t::separate,
+                view.pack_nr, team, paired, gemv ? &sched : nullptr);
     return status_t::success;
 }
 

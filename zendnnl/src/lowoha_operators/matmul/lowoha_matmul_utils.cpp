@@ -25,7 +25,7 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 #include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/matmul_native/native_matmul.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"

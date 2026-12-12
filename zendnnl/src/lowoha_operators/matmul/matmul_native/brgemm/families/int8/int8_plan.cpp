@@ -82,6 +82,37 @@ constexpr int kInt8U8SrcMinM = 64;
 /// in memory.
 constexpr int64_t kInt8U8SrcMinWork = int64_t {30} << 20;
 
+/// The most rows of a call whose tile region quantizes its source at
+/// int8_dq_fuse_max_m -1.  On 32 and 64 threads the shared quantization
+/// (int8_dq_fuse 2) ran as fast as the separate pass or faster at every M
+/// up to 512, with the weights in the cache and streamed from memory, most
+/// at the fewest rows, its gain shrinking with M; above this bound the
+/// calls of a prefill keep the separate pass.
+constexpr int kInt8DqFuseMaxM = 256;
+
+/// Where the calls of the context's problem quantize a source the call
+/// quantizes per token (native_int8_plan_t::dq): in their tile region for
+/// a bf16 / f32 source the call quantizes, not transposed, of 2 to
+/// int8_dq_fuse_max_m rows (-1: kInt8DqFuseMaxM), on the per-channel s8
+/// route or a route of the s4 kernels, of a weight of no GGML format; by
+/// int8_dq_fuse, at -1 a share of the rows each (shared).  Each worker
+/// quantizing the whole source (worker, int8_dq_fuse 1) beat the shares
+/// only for the smallest sources, by a few percent with the weights
+/// streamed from memory, and lost from a few rows on.
+native_int8_dq_t dq_mode(const native_plan_ctx_t &c) {
+    const native_problem_t &p = c.p;
+    const native_int8_params_t &hp = c.hp.int8;
+    const int max_m = hp.dq_fuse_max_m < 0 ? kInt8DqFuseMaxM : hp.dq_fuse_max_m;
+    const bool route = c.route == native_route_t::s8_channel
+            || c.route == native_route_t::s4_group
+            || c.route == native_route_t::s4_one_group;
+    if (!route || !p.dynamic_quant || p.trans_a || p.ggml != native_ggml_t::none
+            || p.M < 2 || p.M > max_m || hp.dq_fuse == 0)
+        return native_int8_dq_t::separate;
+    return hp.dq_fuse == 1 ? native_int8_dq_t::worker
+                           : native_int8_dq_t::shared;
+}
+
 /// The rows from which the per-channel INT8 plans of the context's call take
 /// tiles of kNativeInt8WideCols columns and wide calls (native_int8_tile_
 /// cols), or 0 for none.
@@ -160,6 +191,7 @@ void native_int8_plan_defaults(const native_plan_ctx_t &c, native_plan_t &q) {
     q.int8.direct_store = hp.int8.direct_store;
     q.int8.bias_in_dequant = hp.int8.bias_in_dequant;
     q.int8.scheme = c.p.int8_scheme;
+    q.int8.dq = dq_mode(c);
 }
 
 void native_int8_fields(const native_plan_ctx_t &c, native_plan_t &q) {
@@ -337,6 +369,12 @@ void native_int8_plan_line_head(
     std::snprintf(text, sizeof(text), " int8_rows=%d/%d int8_cw=%s",
             q.int8.rows_nv1, q.int8.rows_nv2, cw_text(q.int8.cw_mask));
     out += text;
+    // Where a call that quantizes its source did: the call's mode, the
+    // plan's (native_int8_plan_t::dq) unless the tile region could not.
+    if (l.quantizes) {
+        out += " int8_dq=";
+        out += native_int8_dq_name(l.dq);
+    }
     if (l.decision.scheme == native_int8_scheme_t::per_channel) return;
     std::snprintf(text, sizeof(text), " int8_scheme=%s direct=%d",
             native_int8_scheme_name(l.decision.scheme), l.direct ? 1 : 0);

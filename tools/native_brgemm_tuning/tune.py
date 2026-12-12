@@ -80,10 +80,10 @@ class Campaign:
         # (uarch), over the schema's machine (schema.uarch).
         self.model = self.c.get("model") or ""
         self.uarch = self.schema.uarch.with_overrides(self.model) if self.model else self.schema.uarch
-        self.problems = [Problem.from_dict(d) for d in self.c["problems"]]
         try:
+            self.problems = [Problem.from_dict(d) for d in self.c["problems"]]
             self.schema.check_problems(self.problems)
-        except schema_mod.SchemaError as e:
+        except ValueError as e:
             sys.exit("%s: %s" % (path, e))
         self.by_key = {p.key(): p for p in self.problems}
         self.classes = prob_mod.parse_m_classes(self.c["m_classes"])
@@ -223,12 +223,26 @@ def _team(threads: Optional[int], what: str) -> int:
     return threads
 
 
+def _positive_int(text: str) -> int:
+    """The type of --threads and --pack-nr: refused when the arguments are parsed, not in the problems of the
+    shapes they reach."""
+    try:
+        v = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid int value: %r" % text) from None
+    if v < 1:
+        raise argparse.ArgumentTypeError("must be at least 1, not %d" % v)
+    return v
+
+
 def _parse_problem(text: str, threads: Optional[int]) -> Problem:
     """The problem of a --problem text, on its threads= or else on --threads."""
     try:
         return Problem.parse(text, threads)
     except ValueError as e:
-        sys.exit("--problem: %s%s" % (e, " (threads=, or --threads)" if threads is None else ""))
+        fields = [t.partition("=")[0].strip().lower() for t in text.replace(":", ",").split(",")]
+        no_team = threads is None and "threads" not in fields
+        sys.exit("--problem: %s%s" % (e, " (threads=, or --threads)" if no_team else ""))
 
 
 def _read_problems(a: argparse.Namespace, threads: Optional[int]) -> List[Problem]:
@@ -238,15 +252,21 @@ def _read_problems(a: argparse.Namespace, threads: Optional[int]) -> List[Proble
     if a.shapes:
         dtypes = a.dtypes.split(",") if a.dtypes else None
         shapes = prob_mod.read_shapes_tsv(a.shapes, dtypes, min_calls=a.min_calls, group=a.s4_group)
+        classes = prob_mod.parse_m_classes(a.m_classes)
         # An s4 weight's scales take the bytes of the backend's scale type.
         scale_bytes = 4 if getattr(a, "scale_dt", "bf16") == "f32" else 2
-        out += prob_mod.problems_from_shapes(shapes, prob_mod.parse_m_classes(a.m_classes),
-                                             threads=_team(threads, "--shapes"), pack_nr=a.pack_nr,
-                                             scale_bytes=scale_bytes)
+        try:
+            out += prob_mod.problems_from_shapes(shapes, classes, threads=_team(threads, "--shapes"),
+                                                 pack_nr=a.pack_nr, scale_bytes=scale_bytes)
+        except ValueError as e:
+            sys.exit("%s: %s" % (a.shapes, e))
     if a.problems_file:
         with open(a.problems_file, encoding="utf-8") as f:
-            out += [Problem.from_dict(d if "threads" in d else dict(d, threads=_team(threads, a.problems_file)))
-                    for d in json.load(f)]
+            try:
+                out += [Problem.from_dict(d if "threads" in d else dict(d, threads=_team(threads, a.problems_file)))
+                        for d in json.load(f)]
+            except ValueError as e:
+                sys.exit("%s: %s" % (a.problems_file, e))
     out += [_parse_problem(text, threads) for text in a.problem or []]
     return out
 
@@ -1008,8 +1028,8 @@ def _common_problems(sp: argparse.ArgumentParser, require_threads: bool = False)
                     help="group size along K of the s4 shapes whose TSV row names none (-1: one group over K)")
     sp.add_argument("--m-classes", default=prob_mod.DEFAULT_M_CLASSES, help="lo[-[hi]][:rep/rep],...")
     sp.add_argument("--min-calls", type=int, default=0)
-    sp.add_argument("--pack-nr", type=int, default=32)
-    sp.add_argument("--threads", type=int, required=require_threads,
+    sp.add_argument("--pack-nr", type=_positive_int, default=32)
+    sp.add_argument("--threads", type=_positive_int, required=require_threads,
                     help="the team: of the shapes, and of a problem that gives no threads=%s" % (
                         " (the backend's)" if require_threads else ""))
 
@@ -1035,7 +1055,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("space", help="show one problem's candidate space")
     _common_schema(sp)
     sp.add_argument("--problem", required=True, help="dtype=s8,m=8,n=4096,k=4096[,threads=T,...]")
-    sp.add_argument("--threads", type=int, help="the team of a problem that gives no threads=")
+    sp.add_argument("--threads", type=_positive_int, help="the team of a problem that gives no threads=")
     sp.add_argument("--keys")
     sp.add_argument("--values", action="append", help="key=a|b (repeatable)")
     sp.add_argument("--allow-bit-changing", action="store_true")
@@ -1195,7 +1215,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--workdir")
     _common_schema(sp)
     sp.add_argument("--problem", action="append", help="dtype=s8,m=1,n=4096,k=4096[,threads=T,...] (repeatable)")
-    sp.add_argument("--threads", type=int, help="the team of a problem that gives no threads=")
+    sp.add_argument("--threads", type=_positive_int, help="the team of a problem that gives no threads=")
     sp.set_defaults(fn=cmd_check)
 
     sp = sub.add_parser("verify", help="run a tuning file against the built-in plan on a pod and check its plans")

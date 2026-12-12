@@ -13,19 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""The Q4_K family module (plan/families/q4_k.py): its row of the table, its plans equal to those of its storage
-format, s4, at its keys of the same rules, and its cases against its fixture."""
+"""The Q4_K family module (plan/families/ggml/q4_k.py): its row of the table, its plans equal to those of its storage
+format, s4, at its keys of the same rules, its cases against its fixture, and its problems' K of whole blocks."""
 
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import plan_cases  # noqa: E402
 from helpers import SCHEMA, FamilyTable, LibraryPlans, ggml_twin_plans  # noqa: E402
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
 from native_brgemm_tuning.plan import families  # noqa: E402
-from native_brgemm_tuning.problems import Problem  # noqa: E402
+from native_brgemm_tuning.problems import FORMATS, MClass, Problem, Shape, problems_from_shapes  # noqa: E402
 
 
 class TestLibraryPlans(LibraryPlans, unittest.TestCase):
@@ -63,6 +64,35 @@ class TestOneBlock(unittest.TestCase):
         p = Problem("q4_k", 8, 4096, 256)
         self.assertEqual((p.int8_scheme, p.group, p.int4_one_group), ("per_group", 32, False))
         self.assertEqual(route(p), route(Problem("s4", 8, 4096, 256, group=32)))
+
+
+class TestBlocks(unittest.TestCase):
+    """A Q4_K weight is stored in blocks of 256 values of K (the block of its entry of the dump's ggml block), eight
+    of its groups: the library's unpack takes no other K, so a K of whole groups but not of whole blocks is no
+    problem the tuner takes."""
+
+    def test_k_of_whole_blocks(self):
+        self.assertEqual((FORMATS["q4_k"]["block"], FORMATS["q4_k"]["group"]), (256, 32))
+        classes = [MClass(2, 8, (8,))]
+        p = Problem("q4_k", 8, 4096, 4096)
+        self.assertEqual((Problem.parse(p.key()), Problem.from_dict(p.to_dict())), (p, p))
+        self.assertEqual(problems_from_shapes([Shape("q4_k", 4096, 4096, calls=1, m_hi=8, group=32)], classes,
+                                              threads=32), [p])
+        bad = 4096 + 128
+        for make in (lambda: Problem("q4_k", 8, 4096, bad),
+                     lambda: Problem.parse("dtype=q4_k,m=8,n=4096,k=%d,threads=32" % bad),
+                     lambda: Problem.from_dict(dict(p.to_dict(), k=bad)),
+                     lambda: problems_from_shapes([Shape("q4_k", 4096, bad, calls=1, m_hi=8, group=32)], classes,
+                                                  threads=32)):
+            with self.assertRaises(ValueError) as e:
+                make()
+            self.assertEqual(str(e.exception), "a q4_k weight takes a K of whole blocks of 256 values, not K=4224")
+
+    def test_the_draws_take_whole_blocks(self):
+        for nb in (False, True):
+            ks = {c.k for c in plan_cases.draw_of("q4_k", nb) if c.dtype == "q4_k"}
+            self.assertGreater(len(ks), 1, nb)
+            self.assertEqual({k % 256 for k in ks}, {0}, nb)
 
 
 if __name__ == "__main__":

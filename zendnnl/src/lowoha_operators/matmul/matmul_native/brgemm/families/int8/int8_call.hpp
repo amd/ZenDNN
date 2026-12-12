@@ -28,6 +28,7 @@
 #include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan_fields.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/gemm_descriptor.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
@@ -140,14 +141,16 @@ struct native_int8_call_t {
     /// an s8 weight, w + 8 of an s4 one) adds to the group's sum; shift_bits
     /// is the format's offset_bits.  Written by ready_group_shifts.  In
     /// shift_store when they fit it (the store then has to outlive every use
-    /// of the call), else in shift_buf.
+    /// of the call), else in shift_buf; null where each worker makes its own
+    /// (native_int8_dq_t::worker).
     int32_t *group_shift = nullptr;
     int shift_bits = 0;
-    /// per_group, s8 source: the rows, claimed shift_chunk at a time;
-    /// shift_rows[0] is the next chunk a tile may claim, shift_rows[1 + c] is
-    /// set once the shifts of chunk c are written.  shift_rows is in
-    /// shift_store when the claims fit it (as group_shift), else in
-    /// shift_rows_buf.
+    /// per_group, s8 source, and a source the tile region quantizes (dq):
+    /// the rows.  Those of a per-group call whose workers do not each make
+    /// their own shifts are claimed shift_chunk at a time; shift_rows[0] is
+    /// the next chunk a tile may claim, shift_rows[1 + c] is set once the
+    /// shifts of chunk c are written.  shift_rows is in shift_store when the
+    /// claims fit it (as group_shift), else in shift_rows_buf.
     int rows = 0;
     int shift_chunk = 1;
     std::atomic<int> *shift_rows = nullptr;
@@ -186,9 +189,59 @@ struct native_int8_call_t {
     std::unique_ptr<int32_t[]> shift_buf;
     std::unique_ptr<std::atomic<int>[]> shift_rows_buf;
     /// A dynamically quantized source and the scales and zero points the
-    /// quantizer allocated.
+    /// quantizer allocated; of a source the tile region quantizes into the
+    /// call's buffers (native_int8_dq_t::shared), those buffers, allocated
+    /// as the quantizer allocates them.
     native_quant_buffers_t src_buffers;
+    /// Where the source is quantized: set by the caller before
+    /// prepare_int8_call, as shift_store, to the plan's mode where the tile
+    /// region can quantize the source (native_int8_dq), else separate;
+    /// prepare_int8_call sets it back to separate, and quantizes the source
+    /// itself, without memory for the region's buffers.  Of another mode,
+    /// the region quantizes (quantize_int8_source) the rows rows of lda
+    /// values of dq_src_dt at dq_src, lda apart, each row as the quantizer
+    /// does, rounding its scale to dq_scale_dt and reading it back as the
+    /// tiles read a scale the quantizer stored; dq_scales, when set, takes
+    /// the scales in dq_scale_dt.  shared: into A and src_scale (dq_scales
+    /// itself where dq_scale_dt is f32), every thread of the region a share
+    /// of the rows; dq_scales is the caller's buffer, else src_buffers'.
+    /// worker: each worker w into its own buffers, dq_worker_bytes bytes at
+    /// dq_workers + w * dq_worker_bytes (rows, f32 scales and of a per-group
+    /// call its group shifts, each in whole cache lines), which its tiles
+    /// read (native_int8_source); A, src_scale and group_shift stay null,
+    /// and worker 0 writes the caller's buffer, dq_scales, when it gave one.
+    native_int8_dq_t dq = native_int8_dq_t::separate;
+    const void *dq_src = nullptr;
+    data_type_t dq_src_dt = data_type_t::none;
+    void *dq_scales = nullptr;
+    data_type_t dq_scale_dt = data_type_t::f32;
+    uint8_t *dq_workers = nullptr;
+    size_t dq_worker_bytes = 0;
+    /// The workers' buffers of a call that needs more than a thread keeps
+    /// (kInt8DqWorkerKeepBytes), freed with the call; dq_workers points
+    /// into them.
+    std::unique_ptr<uint8_t, native_aligned_free_t> dq_owned;
 };
+
+/// The quantized source a tile of an INT8 call reads: rows lda apart, their
+/// scales and group shifts, laid out as native_int8_call_t's A, src_scale
+/// and group_shift.
+struct native_int8_source_t {
+    const uint8_t *A = nullptr;
+    const float *scale = nullptr;
+    const int32_t *shift = nullptr;
+};
+
+/// The source the calling thread last quantized as a worker of a call
+/// whose workers each quantize their own (quantize_int8_source).
+native_int8_source_t native_worker_source();
+
+/// The source the tiles of call read: the calling worker's where each
+/// worker quantizes its own (native_int8_dq_t::worker), else the call's.
+inline native_int8_source_t native_int8_source(const native_int8_call_t &call) {
+    if (call.dq == native_int8_dq_t::worker) return native_worker_source();
+    return {call.A, call.src_scale, call.group_shift};
+}
 
 /// The INT8 tile serves the call's weight, source and quantization params
 /// with decision, decide_int8_call's for them (unimplemented otherwise, with
@@ -317,12 +370,16 @@ inline int int8_shift_claim_rows(int K) {
 /// bytes (a source it quantized or copied), else in a copy; in blocks of
 /// copy_block rows, on the requested threads when M * K >= copy_par_min.
 /// Only a call whose tiles read the source (not its GEMV kernels) may ask
-/// for it.
+/// for it.  A source the tile region quantizes (call.dq other than
+/// separate) is left to it: prepare_int8_call takes the region's buffers
+/// (native_int8_call_t::dq) instead, of dq_workers workers where each
+/// worker quantizes the source (0: the call's team), and quantizes the
+/// source itself where it finds no memory for them.
 status_t prepare_int8_call(const GemmDescriptor &desc,
         const matmul_params &params, const native_int8_decision_t &decision,
         native_route_t route, const void *src, int copy_block,
         int64_t copy_par_min, native_int8_call_t &call,
-        const char **why = nullptr, bool u8_view = false);
+        const char **why = nullptr, bool u8_view = false, int dq_workers = 0);
 
 /// The copy prepare_int8_call makes of a source it does not read in place:
 /// dst[m * ldd + k] = byte (m, k) of an M x K source stored row-major lds
@@ -336,8 +393,48 @@ void copy_int8_source(const void *src, int lds, bool trans, int M, int K,
 /// ready: the tiles of a call claim the chunks of rows nobody has claimed
 /// yet in order, each chunk once, until every chunk of the range is claimed,
 /// then wait for the chunks of the range other tiles are writing.  Safe to
-/// call concurrently on any ranges.
+/// call concurrently on any ranges.  Where each worker quantizes its own
+/// source (native_int8_dq_t::worker) its shifts are ready: it made them.
 void ready_group_shifts(const native_int8_call_t &call, int m0, int mr);
+
+/// The tile region of a call on route route can quantize its source
+/// (native_int8_call_t::dq): outside a parallel region, a bf16 / f32 source
+/// quantized to s8 per token, with an f32, bf16 or f16 scale per row and no
+/// zero point, on the kernels the quantizer runs for it
+/// (per_token_kernels_quantize), not transposed, lda K and K whole words of
+/// the weight's format; on s8_channel with the source read as it is (no
+/// u8_view), or on s4_group or s4_one_group, of a weight of no GGML format
+/// and without weight zero points.  The plan names the mode and the rows
+/// (native_int8_plan_t::dq); the caller checks that the call runs on the
+/// tiles, not the GEMV kernels, and is not a tile of a batched call.
+bool native_int8_fuses_dq(const GemmDescriptor &desc,
+        const matmul_params &params, native_route_t route, bool u8_view);
+
+/// Quantizes the source of a call whose tile region quantizes it
+/// (native_int8_call_t::dq), as thread i of n: shared, the rows M * i / n
+/// .. M * (i + 1) / n of the call's M on thread i of the region's n threads
+/// (none for an i past them); worker, every row into the buffers of worker
+/// i of the region's n workers, whose tiles then read them
+/// (native_int8_source).  Allocates nothing and cannot fail: the call took
+/// its buffers before the region.
+void quantize_int8_source(const native_int8_call_t &call, int i, int n);
+
+/// The INT8 calls whose source the calling thread had quantized in mode dq:
+/// of a bf16 / f32 source the call quantizes, by the tile region or (dq
+/// separate) before it.  A diagnostic; no call reads it.
+uint64_t native_int8_dq_calls(native_int8_dq_t dq);
+
+/// The next n calls whose tile region would quantize their source find no
+/// memory for its buffers, and quantize it before the region.  For tests.
+void native_fail_next_dq_buffers(unsigned n);
+
+/// The most bytes of the workers' buffers (native_int8_dq_t::worker) a
+/// thread keeps between its calls: a call that needs more takes buffers of
+/// its own, freed with it.
+constexpr size_t kInt8DqWorkerKeepBytes = size_t {8} << 20;
+
+/// The bytes of the workers' buffers the calling thread keeps.  For tests.
+size_t native_int8_dq_worker_bytes_kept();
 
 } // namespace native
 } // namespace matmul

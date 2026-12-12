@@ -77,8 +77,12 @@ TEST(NativeTuningRules, Int4Weights) {
                                 = int4_problem(M, s.N, s.K, threads, gs);
                         const nat::native_plan_t q
                                 = nat::heuristic_plan(s4, u, hp);
-                        const unsigned diff = plan_fields(
-                                q, nat::heuristic_plan(s8, u, hp));
+                        // The tile region of an s4 call quantizes its
+                        // source by the rule, that of a per-group s8 call
+                        // never.
+                        nat::native_plan_t g = nat::heuristic_plan(s8, u, hp);
+                        g.int8.dq = q.int8.dq;
+                        const unsigned diff = plan_fields(q, g);
                         changed[r] += diff != 0;
                         report.check((diff & ~rules[r].fields) == 0, [&] {
                             return rules[r].setting + " " + describe(s4)

@@ -28,8 +28,8 @@ matmul_native/
   formats/                 a module per weight format (bf16, f16, f32, s8, s4): its descriptor
                            (<fmt>_format.hpp) and its decode (<fmt>_decode.hpp); the registry
                            (native_formats.hpp: kNativeFormats) and the decodes
-                           (native_decodes.hpp); a module per GGML format (q4_0, q8_0,
-                           q4_k) over the format it is stored as, and their registry
+                           (native_decodes.hpp); in ggml/, a module per GGML format (q4_0,
+                           q8_0, q4_k) over the format it is stored as, and their registry
                            (native_ggml_formats.hpp); see formats/README.md
   common/                  the format, family and route tables (native_format.hpp, on the
                            descriptor's types of native_format_desc.hpp), blocks, pack,
@@ -43,8 +43,8 @@ matmul_native/
                            (native_plan_line), machine traits (native_machine.hpp), the
                            family table and the planning context (native_family_plan)
     families/<type>/       a module per data type: bf16, f32, f16 (the F16 and F16_PH
-                           kernels), int8 (per channel and per group), int4, and the
-                           GGML formats q4_0, q8_0 and q4_k
+                           kernels), int8 (per channel and per group), int4, and in
+                           ggml/ the GGML formats q4_0, q8_0 and q4_k
       <type>_plan.*        the family's planning hooks
       <type>_keys.*        its key table, its parts of the parameters and configs
       <type>_cost.cpp      its cost-model terms
@@ -86,13 +86,13 @@ The code of a data type takes one of three roles:
   and the pack's encode), its decode, its contract (the calls over it the
   layout rule takes) and its cache rules, a constexpr descriptor, and the
   decode its kernels take (`formats/README.md`). A GGML format
-  (`formats/q4_0`, `q8_0`, `q4_k`) is stored as one of them (s4, s8): its
+  (`formats/ggml/q4_0`, `q8_0`, `q4_k`) is stored as one of them (s4, s8): its
   descriptor holds that format, the mark the unpack sets on its weights and
   its contract (its blocks, groups, scale type and affine term).
 - A **compute family** (`brgemm/families/bf16`, `f16`, `f32`, `int8`) is the
   arithmetic of its kernels and its planning: its routes, tiles, rules, keys
   and cost terms.
-- A **format family** (`brgemm/families/int4`, `q4_0`, `q8_0`, `q4_k`) is the
+- A **format family** (`brgemm/families/int4`, `ggml/q4_0`, `q8_0`, `q4_k`) is the
   planning of one format on a compute family: int4 plans the s4 format on
   the INT8 tile and builds on int8 (`BUILDS_ON` of its tuner module), whose
   tile and keys it reads; q4_0 and q4_k plan their GGML formats on the INT8

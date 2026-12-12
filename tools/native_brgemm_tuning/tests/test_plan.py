@@ -54,8 +54,9 @@ class TestHeuristic(unittest.TestCase):
             q = rules_off(p)
             self.assertEqual((q.nr, q.mr, q.mb, q.threads, q.kc, q.col_groups), (nr, mr, mb, threads, kc, cg), p)
             self.assertIsNone(PL.validate_plan(q, p, SCHEMA), p)
-            # A build without the rule keys plans so.
-            self.assertEqual(PL.builtin_plan(p, UARCH, DESIGN), q, p)
+            # A build without the rule keys plans so, its calls quantizing their source before the tile region
+            # (a rule without a switch).
+            self.assertEqual(PL.builtin_plan(p, UARCH, DESIGN), rules_off(p, int8_dq_fuse=0), p)
 
     def test_pins_and_parameters(self):
         p = Problem("bf16", 64, 4096, 14336)
@@ -230,7 +231,7 @@ class TestRules(unittest.TestCase):
             self.assertNotEqual(on, off, p)
             self.assertEqual((PL.builtin_plan(p, SMALL, SCHEMA), plan_of(EVERY_RULE, p)), (on, on), p)
             self.assertEqual(PL.resolve(p, {}, SMALL, SCHEMA).plan, on, p)
-            self.assertEqual(PL.builtin_plan(p, SMALL, DESIGN), off, p)
+            self.assertEqual(PL.builtin_plan(p, SMALL, DESIGN), plan_of(RULES_OFF + ",int8_dq_fuse=0", p), p)
 
     def test_gain_bound_and_slice_makespan(self):
         self.assertEqual([PL.gain_bound(w, g) for w, g in ((1000, 5), (101, 5), (7, 0), (7, 100), (7, -3))],

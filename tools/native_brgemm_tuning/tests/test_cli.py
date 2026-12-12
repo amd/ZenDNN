@@ -215,6 +215,54 @@ class TestCli(unittest.TestCase):
         self.assertEqual(out.splitlines(), ["s8 M=64 N=4096 K=4096 threads=7: built-in -> -",
                                             "s8 M=64 N=4096 K=4096 threads=24: built-in -> -"])
 
+    def test_no_command_takes_a_k_of_part_of_a_block(self):
+        # A GGML weight's K is whole blocks of its format, a Q4_K weight's of 256 values (eight of its groups of
+        # 32): every source of problems refuses another K, naming the source, and takes a K of whole blocks.
+        bad, good = ("dtype=q4_k,m=8,n=4096,k=%d,threads=32" % k for k in (4096 + 128, 4096))
+        why = "a q4_k weight takes a K of whole blocks of 256 values, not K=4224"
+        shapes, listed, wd = (os.path.join(self.tmp, n) for n in ("q4_k.tsv", "q4_k.json", "q4_k"))
+        with open(shapes, "w") as f:
+            f.write("model\tname\tN\tK\twei\tcalls\tm_lo\tm_hi\nm\tdown\t4096\t4224\tq4_k\t100\t8\t8\n")
+        with open(listed, "w") as f:
+            json.dump([{"dtype": "q4_k", "m": 8, "n": 4096, "k": 4224, "threads": 32}], f)
+        for argv, source in ((["problems", "--problem", bad], "--problem"), (["space", "--problem", bad], "--problem"),
+                             (["problems", "--shapes", shapes, "--threads", 32], shapes),
+                             (["problems", "--problems-file", listed], listed),
+                             (["init", "--workdir", wd, "--shapes", shapes, "--threads", 32, "--backend", "synthetic"],
+                              shapes)):
+            with self.assertRaises(SystemExit, msg=argv) as cm:
+                run(*argv)
+            self.assertEqual(str(cm.exception), "%s: %s" % (source, why), argv)
+        self.assertEqual(run("problems", "--problem", good)[0], 0)
+        rc, out = run("init", "--workdir", wd, "--problem", good, "--threads", 32, "--backend", "synthetic")
+        self.assertEqual(rc, 0, out)
+        # Every command of a campaign that holds such a problem refuses it, naming the campaign.
+        path = os.path.join(wd, tune.CAMPAIGN)
+        with open(path) as f:
+            camp = json.load(f)
+        camp["problems"][0]["k"] = 4224
+        with open(path, "w") as f:
+            json.dump(camp, f)
+        with self.assertRaises(SystemExit) as cm:
+            run("status", "--workdir", wd)
+        self.assertEqual(str(cm.exception), "%s: %s" % (path, why))
+
+    def test_a_team_or_pack_below_one_is_refused_as_a_flag(self):
+        # --threads and --pack-nr below 1 are refused when the arguments are parsed, naming the flag rather than
+        # the shapes whose problems they would reach.
+        for flags in (["--threads", 0], ["--threads", -4], ["--threads", 32, "--pack-nr", 0]):
+            err = io.StringIO()
+            with self.assertRaises(SystemExit, msg=flags) as cm, contextlib.redirect_stderr(err):
+                run("problems", "--shapes", self.shapes, *flags)
+            self.assertEqual(cm.exception.code, 2, flags)
+            self.assertIn("argument %s: must be at least 1, not %d" % (flags[-2], flags[-1]), err.getvalue(), flags)
+            self.assertNotIn(self.shapes, err.getvalue(), flags)
+        for argv in (["space", "--problem", "dtype=s8,m=8,n=4096,k=4096", "--threads", 0],
+                     ["check", os.path.join(self.tmp, "none.json"), "--threads", 0]):
+            with self.assertRaises(SystemExit, msg=argv) as cm, contextlib.redirect_stderr(io.StringIO()):
+                run(*argv)
+            self.assertEqual(cm.exception.code, 2, argv)
+
     def test_check_plans_a_model_file_under_the_explicit_items(self):
         # The explicit items (--uarch, or the campaign's uarch) win over a version 3 file's model, as the
         # library takes the items of ZENDNNL_MATMUL_NATIVE_UARCH over the file's.

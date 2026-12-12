@@ -27,12 +27,13 @@ per call come from the route table), and these hooks (`int8_plan.hpp`,
 | `native_int8_model_plan` | the cost model's choice for a per-channel plan: two row groups of half an even team that divide the column tiles, or of the larger and the smaller half of an odd team where no L3 domain reads more bytes than in the slice (`native_groups_traffic_holds`); where one core streams slower than its share of the domain's link and `cm_int8_l1_pct` is set, the block of three calls with the L1 pass at that share of L1 |
 | `native_int8_validate` | `native_int8_tile_misfit`: a kernel of the call's scheme for the rows per call at an allowed width; the per-channel tile's fields in a per-channel plan only; wide calls of rows the kernels of 64 columns have |
 | `native_int8_tile_terms` | the cost terms of the tile: its call and pass widths, rows per call, the `int8_l2_pct` share of L2, the kernels' accumulator sets; per channel the K passes of each tile's rows, per group the groups over K and their L1 fit (INT4 takes it too) |
-| `native_int8_plan_line_tile` | `native_int8_plan_line_head` (rows per call, widths; scheme and direct store of a scheme other than per channel), then of a per-channel call the rows of its wide calls (`int8_wide`) and the u8 view (`int8_src=u8`), each where the plan has it, its K pass, direct store and bias placement |
+| `native_int8_plan_line_tile` | `native_int8_plan_line_head` (rows per call, widths, where a call that quantizes its source did, `int8_dq`; scheme and direct store of a scheme other than per channel), then of a per-channel call the rows of its wide calls (`int8_wide`) and the u8 view (`int8_src=u8`), each where the plan has it, its K pass, direct store and bias placement |
 
 `native_int8_plan_defaults`, which the core calls for every plan before
 `fields`, sets the INT8 tile's fields every plan carries (the rows per call
 by the route, the widths, the pass budget, the pinned K pass, the direct
-store, the bias placement, the scheme); the plan dump prints them for the
+store, the bias placement, the scheme, and where the call quantizes a
+source it quantizes per token, below); the plan dump prints them for the
 plans of the INT8 tile only, so a change of what it writes rewrites the
 fixtures of INT8 and of the families that build on it, as a change of this
 module. `native_int8_pass_quads` (`int8_plan.cpp`, declared in
@@ -69,26 +70,68 @@ plans are those of a build before them, and the keys give each to any
 machine. A call of fewer than 32 rows takes none on any machine: its plan
 is the one of a build before them.
 
+### Where a source is quantized
+
+A call that quantizes a bf16 / f32 source per token to s8 (DA8W8 on the
+per-channel s8 route, DA8W4 on the s4 routes, of a group or of one group
+over K) quantizes it before its tile region, in the pass of the matmul's
+reorder quantization, which opens regions of its own, or in the tile
+region (`native_int8_dq_t`, the plan field `dq`, set by
+`native_int8_plan_defaults`):
+
+| Mode | `int8_dq_fuse` | The region |
+|---|---|---|
+| `separate` | 0 | none: `prepare_int8_call` quantizes the source first |
+| `worker` | 1 | each worker quantizes the whole source, its rows, scales and group shifts, into buffers of its own (of the calling thread up to `kInt8DqWorkerKeepBytes`, else the call's own) before its units, which read them (`native_int8_source`); worker 0 writes the caller's scale buffer |
+| `shared` | 2 | every thread of the region (those without units too) quantizes a share of the rows into the call's buffers, allocated before the region as the reorder quantization allocates them, then one barrier; the units read them as those of the pass, the group shifts by `ready_group_shifts` |
+
+At -1 the rule takes the region for 2 to `int8_dq_fuse_max_m` rows (-1:
+`kInt8DqFuseMaxM`, 256; 0: none), a share of the rows each (shared). The
+bound is in `int8_plan.cpp`: on 32 and 64 threads the shared mode ran as
+fast as the pass or faster at every M up to 512, most at the fewest rows,
+its gain shrinking with M; above the bound a prefill's calls keep the pass.
+The per-worker mode (`int8_dq_fuse=1`) beat the shared one only for the
+smallest sources, by a few percent with the weights streamed from memory,
+and lost from a few rows on. The
+plan's mode is a permission: the call (`native_int8_dq`, then
+`prepare_int8_call`) quantizes first where the region cannot take its
+source (`native_int8_fuses_dq`: a scale other than one per row of f32, bf16
+or f16, a zero point, rows other than K apart or transposed, K not whole
+words, the u8 view of a per-channel plan, a GGML weight, kernels other than
+the reorder's per-token kernels, a call inside a parallel region, a tile of
+a batched call, the GEMV kernels) or where it finds no memory for the
+region's buffers, which it takes before the region: the region allocates
+nothing and cannot fail. Each row is quantized by the reorder's per-token
+kernel and its scale rounded to the caller's type and read back as the
+pass does, so every mode gives the bits of the pass, in the output and in
+the scales written back. The region is the call's one region
+(`native_run_cpu_team` with an entry step, `native_entry_step_t`). The plan
+line names the mode each call took (`int8_dq=`).
+
 ## Keys
 
 `int8_keys.hpp` (`native_int8_params_t`, `heuristic_params_t::int8`):
 `int8_mr`, `int8_cw`, `int8_l2_pct`, `int8_kc`, `direct_store`,
 `bias_in_dequant`, `int8_copy_par_min`, `int8_blocks_min_m`,
-`cm_int8_l1_pct`, and the per-channel tile's `int8_wide_min_m` and
-`int8_u8_src`; `direct_store` and
+`cm_int8_l1_pct`, the per-channel tile's `int8_wide_min_m` and
+`int8_u8_src`, and where a source is quantized, `int8_dq_fuse` and
+`int8_dq_fuse_max_m`; `direct_store` and
 `bias_in_dequant` are older names, without the prefix. `int8_l2_pct`,
 `int8_kc`, `bias_in_dequant`, `cm_int8_l1_pct` and the per-channel tile's
 two keys apply to a per-channel call only: the planner drops them from the
 config of a call of another scheme (`native_config_for_scheme`), every s4
 call included. The INT4 tile reads the other keys too, for each family on
-it, and Q8_0's calls read all of them.
+it, and Q8_0's calls read all of them: the two keys of the source's
+quantization apply to both schemes, so the per-channel s8 calls and the s4
+calls (per group) read them.
 
 ## Plan fields
 
 `int8_plan_fields.hpp`: `native_int8_plan_t` (`native_plan_t::int8`:
 `paired_wider`, the rows per call at both widths, the widths, the pass
 budget, the pass quads, the direct store, the bias placement, the scheme,
-and the per-channel tile's `wide_rows` and `src_u8`, which
+the per-channel tile's `wide_rows` and `src_u8`, and where a source is
+quantized, `dq` (`native_int8_dq_t`), which
 lie in the bytes the alignment left free, so the size
 and the offsets of the other fields stay), at fixed offsets of the plan,
 which every plan carries. The tile's helpers (`native_int8_col_width`,
@@ -104,8 +147,11 @@ first ones and their code) are in
 - `int8_call.hpp`, `int8_call.cpp`: the call's decision (`decide_int8_call`,
   `check_int8_call`: the scheme, the groups, the order of the finish) and
   its source (`prepare_int8_call`: the quantized or copied rows, and with
-  `u8_view` the s8 source rewritten as u8, `src_flipped`).
-- `int8_exec.hpp`: `native_int8_prepare`, once per call
+  `u8_view` the s8 source rewritten as u8, `src_flipped`; or the buffers of
+  a source the tile region quantizes, which `quantize_int8_source` fills in
+  the region, and `native_int8_fuses_dq`, whether the region can take it).
+- `int8_exec.hpp`: `native_int8_dq` (the plan's mode where the region can
+  quantize the source, else `separate`), `native_int8_prepare`, once per call
   (the call's operands, with the u8 view of a plan of `src_u8` unless the
   plan is one of the GEMV kernels, its group shifts and chunk claims, the
   bias in the
@@ -148,6 +194,9 @@ model moves with it. The tuner's module declares it too (`FLAGS` of
 
 `gtests/matmul_native/test_native_brgemm_int8.cpp`,
 `test_native_brgemm_int8_group.cpp`, `test_native_brgemm_int8_scales.cpp`,
+the quantization of the source in the tile region (each mode against the
+separate pass, its rule and keys, the separate pass without memory for the
+region's buffers) in `test_native_brgemm_int8_fused_dq.cpp`,
 the call's decision in `gtests/test_quant_layout.cpp`, the cost terms and
 the cost model's search in
 `gtests/matmul_native/families/test_native_cost_model_int8.cpp`, the tile's

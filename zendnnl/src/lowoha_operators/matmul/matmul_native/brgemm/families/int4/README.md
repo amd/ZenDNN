@@ -25,7 +25,7 @@ hooks (`int4_plan.hpp`, `int4_plan.cpp`):
 
 The rules are the INT8 module's rules of an s4 weight
 (`families/int8/int8_s4_plan.hpp`), which the families of the GGML formats
-stored as s4 (`families/q4_0/`, `families/q4_k/`) call with their own keys:
+stored as s4 (`families/ggml/q4_0/`, `families/ggml/q4_k/`) call with their own keys:
 this module's hooks and keys change none of their plans.
 `native_int4_pass_quads` (`int8_s4_plan.cpp`, declared in
 `int8_tile_plan.hpp`) gives the quads of a K pass of the one group; the

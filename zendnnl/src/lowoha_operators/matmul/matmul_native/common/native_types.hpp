@@ -46,7 +46,7 @@ enum class native_format_t : uint8_t { bf16, s8, s4, f32, f16, count };
 /// tuning file holds them (native_tuning_file.cpp), so a new format takes the
 /// next value, just before count, and no value is reused; each module pins
 /// its own.  count, kept last, is not a format: the GGML registry checks its
-/// table against it (formats/native_ggml_formats.hpp).
+/// table against it (formats/ggml/native_ggml_formats.hpp).
 enum class native_ggml_t : uint8_t {
     none = 0,
     q4_0 = 1,

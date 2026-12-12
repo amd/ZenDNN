@@ -14,30 +14,35 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_FORMATS_Q8_0_Q8_0_FORMAT_HPP
-#define MATMUL_NATIVE_FORMATS_Q8_0_Q8_0_FORMAT_HPP
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_k/q4_k_plan.hpp"
 
-#include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
-#include "lowoha_operators/matmul/matmul_native/common/native_format_desc.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_s4_plan.hpp"
+
+#include "lowoha_operators/matmul/matmul_native/common/native_numerics.hpp"
 
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// GGML Q8_0: blocks of 32 values of K (an fp16 scale and 32 bytes of
-/// values), unpacked to the s8 format with one bf16 weight scale per block;
-/// its single calls unpack on the default route.
-inline constexpr native_ggml_desc_t kNativeQ8_0Format = {native_ggml_t::q8_0,
-        "q8_0", native_format_t::s8, kGgmlTypeQ8_0,
-        {32, 34, 32, native_scale_t::bf16, native_offset_t::none}, false};
+void native_q4_k_fields(const native_plan_ctx_t &c, native_plan_t &q) {
+    native_int8_s4_fields(c, q, c.hp.q4_k.l1_pct);
+}
 
-static_assert(static_cast<int>(native_ggml_t::q8_0) == 2,
-        "tuning files hold the id of Q8_0 (the rule feature ggml)");
+native_plan_t native_q4_k_model_plan(
+        const native_plan_ctx_t &ctx, const native_plan_t &q) {
+    return native_int8_s4_model_plan(ctx, q, ctx.hp.q4_k.cm_min_m);
+}
+
+const char *native_q4_k_validate(
+        const native_plan_t &q, const native_problem_t &p) {
+    return native_int8_tile_misfit(q, p,
+            "no INT4 kernel for the rows per call at an allowed width (the "
+            "kernels of one group over K, or the group kernels)");
+}
 
 } // namespace native
 } // namespace matmul
 } // namespace lowoha
 } // namespace zendnnl
-
-#endif // MATMUL_NATIVE_FORMATS_Q8_0_Q8_0_FORMAT_HPP

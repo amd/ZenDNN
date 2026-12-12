@@ -14,8 +14,8 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_BRGEMM_FAMILIES_Q4_0_Q4_0_KEYS_HPP
-#define MATMUL_NATIVE_BRGEMM_FAMILIES_Q4_0_Q4_0_KEYS_HPP
+#ifndef MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q4_K_Q4_K_KEYS_HPP
+#define MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q4_K_Q4_K_KEYS_HPP
 
 #include <optional>
 
@@ -26,17 +26,17 @@ namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// The parameters of the Q4_0 rules (heuristic_params_t::q4_0): the rules of
+/// The parameters of the Q4_K rules (heuristic_params_t::q4_k): the rules of
 /// the INT8 tile over an s4 weight (int8_s4_plan.hpp) at values of the
 /// family's own; the tile takes the INT8 tile's (native_int8_params_t)
 /// besides.
-struct native_q4_0_params_t {
-    /// q4_0_l1_pct: percent of L1 one batch of a Q4_0 tile's groups takes in
+struct native_q4_k_params_t {
+    /// q4_k_l1_pct: percent of L1 one batch of a Q4_K tile's groups takes in
     /// a plan of at most decode_m rows; 0: batches of the int8_l2_pct share of
     /// L2; -1: 50 where the weight fits the L2 of the plan's threads and the
     /// source rows of its row block fit one L2, else 125.
     int l1_pct = -1;
-    /// cm_q4_0_min_m: rows from which a single Q4_0 row block whose slice
+    /// cm_q4_k_min_m: rows from which a single Q4_K row block whose slice
     /// does not divide its column tiles over the threads takes M blocks of
     /// ceil(M / b) rows, b 2 to 4 (at least tile_rows each), where the cost
     /// model rates them more than cm_gain_pct percent faster.  0: no such
@@ -44,18 +44,18 @@ struct native_q4_0_params_t {
     int cm_min_m = 48;
 };
 
-/// What a source sets of native_q4_0_params_t (native_config_t::q4_0).
-struct native_q4_0_config_t {
+/// What a source sets of native_q4_k_params_t (native_config_t::q4_k).
+struct native_q4_k_config_t {
     std::optional<int> l1_pct, cm_min_m;
 };
 
-/// The keys of the Q4_0 rules.
-inline constexpr native_key_entry_t kNativeQ4_0Keys[] = {
-        {82,
-                {"q4_0_l1_pct", native_key_type_t::int32, -1, 1000, 1, false,
+/// The keys of the Q4_K rules.
+inline constexpr native_key_entry_t kNativeQ4_KKeys[] = {
+        {84,
+                {"q4_k_l1_pct", native_key_type_t::int32, -1, 1000, 1, false,
                         kNativeKeyPerGroup}},
-        {83,
-                {"cm_q4_0_min_m", native_key_type_t::int32, 0, kNativeKeyBig30,
+        {85,
+                {"cm_q4_k_min_m", native_key_type_t::int32, 0, kNativeKeyBig30,
                         1, false, kNativeKeyPerGroup}},
 };
 
@@ -64,4 +64,4 @@ inline constexpr native_key_entry_t kNativeQ4_0Keys[] = {
 } // namespace lowoha
 } // namespace zendnnl
 
-#endif // MATMUL_NATIVE_BRGEMM_FAMILIES_Q4_0_Q4_0_KEYS_HPP
+#endif // MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q4_K_Q4_K_KEYS_HPP

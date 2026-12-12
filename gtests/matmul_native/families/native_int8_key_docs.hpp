@@ -55,6 +55,12 @@ inline constexpr key_doc_t kNativeInt8KeyDocs[] = {
                 &part_value<&hp_t::int8, &native_int8_params_t::wide_min_m>},
         {"int8_u8_src", kInt8Families, true, false, "int8_dot",
                 &part_value<&hp_t::int8, &native_int8_params_t::u8_src>},
+        // Where a call quantizes a bf16 / f32 source per token: in shares
+        // of the region, in calls of up to the rule's decode rows.
+        {"int8_dq_fuse", kInt8Families, true, false, "shared",
+                &part_value<&hp_t::int8, &native_int8_params_t::dq_fuse>},
+        {"int8_dq_fuse_max_m", kInt8Families, true, false, "decode_rows",
+                &part_value<&hp_t::int8, &native_int8_params_t::dq_fuse_max_m>},
 };
 
 } // namespace key_docs

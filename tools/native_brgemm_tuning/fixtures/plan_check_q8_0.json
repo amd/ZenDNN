@@ -7,7 +7,7 @@
   "count": 12000,
   "chunk": 1000,
   "cases": {
-   "no_config": 603,
+   "no_config": 596,
    "rules_off": 627,
    "cost_inputs": 1332,
    "q8_0": 3946
@@ -21,10 +21,10 @@
    "int8"
   ],
   "sha256": [
-   "dcbda02ac8c026a5ca697e77681b3dcf71e359ca3a7a6953eb9dc1e0050b745d",
-   "84d0a6a9a29f1093003040bbabeaa25f650228c400e6529205fab7981b7bddd4",
-   "02ed62b6caa0be7ab1eccc8c23f218767148a0159194e8de0b864f40cc170cdd",
-   "677afd7bad219d3d3f6dfa8fb1721c684ee3070fe1af5388cc3db2de3d31b08f"
+   "7eea91e96c9fdfc0f53d4657e75b526a58c4b1fa813f8ef4f09a1c4407b14ea0",
+   "21020e878665814b01f49e01ff12b0788adf2d13113bb105b495fe3d5678e59e",
+   "a6bd9ea3ba90ebdc8a0ae68c6e1f90f1f26bbf018bf6a8f7635c1c4e1427e552",
+   "bd60b61d6d7a45f01a7ba52e5101f0a5084e96842ac93de4fbfad071b6304e72"
   ]
  },
  "nb": {
@@ -46,8 +46,8 @@
    "int8"
   ],
   "sha256": [
-   "d9005466f484eba5abb0e9abaa4b0f0ef33a30f005ec95b310f972078fada981",
-   "2263e11e033d6a52240b70d3d5cae8d1162be7375a70d4b7b2cf14b5fde8912b"
+   "e09850f54836236fa9eb6daabdb97d18801638a2fcad3021a673878de4265125",
+   "b48f271f4e8ec4bdf234b9c61630503103f452c6d59bcdcb23847be7af7fc9c8"
   ]
  }
 }

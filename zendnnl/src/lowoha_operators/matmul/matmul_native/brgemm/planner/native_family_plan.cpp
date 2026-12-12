@@ -21,12 +21,12 @@
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/bf16/bf16_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f32/f32_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_0/q4_0_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_k/q4_k_plan.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q8_0/q8_0_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_plan.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_plan.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q8_0/q8_0_plan.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 
 namespace zendnnl {
 namespace lowoha {

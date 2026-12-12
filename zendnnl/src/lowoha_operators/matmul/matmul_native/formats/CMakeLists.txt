@@ -29,7 +29,6 @@ set(sources
 set(headers
   native_decodes.hpp
   native_formats.hpp
-  native_ggml_formats.hpp
   native_int8_source_route.hpp
   native_weight_routes.hpp
   bf16/bf16_format.hpp
@@ -38,9 +37,10 @@ set(headers
   f16/f16_route.hpp
   f32/f32_format.hpp
   f32/f32_route.hpp
-  q4_0/q4_0_format.hpp
-  q4_k/q4_k_format.hpp
-  q8_0/q8_0_format.hpp
+  ggml/native_ggml_formats.hpp
+  ggml/q4_0/q4_0_format.hpp
+  ggml/q4_k/q4_k_format.hpp
+  ggml/q8_0/q8_0_format.hpp
   s4/s4_decode.hpp
   s4/s4_format.hpp
   s4/s4_route.hpp

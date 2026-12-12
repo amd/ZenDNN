@@ -39,11 +39,11 @@
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/bf16/bf16_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/f16/f16_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_0/q4_0_keys.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/ggml/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int4/int4_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_uarch.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_0/q4_0_keys.hpp"
-#include "lowoha_operators/matmul/matmul_native/brgemm/families/q4_k/q4_k_keys.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/native_kernel_registry.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_config.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_machine.hpp"
@@ -365,7 +365,9 @@ TEST(NativeConfigSchema, FamilyKeysChangePlansOfTheirFamily) {
     // the example caches do not model; cm_int4_min_m (and the GGML s4
     // formats' cm_q4_0_min_m and cm_q4_k_min_m) at either extreme
     // turns off a rule (int4_model_plan) whose M blocks the cost model
-    // takes for no case of the grid.
+    // takes for no case of the grid.  int8_dq_fuse's extremes, the rule
+    // (-1) and the shared mode (2), are the rule's plans: its other modes
+    // change them.
     const bool f16_ph = nat::native_kernel_registry().has(
             nat::native_kernel_kind_t::f16_ph);
     const std::set<std::string> no_case = {"cm_int8_l1_pct", "cm_int4_min_m",
@@ -380,6 +382,9 @@ TEST(NativeConfigSchema, FamilyKeysChangePlansOfTheirFamily) {
             std::vector<std::string> cfgs;
             for (const std::string &x : extremes(k))
                 cfgs.push_back(name + "=" + x);
+            if (name == "int8_dq_fuse")
+                for (const char *x : {"0", "1"})
+                    cfgs.push_back(name + "=" + x);
             size_t count = 0;
             for (const std::string &plans : families())
                 if (may_change(t.family, plans))

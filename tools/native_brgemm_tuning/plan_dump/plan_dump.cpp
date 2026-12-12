@@ -63,7 +63,7 @@
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_hw.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/native_ggml_formats.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 
 namespace mm = zendnnl::lowoha::matmul;
 namespace nat = zendnnl::lowoha::matmul::native;
@@ -260,13 +260,14 @@ int main() {
         if (int8)
             std::snprintf(tile, sizeof(tile),
                     " rows=%d/%d cw=%d wide=%d u8=%d budget=%lld quads=%d "
-                    "direct=%d dequant_bias=%d scheme=%s",
+                    "direct=%d dequant_bias=%d scheme=%s dq=%s",
                     q.int8.rows_nv1, q.int8.rows_nv2, q.int8.cw_mask,
                     static_cast<int>(q.int8.wide_rows), q.int8.src_u8 ? 1 : 0,
                     static_cast<long long>(q.int8.pass_budget),
                     q.int8.pass_quads, q.int8.direct_store ? 1 : 0,
                     q.int8.bias_in_dequant ? 1 : 0,
-                    nat::native_int8_scheme_name(q.int8.scheme));
+                    nat::native_int8_scheme_name(q.int8.scheme),
+                    nat::native_int8_dq_name(q.int8.dq));
         std::printf(
                 "n=%d nr=%d mr=%d mb=%d m_blocks=%d n_tiles=%d kc=%d kind=%s "
                 "threads=%d col_groups=%d unit_tiles=%d domain_threads=%d "

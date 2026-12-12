@@ -516,7 +516,9 @@ TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
             // cm_stream_cycles by the machine model (0 is a rate), int4_l1_pct
             // (q4_0_l1_pct, q4_k_l1_pct) and l1_pct by the L2 of the plan's
             // threads, int8_blocks_min_m by the tile's slab and the L3 domain,
-            // int8_wide_min_m and int8_u8_src by the machine's INT8 dot rate;
+            // int8_wide_min_m and int8_u8_src by the machine's INT8 dot rate,
+            // int8_dq_fuse by the source's values and int8_dq_fuse_max_m by
+            // the rule's decode rows;
             // row_unit 12: the rules' unit, which the cost model's row groups
             // of short calls replace by cm_short_rows.
             const std::string name = k.name;
@@ -527,7 +529,8 @@ TEST(NativeConfigText, KeyDocsMatchTheKeyTable) {
                             || name == "q4_k_l1_pct" || name == "l1_pct"
                             || name == "int8_blocks_min_m"
                             || name == "int8_wide_min_m"
-                            || name == "int8_u8_src"
+                            || name == "int8_u8_src" || name == "int8_dq_fuse"
+                            || name == "int8_dq_fuse_max_m"
                     ? -1
                     : 0;
             EXPECT_EQ(v, auto_value) << k.name;
@@ -3424,12 +3427,12 @@ nlohmann::ordered_json key_json(const native_config_key_t &k) {
 
 /// The fields a [MATMUL.NATIVE_BRGEMM] line prints, each for some calls:
 /// the call, the plan, the call's choices that are not plan fields (gemv,
-/// direct, dequant_bias, wei, order, team, padded_n, pairing, gemv_threads,
-/// gemv_blocks) and the plan's provenance (source, cfg).
+/// int8_dq, direct, dequant_bias, wei, order, team, padded_n, pairing,
+/// gemv_threads, gemv_blocks) and the plan's provenance (source, cfg).
 const char *const kPlanLineFields[] = {"M", "N", "K", "pack_nr", "nr", "mb",
         "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
         "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal",
-        "sb_blocks", "int8_rows", "int8_cw", "int8_wide", "int8_src",
+        "sb_blocks", "int8_rows", "int8_cw", "int8_dq", "int8_wide", "int8_src",
         "int8_scheme", "direct", "wei", "gs", "order", "pass_budget",
         "int8_pass", "dequant_bias", "copy_block", "source", "cfg", "team",
         "padded_n", "pairing", "gemv_threads", "gemv_blocks"};
@@ -3936,6 +3939,28 @@ TEST(NativeConfigSchema, SchemaDump) {
         EXPECT_EQ(key(name).value("bits", json()), "same") << name;
     }
     EXPECT_EQ(key("int8_u8_src").value("max", json()), 1);
+    // Where a call quantizes a bf16 / f32 source per token, in shares of
+    // the region, and the most rows its tile region quantizes, the
+    // rule's decode rows: keys of the per-channel s8 calls and the s4 calls
+    // alike, neither of which changes the bits.
+    EXPECT_EQ(key("int8_dq_fuse").value("default", json()), "shared");
+    EXPECT_EQ(key("int8_dq_fuse").value("max", json()), 2);
+    EXPECT_EQ(
+            key("int8_dq_fuse_max_m").value("default", json()), "decode_rows");
+    EXPECT_EQ(key("int8_dq_fuse_max_m").value("max", json()), kNativeKeyBig30);
+    for (const char *name : {"int8_dq_fuse", "int8_dq_fuse_max_m"}) {
+        EXPECT_EQ(key(name).value("auto", json()), -1) << name;
+        EXPECT_EQ(key(name).value("min", json()), -1) << name;
+        EXPECT_EQ(key(name).value("applies", json()), "int8") << name;
+        EXPECT_EQ(key(name).value("families", json()),
+                json::array({"int8", "int4"}))
+                << name;
+        EXPECT_EQ(key(name).value("int8_schemes", json()),
+                json::array({"per_channel", "per_group"}))
+                << name;
+        EXPECT_EQ(key(name).value("kind", json()), "param") << name;
+        EXPECT_EQ(key(name).value("bits", json()), "same") << name;
+    }
     EXPECT_EQ(doc.at("int8_wide").at("cols"), kNativeInt8WideCols);
     EXPECT_EQ(doc.at("int8_wide").at("max_mr"),
             native_int8_ukernel_max_mr(kNativeInt8WideNv));

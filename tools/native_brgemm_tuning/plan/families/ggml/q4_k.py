@@ -20,9 +20,9 @@ kernels' fields."""
 
 from typing import Any, Dict, Optional
 
-from ...problems import Problem
-from ..core import Plan, PlanCtx
-from . import int8
+from ....problems import Problem
+from ...core import Plan, PlanCtx
+from .. import int8
 
 KEYS = ("q4_k_l1_pct", "cm_q4_k_min_m")
 AUTO = ("q4_k_l1_pct",)

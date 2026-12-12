@@ -15,6 +15,8 @@
 # ******************************************************************************
 """Schema loading: the fixture, the SchemaDump markers, normalization, keys, registry, hardware."""
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -189,9 +191,10 @@ class TestFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_settings("makespan=1", DESIGN)
         self.assertEqual(parse_settings("l1_pass=0,l1_pct=50", SCHEMA), {"l1_pass": 0, "l1_pct": 50})
-        # A build without the rule keys plans without the rules.
+        # A build without the rule keys plans without the rules, its calls quantizing their source before the tile
+        # region.
         for p in (Problem("bf16", 32, 4096, 4096), Problem("s8", 32, 4096, 4096), Problem("bf16", 128, 1536, 4096)):
-            off = PL.resolve(p, parse_settings(RULES_OFF, SCHEMA), DESIGN.uarch, SCHEMA).plan
+            off = PL.resolve(p, parse_settings(RULES_OFF + ",int8_dq_fuse=0", SCHEMA), DESIGN.uarch, SCHEMA).plan
             self.assertNotEqual(off, PL.builtin_plan(p, DESIGN.uarch, SCHEMA), p)
             self.assertEqual(PL.builtin_plan(p, DESIGN.uarch, DESIGN), off, p)
 
@@ -582,6 +585,53 @@ class TestLoading(unittest.TestCase):
             T.Campaign(work)
         self.assertIn(path, str(e.exception.code))
         self.assertIn("q4_0", str(e.exception.code))
+
+    def test_a_dump_without_the_formats_holds_no_ggml_format(self):
+        # A dump of a build before the formats (no formats or ggml block) takes its other formats from the fixture,
+        # but none of the fixture's GGML formats, which its library cannot load: it offers none of their weight
+        # types, and their problems are refused where they are loaded, naming the schema, while the fixture's dump
+        # keeps every format.
+        with open(S.FIXTURE) as f:
+            doc = json.load(f)
+        del doc["formats"], doc["ggml"]
+        path = self._write(json.dumps(doc))
+        legacy = S.load_schema(path)
+        plain = [f["name"] for f in S.fixture_tables()["formats"]]
+        ggml = list(S.GGML_FAMILIES)
+
+        def description(s, name):
+            f = s.formats[name]
+            return dict(vars(f), routes=[vars(r) for r in f.routes])
+
+        self.assertEqual(list(legacy.formats), plain)
+        self.assertEqual([description(legacy, d) for d in plain], [description(SCHEMA, d) for d in plain])
+        self.assertEqual(list(DESIGN.formats), plain)
+        self.assertEqual(list(SCHEMA.formats), plain + ggml)
+        probs = [Problem(d, 8, 4096, 4096) for d in ggml]
+        SCHEMA.check_problems(probs)
+        legacy.check_problems([Problem("s8", 8, 4096, 4096), Problem("s4", 8, 4096, 4096, group=128)])
+        for p in probs:
+            with self.assertRaises(S.SchemaError) as e:
+                legacy.check_problems([p])
+            self.assertIn("%s holds no weight type %s (GGML formats" % (path, p.dtype), str(e.exception))
+        # tune.py refuses them on that schema, and init takes its other weight types with --dtypes.
+        from native_brgemm_tuning import tune as T
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        shapes, work = os.path.join(tmp.name, "shapes.tsv"), os.path.join(tmp.name, "camp")
+        with open(shapes, "w") as f:
+            f.write("model\tname\tN\tK\twei\tcalls\tm_lo\tm_hi\n"
+                    "m\tup\t4096\t4096\tbf16\t1\t8\t8\nm\tdown\t4096\t4096\tq4_k\t1\t8\t8\n")
+        init = ["init", "--workdir", work, "--schema", path, "--threads", "32", "--backend", "synthetic",
+                "--m-classes", "2-8:8"]
+        for argv in (init + ["--shapes", shapes], init + ["--problem", "dtype=q8_0,m=8,n=4096,k=4096"],
+                     ["space", "--schema", path, "--problem", "dtype=q4_0,m=8,n=4096,k=4096,threads=32"]):
+            with self.assertRaises(SystemExit) as e:
+                T.main(argv)
+            self.assertIn("%s holds no weight type" % path, str(e.exception.code), argv)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(T.main(init + ["--shapes", shapes, "--dtypes", "bf16"]), 0)
+        self.assertEqual([p.dtype for p in T.Campaign(work).problems], ["bf16"])
 
     def test_diff(self):
         with open(S.FIXTURE) as f:

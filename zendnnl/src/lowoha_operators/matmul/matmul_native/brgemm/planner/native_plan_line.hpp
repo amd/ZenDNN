@@ -36,6 +36,10 @@ struct native_plan_line_t {
     native_int8_decision_t decision;
     bool direct = false; ///< the INT8 kernels store the destination
     bool bias_in_dequant = false; ///< the INT8 dequantization takes the bias
+    /// The call quantizes a bf16 / f32 source, and where it did
+    /// (native_int8_dq_t).
+    bool quantizes = false;
+    native_int8_dq_t dq = native_int8_dq_t::separate;
 };
 
 /// Room for the text of one snprintf of a plan-line hook; the longest names a

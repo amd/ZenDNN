@@ -916,6 +916,64 @@ TEST(NativeBrgemmHardeningTeam, FewerWorkersKeepTheCallersTeam) {
     }
 }
 
+// One worker with a step of all the threads (a source the region quantizes
+// in shares) opens the region of the caller's team: every thread runs the
+// step, then the worker runs every unit once.  Without the step it runs
+// inline.
+TEST(NativeBrgemmHardeningTeam, OneWorkerKeepsTheTeamForAStepOfAll) {
+    nat::native_plan_t plan;
+    plan.nr = 32;
+    plan.mb = 12;
+    const int M = 48;
+    plan.m_blocks = 4;
+    plan.n_tiles = 2;
+    plan.threads = 1;
+    plan.row_unit = 12;
+    const nat::native_partition_t part(plan, M, 0, plan.n_tiles);
+    struct step_state_t {
+        std::mutex mu;
+        std::set<int> tids, teams;
+    } step;
+    nat::native_entry_step_t before;
+    before.all = true;
+    before.ctx = &step;
+    before.run = [](const void *ctx, int i, int n) {
+        auto *s = static_cast<step_state_t *>(const_cast<void *>(ctx));
+        std::lock_guard<std::mutex> lock(s->mu);
+        s->tids.insert(i);
+        s->teams.insert(n);
+    };
+    std::mutex mu;
+    std::set<int> tids;
+    std::vector<int> cover(static_cast<size_t>(M) * plan.n_tiles, 0);
+    int team_used = 0;
+    const status_t st = nat::native_run_cpu_team(
+            part, 1, 8, 64, [&](const nat::native_work_unit_t &u, float *) {
+        std::lock_guard<std::mutex> lock(mu);
+        tids.insert(omp_get_thread_num());
+        for (int r = u.m0; r < u.m0 + u.rows; ++r)
+            ++cover[static_cast<size_t>(r) * plan.n_tiles + u.n0 / plan.nr];
+    }, &team_used, nullptr, &before);
+    ASSERT_EQ(st, status_t::success);
+    EXPECT_EQ(team_used, 8) << "the caller's team";
+    EXPECT_EQ(step.teams, std::set<int>({team_used}));
+    EXPECT_EQ(static_cast<int>(step.tids.size()), team_used);
+    EXPECT_EQ(tids, std::set<int>({0})) << "one worker runs the units";
+    EXPECT_TRUE(std::all_of(
+            cover.begin(), cover.end(), [](int c) { return c == 1; }));
+    // A step of each worker keeps one worker inline.
+    before.all = false;
+    step.tids.clear();
+    step.teams.clear();
+    team_used = 0;
+    ASSERT_EQ(nat::native_run_cpu_team(part, 1, 8, 64,
+                      [](const nat::native_work_unit_t &, float *) {},
+                      &team_used, nullptr, &before),
+            status_t::success);
+    EXPECT_EQ(team_used, 1);
+    EXPECT_EQ(step.teams, std::set<int>({1}));
+}
+
 // A check of the native BRGEMM leaves the OpenMP thread count of its caller
 // as it was: a check at one thread (as the batched path makes it for its
 // tiles) inside a guard of two threads leaves two, not the count of the

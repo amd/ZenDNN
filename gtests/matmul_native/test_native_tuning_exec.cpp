@@ -223,6 +223,16 @@ const char *const kSameBitsSettings[] = {"nr=16", "nr=32", "mr=1", "mr=4",
         "int8_u8_src=1,copy_block=1,int8_copy_par_min=0",
         "int8_u8_src=1,int8_copy_par_min=1099511627776", "int8_u8_src=0",
         "nr=64,int8_u8_src=1,int8_wide_min_m=1,mb=24,int8_kc=64",
+        // Where a source quantized per token is quantized: the separate
+        // pass, each worker all of it, or a share of the rows each before a
+        // barrier, also past the rule's rows and with the u8 view.
+        "int8_dq_fuse=0", "int8_dq_fuse=1", "int8_dq_fuse=2",
+        "int8_dq_fuse=1,int8_dq_fuse_max_m=1024",
+        "int8_dq_fuse=2,int8_dq_fuse_max_m=1024", "int8_dq_fuse_max_m=0",
+        "int8_dq_fuse_max_m=2", "int8_dq_fuse_max_m=1073741824",
+        "int8_dq_fuse=2,int8_dq_fuse_max_m=1024,int8_u8_src=1",
+        "int8_dq_fuse=1,int8_dq_fuse_max_m=1024,mb=7,int8_mr=5",
+        "int8_dq_fuse=2,int8_dq_fuse_max_m=1024,schedule=blocks,unit_tiles=2",
         "direct_store=0", "copy_block=1", "copy_block=7", "copy_block=4096",
         "bf16_copy_par_min=1", "bf16_copy_par_min=1099511627776",
         "int8_copy_par_min=0", "int8_copy_par_min=1099511627776",

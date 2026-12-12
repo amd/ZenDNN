@@ -143,7 +143,9 @@
     {"name": "q4_0_l1_pct", "type": "int", "default": "thread_l2", "auto": -1, "min": -1, "max": 1000, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
     {"name": "cm_q4_0_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
     {"name": "q4_k_l1_pct", "type": "int", "default": "thread_l2", "auto": -1, "min": -1, "max": 1000, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
-    {"name": "cm_q4_k_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"}
+    {"name": "cm_q4_k_min_m", "type": "int", "default": 48, "min": 0, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_group"], "families": ["int4"], "bits": "same", "kind": "param"},
+    {"name": "int8_dq_fuse", "type": "int", "default": "shared", "auto": -1, "min": -1, "max": 2, "applies": "int8", "int8_schemes": ["per_channel", "per_group"], "families": ["int8", "int4"], "bits": "same", "kind": "param"},
+    {"name": "int8_dq_fuse_max_m", "type": "int", "default": "decode_rows", "auto": -1, "min": -1, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_channel", "per_group"], "families": ["int8", "int4"], "bits": "same", "kind": "param"}
   ],
   "match_keys": {
     "m": "range",
@@ -238,8 +240,9 @@
   "plan_line": [
     "M", "N", "K", "pack_nr", "nr", "mb", "kc", "kernels", "tiles", "threads", "col_groups", "unit_tiles", "nb",
     "domain_threads", "transA", "gemv", "mr", "row_unit", "traversal", "sb_blocks", "int8_rows", "int8_cw",
-    "int8_wide", "int8_src", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget", "int8_pass",
-    "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing", "gemv_threads", "gemv_blocks"
+    "int8_dq", "int8_wide", "int8_src", "int8_scheme", "direct", "wei", "gs", "order", "pass_budget",
+    "int8_pass", "dequant_bias", "copy_block", "source", "cfg", "team", "padded_n", "pairing", "gemv_threads",
+    "gemv_blocks"
   ],
   "plan_line_gemv": [
     "none", "bf16", "f32", "f16", "f16_ph", "s8", "s8_group", "s4"

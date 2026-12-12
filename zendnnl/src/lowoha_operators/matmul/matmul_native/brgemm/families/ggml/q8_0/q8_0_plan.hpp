@@ -14,8 +14,8 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_BRGEMM_FAMILIES_Q8_0_Q8_0_PLAN_HPP
-#define MATMUL_NATIVE_BRGEMM_FAMILIES_Q8_0_Q8_0_PLAN_HPP
+#ifndef MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q8_0_Q8_0_PLAN_HPP
+#define MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q8_0_Q8_0_PLAN_HPP
 
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/planner/native_family_plan.hpp"
@@ -41,4 +41,4 @@ constexpr native_family_plan_t native_q8_0_family_plan() {
 } // namespace lowoha
 } // namespace zendnnl
 
-#endif // MATMUL_NATIVE_BRGEMM_FAMILIES_Q8_0_Q8_0_PLAN_HPP
+#endif // MATMUL_NATIVE_BRGEMM_FAMILIES_GGML_Q8_0_Q8_0_PLAN_HPP

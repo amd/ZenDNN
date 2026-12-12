@@ -14,8 +14,8 @@
  * limitations under the License.
  ******************************************************************************/
 
-#ifndef MATMUL_NATIVE_FORMATS_NATIVE_GGML_FORMATS_HPP
-#define MATMUL_NATIVE_FORMATS_NATIVE_GGML_FORMATS_HPP
+#ifndef MATMUL_NATIVE_FORMATS_GGML_NATIVE_GGML_FORMATS_HPP
+#define MATMUL_NATIVE_FORMATS_GGML_NATIVE_GGML_FORMATS_HPP
 
 #include <array>
 #include <cstddef>
@@ -25,10 +25,10 @@
 
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format_desc.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/q4_0/q4_0_format.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/q4_k/q4_k_format.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/ggml/q8_0/q8_0_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/formats/native_formats.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/q4_0/q4_0_format.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/q4_k/q4_k_format.hpp"
-#include "lowoha_operators/matmul/matmul_native/formats/q8_0/q8_0_format.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -188,4 +188,4 @@ constexpr bool native_ggml_has_offset(native_ggml_t id) {
 } // namespace lowoha
 } // namespace zendnnl
 
-#endif // MATMUL_NATIVE_FORMATS_NATIVE_GGML_FORMATS_HPP
+#endif // MATMUL_NATIVE_FORMATS_GGML_NATIVE_GGML_FORMATS_HPP

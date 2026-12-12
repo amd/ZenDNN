@@ -51,7 +51,11 @@ native_schedule_terms_t native_int8_schedule_terms(
 /// sets before the family's fields (a plan of rows calls does not read
 /// them): the rows per call of the route's kernels at most int8_mr, the
 /// widths, the pass budget of the int8_l2_pct share of L2, the pinned K
-/// pass, the direct store, the bias placement and the scheme.
+/// pass, the direct store, the bias placement, the scheme, and where the
+/// call quantizes a source it quantizes per token (int8_dq_fuse and
+/// int8_dq_fuse_max_m; -1: in the tile region from 2 rows to
+/// kInt8DqFuseMaxM, a share of the rows each, on the per-channel s8 route
+/// and the routes of the s4 kernels).
 void native_int8_plan_defaults(const native_plan_ctx_t &c, native_plan_t &q);
 
 /// The fields of the per-channel tile, the INT8 L1 pass of a per-channel
@@ -99,8 +103,9 @@ bool native_int8_tile_terms(const native_plan_t &q, const native_problem_t &p,
         const native_tile_inputs_t &in, native_tile_terms_t &t);
 
 /// The plan-line fields of the INT8 tile every scheme writes: the rows per
-/// call at each width, the widths, and of a scheme other than per-channel
-/// the scheme and the direct store.
+/// call at each width, the widths, where a call that quantizes its source
+/// did (int8_dq), and of a scheme other than per-channel the scheme and the
+/// direct store.
 void native_int8_plan_line_head(
         const native_plan_line_t &l, const native_plan_t &q, std::string &out);
 

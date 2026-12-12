@@ -109,6 +109,28 @@ status_t reorder_quantize_source(const matmul_params &params, const void *rows,
         native_quant_buffers_t &buffers, const void *&quantized,
         int &quantized_lda, const matmul_params *&q, bool transA = false);
 
+/// The buffers reorder_quantize_source allocates for the source it
+/// quantizes, allocated as it allocates them: row_bytes for the quantized
+/// rows and, unless 0, scale_bytes for their scales, which then belong to
+/// buffers.  False, buffers as they were, without memory for them.
+bool allocate_quant_buffers(
+        size_t row_bytes, size_t scale_bytes, native_quant_buffers_t &buffers);
+
+/// reorder_quantize_source quantizes the source of a call with params, of
+/// contiguous rows quantized to s8 with a scale per row, on
+/// reorder_direct's fused per-token kernels: a bf16 / f32 source the
+/// quantization takes (is_dynamic_quant_config) to s8, where
+/// reorder_native_isa_available holds, with ZENDNNL_DYNAMIC_QUANT_ALGO
+/// unset, 0 or 1.
+bool per_token_kernels_quantize(const matmul_params &params);
+
+/// Those kernels' quantization of the rows rows of K values of src_dt (bf16
+/// or f32) at src, K apart, into s8 rows K apart at dst, the f32 scale of
+/// row m at scale[m]: a row at a time on the calling thread, which opens no
+/// parallel region.
+void quantize_rows_per_token(const void *src, data_type_t src_dt, int rows,
+        int K, int8_t *dst, float *scale);
+
 // ── Log text ────────────────────────────────────────────────────────────
 
 /// The post-ops of a call as matmul_direct logs them: their names, and the

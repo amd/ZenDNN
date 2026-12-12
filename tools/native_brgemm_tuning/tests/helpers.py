@@ -275,7 +275,8 @@ def ggml_twin_plans(test: Any, dtype: str, storage: str, keys: Dict[str, str], c
     """Checks that the mirror plans the first count cases of GGML format dtype of the GGML draw (those whose
     config parses) as the same cases of its storage format storage, each key of keys of the family renamed to the
     storage family's key of the same rule and the keys of the storage format's other families (those the family
-    does not build on) left out; the cases compared."""
+    does not build on) left out, but for where the call quantizes its source: a GGML weight's calls before the tile
+    region (Plan.int8_dq); the cases compared."""
     from native_brgemm_tuning.candidates import parse_settings
     family = plan_cases.family_of(dtype)
     siblings = {plan_cases.family_of(d) for d, f in plan_cases.FORMATS.items() if f.get("storage", d) == storage} \
@@ -297,6 +298,8 @@ def ggml_twin_plans(test: Any, dtype: str, storage: str, keys: Dict[str, str], c
             p = case.problem()
             q = plan_cases.heuristic_plan(p, case.uarch(), plan_cases.params_from_config(settings, SCHEMA), SCHEMA)
             plans.append((dataclasses.asdict(q), plan_cases.validate_plan(q, p, SCHEMA)))
+        test.assertEqual(plans[0][0].pop("int8_dq"), "separate", c.line())
+        plans[1][0].pop("int8_dq")
         test.assertEqual(plans[0], plans[1], c.line())
         compared += 1
         if compared == count:

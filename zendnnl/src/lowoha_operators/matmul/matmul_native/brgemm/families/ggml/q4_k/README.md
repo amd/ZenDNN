@@ -1,11 +1,11 @@
-# `families/q4_k/`: the Q4_K module
+# `families/ggml/q4_k/`: the Q4_K module
 
 The calls over a GGML Q4_K weight that the unpack normalized
 (`lowoha_operators/matmul/ggml_weight_unpack.cpp`) and marked
 (`pack_format::ggml_type`, `kGgmlTypeQ4_K`): an s4 weight in groups of 32
 along K, with f32 weight scales and the f32 offset of each group, on the
 INT8 tile and the INT4 kernels, as the calls of the s4 format
-(`families/int4/`). The GGML format is its module in `formats/q4_k/` over
+(`families/int4/`). The GGML format is its module in `formats/ggml/q4_k/` over
 the storage format `formats/s4/`. It builds on the INT8 module alone: the
 rules of the INT8 tile over an s4 weight at the values of its own keys, so
 the keys and hooks of int4 change none of its plans. At its keys' defaults
@@ -41,6 +41,6 @@ dequantization of the GGML blocks in
 `gtests/matmul_native/test_native_brgemm_ggml.cpp`, the docs of its keys in
 `families/native_q4_k_key_docs.hpp`, its keys in
 `NativeConfigSchema.FamilyKeys*` (`test_native_family_keys.cpp`). The
-tuner's module `tools/native_brgemm_tuning/plan/families/q4_k.py`
-(`BUILDS_ON` int8), its tests `tests/families/test_q4_k.py` and its fixture
+tuner's module `tools/native_brgemm_tuning/plan/families/ggml/q4_k.py`
+(`BUILDS_ON` int8), its tests `tests/families/ggml/test_q4_k.py` and its fixture
 `fixtures/plan_check_q4_k.json`, of the GGML draw.

@@ -847,9 +847,10 @@ class Schema:
         self.int8_wide_cols = int(wide.get("cols") or 0)
         self.int8_wide_max_mr = int(wide.get("max_mr") or 0)
         tables = _descriptions(doc)
-        ggml = doc.get("ggml") if doc.get("formats") else fixture_tables()["ggml"]
+        # The GGML formats of the dump's ggml block; none in a dump of a build without them, even one whose other
+        # formats are the fixture's (_descriptions).
         self.formats = {f.name: f for f in map(Format, list(tables["formats"])
-                                               + ggml_formats(tables["formats"], ggml or []))}
+                                               + ggml_formats(tables["formats"], doc.get("ggml") or []))}
         self.families = {f.name: f for f in map(Family, tables["families"])}
         hw = doc.get("hw") or doc.get("hardware") or doc.get("native_hw")
         self.hw = Hardware(hw) if hw else None

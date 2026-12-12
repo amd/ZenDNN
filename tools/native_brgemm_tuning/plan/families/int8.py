@@ -30,18 +30,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ... import cost as cm
 from ...cost import SLAB_COLS, TileInputs, TileTerms, ceil_div
-from ...problems import Problem
-from ...schema import route_scheme
+from ...problems import FORMATS, Problem
+from ...schema import GGML_FAMILIES, route_scheme
 from ..core import (MAX_CALL_ROWS, MAX_TILE_COLS, FamilyPlan, Plan, PlanCtx, ScheduleTerms, fit_pass_k,
                     gain_bound_cycles, groups_traffic_holds, l1_pass_pct, l1_pass_rows, pack_tile_cols,
                     plan_l2_caches, row_groups_split, rules_plan, short_tall_pass, validate_plan)
 
 KEYS = ("int8_mr", "int8_cw", "int8_l2_pct", "int8_kc", "direct_store", "bias_in_dequant", "int8_copy_par_min",
-        "int8_blocks_min_m", "cm_int8_l1_pct", "int8_wide_min_m", "int8_u8_src")
-AUTO = ("int8_kc", "int8_blocks_min_m", "int8_wide_min_m", "int8_u8_src")
+        "int8_blocks_min_m", "cm_int8_l1_pct", "int8_wide_min_m", "int8_u8_src", "int8_dq_fuse",
+        "int8_dq_fuse_max_m")
+AUTO = ("int8_kc", "int8_blocks_min_m", "int8_wide_min_m", "int8_u8_src", "int8_dq_fuse", "int8_dq_fuse_max_m")
 SWITCHES = ()
-# A build without the keys of the wide calls or the u8 view has none of them.
-RULE_OFF: Dict[str, Any] = {"int8_wide_min_m": 0, "int8_u8_src": 0}
+# A build without the keys of the wide calls, the u8 view or the quantization of the source in the tile region has
+# none of them: it quantizes the source before the region.
+RULE_OFF: Dict[str, Any] = {"int8_wide_min_m": 0, "int8_u8_src": 0, "int8_dq_fuse": 0, "int8_dq_fuse_max_m": 0}
 BUILDS_ON = ()
 
 CW_BITS = {16: 1, 32: 2}
@@ -69,6 +71,11 @@ WIDE_MIN_M = 32
 WIDE_UNEVEN_NUM, WIDE_UNEVEN_DEN = 9, 8
 U8_SRC_MIN_M = 64
 U8_SRC_MIN_WORK = 30 << 20
+# Where a call quantizes a bf16 / f32 source per token (native_int8_plan_t::dq, Plan.int8_dq): the most rows of a
+# call whose tile region quantizes it at int8_dq_fuse_max_m -1 (kInt8DqFuseMaxM).
+DQ_FUSE_MAX_M = 256
+# The modes of int8_dq_fuse 0, 1 and 2 (native_int8_dq_t).
+DQ_MODES = ("separate", "worker", "shared")
 
 
 def cw_mask(widths: List[int]) -> int:
@@ -189,11 +196,35 @@ def schedule_terms(c: PlanCtx, q: Plan) -> ScheduleTerms:
     return ScheduleTerms(False, min_m, "slice")
 
 
+def dq_mode(c: PlanCtx) -> str:
+    """dq_mode (int8_plan.cpp): where the calls of the context's problem quantize a source they quantize per token
+    (Plan.int8_dq): in their tile region for a bf16 / f32 source the call quantizes, not transposed, of 2 to
+    int8_dq_fuse_max_m rows (-1: DQ_FUSE_MAX_M), on the per-channel s8 route or a route of the s4 kernels, of a
+    weight of no GGML format; by int8_dq_fuse, at -1 a share of the rows each ("shared")."""
+    p, hp, route = c.p, c.hp, c.route
+    max_m = DQ_FUSE_MAX_M if hp["int8_dq_fuse_max_m"] < 0 else hp["int8_dq_fuse_max_m"]
+    fused = route.family == "int4" or (route.family == "int8" and route.cls == "channel")
+    if (not fused or not p.dynamic or p.src not in ("bf16", "f32") or p.trans_a or p.dtype in GGML_FAMILIES
+            or not 2 <= p.m <= max_m or hp["int8_dq_fuse"] == 0):
+        return "separate"
+    return DQ_MODES[hp["int8_dq_fuse"]] if hp["int8_dq_fuse"] > 0 else "shared"
+
+
+def dq_taken(q: Plan, p: Problem) -> str:
+    """The mode a call of plan q quantizes its source in, as its line names it (int8_dq): the plan's, else separate
+    where the tile region cannot take the source whatever the plan (native_int8_fuses_dq): the u8 view of a
+    per-channel plan, a K of part of a weight word, the GEMV kernels."""
+    if (q.int8_dq == "separate" or q.gemv or (p.int8_scheme == "per_channel" and q.int8_src_u8)
+            or p.k % FORMATS[p.dtype]["k_per_word"] != 0):
+        return "separate"
+    return q.int8_dq
+
+
 def int8_plan_defaults(c: PlanCtx, q: Plan) -> None:
     """native_int8_plan_defaults: the INT8 tile's fields every plan of the rules carries, which the core sets
     before the family's fields (a plan of rows calls does not read them): the rows per call of the route's
     kernels at most int8_mr, the widths, the pass budget of the int8_l2_pct share of L2, the pinned K pass,
-    the direct store, the bias placement and the scheme."""
+    the direct store, the bias placement, the scheme and where the call quantizes its source (dq_mode)."""
     hp, route = c.hp, c.route
     q.int8_rows_nv1 = min(hp["int8_mr"], c.schema.route_max_mr(route, 1))
     q.int8_rows_nv2 = min(hp["int8_mr"], c.schema.route_max_mr(route, 2))
@@ -203,6 +234,7 @@ def int8_plan_defaults(c: PlanCtx, q: Plan) -> None:
     q.int8_direct_store = bool(hp["direct_store"])
     q.int8_bias_in_dequant = bool(hp["bias_in_dequant"])
     q.int8_scheme = c.p.int8_scheme
+    q.int8_dq = dq_mode(c)
 
 
 def fields(c: PlanCtx, q: Plan) -> None:
@@ -348,9 +380,12 @@ def tile_terms(q: Any, p: Any, uarch: Any, hp: Dict[str, Any], schema: Any, inpu
 
 def int8_plan_line_head(q: Plan, p: Problem, out: Dict[str, str]) -> None:
     """The fields of the INT8 tile of the line (plan_line_tile) every INT8 and INT4 plan prints: its rows per
-    call, call widths and, for other than per-channel scales, its scheme."""
+    call, call widths, the mode a call that quantizes its source took (dq_taken) and, for other than per-channel
+    scales, its scheme."""
     out["int8_rows"] = "%d/%d" % (q.int8_rows_nv1, q.int8_rows_nv2)
     out["int8_cw"] = "/".join(str(w) for w in cw_widths(q.int8_cw_mask))
+    if p.dynamic and p.src in ("bf16", "f32"):
+        out["int8_dq"] = dq_taken(q, p)
     if p.int8_scheme != "per_channel":
         out["int8_scheme"] = p.int8_scheme
 
@@ -425,7 +460,8 @@ def signature(q: Plan, p: Problem, paired: bool, row_groups: bool) -> List[Any]:
     calls, else the quads of each run of calls in turn of each row block, int8_turn_runs), the batch budget
     of a group tile past one row call; of a per-channel tile the u8 view of an s8 source; the order of the
     calls of a tile once a call takes more than one row call or K pass, the direct store and the bias of the
-    dequantization where the epilogue reads them, and the source copy."""
+    dequantization where the epilogue reads them, the source copy, and where a tile region quantizes the source
+    (Plan.int8_dq)."""
     widths = int8_widths(q)
     runs = int8_turn_runs(q, p, paired)
     used = sorted({w for w, _, _ in runs})
@@ -456,7 +492,11 @@ def signature(q: Plan, p: Problem, paired: bool, row_groups: bool) -> List[Any]:
         sig.append(("direct", q.int8_direct_store))
     if p.has_bias and p.epilogue == "store" and p.int8_scheme == "per_channel":
         sig.append(("dequant_bias", q.int8_bias_in_dequant))
-    sig += [q.copy_block, p.m * p.k >= q.copy_par_min]
+    # A call whose tile region quantizes its source reads it in place: no copy, but of a gated call's rows.
+    if paired or dq_taken(q, p) == "separate":
+        sig += [q.copy_block, p.m * p.k >= q.copy_par_min]
+    if dq_taken(q, p) != "separate":
+        sig.append(("dq", dq_taken(q, p)))
     return sig
 
 
@@ -472,19 +512,28 @@ def int8_kc_values(p: Problem, schema: Any) -> List[int]:
     return [v for v in (256, 512, 1024, 2048) if v < p.k]
 
 
+def int8_dq_fuse_max_m_values(p: Problem, schema: Any) -> List[int]:
+    """No call's region quantizes its source, or the problem's does at its rows, past the rule's too."""
+    return [0, p.m]
+
+
 # The values the search tries for the keys: lists, or rules of the problem.  The blocks rule takes calls
 # from int8_blocks_min_m 1 at every M.  The wide calls and the u8 view: off and on at every M; the requests of
-# later blocks: none, and from fewer and more row calls than the rule's.
+# later blocks: none, and from fewer and more row calls than the rule's.  The quantization of the source: each
+# mode, and none or the problem's rows.
 SEARCH_VALUES: Dict[str, Any] = {
     "int8_mr": [4, 6, 8], "int8_cw": [[32, 16], [16]], "int8_l2_pct": [25, 100, 200], "int8_kc": int8_kc_values,
     "direct_store": [False], "bias_in_dequant": [False], "int8_copy_par_min": [0, 1 << 40],
     "int8_blocks_min_m": [1], "cm_int8_l1_pct": [50, 100],
     "int8_wide_min_m": [0, 1], "int8_u8_src": [0, 1],
+    "int8_dq_fuse": [0, 1, 2], "int8_dq_fuse_max_m": int8_dq_fuse_max_m_values,
 }
 
-# The keys of the wide calls, the u8 view and the requests came after the draw's places were given: they take
-# no place and draw from the family's own stream.
-CASE_KEYS = {"rule": ((17, "int8_blocks_min_m", ["1", "1024", "3072", "8192"]),),
+# The keys of the wide calls, the u8 view, the quantization of the source in the tile region and the requests came
+# after the draw's places were given: they take no place and draw from the family's own stream.
+CASE_KEYS = {"rule": ((17, "int8_blocks_min_m", ["1", "1024", "3072", "8192"]),
+                      (None, "int8_dq_fuse", ["-1", "0", "1", "2"]),
+                      (None, "int8_dq_fuse_max_m", ["-1", "0", "2", "16", "64", "128", "4096"])),
              "cost": ((22, "cm_int8_l1_pct", ["0", "50", "100", "200"]),),
              "pin": ((17, "int8_mr", ["1", "5", "12"]), (18, "int8_cw", ["16", "32/16"]),
                      (19, "int8_l2_pct", ["1", "50", "1000"]), (20, "int8_kc", ["4", "64", "1024"]),
@@ -498,7 +547,7 @@ CASE_KEYS = {"rule": ((17, "int8_blocks_min_m", ["1", "1024", "3072", "8192"]),)
 CASE_MODEL = ((WIDE_DOT, 33, ["1"]),)
 
 # The plan-line fields its hooks write besides the core's (LOG_PLAN_FIELDS).
-LOG_FIELDS = ("int8_rows", "int8_cw", "int8_wide", "int8_src", "int8_scheme", "int8_pass")
+LOG_FIELDS = ("int8_rows", "int8_cw", "int8_dq", "int8_wide", "int8_src", "int8_scheme", "int8_pass")
 
 
 # The rules of the INT8 tile over a weight stored as s4 (the INT4 kernels, int8_s4_plan.cpp), which each family that

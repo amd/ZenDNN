@@ -13,14 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ******************************************************************************
-"""The Q4_0 family module (plan/families/q4_0.py): its row of the table, its plans equal to those of its storage
+"""The Q4_0 family module (plan/families/ggml/q4_0.py): its row of the table, its plans equal to those of its storage
 format, s4, at its keys of the same rules, and its cases against its fixture."""
 
 import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from helpers import SCHEMA, FamilyTable, LibraryPlans, ggml_twin_plans  # noqa: E402
 
 from native_brgemm_tuning import plan as PL  # noqa: E402
