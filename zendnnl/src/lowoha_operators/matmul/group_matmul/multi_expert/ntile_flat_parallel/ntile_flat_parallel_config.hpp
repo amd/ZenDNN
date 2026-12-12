@@ -22,9 +22,14 @@
 /// takes them.  For each setting, the first clause whose filters hold and that
 /// sets it applies.  Filters: `phase=decode|prompt`, `dtype=` a format's name
 /// (its row's `name`, formats/: bf16, f16, s8 or s4 today) and
-/// `api=routed|grouped`.  A weight's plans read the plan settings, so those
-/// take no phase filter, and the process limits take no filter at all.  A bad
-/// clause is dropped with one warning.
+/// `api=routed|grouped`, and the shape filters of a call's problem
+/// (planner/gmm_problem.hpp), each a value or a range `lo-hi`: `e` (experts),
+/// `active` (experts with rows), `topk`, `h` (W13's K), `i` (the intermediate
+/// size), `tokens`, `max_rows` (rows of the busiest expert) and `threads`,
+/// and `act=none|silu|gelu|swiglu_oai`.  A weight's plans read the plan
+/// settings, so those take neither a phase nor a shape filter, and the
+/// process limits take no filter at all.  A bad clause is dropped with one
+/// warning.
 
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_CONFIG_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_CONFIG_HPP
@@ -35,22 +40,16 @@
 #include <vector>
 
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/planner/gmm_types.hpp"
 
 namespace zendnnl {
 namespace lowoha {
 namespace matmul {
 namespace ntile_flat_parallel {
 
-/// The API a call came through.
-enum class api_kind : uint8_t { routed, grouped };
-
-/// Which units a decode call's threads take first: `automatic` runs each
-/// thread's own units first when the team spans several L3 domains, `queue`
-/// takes queue order, `own` always runs its own units first.
-enum class unit_order : uint8_t { automatic, queue, own };
-
-/// A setting with a machine-derived default.
-enum class switch3 : uint8_t { automatic, off, on };
+namespace planner {
+struct gmm_problem_t;
+} // namespace planner
 
 /// What a call's unit queue reads.
 struct call_knobs {
@@ -68,10 +67,23 @@ struct call_knobs {
     /// not sweep shares its units: its threads left without units take
     /// chunks of the columns of the units still running.
     double share_mib = 4.0;
-    /// The most chunks a shared unit's columns are cut into, of at least two
-    /// kernel calls each but the last; 1 shares none.
+    /// The most chunks a shared unit's columns are cut into, of at least
+    /// `share_min_steps` kernel calls each but the last; 1 shares none.
     int share_chunks = 4;
+    /// Kernel calls a shared unit's chunk takes at least, but the last.
+    int share_min_steps = 2;
+    /// A group's cost in the queue's balance is its rows plus this many
+    /// times its weight bytes per element (the weight streamed against the
+    /// rows computed).
+    double cost_wei_mult = 16.0;
+    /// Source rows of `K` elements a sweeping unit's L2 chunk of columns
+    /// leaves room for beside its weights.
+    int chunk_rows = kDecodeMaxM;
 };
+
+/// The settings a clause gave: bit i for the i-th setting of the settings
+/// table (`setting_docs`).
+using setting_mask = uint32_t;
 
 /// What a weight's plans read: fixed for a (weight type, API) once read.
 struct plan_knobs {
@@ -104,9 +116,69 @@ namespace nr32 {
 struct format_desc;
 } // namespace nr32
 
-/// The settings a call of `phase` on format `f` through `api` reads.
+/// The settings a call of `phase` on format `f` through `api` reads when no
+/// clause or tuning entry with a shape filter selects it.
 const call_knobs &call_knobs_for(
         grp_matmul_phase phase, const nr32::format_desc &f, api_kind api);
+
+/// A call's settings and where they came from.  Three layers: the built-in
+/// values; the tuning file's first entry whose match holds for the call,
+/// applied whole (`ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_TUNING_FILE`);
+/// then, setting by setting, the config's first clause that holds and sets
+/// it (`ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_CONFIG`).
+struct call_settings {
+    call_knobs k;
+    /// The settings the tuning entry gave, and those a config clause gave
+    /// (which replace the entry's).
+    setting_mask from_file = 0;
+    setting_mask from_env = 0;
+    /// The tuning entry's id, or null.
+    const char *file_entry = nullptr;
+};
+
+/// The settings the call `p` reads.  Without any shape filter in the config
+/// or the tuning file this is the lookup above.
+call_settings call_settings_for(const planner::gmm_problem_t &p);
+
+/// `call_settings_for(p).k`; `set`, when given, receives the settings the
+/// tuning file or a clause gave.
+call_knobs call_knobs_for(
+        const planner::gmm_problem_t &p, setting_mask *set = nullptr);
+
+/// `key=value` for each call setting in `set`, with its value in `k`,
+/// separated by ','; "-" for none (the plan line's `cfg=`).
+std::string describe_call_settings(const call_knobs &k, setting_mask set);
+
+/// One setting of the table, as the schema dump gives it.
+struct setting_doc {
+    const char *name;
+    /// call, plan or limit.
+    const char *scope;
+    double lo;
+    double hi;
+    bool integer;
+    /// '|'-separated names of a choice, else null.
+    const char *choices;
+    /// The built-in value, as the config takes it.
+    const char *builtin;
+    /// Whether a value changes output bits (no setting does today: they
+    /// move work between threads and units, never an output's sums).
+    bool changes_bits;
+    const char *meaning;
+};
+
+/// Every setting, in table order.
+const std::vector<setting_doc> &setting_docs();
+
+/// The config's filters, as the schema dump gives them.
+const std::vector<std::string> &config_filters();
+
+/// The schema of N-tile flat parallel's tuning, as JSON: the settings with
+/// their scopes, ranges and built-in values, the filters, the formats and
+/// planner families, the tuning file's format and hardware fields, this
+/// machine's values of them, and the plan line's fields.  The tuner reads it
+/// (the gtest NTileFlatParallelSchema.SchemaDump prints it).
+std::string schema_json();
 
 /// The settings plans of format `f` for `api` read.
 const plan_knobs &plan_knobs_for(const nr32::format_desc &f, api_kind api);
@@ -124,11 +196,16 @@ bool u8_src(const nr32::format_desc &f, api_kind api);
 
 namespace test_api {
 
-/// Test-only: reads `text` as N-tile flat parallel's config (nullptr: the
-/// environment's), as the first N-tile flat parallel call would.  Plans made
-/// before keep their settings, so flush N-tile flat parallel first.  Not safe
-/// while N-tile flat parallel calls run.
+/// Test-only: reads `text` as N-tile flat parallel's config, with no tuning
+/// file (nullptr: the environment's config and tuning file, as the first
+/// N-tile flat parallel call reads them).  Plans made before keep their
+/// settings, so flush N-tile flat parallel first.  Not safe while N-tile flat
+/// parallel calls run.
 void set_ntile_flat_parallel_config(const char *text);
+
+/// Test-only: as `set_ntile_flat_parallel_config`, with config `text` and the
+/// tuning file at `file`, each nullptr or "" for none.
+void set_ntile_flat_parallel_tuning(const char *text, const char *file);
 
 /// The warnings N-tile flat parallel's config last read gave, one per dropped
 /// clause.

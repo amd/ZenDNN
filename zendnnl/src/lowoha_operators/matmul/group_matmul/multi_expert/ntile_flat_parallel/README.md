@@ -13,23 +13,42 @@ output columns (`nr32::kNr`), which the `nr32` names refer to.
   `execute_grouped`, `flush`) and the test hooks. `ntile_flat_parallel.cpp`
   defines `flush` and the hooks; `api/routed.cpp` and `api/grouped.cpp`
   define `execute` and `execute_grouped`. `ntile_flat_parallel_config.hpp`
-  and `.cpp` read `ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_CONFIG`: the
-  settings a call takes by phase, format and API.
+  and `.cpp` hold the settings and their layers: the built-in values, the
+  tuning file (`ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_TUNING_FILE`) and
+  `ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_CONFIG`, matched on a call's
+  problem; and the schema the tuner reads (`schema_json`).
+- `planner/` decides how a call is cut, ordered and shared (see Planner
+  below); the engine decides only which thread takes which unit as it runs:
+  `gmm_problem.hpp` (what a plan reads), `gmm_plan.hpp` (the call plan and
+  its unit queue), `gmm_planner` (the core rules: `plan_call`, `plan_queue`,
+  the unit order, the plan line), `gmm_family.hpp` and `families/` (one
+  planner family per format, the rules where a format differs from the
+  core), `gmm_types.hpp` (the small enums the settings share).
 - `api/` holds the two APIs. `routed` keeps each routed layer's packs and
   plans and routes a call's tokens to expert-major rows. `grouped` checks a
   grouped call, keeps its call sites and runs it. `api_common` holds what
   both decide alike: the u8 sources, the plan budgets, the epilogues, the
   bias types and the decline and refusal logs.
-- `engine/` is the parallel region both APIs run. `engine.hpp` runs a call's
-  units and names no format. `schedule` cuts rows into runs and units,
-  orders their queue and decides whether the threads share its units'
-  column chunks, and `scratch` is the per-thread scratch. `source` says
+- `engine/` is the looper: the parallel region both APIs run. `engine.hpp`
+  describes a call to the planner, takes its plan and runs its units; it
+  names no format, and what it decides as a call runs (which thread takes
+  which unit, which threads join a unit the plan lets them share) stays
+  within the plan. `schedule` runs a planned queue: the
+  state its threads share, how they take units, share a unit's column chunks
+  and wait for another unit's rows. `scratch` is the per-thread scratch,
+  which also holds a call's planned blocks, runs and units. `source` says
   what each projection's kernels read (`source_spec`), holds the rows a call
   makes for them (`source_rows`) and makes, copies and views those rows; the
   fronts and the engine handle source rows only through it.
 - `pack/` holds the packs. `nr32_pack` builds one weight's packs through its
-  format's packer and reads them back. `store` keeps one pack per expert
-  weight until a flush, `scales` reads the weight scale forms, and
+  format's packer and reads them back, and refuses a weight whose integer
+  sums could wrap: its K, or its scale group's size where the kernels restart
+  their sums at each group (`format_desc::max_exact_k`: 131071 for s8, 2097151
+  for s4).
+  `store` keeps one pack per expert weight until a flush, and attaches a
+  weight's scales again (keeping its bare pack) when its scale pointer
+  changes, where the fast executor keeps the first scales. `scales` reads
+  the weight scale forms (a per-column or grouped tensor ends in N), and
   `call_sites` keeps the grouped call sites. The store's and the call sites'
   state is private to their files, which export operations on it.
 - `tile/nr32_tile` plans a weight's tiles (which kernels run which rows and
@@ -72,22 +91,103 @@ A row says, as `format.hpp` groups its fields:
 `format_holds` checks that a row holds together, and `formats_hold` that the
 rows' keys and names differ. Both run at compile time.
 
+## Planner
+
+A call runs in three steps. The engine describes it as a problem
+(`gmm_problem_t`): the layer's format, API, epilogue, experts and the
+projections' K and N, and the call's threads, tokens, top-k, rows, the
+busiest expert's rows, the experts with rows and the phase. The planner
+turns the problem, its settings and the machine's facts (`gmm_machine_t`)
+into a call plan (`plan_call`), and the call plan and the experts' rows into
+a unit queue (`plan_queue`). The engine runs the queue. Planning is pure:
+`tools/grp_matmul_tuning/plan_dump` plans a case without running it.
+
+Every number a plan reads is a setting (`ntile_flat_parallel_config.hpp`)
+whose built-in value is the plan as it ships. A call's settings come in
+three layers: the built-in values; the tuning file's first entry whose match
+holds for the call, applied whole; then, setting by setting, the config's
+first clause that holds and sets it. Both layers take the same filters
+(`phase`, `dtype`, `api`, `act` and the problem's shape: `e`, `active`,
+`topk`, `h`, `i`, `tokens`, `max_rows`, `threads`) and are read by the same
+parser. Call settings take every filter; plan settings, which a weight's
+tile plans read once, only `dtype` and `api`; process limits none. A
+weight's plan settings come from the tuning file's first entry without a
+`phase` or shape filter that holds for it, which can be another entry than
+the one a call takes its call settings from. The loader reads a regular file
+only; a top-level key other than `format`, `version`, `hardware`, `entries`
+and `meta`, a hardware range other than `min`, `max` or both, nesting deeper
+than 128 levels or more than 2^21 values leave the file unused, and an entry
+with a key other than `id`, `match` and `config`, a `match` or `config` key
+that is not a name (`[a-z0-9_]+`), an `id` other than 1 to 64 of letters,
+digits, `.`, `_` and `-`, or an earlier entry's `id` is dropped (16 warnings
+at most, then a count). Without a
+shape filter in either layer a call's settings are one array lookup;
+otherwise a thread keeps the tuning entries its last layer's filters hold
+for, and a call checks only their call filters (`phase`, `active`, `tokens`,
+`max_rows`). `schema_json` describes the settings, filters, formats,
+families and the tuning file's fields for the tuner.
+
+A planner family (`planner/families/<format>/`, one per format, in
+`kFormats`' order, checked at compile time) is a row of hooks at the core
+planner's decision points (`group_cost` and `chunk_col_bytes` today); a null
+hook takes the core rule. A family may build on another (f16 on bf16, s4 on
+s8). A rule that differs by format goes into its family's hook; a value goes
+into a setting, which a tuning entry or a clause scopes by `dtype`.
+
+At `ZENDNNL_API_LOG_LEVEL=4` each call logs its plan line,
+`[GRP_MATMUL.NTILE_FLAT_PARALLEL.PLAN]`: the problem, the queue (units, W13
+units, runs, sweep, chunks, order, sharing) and where its settings came from
+(`source=builtin`, `file:<entry>`, `env`, or both; `cfg=` the settings
+given). The queue's fields are the plan's signature, which the tuner reads.
+`order=` is the unit order for the team asked for (`threads=`); the call
+decides it again for the team OpenMP gives, which differs only when that team
+is smaller.
+
+No setting changes output bits: settings move work between threads and
+units. The 64-row M block (`kDecodeMaxM`) is not a setting, since the bf16
+kernels' accumulation chains follow the rows a kernel call takes.
+
+### Adding a setting
+
+1. `ntile_flat_parallel_config.hpp`: a field in `call_knobs` (or
+   `plan_knobs`) whose default is today's value.
+2. `ntile_flat_parallel_config.cpp`: an enumerator before `count`, its row
+   in `kSettings` (range, built-in value, meaning) and its case in
+   `apply_call` (or `apply_plan`) and `call_value`.
+3. `planner/`: the call plan's field and the rule that reads it.
+4. gtests: the planner's reference test still passes at the built-in value,
+   and a test shows the setting moves the plans it names.
+
+### Adding a family rule
+
+1. `planner/gmm_family.hpp`: a hook in `gmm_family_t` and its core rule,
+   which keeps today's plans.
+2. `planner/gmm_planner.cpp`: the decision point calls the hook.
+3. `planner/families/<format>/`: the family's hook.
+
 ## Dependency rules
 
 The layers below are listed lowest first. A file may include anything from
 its own layer and the layers before it, and nothing from a later layer.
 
-1. `ntile_flat_parallel.hpp`, `ntile_flat_parallel_config.hpp` and
+1. `ntile_flat_parallel.hpp`, `planner/gmm_types.hpp` and
    `kernel/nr32_ukernel.hpp` include nothing from this folder;
-   `kernel/nr32_epilogue.hpp` includes only `kernel/nr32_ukernel.hpp`.
+   `ntile_flat_parallel_config.hpp` includes only `planner/gmm_types.hpp`,
+   and `kernel/nr32_epilogue.hpp` only `kernel/nr32_ukernel.hpp`.
 2. `formats/`: `format.hpp` includes `kernel/nr32_ukernel.hpp`; a format's
    files include only its own header, and its kernels also
    `kernel/nr32_epilogue.hpp`. `formats.hpp` includes every format's header.
-3. `pack/nr32_pack`, `tile/`, `kernel/nr32_ukernel.cpp` and
-   `ntile_flat_parallel_config.cpp` read rows through `formats/formats.hpp`.
-4. `pack/store`, `pack/scales`, `pack/call_sites` and `engine/`.
-5. `api/`.
-6. `ntile_flat_parallel.cpp`.
+3. `pack/nr32_pack`, `tile/`, `kernel/nr32_ukernel.cpp`,
+   `planner/gmm_problem.hpp`, `planner/gmm_plan.hpp`,
+   `planner/gmm_family.hpp`, `planner/families/` and
+   `ntile_flat_parallel_config.cpp`; they read rows through
+   `formats/formats.hpp`.
+4. `pack/store`, `pack/scales`, `pack/call_sites`, `engine/scratch` and
+   `engine/source`.
+5. `planner/gmm_planner`.
+6. `engine/schedule` and `engine/engine.hpp`.
+7. `api/`.
+8. `ntile_flat_parallel.cpp`.
 
 Outside `formats/`, code names element types (s8 sources, bf16 and f16
 outputs, scale and bias types) but no format: it reads a call's format from

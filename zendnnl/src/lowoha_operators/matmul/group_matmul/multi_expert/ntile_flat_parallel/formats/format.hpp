@@ -215,6 +215,14 @@ struct format_desc {
     constexpr int dst_bytes() const { return dst == data_type_t::f32 ? 4 : 2; }
     /// Bytes a weight element takes, rounded up to whole bytes.
     constexpr int whole_bytes() const { return (elem_bits + 7) / 8; }
+    /// The most products of an s8 source and a weight an integer format's
+    /// kernels add exactly in 32 bits: K, or a scale group's size where they
+    /// restart their sums at each group.
+    constexpr int64_t max_exact_k() const {
+        return src != data_type_t::s8
+                ? INT64_MAX
+                : (int64_t {1} << 31) / (int64_t {128} << (elem_bits - 1)) - 1;
+    }
 };
 
 } // namespace nr32

@@ -60,6 +60,7 @@ set(lowoha_group_matmul_sources
   group_matmul/multi_expert/ntile_flat_parallel/engine/schedule.cpp
   group_matmul/multi_expert/ntile_flat_parallel/engine/scratch.cpp
   group_matmul/multi_expert/ntile_flat_parallel/engine/source.cpp
+  group_matmul/multi_expert/ntile_flat_parallel/planner/gmm_planner.cpp
   group_matmul/multi_expert/ntile_flat_parallel/pack/call_sites.cpp
   group_matmul/multi_expert/ntile_flat_parallel/pack/scales.cpp
   group_matmul/multi_expert/ntile_flat_parallel/pack/store.cpp

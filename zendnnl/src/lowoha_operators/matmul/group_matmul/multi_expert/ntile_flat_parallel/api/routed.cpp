@@ -389,6 +389,8 @@ status_t run_call(const layer_key &key, const layer_scales &scales,
     en.rows = counts;
     en.fmt = key.fmt;
     en.api = api_kind::routed;
+    en.tokens = num_tokens;
+    en.topk = topk;
     en.fused = true;
     en.wei_bytes = key.fmt->elem_bits / 8.0f;
     en.K13 = H;

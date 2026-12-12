@@ -148,6 +148,10 @@ const char *check_grouped(const grouped_args &a, grouped_spec_t &s) {
     // they are, or the caller's s8 rows), or the rows it quantizes to.  Its
     // sources are bf16 rows the call quantizes to its kernels' s8, where its
     // kernels take them the caller's s8 rows, or its own 16-bit rows.
+    // Prepacked weights (GGML among them) carry no scale tensor: say so, not
+    // that their scales are unsupported.
+    if (p0.mem_format_b != 'n' || p0.packing.pack_format_b != 0)
+        return "prepacked_weights";
     const auto &ws0 = p0.quant_params.wei_scale;
     const nr32::format_desc *fmt = nr32::format_for(s.wei,
             p0.dynamic_quant ? p0.dtypes.compute : s.src,
@@ -540,7 +544,7 @@ std::shared_ptr<const call_site_t> make_site(const grouped_args &a,
 
 /// A grouped call's rows: operation e's are the caller's, `lda[e]` apart.
 /// A W13 that reads s8 rows reads each row in the scratch, quantized there
-/// (or copied from the caller's s8 rows) before any unit; another reads the
+/// (or a copy of the caller's s8 rows) before any unit; another reads the
 /// caller's rows in place.  Op1 writes the caller's `dst`, or the scratch's
 /// rows when the call keeps no Op1 output; Op2 writes `dst_down`, or the
 /// caller's source rows.
@@ -718,9 +722,12 @@ status_t run_grouped(
     const grouped_front front {S, a, s, K, out13, K2, src13, src2};
     engine_t en;
     en.n = n;
+    en.experts = s.num_packs;
     en.rows = a.M.data();
     en.fmt = s.fmt;
     en.api = api_kind::grouped;
+    en.tokens = a.reduce != nullptr ? a.reduce->num_tokens : total;
+    en.topk = a.reduce != nullptr ? a.reduce->topk : 1;
     en.fused = fused;
     en.wei_bytes = s.fmt->elem_bits / 8.0f;
     en.K13 = K;

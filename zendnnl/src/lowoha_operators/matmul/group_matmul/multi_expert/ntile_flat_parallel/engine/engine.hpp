@@ -14,10 +14,13 @@
  * limitations under the License.
  *******************************************************************************/
 
-/// The engine.  Both APIs run their calls here: a routed call once it has
-/// routed its tokens to expert-major rows, a grouped call with its
-/// operations' rows.  It names no weight type: the plans and packs it runs
-/// carry their format.
+/// The engine, N-tile flat parallel's looper.  Both APIs run their calls
+/// here: a routed call once it has routed its tokens to expert-major rows, a
+/// grouped call with its operations' rows.  It describes the call to the
+/// planner (planner/gmm_planner.hpp), which plans it, and runs the plan: it
+/// decides only which thread takes which unit and which threads join a unit
+/// the plan lets them share, and names no weight type, the plans and packs it
+/// runs carrying their format.
 
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_ENGINE_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_ENGINE_HPP
@@ -33,10 +36,14 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/schedule.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/scratch.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/formats/formats.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel_config.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/planner/gmm_planner.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/planner/gmm_problem.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.hpp"
+#include "lowoha_operators/matmul/lowoha_common.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -57,12 +64,18 @@ struct tile_io {
 /// What the engine runs: `n` experts, expert e's `rows[e]` rows from
 /// `S.offset[e]` on, through W13 with its plan's epilogue and, when `fused`,
 /// W2; then the weighted `reduce` of `reduce_cols` columns, if any.  `fmt`
-/// and `api` pick the call's settings.
+/// and `api` pick the call's settings; `tokens` and `topk` complete the
+/// call's problem (planner/gmm_problem.hpp).
 struct engine_t {
     int n = 0;
+    /// The layer's experts, which the `e` filter reads (0: `n`): a compact
+    /// grouped call runs only some of them.
+    int experts = 0;
     const int *rows = nullptr;
     const nr32::format_desc *fmt = nullptr;
     api_kind api = api_kind::routed;
+    int tokens = 0;
+    int topk = 1;
     bool fused = false;
     float wei_bytes = 2.0f;
     int K13 = 0;
@@ -94,12 +107,33 @@ template <typename Front>
 status_t run_engine(const engine_t &E, const Front &front) {
     scratch_t &S = scratch();
     const size_t es = E.src13.elem_bytes();
-    const int max_rows = *std::max_element(E.rows, E.rows + E.n);
-    const grp_matmul_phase phase = classify_grp_matmul_phase(max_rows);
-    const call_knobs &knobs = call_knobs_for(phase, *E.fmt, E.api);
-    const queue_t q = plan_queue(S, E.rows, E.n, *E.p13, E.K13,
-            E.fused ? E.p2 : nullptr, E.K2, es, E.wei_bytes, E.num_threads,
-            phase, knobs, l2_budget_bytes(*E.fmt, E.api));
+    const nr32::tile_plan *const p2 = E.fused ? E.p2 : nullptr;
+    planner::gmm_problem_t prob;
+    prob.format = nr32::format_index(*E.fmt);
+    prob.api = E.api;
+    prob.ep = E.p13->ep;
+    prob.fused = E.fused;
+    prob.experts = E.experts > 0 ? E.experts : E.n;
+    prob.k13 = E.K13;
+    prob.n13 = E.l13->desc.N;
+    prob.k2 = E.fused ? E.K2 : 0;
+    prob.n2 = E.fused ? E.l2->desc.N : 0;
+    prob.threads = E.num_threads;
+    prob.tokens = E.tokens;
+    prob.topk = E.topk;
+    planner::set_rows(prob, E.rows, E.n);
+    const call_settings settings = call_settings_for(prob);
+    const planner::gmm_call_plan_t cp = planner::plan_call(prob, settings,
+            l2_budget_bytes(*E.fmt, E.api), planner::runtime_machine());
+    const queue_t q = planner::plan_queue(
+            S, E.rows, E.n, prob, cp, *E.p13, E.K13, p2, E.K2, es, E.wei_bytes);
+    prepare_queue(S, q, *E.p13, p2);
+    static const bool s_plan_line
+            = zendnnl::error_handling::apilog_verbose_enabled();
+    if (s_plan_line) {
+        zendnnl::error_handling::apilog_verbose(
+                planner::plan_line(prob, cp, q, settings.k));
+    }
     std::atomic<int> next_unit {0};
 
     // The region reaches the calling thread's buffers through `S`, a
@@ -178,7 +212,8 @@ status_t run_engine(const engine_t &E, const Front &front) {
                 return true;
             }
             unit_progress_t &p = S.progress[u];
-            const int n = share_cols(c.width, step, q.share_chunks);
+            const int n = share_cols(
+                    c.width, step, q.share_chunks, q.share_min_steps);
             bool ended = false;
             for (;;) {
                 const int off

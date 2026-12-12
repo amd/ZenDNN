@@ -82,6 +82,9 @@ size_t block_bytes(const weight_desc &d) {
 bool packable(const weight_desc &d) {
     const format_desc *f = d.fmt;
     if (f == nullptr || d.K <= 0 || d.N <= 0) return false;
+    // The kernels' 32-bit sums restart at each scale group.
+    if ((d.group_size > 0 ? d.group_size : d.K) > f->max_exact_k())
+        return false;
     if (d.ldb < (d.trans ? d.K : d.N)) return false;
     if (f->always_grouped || (f->scaled() && d.group_size != 0)) {
         return d.group_size > 0 && d.group_size % f->k_per_word == 0

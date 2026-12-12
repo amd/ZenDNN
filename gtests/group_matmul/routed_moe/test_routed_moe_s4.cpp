@@ -1740,7 +1740,16 @@ TEST_F(RoutedMoES4Execute, NTileFlatParallelSettingsWriteTheSameBytes) {
             "sweep_rows=100000", "l2_frac=0.25", "subtile_rows=1",
             "units=1,prompt_units=1", "unit_order=own", "unit_order=queue",
             "heavy_light=off", "share_mib=0", "share_mib=0,share_chunks=1024",
-            "share_chunks=1", "share_mib=0,share_chunks=64,sweep_rows=100000"};
+            "share_chunks=1", "share_mib=0,share_chunks=64,sweep_rows=100000",
+            "share_min_steps=1",
+            "share_min_steps=1024,share_mib=0,share_chunks=1024",
+            "cost_wei_mult=0", "cost_wei_mult=100000", "chunk_rows=0",
+            "chunk_rows=1048576",
+            "e=1-100000,topk=1-64,h=1-100000,i=1-100000:units=1,prompt_units="
+            "1,chunk_rows=8",
+            "phase=decode,active=1-100000:units=1,cost_wei_mult=1;phase=prompt,"
+            "max_rows=1-100000:prompt_units=1,chunk_rows=1024",
+            "e=99999:units=1"};
     for (const int64_t tokens : {int64_t {8}, int64_t {300}}) {
         std::vector<uint16_t> first;
         for (const char *config : configs) {

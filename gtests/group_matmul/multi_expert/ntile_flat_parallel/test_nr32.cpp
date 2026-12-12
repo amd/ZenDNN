@@ -41,6 +41,7 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/formats/formats.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/scales.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "nr32_test_rows.hpp"
@@ -322,6 +323,20 @@ TEST(Nr32Pack, RoundTripsEveryTypeLayoutAndPadding) {
     }
 }
 
+// Per-column and grouped scales end in N; a transposed {N, G} tensor is
+// refused rather than read in the wrong order.
+TEST(Nr32Pack, ScaleTensorsEndInN) {
+    const nr32::format_desc &s8 = *nr32_test::row_of(data_type_t::s8);
+    detail::scale_form_t f;
+    for (const std::vector<int64_t> &dims :
+            {std::vector<int64_t> {32}, std::vector<int64_t> {1, 32},
+                    std::vector<int64_t> {32, 1}, std::vector<int64_t> {4, 32}})
+        EXPECT_TRUE(detail::scale_form(dims, data_type_t::f32, s8, 64, 32, f))
+                << dims.size();
+    EXPECT_FALSE(detail::scale_form({32, 4}, data_type_t::f32, s8, 64, 32, f));
+    EXPECT_TRUE(detail::scale_form({4, 1}, data_type_t::f32, s8, 64, 1, f));
+}
+
 TEST(Nr32Pack, RefusesWhatItCannotPack) {
     nr32::weight_desc d;
     d.fmt = nr32_test::row_of(data_type_t::s4);
@@ -354,10 +369,33 @@ TEST(Nr32Pack, RefusesWhatItCannotPack) {
     d.group_size = 16;
     EXPECT_TRUE(nr32::packable(d));
 
+    // Integer kernels add K products in 32 bits, or a scale group's where they
+    // restart their sums at each group, so that span stops where a sum could
+    // wrap; 16-bit weights sum in floats.
+    d = {};
+    d.fmt = nr32_test::row_of(data_type_t::s8);
+    d.N = 32;
+    d.K = d.ldb = 131071;
+    EXPECT_TRUE(nr32::packable(d));
+    d.K = d.ldb = 131072;
+    EXPECT_FALSE(nr32::packable(d)) << "s8 K past an exact sum";
+    d.group_size = 128;
+    EXPECT_TRUE(nr32::packable(d)) << "s8 groups that each sum exactly";
+    d.group_size = 131072;
+    EXPECT_FALSE(nr32::packable(d)) << "s8 group past an exact sum";
+    d.fmt = nr32_test::row_of(data_type_t::s4);
+    d.group_size = 32;
+    d.K = d.ldb = 2097152;
+    EXPECT_TRUE(nr32::packable(d)) << "s4 groups that each sum exactly";
+    d.group_size = 2097152;
+    EXPECT_FALSE(nr32::packable(d)) << "s4 group past an exact sum";
+
     d = {};
     d.fmt = nr32_test::row_of(data_type_t::bf16);
-    d.K = 64;
     d.N = 32;
+    d.K = d.ldb = 1 << 20;
+    EXPECT_TRUE(nr32::packable(d));
+    d.K = 64;
     d.ldb = 64;
     EXPECT_TRUE(nr32::packable(d));
     d.group_size = 32;

@@ -25,7 +25,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <random>
@@ -1139,6 +1141,12 @@ void use_ntile_flat_parallel_config(const char *text) {
     reset_grp_matmul_caches();
 }
 
+void use_ntile_flat_parallel_tuning(const char *file) {
+    mm::test_api::set_ntile_flat_parallel_tuning(nullptr, file);
+    mm::ntile_flat_parallel::flush();
+    reset_grp_matmul_caches();
+}
+
 /// Reads the environment's config again when it goes, as a test that
 /// `ASSERT`s out of its loop still must.
 struct config_restore {
@@ -1168,7 +1176,27 @@ TEST_F(NTileFlatParallelGrouped, SettingsWriteTheSameBytes) {
             "share_mib=0,share_chunks=1024",
             "share_chunks=1",
             "share_mib=0,share_chunks=64,sweep_rows=100000",
+            "share_min_steps=1",
+            "share_min_steps=1024,share_mib=0,share_chunks=1024",
+            "cost_wei_mult=0",
+            "cost_wei_mult=100000",
+            "chunk_rows=0",
+            "chunk_rows=1048576",
+            "e=1-100000,topk=1-64,h=1-100000,i=1-100000:units=1,prompt_units="
+            "1,chunk_rows=8",
+            "phase=decode,active=1-100000:units=1,cost_wei_mult=1;phase=prompt,"
+            "max_rows=1-100000:prompt_units=1,chunk_rows=1024",
+            "e=99999:units=1",
     };
+    // A tuning file's entries, each taken whole by the calls it holds for.
+    const char *const tuning = R"({
+  "format": "zendnnl-grp-matmul-ntile-flat-parallel-tuning", "version": 1,
+  "entries": [
+    {"id": "prompt", "match": {"phase": "prompt"},
+     "config": {"prompt_units": 1, "chunk_rows": 0, "cost_wei_mult": 0}},
+    {"id": "any",
+     "config": {"units": 1, "share_mib": 0, "share_chunks": 1024,
+                "share_min_steps": 1}}]})";
     for (const type_case &t : kTypes) {
         if (t.wei == data_type_t::f16 && !fp16_host()) continue;
         for (const bool prompt : {false, true}) {
@@ -1190,6 +1218,24 @@ TEST_F(NTileFlatParallelGrouped, SettingsWriteTheSameBytes) {
                                     .empty());
                 mm::ntile_flat_parallel::reset_thread_local_scratch();
                 const grouped_result r = run(c, in);
+                ASSERT_EQ(r.status, status_t::success);
+                EXPECT_EQ(r.path, "ntile_flat_parallel");
+                EXPECT_EQ(r.values, first.values);
+            }
+            {
+                SCOPED_TRACE("tuning file");
+                const std::string path = ::testing::TempDir() + "gmm_bytes."
+                        + std::to_string(std::random_device {}()) + ".json";
+                std::ofstream(path) << tuning;
+                use_ntile_flat_parallel_tuning(path.c_str());
+                const size_t warnings
+                        = mm::test_api::ntile_flat_parallel_config_warnings()
+                                  .size();
+                mm::ntile_flat_parallel::reset_thread_local_scratch();
+                const grouped_result r = run(c, in);
+                std::remove(path.c_str());
+                use_ntile_flat_parallel_config("");
+                EXPECT_EQ(warnings, 0u);
                 ASSERT_EQ(r.status, status_t::success);
                 EXPECT_EQ(r.path, "ntile_flat_parallel");
                 EXPECT_EQ(r.values, first.values);
@@ -1232,6 +1278,32 @@ TEST_F(NTileFlatParallelGrouped, CallSettingsReachTheQueue) {
             queue_of("sweep_rows=1,units=8,prompt_units=12", decode).first);
     EXPECT_LT(queue_of("sweep_rows=1000,units=12,prompt_units=1", prompt).first,
             queue_of("sweep_rows=1000,units=12,prompt_units=12", prompt).first);
+}
+
+// A compact call's `e` is its layer's experts, not the operations it runs, so
+// an entry for the layer applies whatever the routing.
+TEST_F(NTileFlatParallelGrouped, ACompactCallMatchesItsLayersExperts) {
+    AlgoEnvGuard pin(4);
+    const config_restore restore;
+    hook_pin capture(mm::test_api::s_capture_ntile_flat_parallel, true);
+    grouped_case c;
+    c.wei = data_type_t::bf16;
+    c.threads = 8;
+    const grouped_inputs in = make_inputs(c);
+    const int all = static_cast<int>(in.M.size());
+    const auto sweeps = [&](const std::string &config) {
+        use_ntile_flat_parallel_config(config.c_str());
+        mm::test_api::s_ntile_flat_parallel_last_units.store(0);
+        const grouped_result r = run(c, in, {}, all - 1);
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_GT(mm::test_api::s_ntile_flat_parallel_last_units.load(), 0);
+        return mm::test_api::s_ntile_flat_parallel_last_sweep.load();
+    };
+    ASSERT_FALSE(sweeps(""));
+    ASSERT_TRUE(sweeps("sweep_rows=1"));
+    EXPECT_TRUE(sweeps("e=" + std::to_string(all) + ":sweep_rows=1"));
+    EXPECT_FALSE(sweeps("e=" + std::to_string(all - 1) + ":sweep_rows=1"));
 }
 
 // A call that does not sweep is planned shared from share_mib MiB of weights

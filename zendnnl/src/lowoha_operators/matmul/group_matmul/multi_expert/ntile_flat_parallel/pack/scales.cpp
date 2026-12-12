@@ -32,6 +32,14 @@ bool scale_form(const std::vector<int64_t> &dims, const data_type_t dt,
     out.dims = dims;
     const int64_t count = element_count(dims);
     if (!scale_type(dt) || count <= 0) return false;
+    if (count > 1 && N > 1) {
+        // Per-column and grouped scales end in N ({N}, {1, N}, {G, N}): a
+        // transposed {N, G} tensor would be read in the wrong order.
+        size_t last = dims.size();
+        while (last > 0 && dims[last - 1] == 1)
+            --last;
+        if (last == 0 || dims[last - 1] != N) return false;
+    }
     if (count == 1 || count == N) {
         out.per_tensor = count == 1 && N != 1;
         // One group along K, which a format that always groups its scales
