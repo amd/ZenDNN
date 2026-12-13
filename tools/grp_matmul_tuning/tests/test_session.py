@@ -84,6 +84,36 @@ class TestManifest(unittest.TestCase):
             SE.build_manifest("x", "search", 1, [DECODE, problem(threads=16)], {}, ["r"], PARAMS)
 
 
+class TestRunPasses(TempDirCase):
+    def test_auto_passes_reach_a_call_budget_per_phase(self):
+        # 200 profiled medoids over 64 layers: 12800 calls a pass, so the floor of 3 passes and one warm-up.
+        path = self.path("decode_bs8_fused_profiled.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# a header\n" + "".join("3, 2:1:1, 2048, 1024  # freq=%d\n" % (k + 1) for k in range(200)))
+        prof = problem(routing="profiled:" + path, routings=0)
+        self.assertEqual(SE.pass_routings(prof), 200)
+        self.assertEqual(SE.run_passes(prof, 64), (3, 1))
+        # 8 zipf draws over 64 layers, 512 calls a pass: the cap of 30 passes, and 3 warm-ups.
+        self.assertEqual(SE.run_passes(problem(routings=8), 64), (30, 3))
+        # Prompt calls take a tenth of the calls: 2000 over 512 a pass.
+        self.assertEqual(SE.run_passes(problem(phase="prompt", tokens=512, routings=8), 64), (4, 3))
+        # Counts given stand; a missing file or no draws count one routing.
+        self.assertEqual(SE.run_passes(prof, 64, 5, 0), (5, 0))
+        self.assertEqual(SE.pass_routings(problem(routing="profiled:" + self.path("none.txt"), routings=0)), 1)
+        self.assertEqual(SE.pass_routings(problem(routings=0)), 1)
+
+    def test_a_manifest_resolves_auto_per_problem(self):
+        man = manifest(params={"iters": "auto", "warmup": "auto", "layers": 64})
+        args = {}
+        for r in man["runs"]:
+            if r["kind"] == "timed":
+                a = r["argv"]
+                args[r["pid"]] = (a[a.index("--iters") + 1], a[a.index("--warmup") + 1])
+        self.assertEqual(args, {DECODE.pid: ("30", "3"), PROMPT.pid: ("4", "3")})
+        self.assertEqual(man["passes"][PROMPT.pid], {"iters": 4, "warmup": 3})
+        self.assertEqual((man["iters"], man["warmup"]), ("auto", "auto"))
+
+
 class TestScript(TempDirCase):
     def write(self, name="s", **kw):
         sdir = self.path(name)

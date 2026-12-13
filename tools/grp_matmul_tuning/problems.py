@@ -26,10 +26,11 @@ zipf.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import settings as S
@@ -162,23 +163,89 @@ def profiled_tokens(path: str) -> Optional[int]:
     return None
 
 
+_FREQ_LINE = re.compile(r"^\s*#[#\s]*freq=(\d+)")
+
+
+def medoid(line: str, freq: int = 1) -> Optional[Tuple[Tuple[int, ...], int]]:
+    """A profiled file's line as a medoid: (rows of each active expert, its freq, else `freq`), None for any
+    other line; an M list shorter than num_ops is padded with its last value, as benchdnn and the replay
+    read it."""
+    body, _, comment = line.partition("#")
+    fields = [t.strip() for t in body.split(",")]
+    if len(fields) < 2 or not fields[0].isdigit():
+        return None
+    rows = tuple(int(r) for r in fields[1].split(":") if r.strip())
+    if not rows:
+        return None
+    rows += (rows[-1],) * max(0, int(fields[0]) - len(rows))
+    m = re.search(r"freq=(\d+)", comment)
+    return rows, int(m.group(1)) if m else freq
+
+
 def read_profiled(path: str) -> List[Tuple[Tuple[int, ...], int]]:
-    """The file's medoids: (rows of each active expert, freq); an M list shorter than num_ops is padded
-    with its last value, as benchdnn and the replay read it."""
+    """The file's medoids (medoid), a "# freq=N" comment line weighting the next one, as the replay reads it."""
     out = []
+    pending = 1
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            body, _, comment = line.partition("#")
-            fields = [t.strip() for t in body.split(",")]
-            if len(fields) < 2 or not fields[0].isdigit():
+            m = _FREQ_LINE.match(line)
+            if m:
+                pending = int(m.group(1))
                 continue
-            rows = tuple(int(r) for r in fields[1].split(":") if r.strip())
-            if not rows:
-                continue
-            rows += (rows[-1],) * max(0, int(fields[0]) - len(rows))
-            m = re.search(r"freq=(\d+)", comment)
-            out.append((rows, int(m.group(1)) if m else 1))
+            med = medoid(line, pending)
+            if med is not None:
+                out.append(med)
+                pending = 1
     return out
+
+
+def range_routings(problems: Sequence[Problem], ranges: Dict[str, Tuple[int, int]],
+                   folder: str) -> Tuple[List[Problem], List[str]]:
+    """(problems, notes): each profiled problem whose entry takes a tokens range (space.token_ranges) reads
+    only its medoids of that range's tokens (a medoid's rows over topk), from a copy of its file in folder,
+    as its calls of other token counts take another range's entry (a file with none in the range is kept).
+    A medoid left out takes its "# freq=N" line along; a copy is named by its content, so that a problem
+    whose medoids change is defined anew."""
+    out: List[Problem] = []
+    notes: List[str] = []
+    for p in problems:
+        rng = ranges.get(p.pid)
+        if not rng or not p.routing.startswith("profiled:"):
+            out.append(p)
+            continue
+        src = p.routing.split(":", 1)[1]
+        kept: List[str] = []
+        freq_lines: List[str] = []
+        n = left = 0
+        with open(src, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if _FREQ_LINE.match(line):
+                    freq_lines.append(line)
+                    continue
+                m = medoid(line)
+                if m is None:
+                    kept.append(line)
+                    continue
+                n += 1
+                if rng[0] <= sum(m[0]) // p.topk <= rng[1]:
+                    kept += freq_lines + [line]
+                else:
+                    left += 1
+                freq_lines = []
+        if left == n and n:
+            notes.append("%s: no medoid of %s has tokens %d-%d: all kept" % (p.pid, os.path.basename(src), *rng))
+        if not left or left == n:
+            out.append(p)
+            continue
+        text = "".join(kept + freq_lines)
+        os.makedirs(folder, exist_ok=True)
+        dst = os.path.abspath(os.path.join(folder, "%s.%s.txt" % (
+            p.pid, hashlib.sha256(text.encode("utf-8")).hexdigest()[:12])))
+        with open(dst, "w", encoding="utf-8") as f:
+            f.write(text)
+        notes.append("%s: %d of %d medoids outside tokens %d-%d left out (%s)" % (p.pid, left, n, *rng, dst))
+        out.append(replace(p, routing="profiled:" + dst))
+    return out, notes
 
 
 def build_problems(models: Sequence[Model], dtypes: Sequence[str], phases: Sequence[str], batches: Sequence[int],

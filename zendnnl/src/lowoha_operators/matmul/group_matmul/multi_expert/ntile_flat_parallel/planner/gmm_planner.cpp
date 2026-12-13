@@ -151,15 +151,6 @@ int l2_chunk_cols(const int K, const size_t es, const int step,
     return std::max(cols / step * step, step);
 }
 
-const char *act_name(const nr32::epilogue ep) {
-    switch (ep) {
-        case nr32::epilogue::swiglu_pairs: return "swiglu_oai";
-        case nr32::epilogue::silu_split: return "silu";
-        case nr32::epilogue::gelu_split: return "gelu";
-        default: return "none";
-    }
-}
-
 } // namespace
 
 gmm_machine_t runtime_machine() {

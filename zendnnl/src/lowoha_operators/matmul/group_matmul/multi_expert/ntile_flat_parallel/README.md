@@ -143,6 +143,19 @@ given). The queue's fields are the plan's signature, which the tuner reads.
 decides it again for the team OpenMP gives, which differs only when that team
 is smaller.
 
+With `ZENDNNL_GRP_MATMUL_NTILE_FLAT_PARALLEL_PROFILE` set, `engine/profile`
+times each call's phases per thread (quantizing the sources and waiting for
+the team at the prologue's barrier, gathering a run's rows, W13, quantizing a
+run's W2 sources, waiting for them, W2, taking units, the tail, which waits
+for the team's last thread after the units and after the reduce, and the
+thread's share of the reduce) and prints, at exit, one line per class of calls
+(its shape, activation, W2 and weighted reduce, and the team OpenMP gave)
+with its mean experts with rows and rows per call (with the shape, the weight
+bytes a call streams) and the slowest thread's and the team's mean per phase;
+into a file it also writes them every 1000 calls, through a temporary that
+replaces the file once written whole, so an engine process stopped by a
+signal (vLLM's) leaves its profile. Unset, a call reads one flag.
+
 No setting changes output bits: settings move work between threads and
 units. The 64-row M block (`kDecodeMaxM`) is not a setting, since the bf16
 kernels' accumulation chains follow the rows a kernel call takes.

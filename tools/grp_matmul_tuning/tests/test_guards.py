@@ -17,7 +17,9 @@
 and plan winners judged together, results of problems defined otherwise, small samples, a broken driver,
 records collected twice, --env keys."""
 
+import json
 import os
+import re
 import subprocess
 import unittest
 
@@ -27,6 +29,7 @@ from grp_matmul_tuning import problems as PR
 from grp_matmul_tuning import search as SR
 from grp_matmul_tuning import session as SE
 from grp_matmul_tuning import settings as S
+from grp_matmul_tuning import space as SP
 from grp_matmul_tuning import tune
 from grp_matmul_tuning.campaign import Campaign
 from grp_matmul_tuning.results import ResultsDB, measured_texts, summarize
@@ -92,7 +95,7 @@ class TestHardware(unittest.TestCase):
 
 class TestCombined(unittest.TestCase):
     def setUp(self):
-        self.winners, _ = EX.select_winners(summarize(TE.TestWinners().records()), [A, B, P])
+        self.winners, _ = EX.select_winners(summarize(TE.TestWinners().records()), [A, B, P], ranges=False)
         self.c = next(w for w in self.winners if w.kind == "call")
         self.q = next(w for w in self.winners if w.kind == "plan")
         self.both = EX.SP.text(EX.S.ordered(dict(self.c.config, **self.q.config)))
@@ -226,7 +229,7 @@ class TestOmpAndDriver(TempDirCase):
         man = SE.build_manifest("r001_s8_tiny", "search", 1, [problem(threads=3)], {}, ["/bin/true"],
                                 {"omp": "iomp", "preload": "/x/libiomp5.so"})
         text = SE.script_text(man)
-        self.assertIn("OMP_KIND=iomp", text)
+        self.assertIn("OMP_REQ=iomp", text)
         self.assertIn('KMP_AFFINITY="granularity=fine,explicit,proclist=[$PROCLIST]"', text)
         self.assertIn("PRELOAD=/x/libiomp5.so", text)
         iomp = text[text.index('if [ "$OMP_KIND" = iomp ]'):text.index("export KMP_AFFINITY")]
@@ -247,9 +250,40 @@ class TestOmpAndDriver(TempDirCase):
         self.assertEqual(run_bash(sdir).returncode, 0)
         rc, out = tune_cli("collect", "-w", w)
         self.assertEqual(rc, 0, out)
-        drivers = {r.get("driver") for r in Campaign(w).records()}
+        recs = Campaign(w).records()
+        drivers = {r.get("driver") for r in recs}
         self.assertEqual(len(drivers), 1)
         self.assertEqual(len(drivers.pop() or ""), 64)
+        # The binding the session's host gave its runs goes with the records too.
+        self.assertEqual({r.get("omp") for r in recs}, {SE.session_binding(sdir)[0]})
+        self.assertIn(SE.session_binding(sdir)[0], ("gomp", "iomp"))
+
+    def test_a_run_preloads_the_sessions_libraries_only(self):
+        w = self.path("w")
+        rc, out = tune_cli("problems", "-w", w, "--threads", "2", "--models", "granite_h_tiny", "--dtypes", "s8",
+                           "--phases", "decode", "--batches", "8", "--replay", REPLAY)
+        self.assertEqual(rc, 0, out)
+        rc, out = tune_cli("session", "-w", w, "--config", "units=3", "--repeats", "1", "--iters", "1",
+                           "--layers", "1", "--warmup", "0", "--omp", "gomp")
+        self.assertEqual(rc, 0, out)
+        sdir = pending_dirs(w)[0]
+        driver = self.path("driver.sh")
+        with open(driver, "w") as f:
+            f.write('#!/bin/bash\necho "LD_PRELOAD=${LD_PRELOAD:-none} OMP_PROC_BIND=${OMP_PROC_BIND:-none}"\n')
+        os.chmod(driver, 0o755)
+        run_bash(sdir, {"GMT_REPLAY": driver, "LD_PRELOAD": self.path("inherited.so")})
+        with open(os.path.join(sdir, "out", "p0001.txt")) as f:
+            self.assertIn("LD_PRELOAD=none OMP_PROC_BIND=close", f.read())
+        self.assertEqual(SE.session_binding(sdir), ("gomp", ""))
+
+    def test_a_file_takes_the_binding_its_sessions_ran_with(self):
+        recs = [{"kind": "probe", "stage": "search", "omp": "iomp"},
+                {"kind": "probe", "stage": "confirm", "omp": "iomp"},
+                {"kind": "probe", "stage": "ab", "omp": "gomp"},
+                {"kind": "probe", "stage": "search", "omp": None}]
+        self.assertEqual(tune.file_drivers(recs, "omp"), ["iomp"])
+        self.assertEqual(tune.file_drivers(recs + [{"kind": "probe", "stage": "search", "omp": "gomp"}], "omp"),
+                         ["gomp", "iomp"])
 
 
 class TestTwinsAndAttempts(unittest.TestCase):
@@ -316,6 +350,213 @@ class TestInputsAndSessions(TempDirCase):
         scripts = tune.write_sessions(Camp, "r", 1, "search", {p.pid: [{"l2_frac": 0.65}] for p in probs}, params,
                                       REPLAY)
         self.assertEqual(len({os.path.dirname(s) for s in scripts}), 2)
+
+
+class TestProductionRuns(TempDirCase):
+    def test_layers_keep_the_weights_cold(self):
+        tiny_bs1 = problem(e=64, h=1536, i=512, topk=6, tokens=1, dtype="s8")
+        self.assertGreater(SE.cold_layers([tiny_bs1]), 16)
+        self.assertEqual(SE.cold_layers([problem(phase="prompt", tokens=4096, h=4096, i=14336, e=8, topk=2)]), 4)
+        self.assertLessEqual(SE.cold_layers([tiny_bs1], l3_bytes=1 << 40), 64)
+        big = problem(e=8, h=4096, i=14336, topk=2, tokens=1, dtype="bf16")
+        self.assertLessEqual(SE.cold_layers([big], l3_bytes=1 << 40) * 8 * SE.resident_expert_bytes(big),
+                             SE.MAX_WEIGHT_BYTES)
+        # 21 GiB of weights a layer, 44.1 GiB with its packs: one fits the 48 GiB cap; twice the experts, none.
+        self.assertEqual(SE.cold_layers([problem(e=64, h=4096, i=14336, topk=8, dtype="bf16")]), 1)
+        with self.assertRaisesRegex(ValueError, "88.2 GiB of weights, packs and scales pass the 48 GiB"):
+            SE.cold_layers([problem(e=128, h=4096, i=14336, topk=8, dtype="bf16")])
+        # s4's scales and compensation come per group: 27.6 GiB a layer at groups of 8 rows, 12.1 GiB at 128.
+        s4 = dict(e=64, h=4096, i=14336, topk=8, dtype="s4")
+        self.assertAlmostEqual(64 * SE.resident_expert_bytes(problem(group=8, **s4)) / (1 << 30), 27.6, delta=0.05)
+        self.assertEqual(SE.cold_layers([problem(group=8, **s4)]), 1)
+        self.assertEqual(SE.cold_layers([problem(group=128, **s4)]), 3)
+        man = SE.build_manifest("r001_s8_tiny", "search", 1, [tiny_bs1], {}, ["/bin/true"], {"layers": "auto"})
+        self.assertEqual(man["layers"], SE.cold_layers([tiny_bs1]))
+
+    def test_auto_binding_is_vllms_when_the_preload_has_libiomp5(self):
+        def omp(params):
+            return SE.build_manifest("r001_s8_tiny", "search", 1, [problem()], {}, ["/bin/true"], params)["omp"]
+        self.assertEqual(omp({"omp": "auto", "preload": "/x/libtcmalloc_minimal.so.4:/x/libiomp5.so"}), "iomp")
+        self.assertEqual(omp({"omp": "auto", "preload": ""}), "gomp")
+        lib = self.path("env", "lib")
+        os.makedirs(lib)
+        open(os.path.join(lib, "libiomp5.so"), "w").close()
+        self.assertIn(os.path.join(lib, "libiomp5.so"), SE.default_preload(self.path("env")))
+        self.assertNotIn("libiomp5", SE.default_preload(""))
+
+    def test_a_session_runs_on_one_numa_node(self):
+        text = SE.script_text(SE.build_manifest("r001_s8_tiny", "search", 1, [problem(threads=1)], {}, ["/bin/true"],
+                                                {}))
+        self.assertIn('"${TASKSET[@]}" "${cmd[@]}"', text)
+        self.assertIn("GMT_ALLOW_NUMA_SPAN", text)
+        func = text[text.index("cpu_list() {"):text.index('TASKSET=()')]
+        got = subprocess.run(["bash", "-c", "THREADS=1\n" + func + 'echo "$NUMA"'], capture_output=True,
+                             text=True).stdout.strip()
+        self.assertRegex(got, r"^[0-9]+$")
+
+    def test_the_host_that_runs_a_session_decides_its_binding(self):
+        man = SE.build_manifest("r001_s8_tiny", "search", 1, [problem()], {}, ["/bin/true"],
+                                {"omp": "auto", "preload": "/x/libiomp5.so", "preload_auto": True})
+        self.assertEqual((man["omp_request"], man["preload_auto"]), ("auto", True))
+        text = SE.script_text(man)
+        part = text[text.index("PRELOAD_OK=''"):text.index("# The driver build")]
+        lib = self.path("libiomp5.so")
+        open(lib, "w").close()
+        os.makedirs(self.path("env", "lib"))
+        open(self.path("env", "lib", "libiomp5.so"), "w").close()
+
+        def binding(req, preload, auto=0, prefix=""):
+            head = "OMP_REQ=%s\nPRELOAD=%s\nPRELOAD_AUTO=%d\n" % (req, preload, auto)
+            return subprocess.run(["bash", "-c", head + part + 'echo "$OMP_KIND|$OMP_NOTE|$PRELOAD_OK"'],
+                                  capture_output=True, text=True,
+                                  env=dict(os.environ, CONDA_PREFIX=prefix)).stdout.strip()
+        missing = self.path("none", "libiomp5.so")
+        self.assertEqual(binding("auto", lib), "iomp||" + lib)
+        self.assertTrue(binding("auto", missing).startswith("gomp|warning: no libiomp5"))
+        self.assertTrue(binding("iomp", missing).startswith("iomp|error: --omp iomp"))
+        self.assertEqual(binding("gomp", lib), "gomp||" + lib)
+        # A bare name is the loader's to find; a found list takes this host's libiomp5 where it has none.
+        self.assertEqual(binding("auto", "libiomp5.so"), "iomp||libiomp5.so")
+        self.assertTrue(binding("auto", missing, 1, self.path("env")).startswith("iomp||"))
+        self.assertIn(self.path("env", "lib", "libiomp5.so"), binding("auto", missing, 1, self.path("env")))
+        self.assertTrue(binding("auto", missing, 0, self.path("env")).startswith("gomp|"))
+        self.assertIn("case $OMP_NOTE in error:*) return 1 ;; esac", text)
+
+    def test_a_host_without_taskset_runs_no_session(self):
+        text = SE.script_text(SE.build_manifest("r001_s8_tiny", "search", 1, [problem()], {}, ["/bin/true"], {}))
+        start = text.index('    if [ "${#TASKSET[@]}" -eq 0 ]')
+        guard = text[start:text.index("    fi\n", start) + len("    fi\n")]
+
+        def run(allow):
+            return subprocess.run(["bash", "-c", "f() {\n%s    echo ran\n}\nTASKSET=()\nf" % guard],
+                                  capture_output=True, text=True,
+                                  env=dict(os.environ, GMT_ALLOW_NUMA_SPAN=allow)).stdout
+        self.assertIn("error: no taskset", run("0"))
+        self.assertNotIn("ran", run("0"))
+        self.assertIn("ran", run("1"))
+
+    def test_an_ab_probes_every_timed_layer(self):
+        probs = [problem()]
+        drivers = [("main", ["/bin/a"]), ("branch", ["/bin/b"])]
+        man = SE.build_manifest("ab001_s8_tiny", "ab", 1, probs, {}, ["/bin/a"], {"layers": 12}, drivers)
+        probes = [r["argv"] for r in man["runs"] if r["kind"] == "probe"]
+        self.assertEqual(len(probes), 2)
+        for argv in probes:
+            self.assertEqual(argv[argv.index("--layers") + 1], "12")
+            self.assertEqual(argv[argv.index("--check") + 1], "1")
+        man = SE.build_manifest("r001_s8_tiny", "search", 1, probs, {}, ["/bin/a"], {"layers": 12})
+        argv = next(r["argv"] for r in man["runs"] if r["kind"] == "probe")
+        self.assertEqual(argv[argv.index("--layers") + 1], "1")
+
+    def test_layers_follow_the_experts_a_profiled_call_reaches(self):
+        path = self.path("skewed.txt")
+        with open(path, "w") as f:
+            f.write("# DECODE skewed: tokens=8\n")
+            for k in range(4):
+                f.write("6, 8:8:8:8:8:8, 1536, 1024, 100, s8:s8:s8, true, 20, 6, 2, 1536, 1, 128  # freq=%d\n"
+                        % (k + 1))
+        skewed = problem(routing="profiled:" + path)
+        self.assertEqual(SE.call_experts(skewed), 6.0)
+        self.assertGreater(SE.call_experts(problem()), 6.0)
+        # Six experts of 2.25 MiB a call: 57 layers read three times 256 MiB (uniform routing's 35 take 10).
+        self.assertEqual(SE.cold_layers([skewed]), 57)
+        self.assertEqual(SE.cold_layers([problem(routing="uniform")]), 10)
+
+    def test_a_ranged_profiled_problem_reads_only_the_calls_of_its_range(self):
+        def profile(name, tokens):
+            path = self.path(name)
+            with open(path, "w") as f:
+                f.write("# DECODE %s: tokens=%d\n" % (name, max(tokens)))
+                for k, t in enumerate(tokens):
+                    # Every other medoid weighted by a "# freq=N" line of its own, as the replay reads them.
+                    line = "6, %s, 1536, 1024, 100, s8:s8:s8, true, 20, 6, 2, 1536, 1, 128" % ":".join([str(t)] * 6)
+                    f.write("# freq=%d\n%s\n" % (10 * t, line) if k % 2 else "%s  # freq=%d\n" % (line, t))
+            return "profiled:" + path
+        bs7 = problem(batch=7, tokens=7, routing=profile("bs7.txt", [7, 7]))
+        bs8 = problem(batch=8, tokens=8, routing=profile("bs8.txt", [8, 7, 8]))
+        self.assertEqual(PR.read_profiled(bs8.routing[9:]), [((8,) * 6, 8), ((7,) * 6, 70), ((8,) * 6, 8)])
+        ranges = SP.token_ranges([bs7, bs8])
+        self.assertEqual((ranges[bs7.pid], ranges[bs8.pid][0]), ((1, 7), 8))
+        got, notes = PR.range_routings([bs7, bs8], ranges, self.path("w", "routings"))
+        self.assertEqual(got[0], bs7)
+        path = got[1].routing[len("profiled:"):]
+        self.assertRegex(os.path.basename(path), r"^%s\.[0-9a-f]{12}\.txt$" % re.escape(bs8.pid))
+        # The 7-token medoid leaves with its freq line: the next medoid keeps its own weight.
+        self.assertEqual(PR.read_profiled(path), [((8,) * 6, 8), ((8,) * 6, 8)])
+        self.assertEqual(PR.profiled_tokens(path), 8)
+        self.assertIn("1 of 3 medoids outside tokens 8-", notes[0])
+        # Other medoids, another file: the problem's definition changes with them.
+        bs8b = problem(batch=8, tokens=8, routing=profile("bs8b.txt", [8, 7, 8, 8]))
+        again = PR.range_routings([bs7, bs8b], ranges, self.path("w", "routings"))[0][1]
+        self.assertNotEqual(again.routing, got[1].routing)
+        self.assertTrue(os.path.exists(path))
+
+    def test_l3_mib_sets_the_l3_auto_layers_size_from(self):
+        w = self.path("w")
+        rc, out = tune_cli("problems", "-w", w, "--threads", "32", "--models", "granite_h_tiny", "--dtypes", "s8",
+                           "--phases", "decode", "--batches", "1", "--replay", REPLAY)
+        self.assertEqual(rc, 0, out)
+        args = tune.build_parser().parse_args(["search", "-w", w, "--l3-mib", "384"])
+        self.assertEqual(tune._run_params(Campaign(w), args)["l3_bytes"], 384 << 20)
+        self.assertEqual(Campaign(w).c["l3_bytes"], 384 << 20)
+
+    def test_auto_layers_take_the_l3_fixed_at_the_first_sessions(self):
+        w = self.path("w")
+        rc, out = tune_cli("problems", "-w", w, "--threads", "32", "--models", "granite_h_tiny", "--dtypes", "s8",
+                           "--phases", "decode", "--batches", "1", "--replay", REPLAY)
+        self.assertEqual(rc, 0, out)
+        camp = Campaign(w)
+        args = tune.build_parser().parse_args(["search", "-w", w])
+        team_l3 = tune._team_l3
+        try:
+            tune._team_l3 = lambda c: None
+            first = tune._run_params(camp, args)
+            tune._team_l3 = lambda c: 128 << 20
+            later = tune._run_params(Campaign(w), args)
+        finally:
+            tune._team_l3 = team_l3
+        self.assertEqual(first["l3_bytes"], SE.DEFAULT_L3_BYTES)
+        self.assertEqual(later["l3_bytes"], SE.DEFAULT_L3_BYTES)
+        self.assertEqual(Campaign(w).c["l3_bytes"], SE.DEFAULT_L3_BYTES)
+
+    def test_a_file_counts_the_builds_of_its_search_and_confirm_sessions(self):
+        recs = [{"kind": "probe", "stage": "search", "driver": "aaaa"},
+                {"kind": "probe", "stage": "confirm", "driver": "aaaa"},
+                {"kind": "probe", "stage": "ab", "driver": "0=aaaa 1=bbbb "},
+                {"kind": "timed", "stage": "search", "driver": "cccc"}]
+        self.assertEqual(tune.file_drivers(recs), ["aaaa"])
+
+
+class TestDriverAB(TempDirCase):
+    def ab(self, driver_b):
+        w = self.path("w")
+        rc, out = tune_cli("problems", "-w", w, "--threads", "2", "--models", "granite_h_tiny", "--dtypes", "s8",
+                           "--phases", "decode", "--batches", "8", "--replay", REPLAY)
+        self.assertEqual(rc, 0, out)
+        rc, out = tune_cli("ab", "-w", w, "--driver-a", REPLAY, "--driver-b", driver_b, "--label-a", "main",
+                           "--label-b", "branch", "--repeats", "3", "--iters", "5", "--warmup", "0", "--layers", "1")
+        self.assertEqual(rc, 0, out)
+        for sdir in pending_dirs(w):
+            r = run_bash(sdir)
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        self.assertEqual(tune_cli("collect", "-w", w)[0], 0)
+        rc, out = tune_cli("ab-report", "-w", w, "--json")
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def test_a_faster_build_shows_faster_with_the_same_bits(self):
+        doc = self.ab("env GMT_SYNTH_SCALE=0.8 " + REPLAY)
+        self.assertEqual((doc["a"], doc["b"]), ("main", "branch"))
+        row = doc["problems"][0]
+        self.assertEqual(row["verdict"], "faster")
+        self.assertAlmostEqual(row["b_over_a"], 0.8, delta=0.05)
+        self.assertGreater(doc["speedup"], 1.15)
+
+    def test_a_build_writing_other_bits_is_excluded(self):
+        doc = self.ab("env GMT_SYNTH_BITS=units=2 " + REPLAY)
+        row = doc["problems"][0]
+        self.assertEqual(row["verdict"], "excluded")
+        self.assertIn("bits_changed", row["why"])
 
 
 class TestEntryText(unittest.TestCase):

@@ -57,6 +57,7 @@ set(lowoha_group_matmul_sources
   group_matmul/multi_expert/ntile_flat_parallel/api/api_common.cpp
   group_matmul/multi_expert/ntile_flat_parallel/api/grouped.cpp
   group_matmul/multi_expert/ntile_flat_parallel/api/routed.cpp
+  group_matmul/multi_expert/ntile_flat_parallel/engine/profile.cpp
   group_matmul/multi_expert/ntile_flat_parallel/engine/schedule.cpp
   group_matmul/multi_expert/ntile_flat_parallel/engine/scratch.cpp
   group_matmul/multi_expert/ntile_flat_parallel/engine/source.cpp

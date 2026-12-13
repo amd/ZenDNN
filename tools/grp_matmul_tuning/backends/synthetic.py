@@ -41,7 +41,8 @@ u8 sources do not pay; venice), GMT_SYNTH_BITS=name=value (a run where a setting
 takes that value hashes other output bits), GMT_SYNTH_IGNORE=name (the setting
 is dropped silently), GMT_SYNTH_FAIL=name=value (a run where a setting takes
 that value fails), GMT_SYNTH_CRASH=name=value (such a run fails after its plan
-lines).
+lines), GMT_SYNTH_SCALE=f (every run's time times f, as another driver build
+would run).
 """
 
 from __future__ import annotations
@@ -393,7 +394,7 @@ def run(argv: Sequence[str], env: Mapping[str, str]) -> Tuple[int, str]:
     if hit_fail:
         return fail(-1, "synthetic failure (GMT_SYNTH_FAIL=%s)" % env.get("GMT_SYNTH_FAIL"))
     wsum = sum(w for _, w, _ in calls)
-    per_pass = sum(t * w for t, w, _ in calls) / wsum
+    per_pass = sum(t * w for t, w, _ in calls) / wsum * float(env.get("GMT_SYNTH_SCALE", "1"))
     rng = random.Random("%d/%s" % (seed, name))
     sigma, proc = float(env.get("GMT_SYNTH_NOISE", "0.02")), float(env.get("GMT_SYNTH_PROC_NOISE", "0.01"))
     factor = math.exp(rng.gauss(0.0, proc))

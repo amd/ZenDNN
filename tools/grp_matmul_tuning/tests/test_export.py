@@ -24,6 +24,7 @@ import unittest
 from grp_matmul_tuning import config as C
 from grp_matmul_tuning import export as EX
 from grp_matmul_tuning import problems as PR
+from grp_matmul_tuning import space as SP
 from grp_matmul_tuning.results import CandStat, summarize
 from grp_matmul_tuning.tests.helpers import fake_session, problem
 
@@ -69,7 +70,7 @@ class TestWinners(unittest.TestCase):
         return recs
 
     def test_a_class_winner_of_call_settings_and_a_dtype_winner_of_plan_settings(self):
-        winners, notes = EX.select_winners(summarize(self.records()), [A, B, P])
+        winners, notes = EX.select_winners(summarize(self.records()), [A, B, P], ranges=False)
         by = {w.entry_id: w for w in winners}
         self.assertEqual(sorted(by), ["s8.decode.e64.h1536.i512.k6.silu.t32", "s8.plan"])
         self.assertEqual(len(notes), 1)
@@ -95,12 +96,13 @@ class TestWinners(unittest.TestCase):
         winners, notes = EX.select_winners(summarize(recs), [A, B, P, a16])
         self.assertNotIn("s8.plan", [w.entry_id for w in winners])
         self.assertTrue(any(n.startswith("s8.plan") for n in notes), notes)
-        call = [w for w in EX.select_winners(summarize(recs), [A, B, a16], threads=False)[0] if w.kind == EX.S.CALL]
+        call = [w for w in EX.select_winners(summarize(recs), [A, B, a16], threads=False, ranges=False)[0]
+                if w.kind == EX.S.CALL]
         self.assertEqual(len(call), 1)
         self.assertEqual(sorted(call[0].problems), sorted([A.pid, B.pid, a16.pid]))
 
     def test_confirmation_and_the_configs_it_times(self):
-        winners, _ = EX.select_winners(summarize(self.records()), [A, B, P])
+        winners, _ = EX.select_winners(summarize(self.records()), [A, B, P], ranges=False)
         cands = EX.confirm_candidates(winners, [A, B, P])
         self.assertEqual(cands[A.pid], [{"units": 3, "share_chunks": 8}, {"l2_frac": 0.65},
                                         {"units": 3, "share_chunks": 8, "l2_frac": 0.65}])
@@ -118,9 +120,51 @@ class TestWinners(unittest.TestCase):
         self.assertIn("not confirmed on " + B.pid, why)
 
 
+class TestTokenRanges(unittest.TestCase):
+    LO, HI = "s8.decode.e64.h1536.i512.k6.silu.t32.tok-16", "s8.decode.e64.h1536.i512.k6.silu.t32.tok17-"
+
+    def records(self):
+        # 8 tokens want 3 units per thread, 32 want 6: one entry for both takes 6 and costs A its gain.
+        return (fake_session(A.pid, {"units=3": 0.90, "units=6": 0.97})
+                + fake_session(B.pid, {"units=3": 1.0, "units=6": 0.92}))
+
+    def test_a_class_splits_at_the_geometric_midpoints_of_its_token_counts(self):
+        one, b128 = problem(batch=1, tokens=1), problem(batch=128, tokens=128)
+        self.assertEqual(SP.token_ranges([one, A, B, b128]), {
+            one.pid: (1, 2), A.pid: (3, 16), B.pid: (17, 64), b128.pid: (65, C.MAX_COUNT)})
+        # A class timed at one token count, or two problems of one count, take no range.
+        self.assertEqual(SP.token_ranges([A, P]), {})
+        self.assertEqual(SP.token_ranges([A, problem(model="tiny2")]), {})
+        # Teams split classes unless entries match any team.
+        a16 = problem(model="tiny16", threads=16)
+        self.assertEqual(SP.token_ranges([a16, B]), {})
+        self.assertEqual(SP.token_ranges([a16, B], threads=False), {a16.pid: (1, 16), B.pid: (17, C.MAX_COUNT)})
+
+    def test_each_range_takes_its_own_winner(self):
+        winners, notes = EX.select_winners(summarize(self.records()), [A, B])
+        self.assertEqual([n.split(":")[0] for n in notes], ["s8.plan"])
+        by = {w.entry_id: w for w in winners}
+        self.assertEqual(sorted(by), [self.LO, self.HI])
+        self.assertEqual((by[self.LO].text, by[self.LO].problems), ("units=3", [A.pid]))
+        self.assertEqual((by[self.HI].text, by[self.HI].problems), ("units=6", [B.pid]))
+        self.assertEqual(by[self.LO].match["tokens"], {"min": 1, "max": 16})
+        self.assertEqual(by[self.HI].match["tokens"], {"min": 17, "max": C.MAX_COUNT})
+        one, _ = EX.select_winners(summarize(self.records()), [A, B], ranges=False)
+        self.assertEqual([w.text for w in one], ["units=6"])
+        self.assertAlmostEqual(one[0].per_problem[A.pid]["ratio"], 0.97, places=3)
+
+    def test_the_file_resolves_a_call_by_its_tokens(self):
+        winners, _ = EX.select_winners(summarize(self.records()), [A, B])
+        doc = EX.build_doc(winners, {}, {})
+        self.assertEqual(EX.validate_doc(doc), ([], ["no hardware block: the file applies on any CPU"]))
+        self.assertIn("tokens=17-%d" % C.MAX_COUNT, EX.env_text(doc["entries"]))
+        got = [EX.resolve(doc, dataclasses.replace(A.call(), tokens=t))[0] for t in (1, 8, 16, 17, 32, 5000)]
+        self.assertEqual(got, [self.LO] * 3 + [self.HI] * 3)
+
+
 class TestFile(unittest.TestCase):
     def doc(self):
-        winners, _ = EX.select_winners(summarize(TestWinners().records()), [A, B, P])
+        winners, _ = EX.select_winners(summarize(TestWinners().records()), [A, B, P], ranges=False)
         return EX.build_doc(winners, EX.parse_hw(["l2_kib=1024", "isa=avx512bf16+avx512fp16", "cores=96-"]),
                             {"note": "test"})
 

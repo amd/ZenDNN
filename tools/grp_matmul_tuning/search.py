@@ -98,10 +98,10 @@ def attempts(rounds: Sequence[Dict[str, Any]], records: Sequence[Dict[str, Any]]
 def plan_round(problems: Sequence[Problem], records: Sequence[Dict[str, Any]], rounds: Sequence[Dict[str, Any]],
                min_gain: float = 0.02, z: float = 2.0, top: int = 3, max_attempts: int = 2,
                names: Optional[Sequence[str]] = None,
-               threads: bool = True) -> Dict[str, Tuple[str, List[Dict[str, Any]]]]:
+               threads: bool = True, ranges: bool = True) -> Dict[str, Tuple[str, List[Dict[str, Any]]]]:
     """pid -> (stage, candidates) of the next round; problems with nothing to time are left out. Cross takes
     a tuning entry's problems as its match holds for them (export.select_winners): a plan entry's on every
-    team, a class entry's on every team unless entries match threads."""
+    team, a class entry's on every team unless entries match threads, and on its tokens range when ranges."""
     done = measured_texts(records)
     tried = attempts(rounds, records, {p.pid: p.to_dict() for p in problems})
     summ = summarize(records, ("search",), z)
@@ -127,8 +127,10 @@ def plan_round(problems: Sequence[Problem], records: Sequence[Dict[str, Any]], r
             early[p.pid] = (PAIRS, pr)
     out = dict(early)
 
+    tokens = SP.token_ranges(problems, threads) if ranges else {}
+
     def class_of(p: Problem) -> Tuple[Any, ...]:
-        return p.class_key if threads else p.class_key[:-1]
+        return (SP.class_of(p, threads), tokens.get(p.pid))
     by_class: Dict[Tuple[Any, ...], List[Problem]] = defaultdict(list)
     by_dtype: Dict[str, List[Problem]] = defaultdict(list)
     for p in problems:

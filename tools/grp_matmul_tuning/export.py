@@ -88,9 +88,14 @@ class Winner:
         return SP.text(self.config)
 
 
-def class_entry_id(p: Problem, threads: bool = True) -> str:
+def class_entry_id(p: Problem, threads: bool = True, tokens: Optional[Tuple[int, int]] = None) -> str:
+    """dtype.phase.shape[.t<team>][.tok<lo>-<hi>]: a range's open ends (from 1, to MAX_COUNT) written as nothing."""
     out = "%s.%s.e%d.h%d.i%d.k%d.%s" % (p.dtype, p.phase, p.e, p.h, p.i, p.topk, p.act)
-    return out + (".t%d" % p.threads if threads else "")
+    out += ".t%d" % p.threads if threads else ""
+    if tokens:
+        lo, hi = tokens
+        out += ".tok%s-%s" % ("" if lo <= 1 else lo, "" if hi >= C.MAX_COUNT else hi)
+    return out
 
 
 def plan_entry_id(dtype: str) -> str:
@@ -141,24 +146,26 @@ def _stats(ps: ProblemSummary, text: str, min_gain: float) -> Dict[str, Any]:
 
 def select_winners(summ: Dict[str, ProblemSummary], problems: Sequence[Problem], min_gain: float = 0.02,
                    threads: bool = True, api: Optional[str] = None,
-                   names: Optional[Sequence[str]] = None) -> Tuple[List[Winner], List[str]]:
-    """(winners, notes): a class winner per (dtype, phase, shape and, matching threads, team) and a plan
+                   names: Optional[Sequence[str]] = None, ranges: bool = True) -> Tuple[List[Winner], List[str]]:
+    """(winners, notes): a class winner per (dtype, phase, shape, the team when entries match threads, and,
+    when ranges, the tokens range of a class timed at several token counts: space.token_ranges) and a plan
     winner per dtype, each judged on every problem its entry's match holds for (a plan entry matches any
     team) and pinning the settings searched (names: the campaign's subset) at its value or the built-in one."""
     notes: List[str] = []
     winners: List[Winner] = []
     weights = {p.pid: p.weight for p in problems}
+    tokens = SP.token_ranges(problems, threads) if ranges else {}
     groups: List[Tuple[str, List[Problem]]] = []
     by_class: Dict[Tuple[Any, ...], List[Problem]] = defaultdict(list)
     by_dtype: Dict[Tuple[Any, ...], List[Problem]] = defaultdict(list)
     for p in problems:
-        by_class[p.class_key if threads else p.class_key[:-1]].append(p)
+        by_class[(SP.class_of(p, threads), tokens.get(p.pid))].append(p)
         by_dtype[(p.dtype,)].append(p)
-    groups += [(S.CALL, v) for _, v in sorted(by_class.items(), key=lambda kv: str(kv[0]))]
+    groups += [(S.CALL, v) for _, v in sorted(by_class.items(), key=lambda kv: (str(kv[0][0]), kv[0][1] or (0, 0)))]
     groups += [(S.PLAN, v) for _, v in sorted(by_dtype.items(), key=lambda kv: str(kv[0]))]
     for scope, probs in groups:
         p0 = probs[0]
-        eid = class_entry_id(p0, threads) if scope == S.CALL else plan_entry_id(p0.dtype)
+        eid = class_entry_id(p0, threads, tokens.get(p0.pid)) if scope == S.CALL else plan_entry_id(p0.dtype)
         missing = [p.pid for p in probs if p.pid not in summ or not summ[p.pid].cands]
         if missing:
             notes.append("%s: no results for %s" % (eid, ", ".join(missing)))
@@ -177,7 +184,7 @@ def select_winners(summ: Dict[str, ProblemSummary], problems: Sequence[Problem],
         cfg = SP.parse(text)
         keys = {k for p in probs for k in SP.searched(p, names) if S.BY_NAME[k].scope == scope} | set(cfg)
         pinned = {k: cfg.get(k, S.BY_NAME[k].builtin) for k in keys}
-        m = SP.match(p0, threads, api) if scope == S.CALL else SP.plan_match(p0, api)
+        m = SP.match(p0, threads, api, tokens.get(p0.pid)) if scope == S.CALL else SP.plan_match(p0, api)
         winners.append(Winner(scope, eid, [p.pid for p in probs], cfg, ratio,
                               {p.pid: _stats(summ[p.pid], text, min_gain) for p in probs}, json_match(m),
                               S.ordered(pinned), sorted({p.model for p in probs})))

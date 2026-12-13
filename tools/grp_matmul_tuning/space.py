@@ -21,18 +21,21 @@ built-in settings.  A problem searches the call settings its phase's calls
 read and the plan settings its dtype reads, over GRID.
 
 A candidate runs as two clauses: its call settings under the problem's match
-(dtype, phase and the layer's shape: the filters its tuning entry would take),
-its plan settings under dtype alone (they take no phase or shape filter, and
-one bad setting drops a whole clause).
+(dtype, phase and the layer's shape: the filters its tuning entry would take,
+but for a tokens range, which every call of the problem's pass is in), its plan
+settings under dtype alone (they take no phase or shape filter, and one bad
+setting drops a whole clause).
 """
 
 from __future__ import annotations
 
 import itertools
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import math
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import settings as S
-from .config import Clause, format_config
+from .config import MAX_COUNT, Clause, format_config
 from .problems import Problem
 
 GRID: Dict[str, Tuple[Any, ...]] = {
@@ -97,14 +100,43 @@ def pairs(best: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def match(p: Problem, threads: bool = True, api: Optional[str] = None) -> Dict[str, Any]:
-    """The filters that select p's calls of its phase: its tuning entry's match (shape values as (v, v))."""
+def class_of(p: Problem, threads: bool = True) -> Tuple[Any, ...]:
+    """The problems a class entry may hold for: dtype, phase, shape and, when entries match threads, team."""
+    return p.class_key if threads else p.class_key[:-1]
+
+
+def token_ranges(problems: Sequence[Problem], threads: bool = True) -> Dict[str, Tuple[int, int]]:
+    """pid -> the tokens range of its class entry, for the classes timed at two or more token counts: the
+    counts split at their geometric midpoints, the first range from 1 and the last to the largest count a
+    filter takes (the loader reads a range only with both bounds, and with both no entry hangs on the order
+    of the file)."""
+    counts: Dict[Tuple[Any, ...], Set[int]] = defaultdict(set)
+    for p in problems:
+        counts[class_of(p, threads)].add(p.tokens)
+    out: Dict[str, Tuple[int, int]] = {}
+    for p in problems:
+        ts = sorted(counts[class_of(p, threads)])
+        if len(ts) < 2:
+            continue
+        k = ts.index(p.tokens)
+        lo = 1 if k == 0 else math.isqrt(ts[k - 1] * ts[k]) + 1
+        hi = MAX_COUNT if k == len(ts) - 1 else math.isqrt(ts[k] * ts[k + 1])
+        out[p.pid] = (lo, hi)
+    return out
+
+
+def match(p: Problem, threads: bool = True, api: Optional[str] = None,
+          tokens: Optional[Tuple[int, int]] = None) -> Dict[str, Any]:
+    """The filters that select p's calls of its phase: its tuning entry's match (shape values as (v, v)),
+    with its tokens range (token_ranges) when given."""
     out: Dict[str, Any] = {"phase": p.phase, "dtype": p.dtype}
     if api:
         out["api"] = api
     out["act"] = p.act
     for k in ("e", "h", "i", "topk"):
         out[k] = (getattr(p, k), getattr(p, k))
+    if tokens:
+        out["tokens"] = tokens
     if threads:
         out["threads"] = (p.threads, p.threads)
     return out

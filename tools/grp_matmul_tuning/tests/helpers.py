@@ -103,7 +103,11 @@ def run_inprocess(workdir: str, env: Optional[Dict[str, str]] = None) -> int:
 
 
 def run_bash(sdir: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", os.path.join(sdir, "run.sh")], env=dict(SYNTH_ENV, **(env or {})),
+    """Runs a session's script on the synthetic driver, which runs anywhere: the host's NUMA nodes and taskset
+    do not stop it (GMT_ALLOW_NUMA_SPAN=1 unless env says otherwise)."""
+    run_env = dict(SYNTH_ENV, GMT_ALLOW_NUMA_SPAN="1")
+    run_env.update(env or {})
+    return subprocess.run(["bash", os.path.join(sdir, "run.sh")], env=run_env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=600)
 
 

@@ -73,6 +73,16 @@ constexpr int intermediate(const gmm_problem_t &p) {
     return p.fused ? p.k2 : nr32::gated(p.ep) ? p.n13 / 2 : p.n13;
 }
 
+/// W13's epilogue as the config's `act` filter names it.
+constexpr const char *act_name(const nr32::epilogue ep) {
+    switch (ep) {
+        case nr32::epilogue::swiglu_pairs: return "swiglu_oai";
+        case nr32::epilogue::silu_split: return "silu";
+        case nr32::epilogue::gelu_split: return "gelu";
+        default: return "none";
+    }
+}
+
 /// Fills the call part of `p` that its `n` experts' row counts give, and the
 /// phase they make.
 inline void set_rows(gmm_problem_t &p, const int *rows, const int n) {

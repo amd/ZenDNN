@@ -259,13 +259,27 @@ struct routed_front {
     size_t bias2_row;
     nr32::bias_kind bias2_t;
 
-    void prologue() const {
+    /// Quantizes the call's tokens; with `work_ns`, also the time this thread
+    /// spent on its share, before the team's barrier.
+    void prologue(uint64_t *work_ns) const {
         if (!src13.s8) return;
+        if (work_ns == nullptr) {
 #pragma omp for schedule(static)
-        for (int t = 0; t < call.num_tokens; ++t) {
-            quantize_row(src13, call.src + static_cast<size_t>(t) * call.src_ld,
-                    H, S.tok, t);
+            for (int t = 0; t < call.num_tokens; ++t)
+                quantize_token(t);
+            return;
         }
+        const uint64_t t0 = prof::now_ns();
+#pragma omp for schedule(static) nowait
+        for (int t = 0; t < call.num_tokens; ++t)
+            quantize_token(t);
+        *work_ns = prof::now_ns() - t0;
+#pragma omp barrier
+    }
+
+    void quantize_token(const int t) const {
+        quantize_row(src13, call.src + static_cast<size_t>(t) * call.src_ld, H,
+                S.tok, t);
     }
 
     void before_w13(const int r) const {

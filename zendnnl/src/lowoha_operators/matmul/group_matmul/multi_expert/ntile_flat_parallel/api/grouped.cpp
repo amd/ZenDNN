@@ -567,43 +567,58 @@ struct grouped_front {
         return s.op1_internal ? out13 : a.ldc[e];
     }
 
-    void prologue() const {
+    /// Writes the call's s8 rows into the scratch; with `work_ns`, also the
+    /// time this thread spent on its share, before the team's barrier.
+    void prologue(uint64_t *work_ns) const {
         if (!src13.s8) return;
+        const int total = S.offset[a.num_ops];
+        if (work_ns == nullptr) {
+#pragma omp for schedule(static)
+            for (int g = 0; g < total; ++g)
+                source_row(g);
+            return;
+        }
+        const uint64_t t0 = prof::now_ns();
+#pragma omp for schedule(static) nowait
+        for (int g = 0; g < total; ++g)
+            source_row(g);
+        *work_ns = prof::now_ns() - t0;
+#pragma omp barrier
+    }
+
+    /// Row `g` of the call: operation e's row j, copied (the caller's s8
+    /// rows) or quantized.
+    void source_row(const int g) const {
         const int n = a.num_ops;
         const int *const offset = S.offset.data();
-        const int total = offset[n];
         const int groups = src13.groups;
-#pragma omp for schedule(static)
-        for (int g = 0; g < total; ++g) {
-            const int e = static_cast<int>(
-                                  std::upper_bound(offset, offset + n + 1, g)
-                                  - offset)
-                    - 1;
-            const int j = g - offset[e];
-            const auto &qs = a.params[e].quant_params.src_scale;
-            if (s.src_s8) {
-                copy_s8_row(src13,
-                        static_cast<const int8_t *>(a.src[e])
-                                + static_cast<size_t>(j) * a.lda[e],
-                        K, S.src13, g);
-                float *const row_scale = S.src13.row_scales(src13, g);
-                const bool one = element_count(qs.dims) == 1;
-                for (int i = 0; i < groups; ++i) {
-                    row_scale[i] = scale_at(qs.buff, qs.dt,
-                            one ? 0 : static_cast<size_t>(j) * groups + i);
-                }
-            } else {
-                quantize_row(src13,
-                        static_cast<const uint16_t *>(a.src[e])
-                                + static_cast<size_t>(j) * a.lda[e],
-                        K, S.src13, g);
-                const float *const row_scale = S.src13.row_scales(src13, g);
-                for (int i = 0;
-                        qs.buff != nullptr && !qs.dims.empty() && i < groups;
-                        ++i) {
-                    store_scale(const_cast<void *>(qs.buff), qs.dt,
-                            static_cast<size_t>(j) * groups + i, row_scale[i]);
-                }
+        const int e
+                = static_cast<int>(
+                          std::upper_bound(offset, offset + n + 1, g) - offset)
+                - 1;
+        const int j = g - offset[e];
+        const auto &qs = a.params[e].quant_params.src_scale;
+        if (s.src_s8) {
+            copy_s8_row(src13,
+                    static_cast<const int8_t *>(a.src[e])
+                            + static_cast<size_t>(j) * a.lda[e],
+                    K, S.src13, g);
+            float *const row_scale = S.src13.row_scales(src13, g);
+            const bool one = element_count(qs.dims) == 1;
+            for (int i = 0; i < groups; ++i) {
+                row_scale[i] = scale_at(qs.buff, qs.dt,
+                        one ? 0 : static_cast<size_t>(j) * groups + i);
+            }
+        } else {
+            quantize_row(src13,
+                    static_cast<const uint16_t *>(a.src[e])
+                            + static_cast<size_t>(j) * a.lda[e],
+                    K, S.src13, g);
+            const float *const row_scale = S.src13.row_scales(src13, g);
+            for (int i = 0;
+                    qs.buff != nullptr && !qs.dims.empty() && i < groups; ++i) {
+                store_scale(const_cast<void *>(qs.buff), qs.dt,
+                        static_cast<size_t>(j) * groups + i, row_scale[i]);
             }
         }
     }

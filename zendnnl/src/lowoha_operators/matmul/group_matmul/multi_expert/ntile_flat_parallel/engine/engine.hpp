@@ -31,8 +31,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <thread>
+#include <vector>
 
 #include <omp.h>
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/profile.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/schedule.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/scratch.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
@@ -105,6 +107,8 @@ struct engine_t {
 /// scratch's once its run's W13 units are done.
 template <typename Front>
 status_t run_engine(const engine_t &E, const Front &front) {
+    const bool prof_on = prof::on();
+    const uint64_t prof_t0 = prof_on ? prof::now_ns() : 0;
     scratch_t &S = scratch();
     const size_t es = E.src13.elem_bytes();
     const nr32::tile_plan *const p2 = E.fused ? E.p2 : nullptr;
@@ -135,6 +139,9 @@ status_t run_engine(const engine_t &E, const Front &front) {
                 planner::plan_line(prob, cp, q, settings.k));
     }
     std::atomic<int> next_unit {0};
+    std::vector<prof::thread_times> prof_times(prof_on ? E.num_threads : 0);
+    std::atomic<int> prof_team {0};
+    const uint64_t prof_region = prof_on ? prof::now_ns() : 0;
 
     // The region reaches the calling thread's buffers through `S`, a
     // reference, so the workers share them.
@@ -145,7 +152,28 @@ status_t run_engine(const engine_t &E, const Front &front) {
 
 #pragma omp parallel num_threads(E.num_threads)
     {
-        front.prologue();
+        const int tid = omp_get_thread_num();
+        // Null on every thread of the team or on none (prof_times holds the
+        // whole team): the prologue's barriers, which differ with the
+        // profile, must match across the team.
+        prof::thread_times *const pt
+                = prof_on && tid < static_cast<int>(prof_times.size())
+                ? &prof_times[tid]
+                : nullptr;
+        uint64_t units_begin = 0;
+        if (pt != nullptr) {
+            if (tid == 0)
+                prof_team.store(
+                        omp_get_num_threads(), std::memory_order_relaxed);
+            pt->start = prof::now_ns();
+            uint64_t work = 0;
+            front.prologue(&work);
+            units_begin = prof::now_ns();
+            pt->ns[prof::quant] = work;
+            pt->ns[prof::quant_wait] = units_begin - pt->start - work;
+        } else {
+            front.prologue(nullptr);
+        }
         const bool capture = test_api::s_capture_ntile_flat_parallel.load(
                 std::memory_order_relaxed);
         const int hold = capture
@@ -234,9 +262,13 @@ status_t run_engine(const engine_t &E, const Front &front) {
 
         run_units(S, q, next_unit, [&](const int u) {
             const unit_t c = plan[u];
+            const uint64_t t0 = pt != nullptr ? prof::now_ns() : 0;
             if (u < q.n13) {
                 front.before_w13(c.run);
-                if (take_unit(u, c, E.p13->step, w13_cols) && E.fused
+                const uint64_t t1 = pt != nullptr ? prof::now_ns() : 0;
+                const bool ended = take_unit(u, c, E.p13->step, w13_cols);
+                const uint64_t t2 = pt != nullptr ? prof::now_ns() : 0;
+                if (ended && E.fused
                         && S.left[c.run].fetch_sub(1, std::memory_order_acq_rel)
                                 == 1) {
                     const row_run_t run = runs[c.run];
@@ -250,21 +282,42 @@ status_t run_engine(const engine_t &E, const Front &front) {
                     }
                     S.ready[c.run].store(1, std::memory_order_release);
                 }
+                if (pt != nullptr) {
+                    const uint64_t t3 = prof::now_ns();
+                    pt->ns[prof::gather] += t1 - t0;
+                    pt->ns[prof::w13] += t2 - t1;
+                    pt->ns[prof::requant] += t3 - t2;
+                }
                 return;
             }
             for (int r = c.run; r < c.run + c.runs; ++r) {
                 wait_for(S.ready[r], 1);
             }
+            const uint64_t t1 = pt != nullptr ? prof::now_ns() : 0;
             take_unit(u, c, E.p2->step, w2_cols);
+            if (pt != nullptr) {
+                pt->ns[prof::ready_wait] += t1 - t0;
+                pt->ns[prof::w2] += prof::now_ns() - t1;
+            }
         });
+        if (pt != nullptr) {
+            pt->units_end = prof::now_ns();
+            pt->ns[prof::claim] = pt->units_end - units_begin
+                    - (pt->ns[prof::gather] + pt->ns[prof::w13]
+                            + pt->ns[prof::requant] + pt->ns[prof::ready_wait]
+                            + pt->ns[prof::w2]);
+        }
 
         if (E.reduce != nullptr) {
 #pragma omp barrier
+            const uint64_t reduce_begin = pt != nullptr ? prof::now_ns() : 0;
             const int D = E.reduce_cols;
             const int cuts = col_chunks_per_row(
                     E.reduce->num_tokens, D, E.num_threads);
             const int span = col_chunk_span(D, cuts);
-#pragma omp for schedule(static)
+            // The region's end waits for the whole team: the loop's own
+            // barrier would be a second one, and would count as reduce time.
+#pragma omp for schedule(static) nowait
             for (int it = 0; it < E.reduce->num_tokens * cuts; ++it) {
                 const int t = it / cuts;
                 const int d0 = (it % cuts) * span;
@@ -277,7 +330,17 @@ status_t run_engine(const engine_t &E, const Front &front) {
                     }
                 }
             }
+            if (pt != nullptr) {
+                pt->reduce_end = prof::now_ns();
+                pt->ns[prof::tail] = reduce_begin - pt->units_end;
+                pt->ns[prof::reduce] = pt->reduce_end - reduce_begin;
+            }
         }
+    }
+    if (prof_on) {
+        prof::record(prob, cp.prompt, prof_times.data(),
+                prof_team.load(std::memory_order_relaxed),
+                prof_region - prof_t0, prof::now_ns() - prof_region);
     }
     if (S.bytes() > limits().scratch_keep_bytes) { S = scratch_t {}; }
     return status_t::success;

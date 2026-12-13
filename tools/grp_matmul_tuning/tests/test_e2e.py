@@ -21,6 +21,7 @@ import os
 import subprocess
 import unittest
 
+from grp_matmul_tuning import config as C
 from grp_matmul_tuning import problems as PR
 from grp_matmul_tuning.tests.helpers import REPLAY, TempDirCase, read, run_inprocess, tune_cli
 
@@ -73,9 +74,14 @@ class TestCampaign(TempDirCase):
         doc = json.loads(read(tuning))
         entries = {e["id"]: e for e in doc["entries"]}
         tiny, mix = "s8.decode.e64.h1536.i512.k6.silu.t32", "s8.decode.e8.h4096.i14336.k2.silu.t32"
+        # Decode timed at 8 and 32 tokens: an entry per tokens range, split at their geometric midpoint.
+        self.assertEqual(sorted(e for e in entries if e.startswith(tiny)), [tiny + ".tok-16", tiny + ".tok17-"])
+        self.assertEqual(entries[tiny + ".tok-16"]["match"]["tokens"], {"min": 1, "max": 16})
+        self.assertEqual(entries[tiny + ".tok17-"]["match"]["tokens"], {"min": 17, "max": C.MAX_COUNT})
         # The synthetic model's planted optima: 3 units per thread for 64 experts, 4 for 8, l2_frac 0.65 for s8.
-        self.assertEqual(entries[tiny]["config"]["units"], 3)
-        self.assertEqual(entries[mix]["config"]["units"], 4)
+        for r in (".tok-16", ".tok17-"):
+            self.assertEqual(entries[tiny + r]["config"]["units"], 3)
+            self.assertEqual(entries[mix + r]["config"]["units"], 4)
         self.assertEqual(entries["s8.plan"], {"id": "s8.plan", "match": {"dtype": "s8", "api": "routed"},
                                               "config": {"l2_frac": 0.65, "subtile_rows": 16, "u8_src": "auto"}})
         self.assertEqual(doc["entries"][-1]["id"], "s8.plan")
@@ -86,9 +92,9 @@ class TestCampaign(TempDirCase):
         rc, bad = tune_cli("export", "-w", w, "-o", self.path("other.json"), "--hw", "l3_cores=12")
         self.assertEqual(rc, 1)
         self.assertIn("does not hold on the machine the probes ran on: l3_cores is 8", bad)
-        meta = doc["meta"]["entries"][tiny]
+        meta = doc["meta"]["entries"][tiny + ".tok-16"]
         self.assertTrue(meta["confirmed"])
-        self.assertEqual(sorted(meta["problems"]), ["granite_h_tiny.s8.decode.bs32", "granite_h_tiny.s8.decode.bs8"])
+        self.assertEqual(sorted(meta["problems"]), ["granite_h_tiny.s8.decode.bs8"])
         p = meta["problems"]["granite_h_tiny.s8.decode.bs8"]
         self.assertLess(p["ratio"], 0.98)
         self.assertLess(p["confirm_ratio"], 0.98)
@@ -102,7 +108,8 @@ class TestCampaign(TempDirCase):
         self.assertIn("0 error(s), 0 warning(s)", out)
         rows = {line.split()[0]: line for line in out.splitlines() if line.startswith(("granite", "mixtral"))}
         self.assertEqual(len(rows), 8)
-        self.assertIn("call %s, plan s8.plan" % tiny, rows["granite_h_tiny.s8.decode.bs32"])
+        self.assertIn("call %s.tok-16, plan s8.plan" % tiny, rows["granite_h_tiny.s8.decode.bs8"])
+        self.assertIn("call %s.tok17-, plan s8.plan" % tiny, rows["granite_h_tiny.s8.decode.bs32"])
         self.assertIn("plan s8.plan", rows["mixtral.s8.prompt.bs8"])
 
         out = self.cli("session", "-w", w, "--problem", "granite_h_tiny.s8.decode.bs8", "--config", "units=3",

@@ -19,6 +19,7 @@ import unittest
 
 from grp_matmul_tuning import search as SR
 from grp_matmul_tuning import space as SP
+from grp_matmul_tuning.campaign import Campaign
 from grp_matmul_tuning.tests.helpers import REPLAY, TempDirCase, fake_session, problem, tune_cli
 
 A = problem(batch=8, tokens=8)
@@ -62,21 +63,30 @@ class TestSearch(unittest.TestCase):
     def test_cross_waits_for_the_class_then_shares_its_winners(self):
         good = {"units=3": 0.90, "share_chunks=8": 0.92}
         recs = fake_session(A.pid, grid_ratios(A, good)) + fake_session(B.pid, grid_ratios(B, {"units=4": 0.9}))
-        plan = self.plan(recs)
+        plan = self.plan(recs, ranges=False)
         self.assertEqual(list(plan), [A.pid])
         recs += fake_session(A.pid, {"units=3,share_chunks=8": 0.86})
         # The grid timed every single on both problems: only A's pair crosses to B.
-        self.assertEqual(self.plan(recs), {B.pid: (SR.CROSS, [{"units": 3, "share_chunks": 8}])})
+        self.assertEqual(self.plan(recs, ranges=False), {B.pid: (SR.CROSS, [{"units": 3, "share_chunks": 8}])})
         recs += fake_session(B.pid, {"units=3,share_chunks=8": 0.95})
-        self.assertEqual(self.plan(recs), {})
+        self.assertEqual(self.plan(recs, ranges=False), {})
 
     def test_a_class_crosses_its_call_settings_while_another_phase_is_in_its_grid(self):
         recs = fake_session(A.pid, grid_ratios(A, {"units=3": 0.90, "share_chunks=8": 0.92}))
         recs += fake_session(B.pid, grid_ratios(B, {}))
         recs += fake_session(A.pid, {"units=3,share_chunks=8": 0.86})
-        plan = self.plan(recs, problems=(A, B, C_))
+        plan = self.plan(recs, problems=(A, B, C_), ranges=False)
         self.assertEqual(plan[B.pid], (SR.CROSS, [{"units": 3, "share_chunks": 8}]))
         self.assertEqual(plan[C_.pid][0], SR.GRID)
+
+    def test_call_candidates_cross_within_a_tokens_range(self):
+        # A (8 tokens) and B (32) take entries of their own; a2, of A's class and token count, takes A's.
+        a2 = problem(model="tiny2", batch=8, tokens=8)
+        recs = fake_session(A.pid, grid_ratios(A, {"units=3": 0.90, "share_chunks=8": 0.92}))
+        recs += fake_session(A.pid, {"units=3,share_chunks=8": 0.86})
+        recs += fake_session(B.pid, grid_ratios(B, {})) + fake_session(a2.pid, grid_ratios(a2, {}))
+        self.assertEqual(self.plan(recs, problems=(A, B, a2)),
+                         {a2.pid: (SR.CROSS, [{"units": 3, "share_chunks": 8}])})
 
     def test_plan_candidates_cross_over_the_dtype(self):
         recs = fake_session(A.pid, grid_ratios(A, {"l2_frac=0.65": 0.95}))
@@ -142,6 +152,14 @@ class TestSearchCommand(TempDirCase):
         self.assertIn("0 records", out)
         rc, out = tune_cli("search", "-w", w)
         self.assertIn("round 2: grid: 4 candidates", out)
+
+    def test_token_ranges_are_a_campaign_setting(self):
+        for flags, want in (((), True), (("--no-token-ranges",), False)):
+            w = self.path("w_%s" % want)
+            rc, out = tune_cli("problems", "-w", w, "--threads", "32", "--models", "granite_h_tiny", "--dtypes", "s8",
+                               "--phases", "decode", "--batches", "8,32", "--replay", REPLAY, *flags)
+            self.assertEqual(rc, 0, out)
+            self.assertIs(Campaign(w).c["token_ranges"], want)
 
 
 if __name__ == "__main__":

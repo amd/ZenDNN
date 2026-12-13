@@ -41,13 +41,19 @@ DONE = "done"
 
 DEFAULTS: Dict[str, Any] = {
     "seed": 1, "min_gain": 0.02, "z": 2.0,
-    # The match of a problem's candidates and entries: its team (threads) and the API (None: any).
-    "match_threads": True, "api": None,
-    "repeats": 3, "confirm_repeats": 6, "layers": 4, "iters": 30, "warmup": 3,
+    # The match of a problem's candidates and entries: its team (threads) and the API (None: any); a class
+    # timed at several token counts takes an entry per tokens range (token_ranges, space.token_ranges).
+    "match_threads": True, "token_ranges": True, "api": None,
+    # layers: auto sizes them from the problems' weights and the team's L3 (session.cold_layers), fixed in
+    # l3_bytes (--l3-mib) at the campaign's first sessions; iters and warmup: auto, per problem, from its
+    # routings and layers (session.run_passes).
+    "repeats": 3, "confirm_repeats": 6, "layers": "auto", "l3_bytes": None, "iters": "auto", "warmup": "auto",
     "replay": None, "env": {},
-    # The OpenMP runtime and binding of every run: gomp (libgomp's OMP_PROC_BIND/OMP_PLACES) or iomp (as vLLM:
-    # the preload libraries, libiomp5 among them, pinned by KMP_AFFINITY).
-    "omp": "gomp", "preload": "",
+    # The OpenMP runtime and binding of every run: gomp (libgomp's OMP_PROC_BIND/OMP_PLACES), iomp (as vLLM:
+    # the preload libraries, libiomp5 among them, pinned by KMP_AFFINITY) or auto (iomp when the preload
+    # libraries, else vLLM's found on the host, hold libiomp5, on the host that runs a session). preload_auto:
+    # the preload libraries were found rather than given (--preload), so a session's host may complete them.
+    "omp": "auto", "preload": "", "preload_auto": True,
 }
 
 
@@ -78,18 +84,23 @@ class Campaign:
                 raise ValueError("%s has results for %d problem(s) defined otherwise (%s%s): new definitions take a "
                                  "new workdir (--force replaces them; their old results are then left out)"
                                  % (workdir, len(changed), ", ".join(changed[:3]), ", ..." if len(changed) > 3 else ""))
+        doc = Campaign.settings_in(workdir)
+        doc.update({k: v for k, v in settings.items() if v is not None})
+        doc.setdefault("created", utc_now())
+        with open(os.path.join(workdir, CAMPAIGN), "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+        write_problems(os.path.join(workdir, PROBLEMS), problems)
+        return Campaign(workdir)
+
+    @staticmethod
+    def settings_in(workdir: str) -> Dict[str, Any]:
+        """The settings of workdir's campaign, the defaults where it has none (or there is none)."""
         path = os.path.join(workdir, CAMPAIGN)
         old: Dict[str, Any] = {}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 old = json.load(f)
-        doc = dict(DEFAULTS, **old)
-        doc.update({k: v for k, v in settings.items() if v is not None})
-        doc.setdefault("created", utc_now())
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(doc, f, indent=1, sort_keys=True)
-        write_problems(os.path.join(workdir, PROBLEMS), problems)
-        return Campaign(workdir)
+        return dict(DEFAULTS, **old)
 
     def save(self) -> None:
         with open(os.path.join(self.workdir, CAMPAIGN), "w", encoding="utf-8") as f:

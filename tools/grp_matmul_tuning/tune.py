@@ -31,12 +31,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -93,19 +94,76 @@ def _run_params(camp: Campaign, a: argparse.Namespace, confirm: bool = False) ->
     c = camp.c
     if a.omp == "iomp" and not (a.preload or c.get("preload")):
         raise SystemExit("--omp iomp needs --preload with libiomp5 (e.g. $CONDA_PREFIX/lib/libiomp5.so)")
+    if a.l3_mib is not None and a.l3_mib <= 0:
+        raise SystemExit("--l3-mib: a positive size")
     given = {"repeats": a.repeats, "layers": a.layers, "iters": a.iters, "warmup": a.warmup,
-             "env": _env_items(a.env), "omp": a.omp, "preload": a.preload}
+             "env": _env_items(a.env), "omp": a.omp, "preload": a.preload,
+             "l3_bytes": a.l3_mib << 20 if a.l3_mib else None}
     key = {"repeats": "confirm_repeats" if confirm else "repeats"}
     changed = False
     for k, v in given.items():
         if v is not None and c.get(key.get(k, k)) != v:
             c[key.get(k, k)] = v
             changed = True
+    if a.preload is not None and c.get("preload_auto", True):
+        c["preload_auto"] = False
+        changed = True
     if changed:
         camp.save()
+    preload = c.get("preload") or ""
+    if c.get("omp", "auto") == "auto" and not preload:
+        # vLLM's libraries as this host has them, kept only with libiomp5 (so that every session binds
+        # alike): a list without it is looked for again, and a session's host completes it.
+        preload = SE.default_preload()
+        if "libiomp5" in preload:
+            c["preload"], c["preload_auto"] = preload, True
+            camp.save()
+        else:
+            log("warning: no libiomp5 here ($CONDA_PREFIX unset or without it): a session's runs bind as libgomp "
+                "does unless the host that runs it has $CONDA_PREFIX/lib/libiomp5.so")
+    if not c.get("l3_bytes"):
+        # The L3 auto layers size from (--l3-mib), else fixed at the first sessions: the probes' if a round
+        # ran, else the default, so that every round times as many layers.
+        c["l3_bytes"] = _team_l3(camp) or SE.DEFAULT_L3_BYTES
+        camp.save()
     out = {k: c[key.get(k, k)] for k in RUN_KEYS}
-    out.update(seed=c["seed"], match_threads=c["match_threads"], api=c["api"], dedup=not a.no_dedup)
+    out.update(seed=c["seed"], match_threads=c["match_threads"], api=c["api"], dedup=not a.no_dedup,
+               l3_bytes=c["l3_bytes"], preload=preload, preload_auto=bool(c.get("preload_auto", True)))
     return out
+
+
+def _team_l3(camp: Campaign) -> Optional[int]:
+    """The L3 bytes of the campaign's team, from the probes' hardware facts (None before any probe)."""
+    facts, _ = camp.hardware()
+    if not facts or not facts.get("l3_kib") or not facts.get("l3_cores"):
+        return None
+    return int(facts["l3_kib"]) * 1024 * -(-int(camp.c["threads"]) // int(facts["l3_cores"]))
+
+
+def _layers_arg(v: str) -> Any:
+    if v == "auto":
+        return v
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("layers takes a count or auto, not %r" % v)
+    if n < 1:
+        raise argparse.ArgumentTypeError("layers takes at least 1")
+    return n
+
+
+def _passes_arg(least: int) -> Any:
+    def parse(v: str) -> Any:
+        if v == "auto":
+            return v
+        try:
+            n = int(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError("takes a count or auto, not %r" % v)
+        if n < least:
+            raise argparse.ArgumentTypeError("takes at least %d" % least)
+        return n
+    return parse
 
 
 def _problems_of(camp: Campaign, pids: Optional[Sequence[str]]) -> List[Problem]:
@@ -118,8 +176,10 @@ def _problems_of(camp: Campaign, pids: Optional[Sequence[str]]) -> List[Problem]
 
 
 def write_sessions(camp: Campaign, kind: str, n: int, stage: str, cands: Dict[str, List[Dict[str, Any]]],
-                   params: Dict[str, Any], replay: str) -> List[str]:
-    """One session per group of the problems with candidates; returns their scripts."""
+                   params: Dict[str, Any], replay: str,
+                   drivers: Optional[Sequence[Tuple[str, Sequence[str]]]] = None) -> List[str]:
+    """One session per group of the problems with candidates (drivers: a driver A/B's); returns their
+    scripts."""
     groups: Dict[Any, List[Problem]] = defaultdict(list)
     for p in camp.problems:
         if cands.get(p.pid):
@@ -133,7 +193,7 @@ def write_sessions(camp: Campaign, kind: str, n: int, stage: str, cands: Dict[st
         if taken[sid] > 1:
             sid += "_%d" % taken[sid]
         man = SE.build_manifest(sid, stage, n, probs, {p.pid: cands[p.pid] for p in probs}, shlex.split(replay),
-                                params)
+                                params, drivers)
         scripts.append(SE.write_session(camp.path("sessions", sid), man))
     return scripts
 
@@ -174,6 +234,12 @@ def cmd_problems(a: argparse.Namespace) -> int:
             raise SystemExit("--threads: the team every run of the campaign takes")
         probs, notes = PR.build_problems(models, _csv(a.dtypes), _csv(a.phases), [int(b) for b in _csv(a.batches)],
                                          a.threads, a.inputs, a.zipf, a.group, a.routings)
+    if a.workdir:
+        prev = Campaign.settings_in(a.workdir)
+        if not a.no_token_ranges and prev["token_ranges"]:
+            ranges = SP.token_ranges(probs, not a.no_match_threads and prev["match_threads"])
+            probs, more = PR.range_routings(probs, ranges, os.path.join(a.workdir, "routings"))
+            notes = notes + more
     for n in notes:
         log("note: " + n)
     for p in probs:
@@ -184,7 +250,8 @@ def cmd_problems(a: argparse.Namespace) -> int:
     if a.workdir:
         camp = Campaign.create(a.workdir, probs, {
             "threads": probs[0].threads if probs else a.threads, "seed": a.seed, "min_gain": a.min_gain, "z": a.z,
-            "match_threads": False if a.no_match_threads else None, "api": a.api, "replay": a.replay},
+            "match_threads": False if a.no_match_threads else None,
+            "token_ranges": False if a.no_token_ranges else None, "api": a.api, "replay": a.replay},
             force=a.force)
         log("wrote %s" % camp.path("problems.jsonl"))
     return 0
@@ -284,6 +351,77 @@ def _flags(cs: Any, min_gain: float) -> str:
     return ",".join(out)
 
 
+def cmd_ab(a: argparse.Namespace) -> int:
+    """Writes a driver A/B round: each problem (all, or --problem's) timed with driver A in the built-in slot
+    and driver B in the next, both at the built-in settings, interleaved as a search session's slots."""
+    camp = Campaign(a.workdir)
+    _no_pending(camp, a.force)
+    if a.label_a == a.label_b:
+        raise SystemExit("the drivers need two labels")
+    probs = _problems_of(camp, a.problem)
+    da, db = shlex.split(a.driver_a), shlex.split(a.driver_b)
+    for d in (da, db):
+        if not d:
+            raise SystemExit("a driver needs a command line")
+    params = _run_params(camp, a)
+    n = camp.next_round("b")
+    text_b = SE.driver_text(a.label_b)
+    camp.write_round("b", n, {"ab": {"a": {"label": a.label_a, "driver": da}, "b": {"label": a.label_b, "driver": db}},
+                              "candidates": {p.pid: {"stage": "ab", "texts": [text_b], "problem": p.to_dict()}
+                                             for p in probs}})
+    scripts = write_sessions(camp, "b", n, "ab", {p.pid: [{}] for p in probs}, params, a.driver_a,
+                             drivers=[(a.label_a, da), (a.label_b, db)])
+    _report_scripts(camp, scripts)
+    log("then: tune.py collect -w %s; tune.py ab-report -w %s" % (camp.workdir, camp.workdir))
+    return 0
+
+
+def cmd_ab_report(a: argparse.Namespace) -> int:
+    """Per problem of an A/B round: driver B's time over A's (below 1: B faster), its noise and whether B is
+    faster or slower beyond it; then the weighted geomean of A over B (above 1: B faster)."""
+    camp = Campaign(a.workdir)
+    rounds = camp.rounds("b")
+    if not rounds:
+        raise SystemExit("no A/B round in %s" % camp.workdir)
+    rd = next((r for r in rounds if int(r["round"]) == a.round), None) if a.round else rounds[-1]
+    if rd is None:
+        raise SystemExit("no A/B round %d" % a.round)
+    n, la, lb = int(rd["round"]), rd["ab"]["a"]["label"], rd["ab"]["b"]["label"]
+    text_b = SE.driver_text(lb)
+    recs = [r for r in camp.records() if r.get("stage") == "ab" and r.get("round") == n]
+    summ = summarize(recs, ("ab",), camp.c["z"])
+    rows, logs, ws = [], [], []
+    for p in camp.problems:
+        if p.pid not in rd["candidates"]:
+            continue
+        ps = summ.get(p.pid)
+        cs = ps.cands.get(text_b) if ps else None
+        if cs is None:
+            why = (ps.excluded.get(text_b) if ps else None) or "no result"
+            rows.append({"pid": p.pid, "verdict": "excluded", "why": why})
+            continue
+        verdict = "faster" if cs.significant(0.0) else "slower" if cs.regresses(0.0) else "same"
+        rows.append({"pid": p.pid, "a_us": ps.builtin_us, "b_over_a": cs.ratio, "noise": cs.noise,
+                     "sessions": len(cs.sessions), "verdict": verdict})
+        logs.append(math.log(1.0 / cs.ratio) * p.weight)
+        ws.append(p.weight)
+    speedup = math.exp(sum(logs) / sum(ws)) if ws else None
+    if a.json:
+        print(json.dumps({"round": n, "a": la, "b": lb, "speedup": speedup, "problems": rows}, indent=1))
+        return 0
+    log("A/B round %d: A=%s B=%s (B/A below 1: B faster; noise: the larger of the two drivers' run-to-run "
+        "spreads, times z)" % (n, la, lb))
+    for r in rows:
+        if r["verdict"] == "excluded":
+            log("%-36s excluded: %s" % (r["pid"], r["why"]))
+        else:
+            log("%-36s A %10.2f us  B/A %.4f  noise %.4f  %d session(s)  %s" % (
+                r["pid"], r["a_us"], r["b_over_a"], r["noise"], r["sessions"], r["verdict"]))
+    if speedup is not None:
+        log("speedup of B over A, weighted geomean over %d problems: %.4f (above 1: B faster)" % (len(ws), speedup))
+    return 0
+
+
 def cmd_status(a: argparse.Namespace) -> int:
     camp = Campaign(a.workdir)
     mg, z = camp.c["min_gain"], camp.c["z"]
@@ -336,7 +474,7 @@ def cmd_search(a: argparse.Namespace) -> int:
         camp.c["settings"] = names
         camp.save()
     plan = SR.plan_round(camp.problems, camp.records(), camp.rounds("r"), camp.c["min_gain"], camp.c["z"],
-                         a.top, a.max_attempts, names, camp.c["match_threads"])
+                         a.top, a.max_attempts, names, camp.c["match_threads"], camp.c["token_ranges"])
     if not plan:
         log("search: nothing left to time (grid, pairs and cross done); next: tune.py confirm -w %s" % camp.workdir)
         return 0
@@ -364,7 +502,7 @@ def _winners(camp: Campaign) -> Any:
     summ = summarize(camp.records(), ("search",), camp.c["z"])
     # Entries match the API the driver timed: moe_replay runs the routed one.
     return EX.select_winners(summ, camp.problems, camp.c["min_gain"], camp.c["match_threads"],
-                             camp.c["api"] or "routed", camp.c.get("settings"))
+                             camp.c["api"] or "routed", camp.c.get("settings"), camp.c["token_ranges"])
 
 
 def cmd_confirm(a: argparse.Namespace) -> int:
@@ -388,6 +526,13 @@ def cmd_confirm(a: argparse.Namespace) -> int:
     log("confirmation %d: %d problems" % (n, len(cands)))
     _report_scripts(camp, scripts)
     return 0
+
+
+def file_drivers(recs: List[Dict[str, Any]], key: str = "driver") -> List[str]:
+    """The driver builds a tuning file's numbers came from: its search and confirm sessions' (an A/B round
+    times two builds on purpose); with key "omp", the OpenMP bindings they ran with."""
+    return sorted({r[key] for r in recs
+                   if r.get("kind") == "probe" and r.get(key) and r.get("stage") in ("search", "confirm")})
 
 
 def cmd_export(a: argparse.Namespace) -> int:
@@ -417,10 +562,15 @@ def cmd_export(a: argparse.Namespace) -> int:
         log("not exported: %s %s" % (k, v))
     for n_ in notes:
         log("note: " + n_)
-    drivers = sorted({r["driver"] for r in recs if r.get("kind") == "probe" and r.get("driver")})
+    drivers = file_drivers(recs)
     if len(drivers) > 1:
         log("warning: the sessions ran %d driver builds (sha256 %s): their results may not compare"
             % (len(drivers), ", ".join(d[:12] for d in drivers)))
+    bindings = file_drivers(recs, "omp")
+    if len(bindings) > 1:
+        log("error: the sessions bound OpenMP %s: their results do not compare (time them on hosts that bind "
+            "alike: the session logs say which)" % " and ".join(bindings))
+        return 1
     facts, differ = camp.hardware()
     if differ:
         log("error: the probes ran on machines that differ: %s" % " | ".join(differ))
@@ -442,9 +592,12 @@ def cmd_export(a: argparse.Namespace) -> int:
         hw = dict(EX.derived_hardware(facts), **given)
     doc = EX.build_doc(kept, hw, {
         "campaign": {"workdir": os.path.basename(camp.workdir), "threads": camp.c.get("threads"), "min_gain": mg,
-                     "z": z, "seed": camp.c["seed"], "match_threads": camp.c["match_threads"], "api": camp.c["api"],
+                     "z": z, "seed": camp.c["seed"], "match_threads": camp.c["match_threads"],
+                     "token_ranges": camp.c["token_ranges"], "api": camp.c["api"],
                      "problems": len(camp.problems)},
-        "machine": facts, "drivers": drivers, "omp": camp.c.get("omp", "gomp"), "entries": meta_entries,
+        "machine": facts, "drivers": drivers, "omp": bindings[0] if bindings else camp.c.get("omp", "gomp"),
+        "preload": sorted({r["preload"] for r in recs if r.get("omp") and r.get("preload") is not None
+                           and r.get("stage") in ("search", "confirm")}), "entries": meta_entries,
         "not_exported": rejected})
     errors, warnings = EX.validate_doc(doc)
     for w_ in warnings:
@@ -519,15 +672,25 @@ def cmd_check(a: argparse.Namespace) -> int:
 def _run_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--replay", help="the moe_replay command line (kept in the campaign for later commands)")
     sp.add_argument("--repeats", type=int, help="interleaved repeats per session (search 3, confirm 6)")
-    sp.add_argument("--layers", type=int, help="layers of a timed run (4)")
-    sp.add_argument("--iters", type=int, help="timed passes of a run (30)")
-    sp.add_argument("--warmup", type=int, help="warm-up passes of a run (3)")
+    sp.add_argument("--layers", type=_layers_arg,
+                    help="layers of a timed run, or auto (the default): enough that a pass reads its calls' "
+                         "expert weights cold, from the problems' shapes and the team's L3")
+    sp.add_argument("--l3-mib", type=int, metavar="MIB",
+                    help="the L3 of the campaign's team that auto layers size from (kept in the campaign; "
+                         "else the probes' if a round ran before the first session, else 256 MiB)")
+    sp.add_argument("--iters", type=_passes_arg(1),
+                    help="timed passes of a run, or auto (the default): per problem, enough passes over its "
+                         "routings and layers for 20000 calls (decode) or 2000 (prompt), 3 to 30")
+    sp.add_argument("--warmup", type=_passes_arg(0),
+                    help="warm-up passes of a run, or auto (the default): 2000 calls' worth, 1 to 3")
     sp.add_argument("--no-dedup", action="store_true", help="time every candidate, even one planned as another")
     sp.add_argument("--env", action="append", metavar="KEY=VALUE", help="an extra variable of every run")
-    sp.add_argument("--omp", choices=("gomp", "iomp"),
-                    help="the runs' OpenMP binding: gomp (OMP_PROC_BIND/OMP_PLACES, the default) or iomp, as vLLM "
-                         "runs: --preload's libraries (libiomp5 among them) pinned by KMP_AFFINITY over the first "
-                         "threads CPUs, KMP_BLOCKTIME=5, KMP_TPAUSE=0 (kept in the campaign)")
+    sp.add_argument("--omp", choices=("auto", "gomp", "iomp"),
+                    help="the runs' OpenMP binding: iomp, as vLLM runs (--preload's libraries, libiomp5 among "
+                         "them, pinned by KMP_AFFINITY over the first threads CPUs, KMP_BLOCKTIME=5, "
+                         "KMP_TPAUSE=0); gomp (OMP_PROC_BIND/OMP_PLACES); or auto, the default: iomp when the "
+                         "preload holds libiomp5 (without --preload, vLLM's: tcmalloc and $CONDA_PREFIX's "
+                         "libiomp5) (kept in the campaign)")
     sp.add_argument("--preload", metavar="LIB[:LIB...]",
                     help="LD_PRELOAD of every run under --omp iomp, e.g. libtcmalloc_minimal.so.4 and libiomp5.so")
 
@@ -556,6 +719,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-gain", type=float, help="the smallest gain that counts (0.02)")
     sp.add_argument("--z", type=float, help="noise multiplier of the significance test (2.0)")
     sp.add_argument("--no-match-threads", action="store_true", help="entries and candidates match any team")
+    sp.add_argument("--no-token-ranges", action="store_true",
+                    help="a class's entry holds for every token count of its phase, however many it was timed at")
     sp.add_argument("--api", choices=("routed",),
                     help="entries and candidates match this API only (routed: the replay driver makes routed calls)")
     sp.add_argument("--replay", help="the moe_replay command line")
@@ -611,6 +776,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     _run_args(sp)
     sp.set_defaults(fn=cmd_confirm)
+
+    sp = sub.add_parser("ab", help="write a driver A/B round: two moe_replay builds at the built-in settings")
+    sp.add_argument("-w", "--workdir", required=True)
+    sp.add_argument("--driver-a", required=True, help="driver A's command line (the baseline)")
+    sp.add_argument("--driver-b", required=True, help="driver B's command line (the change)")
+    sp.add_argument("--label-a", default="a", help="driver A's label (a)")
+    sp.add_argument("--label-b", default="b", help="driver B's label (b)")
+    sp.add_argument("--problem", action="append", help="time only this problem (repeatable)")
+    sp.add_argument("--force", action="store_true", help="write the round although sessions are not collected")
+    _run_args(sp)
+    sp.set_defaults(fn=cmd_ab)
+
+    sp = sub.add_parser("ab-report", help="driver B against A per problem, and their geomean")
+    sp.add_argument("-w", "--workdir", required=True)
+    sp.add_argument("--round", type=int, help="the A/B round (the last)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_ab_report)
 
     sp = sub.add_parser("export", help="write the tuning file and the equivalent config string")
     sp.add_argument("-w", "--workdir", required=True)
