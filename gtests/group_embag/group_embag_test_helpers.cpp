@@ -30,7 +30,7 @@ namespace {
 
 // RAII pin of the embag thread algorithm via ZENDNNL_EMBAG_THREAD_ALGO.
 //
-// group_embedding_bag_direct calls embag_config_t::set_env_config()
+// group_embedding_bag_direct calls embag_config_t::set_env_thread_config()
 // before each dispatch, which re-reads this env var and overwrites
 // the in-memory thread_algo field.  So pinning the singleton directly
 // has no effect — the env var is the actual source of truth and must

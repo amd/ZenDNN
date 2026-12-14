@@ -178,8 +178,6 @@ nothing without `ZENDNNL_DLL`.
 ## Cross-platform correctness bugs the port exposed
 The Windows bring-up surfaced latent defects that were "safe" on Linux (the
 over-read landed in mapped heap). Fix these at the root, **unguarded**:
-- FBGEMM sharded embedding_bag passed the *global* `index_size` to every chunk →
-  out-of-bounds prefetch; pass the per-chunk count instead.
 - WOQ `binary_mul` routed a `{1,N}` row-broadcast operand as a dense `MATRIX_MUL`
   read past the buffer for `M>1` → materialize a dense `M×N` replica.
 

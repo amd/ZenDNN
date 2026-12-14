@@ -50,10 +50,9 @@ protected:
             switch ((params.num_embeddings + params.embedding_dim
                             + params.num_indices + params.is_weights
                             + params.strided)
-                    % 3) {
+                    % 2) {
                 case 0: kernel = embag_kernel_t::none; break;
-                case 1: kernel = embag_kernel_t::native; break;
-                default: kernel = embag_kernel_t::fbgemm; break;
+                default: kernel = embag_kernel_t::native; break;
             }
         }
         // LOWOHA-only mode: tests are masked when the user explicitly selects the

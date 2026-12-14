@@ -49,8 +49,8 @@ void embag_ref_kernel(
     constexpr bool output_is_bf16 = std::is_same_v<OutType, bfloat16_t>;
     constexpr bool output_is_f16 = std::is_same_v<OutType, float16_t>;
 
-    // Read accumulation precision the actual backend used (FBGEMM, native
-    // AVX512 F16 FMA, native AVX512 F32, AVX2, etc.). The actual kernel
+    // Read accumulation precision the actual backend used (native AVX512
+    // F16 FMA, native AVX512 F32, AVX2, etc.). The actual kernel
     // writes this on the embag_config_t singleton just before invoking its
     // compute path; the reference kernel reads it here to bit-match. This
     // mirrors the matmul reference kernel's pattern.
@@ -313,8 +313,8 @@ void embag_int8_int4_ref_kernel(const InType *input, const float *weights,
     constexpr bool output_is_bf16 = std::is_same_v<OutType, bfloat16_t>;
     constexpr bool output_is_f16 = std::is_same_v<OutType, float16_t>;
 
-    // Read accumulation precision the actual backend used (FBGEMM, native
-    // AVX512 F16 FMA, native AVX512 F32, AVX2, etc.). The actual kernel writes
+    // Read accumulation precision the actual backend used (native AVX512
+    // F16 FMA, native AVX512 F32, AVX2, etc.). The actual kernel writes
     // this on the embag_config_t singleton just before invoking its compute
     // path; the reference kernel reads it here to bit-match.
     //

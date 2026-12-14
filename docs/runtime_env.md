@@ -375,7 +375,10 @@ The auto-tuner automatically selects the best-performing algorithm for matrix mu
 
 | Variable | Description | Default | Valid Values |
 |----------|-------------|---------|--------------|
-| `ZENDNNL_EMBAG_ALGO` | Selects the Embedding Bag kernel to use | `none` (auto-select) | `1` (native kernel), `2`  (FBGEMM; requires a build with `-DZENDNNL_DEPENDS_FBGEMM=ON`, otherwise runs native)
+| `ZENDNNL_EMBAG_ALGO` | Selects the Embedding Bag kernel to use. `0`, `1`, `auto`, and any unlisted value run the native kernel; `2` runs the scalar reference kernel (debugging only). `3` is no longer a valid value and also runs native. Values are case-insensitive. | `none` (auto-select, native) | `0`, `1` (native kernel), `2` (reference kernel), `auto`
+
+**Breaking change:** the FBGEMM backend was removed. Before this change `2` selected FBGEMM and `3` selected the reference kernel. Scripts that set `ZENDNNL_EMBAG_ALGO=2` now get the reference kernel, which is much slower, and `3` now runs native. The library logs a one-time warning for `2`, `3`, and any unrecognized value. Set `ZENDNNL_EMBAG_ALGO=1` to get the native kernel explicitly.
+
 ---
 
 ## Embedding Bag Threading Algorithm Configuration
@@ -389,7 +392,7 @@ The auto-tuner automatically selects the best-performing algorithm for matrix mu
 
 | Variable | Description | Default | Valid Values |
 |----------|-------------|---------|--------------|
-| `ZENDNNL_EMBAG_ISA` | Makes the LowOHA Embedding Bag run the AVX2 kernel instead of the native AVX-512 kernels on CPUs that support both, to test the path that CPUs without AVX-512 (e.g. AMD Zen 2 and Zen 3) take. Operations the AVX2 kernel does not cover (FP16, INT8 and INT4 tables) then return `status_t::isa_unsupported` unless they run on the reference kernel, which this variable does not affect. An unsigned INT4 table (`u4`) also runs on FBGEMM when the build has it (`-DZENDNNL_DEPENDS_FBGEMM=ON`) and the operation is a sum with FP16 scale/bias; FBGEMM does not take signed INT8 or INT4 tables. FP16 tables and outputs never do: they are rejected with `status_t::isa_unsupported` on a CPU without AVX512-FP16 before a backend is selected, and FBGEMM has no FP16 kernel. Read on every call. | unset (selected by CPU) | `avx2`
+| `ZENDNNL_EMBAG_ISA` | Makes the LowOHA Embedding Bag run the AVX2 kernel instead of the native AVX-512 kernels on CPUs that support both, to test the path that CPUs without AVX-512 (e.g. AMD Zen 2 and Zen 3) take. Operations the AVX2 kernel does not cover (FP16, INT8 and INT4 tables) then return `status_t::isa_unsupported` unless they run on the reference kernel, which this variable does not affect. FP16 tables and outputs are rejected with `status_t::isa_unsupported` on a CPU without AVX512-FP16 before a backend is selected. Read on every call. | unset (selected by CPU) | `avx2`
 ---
 
 ## Group MatMul Deep-K Blocking

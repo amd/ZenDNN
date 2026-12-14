@@ -17,6 +17,7 @@
 #include "common/op_config.hpp"
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include "common/zendnnl_global.hpp"
 
 namespace zendnnl {
@@ -593,37 +594,89 @@ status_t embag_config_t::set_user_config(json config_json) {
 }
 
 void embag_config_t::set_env_config() {
-    // Set environment variables configuration for embag
+    set_env_kernel_config();
+    set_env_thread_config();
+}
+
+void embag_config_t::set_env_kernel_config() {
+    // Set the kernel from ZENDNNL_EMBAG_ALGO. The migration warnings below
+    // are emitted from here only, so they fire when a call's kernel is
+    // actually chosen by the environment (kernel_select) and not when a
+    // caller that already pinned its kernel refreshes the thread algorithm.
     char *kernel_env = std::getenv("ZENDNNL_EMBAG_ALGO");
     int32_t embag_kernel = static_cast<int32_t>(embag_kernel_t::none);
     if (kernel_env) {
         std::string kernelStr(kernel_env);
         std::transform(kernelStr.begin(), kernelStr.end(), kernelStr.begin(),
                 [](unsigned char c) { return std::tolower(c); });
+        // kernel_select() re-reads this variable on every call while
+        // params.kernel is none, so each warning is emitted once per process.
+        // Each message has its own flag, so one warning does not hide another.
+        static std::once_flag embag_algo_reference_warned;
+        static std::once_flag embag_algo_invalid_warned;
         if (kernelStr == "auto") {
-            embag_kernel = static_cast<int32_t>(embag_kernel_t::fbgemm);
+            embag_kernel = static_cast<int32_t>(embag_kernel_t::native);
         } else {
             try {
-                int32_t kernel = std::stoi(kernelStr);
-                if (kernel > static_cast<int32_t>(embag_kernel_t::none)
-                        && kernel < static_cast<int32_t>(
-                                   embag_kernel_t::kernel_count)) {
-                    embag_kernel = static_cast<int32_t>(embag_kernel_t(kernel));
-                } else {
-                    embag_kernel = static_cast<int32_t>(
-                            embag_kernel_t::kernel_count);
+                // std::stoi accepts a numeric prefix, so "2native" would
+                // parse as 2. Trailing text makes the whole value invalid.
+                size_t parsed_len = 0;
+                int32_t kernel = std::stoi(kernelStr, &parsed_len);
+                if (parsed_len != kernelStr.size()) {
+                    throw std::invalid_argument(kernelStr);
+                }
+                switch (static_cast<embag_kernel_t>(kernel)) {
+                    case embag_kernel_t::dynamic_dispatch:
+                    case embag_kernel_t::native: embag_kernel = kernel; break;
+                    case embag_kernel_t::reference:
+                        // Value 2 used to select FBGEMM.
+                        embag_kernel = kernel;
+                        std::call_once(embag_algo_reference_warned, [] {
+                            apilog_warning(
+                                    "ZENDNNL_EMBAG_ALGO=2 selects the scalar "
+                                    "reference kernel (debugging only). It "
+                                    "selected FBGEMM before the FBGEMM "
+                                    "backend was removed; use 1 for the "
+                                    "native kernel.");
+                        });
+                        break;
+                    default:
+                        embag_kernel = static_cast<int32_t>(
+                                embag_kernel_t::kernel_count);
+                        std::call_once(embag_algo_invalid_warned, [&kernelStr] {
+                            apilog_warning("ZENDNNL_EMBAG_ALGO='", kernelStr,
+                                    "' is not a valid kernel; running the "
+                                    "native kernel. Valid values: 0, 1, 2, "
+                                    "auto.");
+                        });
+                        break;
                 }
             } catch (const std::invalid_argument &e) {
                 embag_kernel
                         = static_cast<int32_t>(embag_kernel_t::kernel_count);
+                std::call_once(embag_algo_invalid_warned, [&kernelStr] {
+                    apilog_warning("ZENDNNL_EMBAG_ALGO='", kernelStr,
+                            "' is not a valid kernel; running the native "
+                            "kernel. Valid values: 0, 1, 2, auto.");
+                });
             } catch (const std::out_of_range &e) {
                 embag_kernel
                         = static_cast<int32_t>(embag_kernel_t::kernel_count);
+                std::call_once(embag_algo_invalid_warned, [&kernelStr] {
+                    apilog_warning("ZENDNNL_EMBAG_ALGO='", kernelStr,
+                            "' is not a valid kernel; running the native "
+                            "kernel. Valid values: 0, 1, 2, auto.");
+                });
             }
         }
     }
     set_kernel(embag_kernel);
 
+    // TODO: Add support for user flexibility to set accumulation type.
+    set_accum_type(data_type_t::f32);
+}
+
+void embag_config_t::set_env_thread_config() {
     // Set thread algorithm from environment variable
     char *thread_env = std::getenv("ZENDNNL_EMBAG_THREAD_ALGO");
     int32_t thread_val = static_cast<int32_t>(eb_thread_algo_t::table_threaded);
@@ -654,9 +707,6 @@ void embag_config_t::set_env_config() {
         }
     }
     set_thread_algo(thread_val);
-
-    // TODO: Add support for user flexibility to set accumulation type.
-    set_accum_type(data_type_t::f32);
 }
 
 void embag_config_t::set_kernel(int32_t kernel) {
@@ -698,12 +748,8 @@ embag_kernel_t embag_config_t::str_to_embag_kernel(std::string kernel) {
 
     if (kernel == "none") {
         return embag_kernel_t::none;
-    } else if (kernel == "auto_tuner") {
-        return embag_kernel_t::auto_tuner;
     } else if (kernel == "native") {
         return embag_kernel_t::native;
-    } else if (kernel == "fbgemm") {
-        return embag_kernel_t::fbgemm;
     } else if (kernel == "reference") {
         return embag_kernel_t::reference;
     }

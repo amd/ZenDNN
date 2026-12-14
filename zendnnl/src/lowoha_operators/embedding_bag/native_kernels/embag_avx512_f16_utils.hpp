@@ -89,7 +89,7 @@ void embag_avx512_f16_fma_kernel(const InType *input, const float *weights,
     // prefetcher).
     constexpr int prefetch_distance = 16;
     bool is_embedding = (offsets == nullptr);
-    int outer_loop = is_embedding ? indsz : offsz;
+    int64_t outer_loop = is_embedding ? indsz : offsz;
 
     const int acc_size = full_blocks + (tail > 0 ? 1 : 0);
 
@@ -98,7 +98,7 @@ void embag_avx512_f16_fma_kernel(const InType *input, const float *weights,
         __m512h *acc = (__m512h *)_mm_malloc(sizeof(__m512h) * acc_size, 64);
 
 #pragma omp for
-        for (int oi = 0; oi < outer_loop; ++oi) {
+        for (int64_t oi = 0; oi < outer_loop; ++oi) {
             int64_t start = is_embedding ? oi : offsets[oi];
             int64_t end = is_embedding
                     ? oi + 1
@@ -113,7 +113,7 @@ void embag_avx512_f16_fma_kernel(const InType *input, const float *weights,
                 acc[i] = _mm512_setzero_ph();
             }
 
-            for (int i = start; i < end; ++i) {
+            for (int64_t i = start; i < end; ++i) {
                 int64_t pf_i = i + prefetch_distance;
                 // Cross-bag prefetch: gate on indsz, not end, so short bags
                 // (avg 1-6 indices) still issue meaningful prefetches.

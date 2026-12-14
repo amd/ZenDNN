@@ -9,9 +9,9 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
 ## Functional correctness
 
 - The AVX-512 kernels run only when `can_use_avx512_embag_kernel()` holds and
-  `ZENDNNL_EMBAG_ISA` is not `avx2`. Otherwise a request that neither FBGEMM
-  nor the reference takes runs `embag_avx2_kernel` for FP32 and BF16 on CPUs
-  with AVX2, and returns `status_t::isa_unsupported` for other types (#811).
+  `ZENDNNL_EMBAG_ISA` is not `avx2`. Otherwise a request that the reference
+  does not take runs `embag_avx2_kernel` for FP32 and BF16 on CPUs with AVX2,
+  and returns `status_t::isa_unsupported` for other types (#811).
   An instruction added to `native_kernels/` that AVX-512F and AVX512-BF16 do
   not imply extends that predicate.
 - An F16 table or output returns `status_t::isa_unsupported` without
@@ -33,15 +33,6 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
   as `oi * dst_stride` with no check. Every gtest and BenchDNN call sets the
   stride, so a change to stride handling needs both a `dst_stride = 0` case
   and a rejection of `0 < dst_stride < embedding_dim`.
-- `can_use_fbgemm` stays false for `padding_idx >= 0`, any `algo` other than
-  `sum`, s8 and s4 tables, and FP32 scale/bias. FBGEMM has no padding index
-  and summed the padding row before #813
-  (`EmbagFbgemm.PaddedSumSkipsPaddingRow`).
-- A chunk that FBGEMM rejects (an index outside `[0, num_embeddings)`, or
-  offsets that do not use the chunk's indices) makes the call return
-  `status_t::failure`, since FBGEMM stops mid-chunk (#813,
-  `EmbagFbgemm.RejectedIndexReturnsFailure`). Each chunk passes its own index
-  count; passing `num_indices` made the prefetch read past the indices buffer.
 - `padding_idx` is left out of the sum, the max, and the mean denominator. An
   empty or all-padding bag, and a lookup of `padding_idx`, write zeros.
 - With `include_last_offset = false`, no kernel reads `offsets[num_bags]`, and
@@ -61,8 +52,8 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
 - A quantized row is `D` bytes (s8) or `ceil(D/2)` bytes (s4, u4), then scale
   and bias at 2 bytes each (FP16) or 4 (FP32), with no padding. INT4 element
   `2k` is the low nibble of byte `k`, and s4 sign-extends bit 3. The kernels,
-  the reference, FBGEMM's default input stride, and the gtest and BenchDNN
-  table factories agree, odd `D` included.
+  the reference, and the gtest and BenchDNN table factories agree, odd `D`
+  included.
 - `embag_int4_w128_sum_specialized` runs only for `embedding_dim == 128`,
   `sum`, no weights, u4, and FP16 scale/bias, and matches the generic INT4
   path. Random `TestEmbag` widths rarely hit 128, so a change to it or to its
@@ -72,6 +63,12 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
   `can_use_f16_fma_kernel()`), and `ref_uses_f16_fma` gives the reference the
   same mode. Those pairs need FP16-level tolerance even with one FP32 side,
   and a change to either guard changes both.
+- The one exception is an FP32-table, FP16-output `sum` with `padding_idx < 0`
+  (`f32_to_f16_sum_accumulates_f32`). The native dispatch and
+  `ref_uses_f16_fma` both skip F16 FMA for it, so it accumulates in FP32 in
+  both paths, and a change to the predicate changes both. Padded sums,
+  `mean` and `max` keep F16 FMA. Only the LowOHA API applies it; the Tensor
+  Operator API does not.
 
 ## Memory and lifetime
 
@@ -111,14 +108,12 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
 
 ## Performance and overhead
 
-- FBGEMM is compiled in only with `-DZENDNNL_DEPENDS_FBGEMM=ON`, off by
-  default (#734), so default builds run `fbgemm` requests on the native
-  kernels. A performance claim records `ZENDNNL_DEPENDS_FBGEMM` and the
-  backend `select_embag_backend` returned, which `dispatch_avx512_kernel`
-  logs as a `Using ... kernel` line with `ZENDNNL_COMMON_LOG_LEVEL` at 3 or
-  higher. `kernel=` in the `embedding_bag_direct` apilog line is not that
-  backend: it reads `native` for both the AVX-512 and the AVX2 kernels, and
-  `group_embedding_bag_direct` prints no `kernel=`.
+- A performance claim records the backend `select_embag_backend` returned,
+  which `dispatch_avx512_kernel` logs as a `Using ... kernel` line with
+  `ZENDNNL_COMMON_LOG_LEVEL` at 3 or higher. `kernel=` in the
+  `embedding_bag_direct` apilog line is not that backend: it reads `native`
+  for both the AVX-512 and the AVX2 kernels, and `group_embedding_bag_direct`
+  prints no `kernel=`.
 - Builds where `__GNUC__` is below 12 or undefined (GCC before 12, Clang,
   MSVC) run BF16 tables on `embag_avx2_kernel` even on AVX-512 hosts, so BF16
   results name the compiler.
@@ -127,8 +122,9 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
 
 - `TestEmbag`, `TestEmbedding`, and the group suites leave `padding_idx` at -1
   unless the gtest command line or input file sets one, and no `TestEmbagAI`
-  case sets `use_padding_idx`. Without FBGEMM no test pins padding, so a
-  change to padding adds explicit cases.
+  case sets `use_padding_idx`. `EmbagNative.PaddedSumSkipsPaddingRow` in
+  `gtests/test_embag.cpp` is the only test that sets `padding_idx`, so a change
+  to padding adds explicit cases.
 - A change to group thread mapping runs `TestGroupEmbag` and
   `TestGroupEmbedding` under all four `ZENDNNL_EMBAG_THREAD_ALGO` strategies,
   with fewer tables than threads in the `hybrid_threaded` cases (which
@@ -137,7 +133,7 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
 
 ## Validation
 
-- gtests: `TestEmbag`, `EmbagIsa`, and, in FBGEMM builds only, `EmbagFbgemm`
+- gtests: `TestEmbag`, `EmbagIsa`, `EmbagNative`, and `EmbagReference`
   (`gtests/test_embag.cpp`); `TestEmbedding`; `TestGroupEmbag` and
   `TestGroupEmbedding` (`group_embag/`); `TestEmbagAI`. `TestEmbag`,
   `TestEmbedding`, and the group suites compare with
@@ -148,26 +144,21 @@ Reference: `docs/operator/low_overhead_operator/lowoha_embedding_bag_operator.md
   group and lookup changes need another measurement.
 - Shapes: the repository has no embedding bag input files; record the shapes
   used.
-- Baseline: merge-base with the same FBGEMM setting, `ZENDNNL_EMBAG_ALGO`, and
+- Baseline: merge-base with the same `ZENDNNL_EMBAG_ALGO` and
   `ZENDNNL_EMBAG_THREAD_ALGO`. The repository sets no regression threshold.
-- Paths: `ZENDNNL_EMBAG_ALGO=1` (native) or `2` (FBGEMM), which applies only
-  while `params.kernel` is `none`; `params.kernel = embag_kernel_t::reference`
-  for the reference; `ZENDNNL_EMBAG_ISA=avx2` with native selected
-  (`ZENDNNL_EMBAG_ALGO=1` or `params.kernel = embag_kernel_t::native`) for the
-  AVX2 kernel, since FBGEMM builds otherwise still send eligible sums to
-  FBGEMM; `ZENDNNL_EMBAG_THREAD_ALGO` `1` to `4`;
+- Paths: `ZENDNNL_EMBAG_ALGO=1` (native), which applies only while
+  `params.kernel` is `none`; `params.kernel = embag_kernel_t::reference` for
+  the reference; `ZENDNNL_EMBAG_ISA=avx2` for the AVX2 kernel;
+  `ZENDNNL_EMBAG_THREAD_ALGO` `1` to `4`;
   `-DZENDNNL_NATIVE_F32_ACCUM=ON` for FP32 accumulation instead of F16 FMA.
 - ISA: AVX-512F and AVX512-BF16 for the native kernels, AVX512-FP16 for F16
   tables and outputs, and AVX2 for the fallback, which only a GCC build
   validates: Clang and MSVC builds compile every file for AVX-512.
-- Builds: a change to `fbgemm_kernel.hpp` or the FBGEMM branches needs
-  `-DZENDNNL_DEPENDS_FBGEMM=ON`; a change to the F16 FMA kernels needs GCC 12
-  or newer and an AVX512-FP16 host.
+- Builds: a change to the F16 FMA kernels needs GCC 12 or newer and an
+  AVX512-FP16 host.
 
 ## Windows only
 
-- BF16 tables with FP32 output never reach FBGEMM on `_WIN32`
-  (`can_use_fbgemm`), because FBGEMM's `EmbeddingSpMDM` throws for them there.
 - `ccd_threaded` runs the kernels' parallel regions nested under a
   `thread_guard`, so on MSVC they need `num_threads(effective_num_threads())`.
   Without it they keep the full `eb_thread_qty` team instead of the inner

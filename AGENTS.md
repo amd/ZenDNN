@@ -19,8 +19,8 @@ any task the skills cover, start with the master skill described below.
 - ZenDNN is a *library*, not an application. It is consumed by inference
   frameworks through plugins (see [Consumers / plugins](#consumers--plugins))
   and can also be linked directly into serving stacks.
-- ZenDNN can optionally plug in alternate backends (oneDNN, parlooper,
-  FBGEMM) but also builds "zendnn-only" with those off. Note that zendnn-only
+- ZenDNN can optionally plug in alternate backends (oneDNN, parlooper) but
+  also builds "zendnn-only" with those off. Note that zendnn-only
   is not dependency-free: AOCL DLP is the GEMM library `zendnnl` links against
   and stays enabled.
 
@@ -55,10 +55,10 @@ ZenDNN
 
 - **CMake** (>= 3.26) drives the whole build. Optional backend dependencies are
   controlled by `ZENDNNL_DEPENDS_*` flags defined in
-  `cmake/ZenDnnlDependenciesDefaults.cmake`. The four toggles are `AOCLDLP`,
-  `ONEDNN`, `PARLOOPER` and `FBGEMM`; **defaults vary**: `PARLOOPER` and
-  `FBGEMM` are OFF, while `AOCLDLP` and `ONEDNN` are ON, so
-  pass each one explicitly rather than assuming.
+  `cmake/ZenDnnlDependenciesDefaults.cmake`. The three toggles are `AOCLDLP`,
+  `ONEDNN` and `PARLOOPER`; **defaults vary**: `PARLOOPER` is OFF, while
+  `AOCLDLP` and `ONEDNN` are ON, so pass each one explicitly rather than
+  assuming.
   `AOCLDLP` is a toggle but not a *choice*: `zendnnl` links AOCL DLP directly,
   so a build with it OFF is broken rather than lean. `AOCLUTILS` and `JSON` are
   forced ON by the cmake and are not user-controllable. There is no `AMDBLIS`

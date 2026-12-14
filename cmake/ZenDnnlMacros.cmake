@@ -129,13 +129,6 @@ macro(find_build_dependencies  _install_prefix)
     find_package(PARLOOPER REQUIRED GLOBAL)
   endif()
 
-  # find fbgemm
-  if(ZENDNNL_DEPENDS_FBGEMM)
-    message(STATUS "${ZENDNNL_MSG_PREFIX}Checking FBGEMM presence...")
-    set(FBGEMM_INSTALL_DIR "${_install_prefix}/deps/fbgemm")
-    find_package(FBGEMM REQUIRED GLOBAL)
-  endif()
-
 endmacro()
 
 # dependencies
@@ -247,16 +240,6 @@ macro(find_install_dependencies  _install_prefix)
     endif()
   endif()
 
-  if(ZENDNNL_DEPENDS_FBGEMM)
-    if(NOT ZENDNNL_FBGEMM_INJECTED)
-      message(STATUS "${ZENDNNL_MSG_PREFIX}Checking FBGEMM presence...")
-      set(FBGEMM_INSTALL_DIR "${_install_prefix}/deps/fbgemm")
-      find_package(FBGEMM REQUIRED GLOBAL)
-    else()
-      message(STATUS "${ZENDNNL_MSG_PREFIX}FBGEMM seems injected, will not check its presence...")
-    endif()
-  endif()
-  
 endmacro()
 
 # dependency injection
@@ -281,7 +264,7 @@ endmacro()
 # placeholder target so consumer flags match before and after install.
 function(zendnnl_public_compile_definitions _out_var)
   set(_defs "")
-  foreach(_dep JSON AOCLUTILS AOCLDLP ONEDNN PARLOOPER FBGEMM)
+  foreach(_dep JSON AOCLUTILS AOCLDLP ONEDNN PARLOOPER)
     if(ZENDNNL_DEPENDS_${_dep})
       list(APPEND _defs ZENDNNL_DEPENDS_${_dep}=1)
     else()

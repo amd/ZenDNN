@@ -22,9 +22,6 @@
 #include "lowoha_embag_ref_kernel.hpp"
 #include "native_kernels/embag_avx2_kernels.hpp"
 #include "native_kernels/embag_avx512_kernels.hpp"
-#if ZENDNNL_DEPENDS_FBGEMM
-#include "fbgemm_kernel.hpp"
-#endif
 
 namespace zendnnl {
 namespace lowoha {
@@ -168,7 +165,8 @@ static status_t embag_native_kernel(const void *table, const void *indices,
         } else if (params.dtypes.table == data_type_t::f32
                 && params.dtypes.output == data_type_t::f16) {
 #if __GNUC__ >= 12
-            if (can_use_f16_fma_kernel()) {
+            if (can_use_f16_fma_kernel()
+                    && !f32_to_f16_sum_accumulates_f32(params)) {
                 embag_avx512_f16_fma_kernel<float, int64_t, int64_t, float16_t>(
                         static_cast<const float *>(table), weights,
                         static_cast<const int64_t *>(indices),
@@ -385,7 +383,8 @@ static status_t embag_native_kernel(const void *table, const void *indices,
         } else if (params.dtypes.table == data_type_t::f32
                 && params.dtypes.output == data_type_t::f16) {
 #if __GNUC__ >= 12
-            if (can_use_f16_fma_kernel()) {
+            if (can_use_f16_fma_kernel()
+                    && !f32_to_f16_sum_accumulates_f32(params)) {
                 embag_avx512_f16_fma_kernel<float, int32_t, int32_t, float16_t>(
                         static_cast<const float *>(table), weights,
                         static_cast<const int32_t *>(indices),
@@ -505,165 +504,6 @@ static status_t embag_native_kernel(const void *table, const void *indices,
     return status_t::success;
 }
 
-#if ZENDNNL_DEPENDS_FBGEMM
-/**
- * @brief Dispatch to FBGEMM embedding bag kernel
- *
- * Dispatches to the appropriate FBGEMM kernel instantiation based on
- * indices, offsets, table, and output data types.
- *
- * @return The kernel's status (status_t::failure when FBGEMM rejects the
- *         indices or offsets), or status_t::unimplemented when the
- *         table/output or indices/offsets combination is unsupported.
- */
-static status_t embag_fbgemm_kernel(const void *table, const void *indices,
-        const void *offsets, const float *weights, void *dst,
-        const embag_params_t &params) {
-
-    const data_type_t table_dtype = params.dtypes.table;
-    const data_type_t output_dtype = params.dtypes.output;
-
-    // Dispatch based on indices/offsets types (s64 or s32)
-    if (params.dtypes.indices == data_type_t::s64
-            && params.dtypes.offsets == data_type_t::s64) {
-        if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, float, int64_t, int64_t, float>(
-                    table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::bf16
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<false, uint16_t, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/true, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::bf16
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, uint16_t, int64_t, int64_t,
-                    float>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/true, /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<false, float, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::f16
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<false, uint16_t, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f16
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, uint16_t, int64_t, int64_t,
-                    float>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<false, float, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        }
-        // TODO: Explore the feasibility of using FBGEMM for s4/s8 quantized types.
-        // s4 and s8 are handled by the native kernel.
-        else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<true, uint8_t, int64_t, int64_t, float>(
-                    table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<true, uint8_t, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<true, uint8_t, int64_t, int64_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else {
-            log_error(
-                    "embedding_bag_direct: unsupported table/output data types "
-                    "for FBGEMM backend");
-            return status_t::unimplemented;
-        }
-    } else if (params.dtypes.indices == data_type_t::s32
-            && params.dtypes.offsets == data_type_t::s32) {
-        if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, float, int32_t, int32_t, float>(
-                    table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::bf16
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<false, uint16_t, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/true, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::bf16
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, uint16_t, int32_t, int32_t,
-                    float>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/true, /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<false, float, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::f16
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<false, uint16_t, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f16
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<false, uint16_t, int32_t, int32_t,
-                    float>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::f32
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<false, float, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/0, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::f32) {
-            return invoke_fbgemm_kernel<true, uint8_t, int32_t, int32_t, float>(
-                    table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::bf16) {
-            return invoke_fbgemm_kernel<true, uint8_t, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false, /*is_bf16_out=*/true);
-        } else if (table_dtype == data_type_t::u4
-                && output_dtype == data_type_t::f16) {
-            return invoke_fbgemm_kernel<true, uint8_t, int32_t, int32_t,
-                    uint16_t>(table, indices, offsets, weights, dst, params,
-                    /*bit_rate=*/4, /*is_bf16_in=*/false,
-                    /*is_bf16_out=*/false);
-        } else {
-            log_error(
-                    "embedding_bag_direct: unsupported table/output data types "
-                    "for FBGEMM backend");
-            return status_t::unimplemented;
-        }
-    } else {
-        log_error(
-                "embedding_bag_direct: unsupported indices/offsets data types "
-                "for FBGEMM backend");
-        return status_t::unimplemented;
-    }
-}
-#endif
-
 /**
  * @brief Dispatch to the AVX2 embedding bag kernel
  *
@@ -736,7 +576,7 @@ static status_t embag_avx2_native_kernel(const void *table, const void *indices,
 }
 
 /** @brief Kernel family that runs one embedding bag operation */
-enum class embag_backend_t { reference, fbgemm, avx512, avx2, unsupported };
+enum class embag_backend_t { reference, avx512, avx2, unsupported };
 
 /**
  * @brief Whether this call may use the native AVX-512 kernels: the CPU can
@@ -750,8 +590,8 @@ static inline bool embag_avx512_allowed() {
  * @brief Pick the kernel family for an operation whose params.kernel
  *        kernel_select has resolved
  *
- * FBGEMM selects its own ISA at run time. Without the AVX-512 kernels, the
- * AVX2 kernel covers FP32 and BF16 tables and outputs and nothing else runs.
+ * Without the AVX-512 kernels, the AVX2 kernel covers FP32 and BF16 tables
+ * and outputs and nothing else runs.
  *
  * @param avx512_allowed embag_avx512_allowed() for this call.
  */
@@ -760,11 +600,6 @@ static inline embag_backend_t select_embag_backend(
     if (params.kernel == embag_kernel_t::reference) {
         return embag_backend_t::reference;
     }
-#if ZENDNNL_DEPENDS_FBGEMM
-    if (params.kernel == embag_kernel_t::fbgemm && can_use_fbgemm(params)) {
-        return embag_backend_t::fbgemm;
-    }
-#endif
     if (avx512_allowed) { return embag_backend_t::avx512; }
 
     const auto is_f32_or_bf16 = [](data_type_t dtype) {
@@ -792,20 +627,21 @@ static status_t dispatch_avx512_kernel(const void *table, const void *indices,
         const void *offsets, const float *weights, void *dst,
         embag_params_t &params, embag_backend_t backend) {
 
-    // Native and FBGEMM also run from that OpenMP region. They do not
+    // Native kernels also run from that OpenMP region. They do not
     // publish accumulation precision on embag_config_t: a process-wide
     // write races even when every table stores the same value, and the
-    // LOWOHA reference path does not read the field. FBGEMM and the AVX2
-    // kernel accumulate in F32. Native AVX512 uses F16 FMA only for
-    // F16-touching dtypes when can_use_f16_fma_kernel() is true; that choice
-    // stays inside the kernel. ops::embag_ref_kernel still reads the value
-    // published by the operator execute path on the calling thread.
+    // LOWOHA reference path does not read the field. The AVX2 kernel
+    // accumulates in F32. Native AVX512 uses F16 FMA only for
+    // F16-touching dtypes when can_use_f16_fma_kernel() is true, and not for
+    // unpadded FP32-to-FP16 sums (f32_to_f16_sum_accumulates_f32); that
+    // choice stays inside the dispatch. ops::embag_ref_kernel still reads the
+    // value published by the operator execute path on the calling thread.
 
     switch (backend) {
         case embag_backend_t::reference:
             // group_embedding_bag_direct resolves each table with
             // kernel_select before its AVX512-FP16 preflight and applies that
-            // gate only to FBGEMM and native, so an F16 reference table
+            // gate only to native, so an F16 reference table
             // reaches this branch on hosts without that ISA.
             // embedding_bag_direct skips the same gate for reference.
             // embedding_bag_ref_direct passes F16 vs F32 accumulation into its
@@ -815,19 +651,10 @@ static status_t dispatch_avx512_kernel(const void *table, const void *indices,
             log_info("Using reference kernel");
             return embedding_bag_ref_direct(
                     table, indices, offsets, weights, dst, params);
-#if ZENDNNL_DEPENDS_FBGEMM
-        case embag_backend_t::fbgemm:
-            log_info("Using FBGEMM kernel");
-            return embag_fbgemm_kernel(
-                    table, indices, offsets, weights, dst, params);
-#endif
         case embag_backend_t::avx512:
         case embag_backend_t::avx2:
-            // This includes fbgemm requests that can_use_fbgemm() rejected
-            // (non-sum algo, s8/s4 table, fp32 scale/bias) or that this build
-            // has no FBGEMM for. Record the backend that actually runs so the
-            // apilog line and the caller's params agree with it instead of
-            // still reporting fbgemm.
+            // Record the backend that actually runs so the apilog line and
+            // the caller's params agree with it.
             params.kernel = embag_kernel_t::native;
             if (backend == embag_backend_t::avx2) {
                 log_info("Using ZenDNN AVX2 kernel");

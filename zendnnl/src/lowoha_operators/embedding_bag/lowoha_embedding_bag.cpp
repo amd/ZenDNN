@@ -43,7 +43,7 @@ status_t embedding_bag_direct(const void *table, const void *indices,
     status_t status = status_t::success;
     int32_t num_threads = params.num_threads;
     // Apply params.kernel or ZENDNNL_EMBAG_ALGO before dispatch so the
-    // reference, FBGEMM, and native paths all see the resolved backend.
+    // reference and native paths both see the resolved backend.
     kernel_select(params);
     // Reference kernel implementation
     if (params.kernel == embag_kernel_t::reference) {
@@ -74,6 +74,19 @@ status_t embedding_bag_direct(const void *table, const void *indices,
             log_error(
                     "embedding_bag_direct: offsets required for reduction "
                     "operations");
+            return status_t::failure;
+        }
+
+        // The native kernels read the table and indices without bounds
+        // checks.
+        if (params.is_weights && weights == nullptr) {
+            log_error(
+                    "embedding_bag_direct: weights required when is_weights is "
+                    "true");
+            return status_t::failure;
+        }
+        if (validate_embag_index_data(indices, offsets, params)
+                != status_t::success) {
             return status_t::failure;
         }
 
@@ -160,7 +173,7 @@ status_t group_embedding_bag_direct(const std::vector<const void *> &tables,
     // a table that no kernel this CPU can run covers fails the call before
     // other tables write their output. The scalar reference kernel does not
     // use AVX512-FP16 (embedding_bag_direct already skips this gate for it).
-    // FBGEMM and native F16 do.
+    // Native F16 does.
     std::vector<embag_params_t> mutable_params = params;
     std::vector<embag_backend_t> backends(num_tables);
     const bool has_f16_isa = zendnnl_platform_info().get_avx512_f16_status();
@@ -188,12 +201,39 @@ status_t group_embedding_bag_direct(const std::vector<const void *> &tables,
                     " output on this platform. Failing table index = ", i);
             return status_t::isa_unsupported;
         }
+        // Neither the native nor the reference kernels bounds-check the
+        // table, indices or offsets. Reject bad indices and offsets here,
+        // before any table writes its output.
+        if (validate_embag_inputs(
+                    tables[i], indices[i], dsts[i], mutable_params[i])
+                != status_t::success) {
+            log_error(
+                    "group_embedding_bag_direct: invalid input. Failing table "
+                    "index = ",
+                    i);
+            return status_t::failure;
+        }
+        if (mutable_params[i].is_weights && weights[i] == nullptr) {
+            log_error(
+                    "group_embedding_bag_direct: weights required when "
+                    "is_weights is true. Failing table index = ",
+                    i);
+            return status_t::failure;
+        }
+        if (validate_embag_index_data(indices[i], offsets[i], mutable_params[i])
+                != status_t::success) {
+            log_error(
+                    "group_embedding_bag_direct: invalid indices or "
+                    "offsets. Failing table index = ",
+                    i);
+            return status_t::failure;
+        }
     }
 
     // Read environment configuration
     using namespace zendnnl::common;
     embag_config_t &embag_config = embag_config_t::instance();
-    embag_config.set_env_config();
+    embag_config.set_env_thread_config();
 
     const int32_t omp_mt = thread_guard::max_threads();
     const int32_t eb_thread_qty

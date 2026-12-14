@@ -801,12 +801,8 @@ void fill_tensor_for_sum(tensor_t &tensor);
  * @param kernel Selects the LOWOHA kernel. Forwarded into `params.kernel`
  *        (`embag_kernel_t::none` for default dispatch via kernel_select /
  *        `ZENDNNL_EMBAG_ALGO`, `native` to pin the native TUs, `reference`
- *        for the reference kernel, `fbgemm` to request FBGEMM). `fbgemm` does
- *        not pin FBGEMM: `dispatch_avx512_kernel()` falls back to native when
- *        FBGEMM is not built or `can_use_fbgemm()` rejects the case (non-sum
- *        algo, s8/s4 table, fp32 scale/bias, or a padding index). Passing
- *        `fbgemm` therefore does not guarantee FBGEMM coverage. Ignored when
- *        @p use_LOWOHA is false (operator API path).
+ *        for the reference kernel). Ignored when @p use_LOWOHA is false
+ *        (operator API path).
  *
  * @return status_t Success or failure status
  */
@@ -822,12 +818,8 @@ status_t embag_kernel_test(tensor_t &table_tensor, tensor_t &indices_tensor,
  * @param kernel Selects the LOWOHA kernel. Forwarded into `params.kernel`
  *        (`embag_kernel_t::none` for default dispatch via kernel_select /
  *        `ZENDNNL_EMBAG_ALGO`, `native` to pin the native TUs, `reference`
- *        for the reference kernel, `fbgemm` to request FBGEMM). `fbgemm` does
- *        not pin FBGEMM: `dispatch_avx512_kernel()` falls back to native when
- *        FBGEMM is not built or `can_use_fbgemm()` rejects the case (non-sum
- *        algo, s8/s4 table, fp32 scale/bias, or a padding index). Passing
- *        `fbgemm` therefore does not guarantee FBGEMM coverage. Ignored when
- *        @p use_LOWOHA is false (operator API path).
+ *        for the reference kernel). Ignored when @p use_LOWOHA is false
+ *        (operator API path).
  *
  * @return status_t Success or failure status
  */
@@ -838,9 +830,9 @@ status_t embedding_kernel_test(tensor_t &table_tensor, tensor_t &indices_tensor,
 
 /** @fn no_int8_int4_kernel
  *  @brief Whether @p status is the expected isa_unsupported of an INT8 or
- *         INT4 table. They have no AVX2 kernel, so the cases FBGEMM does not
- *         take have none when the native AVX-512 kernels may not run: the CPU
- *         lacks AVX-512F or AVX512-BF16, or ZENDNNL_EMBAG_ISA=avx2.
+ *         INT4 table. They have no AVX2 kernel, so they have none when the
+ *         native AVX-512 kernels may not run: the CPU lacks AVX-512F or
+ *         AVX512-BF16, or ZENDNNL_EMBAG_ISA=avx2.
  */
 inline bool no_int8_int4_kernel(status_t status) {
     return status == status_t::isa_unsupported

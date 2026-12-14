@@ -62,10 +62,6 @@ function parse_args() {
                 ZENDNNL_DEPENDS_PARLOOPER=1
                 shift
                 ;;
-            --enable-fbgemm )
-                ZENDNNL_DEPENDS_FBGEMM=1
-                shift
-                ;;
             --no-aocldlp )
                 ZENDNNL_DEPENDS_AOCLDLP=0
                 shift
@@ -90,10 +86,6 @@ function parse_args() {
                 ZENDNNL_LOCAL_PARLOOPER=1
                 shift
                 ;;
-            --local-fbgemm )
-                ZENDNNL_LOCAL_FBGEMM=1
-                shift
-                ;;
             --local-aocldlp-dir )
                 ZENDNNL_LOCAL_AOCLDLP=1
                 ZENDNNL_LOCAL_AOCLDLP_DIR=$2
@@ -112,12 +104,6 @@ function parse_args() {
                 shift
                 shift
                 ;;
-            --local-fbgemm-dir )
-                ZENDNNL_LOCAL_FBGEMM=1
-                ZENDNNL_LOCAL_FBGEMM_DIR=$2
-                shift
-                shift
-                ;;
             --inject-aocldlp )
                 ZENDNNL_INJECT_AOCLDLP=$2
                 shift
@@ -130,11 +116,6 @@ function parse_args() {
                 ;;
             --inject-parlooper )
                 ZENDNNL_INJECT_PARLOOPER=$2
-                shift
-                shift
-                ;;
-            --inject-fbgemm )
-                ZENDNNL_INJECT_FBGEMM=$2
                 shift
                 shift
                 ;;
@@ -196,7 +177,6 @@ function parse_args() {
                 echo " dependency options :"
                 echo " --no-deps          : don't rebuild (or clean) dependencies."
                 echo " --enable-parlooper : enable parlooper."
-                echo " --enable-fbgemm    : enable fbgemm (off by default, not enabled by --all)."
                 echo " --no-aocldlp       : build without the aocl-dlp dependency (aocl-dlp kernels unavailable at runtime)."
                 echo
                 echo " local dependency options (builds from local source) :"
@@ -205,19 +185,16 @@ function parse_args() {
                 echo " --local-json       : use local json from dependencies/json."
                 echo " --local-onednn     : use local onednn from dependencies/onednn."
                 echo " --local-parlooper  : use local parlooper from dependencies/parlooper."
-                echo " --local-fbgemm     : use local fbgemm from dependencies/fbgemm."
                 echo
                 echo " local dependency with custom path (builds from specified source dir) :"
                 echo " --local-aocldlp-dir <path>    : use aocldlp source from <path>."
                 echo " --local-onednn-dir <path>     : use onednn source from <path>."
                 echo " --local-parlooper-dir <path>  : use parlooper source from <path>."
-                echo " --local-fbgemm-dir <path>     : use fbgemm source from <path>."
                 echo
                 echo " dependency injection (use pre-built install, no compilation) :"
                 echo " --inject-aocldlp <path>    : inject pre-built aocldlp from <path>."
                 echo " --inject-onednn <path>     : inject pre-built onednn from <path>."
                 echo " --inject-parlooper <path>  : inject pre-built parlooper from <path>."
-                echo " --inject-fbgemm <path>     : inject pre-built fbgemm from <path>."
                 echo
                 echo " build options :"
                 echo " --nproc <N>        : number of processes for parallel build (default: 1)."
@@ -235,9 +212,6 @@ function parse_args() {
                 echo
                 echo "   # build all targets with parallel jobs"
                 echo "   source zendnnl_build.sh --all --nproc 8"
-                echo
-                echo "   # build all targets with fbgemm enabled"
-                echo "   source zendnnl_build.sh --all --enable-fbgemm"
                 echo
                 echo "   # build library only"
                 echo "   source zendnnl_build.sh --zendnnl"
@@ -257,6 +231,10 @@ function parse_args() {
                 echo "   # debug build with ASAN"
                 echo "   source zendnnl_build.sh --zendnnl --debug --asan"
                 echo
+                return 1
+                ;;
+            --enable-fbgemm | --local-fbgemm | --local-fbgemm-dir | --inject-fbgemm )
+                echo "error: $1 was removed. The FBGEMM embedding bag backend is no longer part of ZenDNN; drop this option."
                 return 1
                 ;;
             * )
@@ -282,22 +260,18 @@ ZENDNNL_DOXYGEN=0
 # configure options
 ZENDNNL_NODEPS=0
 ZENDNNL_DEPENDS_PARLOOPER=0
-ZENDNNL_DEPENDS_FBGEMM=0
 ZENDNNL_DEPENDS_AOCLDLP=1
 ZENDNNL_LOCAL_AOCLDLP=0
 ZENDNNL_LOCAL_AOCLUTILS=0
 ZENDNNL_LOCAL_JSON=0
 ZENDNNL_LOCAL_ONEDNN=0
 ZENDNNL_LOCAL_PARLOOPER=0
-ZENDNNL_LOCAL_FBGEMM=0
 ZENDNNL_LOCAL_AOCLDLP_DIR=""
 ZENDNNL_LOCAL_ONEDNN_DIR=""
 ZENDNNL_LOCAL_PARLOOPER_DIR=""
-ZENDNNL_LOCAL_FBGEMM_DIR=""
 ZENDNNL_INJECT_AOCLDLP=""
 ZENDNNL_INJECT_ONEDNN=""
 ZENDNNL_INJECT_PARLOOPER=""
-ZENDNNL_INJECT_FBGEMM=""
 ZENDNNL_DEBUG_BUILD=0
 ZENDNNL_SHARED_LIB=0
 ZENDNNL_ASAN=0
@@ -379,9 +353,6 @@ fi
 if [ ${ZENDNNL_LOCAL_PARLOOPER} -eq 1 ] && [ -z "${ZENDNNL_LOCAL_PARLOOPER_DIR}" ]; then
     if ! check_local_dep "parlooper"; then return 1; fi
 fi
-if [ ${ZENDNNL_LOCAL_FBGEMM} -eq 1 ] && [ -z "${ZENDNNL_LOCAL_FBGEMM_DIR}" ]; then
-    if ! check_local_dep "fbgemm"; then return 1; fi
-fi
 
 # Validate custom local source directories
 if [ -n "${ZENDNNL_LOCAL_AOCLDLP_DIR}" ]; then
@@ -393,9 +364,6 @@ fi
 if [ -n "${ZENDNNL_LOCAL_PARLOOPER_DIR}" ]; then
     if ! check_local_dir "parlooper" "${ZENDNNL_LOCAL_PARLOOPER_DIR}"; then return 1; fi
 fi
-if [ -n "${ZENDNNL_LOCAL_FBGEMM_DIR}" ]; then
-    if ! check_local_dir "fbgemm" "${ZENDNNL_LOCAL_FBGEMM_DIR}"; then return 1; fi
-fi
 
 # Validate inject paths
 if [ -n "${ZENDNNL_INJECT_AOCLDLP}" ]; then
@@ -406,9 +374,6 @@ if [ -n "${ZENDNNL_INJECT_ONEDNN}" ]; then
 fi
 if [ -n "${ZENDNNL_INJECT_PARLOOPER}" ]; then
     if ! check_inject_path "parlooper" "${ZENDNNL_INJECT_PARLOOPER}"; then return 1; fi
-fi
-if [ -n "${ZENDNNL_INJECT_FBGEMM}" ]; then
-    if ! check_inject_path "fbgemm" "${ZENDNNL_INJECT_FBGEMM}"; then return 1; fi
 fi
 
 # create build folder
@@ -490,12 +455,6 @@ else
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_PARLOOPER=OFF"
     fi
 
-    if [ ${ZENDNNL_DEPENDS_FBGEMM} -eq 1 ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_FBGEMM=ON"
-    else
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_FBGEMM=OFF"
-    fi
-
     # optional dependency toggles
     if [ ${ZENDNNL_DEPENDS_AOCLDLP} -eq 0 ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_AOCLDLP=OFF"
@@ -551,15 +510,6 @@ else
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_LOCAL_PARLOOPER=OFF"
     fi
 
-    if [ ${ZENDNNL_LOCAL_FBGEMM} -eq 1 ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_FBGEMM=ON -DZENDNNL_LOCAL_FBGEMM=ON"
-        if [ -n "${ZENDNNL_LOCAL_FBGEMM_DIR}" ];then
-            CMAKE_OPTIONS="${CMAKE_OPTIONS} -DFBGEMM_ROOT_DIR=${ZENDNNL_LOCAL_FBGEMM_DIR}"
-        fi
-    else
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_LOCAL_FBGEMM=OFF"
-    fi
-
     # dependency injection options
     if [ -n "${ZENDNNL_INJECT_AOCLDLP}" ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_AOCLDLP=ON -DZENDNNL_AOCLDLP_INJECT_DIR=${ZENDNNL_INJECT_AOCLDLP}"
@@ -570,10 +520,6 @@ else
     if [ -n "${ZENDNNL_INJECT_PARLOOPER}" ];then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_PARLOOPER=ON -DZENDNNL_PARLOOPER_INJECT_DIR=${ZENDNNL_INJECT_PARLOOPER}"
     fi
-    if [ -n "${ZENDNNL_INJECT_FBGEMM}" ];then
-        CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_DEPENDS_FBGEMM=ON -DZENDNNL_FBGEMM_INJECT_DIR=${ZENDNNL_INJECT_FBGEMM}"
-    fi
-
     # build component options
     if [[ ${ZENDNNL_GTEST} -eq 1 || ${ZENDNNL_ALL} -eq 1 ]]; then
         CMAKE_OPTIONS="${CMAKE_OPTIONS} -DZENDNNL_BUILD_GTEST=ON"

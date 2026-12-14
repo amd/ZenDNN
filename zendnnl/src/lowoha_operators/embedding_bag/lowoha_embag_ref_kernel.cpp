@@ -75,10 +75,10 @@ void embag_ref_kernel(
     }
 
     bool is_embedding = (offsets == nullptr) ? true : false;
-    int outer_loop = is_embedding ? indsz : offsz;
+    int64_t outer_loop = is_embedding ? indsz : offsz;
 
     // Iterate over the offsets
-    for (int oi = 0; oi < outer_loop; ++oi) {
+    for (int64_t oi = 0; oi < outer_loop; ++oi) {
         int64_t start = is_embedding ? oi : offsets[oi];
         int64_t end = is_embedding
                 ? oi + 1
@@ -320,11 +320,13 @@ void embag_int8_int4_ref_kernel(const InType *input, const float *weights,
     if (use_f16_accum) { f16_accum_row.resize(static_cast<size_t>(width)); }
 
     bool is_embedding = (offsets == nullptr) ? true : false;
-    int outer_loop = is_embedding ? indsz : offsz;
-    int quantized_size = IsInt4 ? (width + 1) / 2 : width;
+    int64_t outer_loop = is_embedding ? indsz : offsz;
+    // 64-bit so idx * row_bytes below does not overflow for an s32 index into
+    // a large table.
+    const int64_t quantized_size = IsInt4 ? (width + 1) / 2 : width;
 
     // Iterate over the offsets
-    for (int oi = 0; oi < outer_loop; ++oi) {
+    for (int64_t oi = 0; oi < outer_loop; ++oi) {
         int64_t start = is_embedding ? oi : offsets[oi];
         int64_t end = is_embedding
                 ? oi + 1
@@ -347,11 +349,10 @@ void embag_int8_int4_ref_kernel(const InType *input, const float *weights,
                 std::fill(f16_accum_row.begin(), f16_accum_row.end(),
                         float16_t(0.0f));
 
-                for (int i = start; i < end; ++i) {
+                for (int64_t i = start; i < end; ++i) {
                     const IndexType idx = indices[i];
-                    const IndexType padidx_value
-                            = static_cast<IndexType>(padidx);
-                    if (idx == padidx_value) { continue; }
+                    // Compare as int64_t to avoid narrowing padidx to IndexType.
+                    if (static_cast<int64_t>(idx) == padidx) { continue; }
 
                     float wt_f32 = is_weights ? weights[i] : 1.0f;
                     float16_t wt_f16 = float16_t(wt_f32);
@@ -446,10 +447,10 @@ void embag_int8_int4_ref_kernel(const InType *input, const float *weights,
                 std::fill(output_row, output_row + width, 0.0f);
             }
 
-            for (int i = start; i < end; ++i) {
+            for (int64_t i = start; i < end; ++i) {
                 const IndexType idx = indices[i];
-                const IndexType padidx_value = static_cast<IndexType>(padidx);
-                if (idx == padidx_value) { continue; }
+                // Compare as int64_t to avoid narrowing padidx to IndexType.
+                if (static_cast<int64_t>(idx) == padidx) { continue; }
 
                 float wt = is_weights ? weights[i] : 1.0f;
                 wt_sum += wt;
@@ -541,6 +542,13 @@ status_t embedding_bag_ref_direct(const void *table, const void *indices,
         return status_t::failure;
     }
 
+    // The reference kernels index the table and the indices array without
+    // bounds checks, so reject bad indices and offsets before any write.
+    if (validate_embag_index_data(indices, offsets, params)
+            != status_t::success) {
+        return status_t::failure;
+    }
+
     const void *input = table;
     const float *weights_ = nullptr;
 
@@ -564,11 +572,14 @@ status_t embedding_bag_ref_direct(const void *table, const void *indices,
     // Pass accumulation mode into the reference templates. Do not publish it
     // on embag_config_t::accum_type: group_embedding_bag_direct calls this
     // from an OpenMP parallel region. Same F16-FMA gate as the native
-    // AVX512 kernels: F16 table or output, and can_use_f16_fma_kernel().
+    // AVX512 kernels: F16 table or output, and can_use_f16_fma_kernel(),
+    // except unpadded FP32-to-FP16 sums, which the native dispatch runs
+    // with FP32 accumulation (f32_to_f16_sum_accumulates_f32).
     [[maybe_unused]] bool is_f16_path = (table_dtype == data_type_t::f16
             || dst_dtype == data_type_t::f16);
 #if __GNUC__ >= 12
-    bool ref_uses_f16_fma = is_f16_path && can_use_f16_fma_kernel();
+    bool ref_uses_f16_fma = is_f16_path && can_use_f16_fma_kernel()
+            && !f32_to_f16_sum_accumulates_f32(params);
 #else
     bool ref_uses_f16_fma = false;
 #endif

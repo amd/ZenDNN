@@ -391,7 +391,7 @@ FP16 embedding bag requires **AVX512-FP16** and **GCC >= 12**. On hardware witho
 | **F16 FMA** (default)                        | GCC >= 12 | AVX512-FP16  | FP16 (`__m512h`)   | `embag_avx512_f16_fma_kernel`   | 32 elements / ZMM |
 | **F32 FMA** (`-DZENDNNL_NATIVE_F32_ACCUM=ON`)| GCC >= 12 | AVX-512F     | FP32 (`__m512`)    | `embag_avx512_kernel`           | 16 elements / ZMM |
 
-- **F16 FMA mode** keeps the entire reduction loop in `__m512h`. Conversions to/from FP32 happen only at load/store boundaries.
+- **F16 FMA mode** keeps the entire reduction loop in `__m512h`. Conversions to/from FP32 happen only at load/store boundaries. Only the Low Overhead API makes an exception for unpadded `sum` from an FP32 table to an FP16 output: its native and reference kernels accumulate in FP32 to avoid premature FP16 overflow. The Tensor Operator API does not apply this exception; use `-DZENDNNL_NATIVE_F32_ACCUM=ON` for FP32 accumulation.
 - **F32 FMA mode** widens FP16 inputs to FP32 on load, accumulates in `__m512`, and narrows back to FP16 on store. Slower but bit-reproducible against the FP32 reference path. The flag is library-wide and also covers the LOWOHA normalization operator's F16 FMA fast path.
 
 The same two-path mechanism applies to quantized INT8/INT4 tables that produce FP16 output:

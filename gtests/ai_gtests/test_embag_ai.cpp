@@ -278,9 +278,9 @@ protected:
     }
 
     // Whether status is the expected isa_unsupported of an INT8 or INT4 table.
-    // They have no AVX2 kernel, so the cases FBGEMM does not take have none
-    // when the native AVX-512 kernels may not run: the CPU lacks
-    // AVX-512F or AVX512-BF16, or ZENDNNL_EMBAG_ISA=avx2.
+    // They have no AVX2 kernel, so they have none when the native AVX-512
+    // kernels may not run: the CPU lacks AVX-512F or AVX512-BF16, or
+    // ZENDNNL_EMBAG_ISA=avx2.
     static bool no_int8_int4_kernel(data_type_t table_dtype, status_t status) {
         const bool int8_int4 = table_dtype == data_type_t::s8
                 || table_dtype == data_type_t::s4

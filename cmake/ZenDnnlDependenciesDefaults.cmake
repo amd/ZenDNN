@@ -25,7 +25,6 @@ include(CMakeDependentOption)
 set(ZENDNNL_DEPENDS_AOCLDLP   ON  CACHE BOOL "Add AOCL DLP as a dependency")
 set(ZENDNNL_DEPENDS_ONEDNN    ON  CACHE BOOL "Add ONEDNN as a dependency")
 set(ZENDNNL_DEPENDS_PARLOOPER OFF CACHE BOOL "Add PARLOOPER as a dependency")
-set(ZENDNNL_DEPENDS_FBGEMM    OFF CACHE BOOL "Add FBGEMM as a dependency")
 
 set(ZENDNNL_DEPENDS_AOCLUTILS ON
   CACHE BOOL "Use aocl utils for hardware identification" FORCE)
@@ -38,8 +37,6 @@ cmake_dependent_option(ZENDNNL_LOCAL_ONEDNN "use local ONEDNN" OFF
   "ZENDNNL_DEPENDS_ONEDNN" OFF)
 cmake_dependent_option(ZENDNNL_LOCAL_PARLOOPER "use local PARLOOPER" OFF
   "ZENDNNL_DEPENDS_PARLOOPER" OFF)
-cmake_dependent_option(ZENDNNL_LOCAL_FBGEMM "use local FBGEMM" OFF
-  "ZENDNNL_DEPENDS_FBGEMM" OFF)
 
 set(ZENDNNL_LOCAL_AOCLUTILS OFF CACHE BOOL "use local AOCLUTILS")
 set(ZENDNNL_LOCAL_JSON      OFF CACHE BOOL "use local JSON")

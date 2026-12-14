@@ -187,12 +187,6 @@ zendnnl_add_option(NAME ZENDNNL_DEPENDS_PARLOOPER
   CACHE_STRING "zendnnl parlooper dependency"
   COMMAND_LIST ZNL_CMAKE_ARGS)
 
-zendnnl_add_option(NAME ZENDNNL_DEPENDS_FBGEMM
-  VALUE OFF
-  TYPE BOOL
-  CACHE_STRING "zendnnl fbgemm dependency"
-  COMMAND_LIST ZNL_CMAKE_ARGS)
-
 # Empty = do not inject (ZenDNN fetches/builds deps). Non-empty enables injection
 # and must be a real filesystem path — never use angle-bracket placeholders here:
 # they are non-empty so INJECTED=ON, and '<' breaks shell commands in symlink steps.
@@ -212,12 +206,6 @@ zendnnl_add_option(NAME ZENDNNL_PARLOOPER_INJECT_DIR
   VALUE ""
   TYPE PATH
   CACHE_STRING "zendnnl parlooper injection path"
-  COMMAND_LIST ZNL_CMAKE_ARGS)
-
-zendnnl_add_option(NAME ZENDNNL_FBGEMM_INJECT_DIR
-  VALUE ""
-  TYPE PATH
-  CACHE_STRING "zendnnl fbgemm injection path"
   COMMAND_LIST ZNL_CMAKE_ARGS)
 
 # Empty = ZenDNN downloads the dependency. Non-empty builds it from that source
@@ -398,32 +386,6 @@ if(ZENDNNL_DEPENDS_PARLOOPER)
   endif()
 endif()
 
-if(ZENDNNL_DEPENDS_FBGEMM)
-  zendnnl_add_dependency(NAME asmjit
-    PATH "${ZENDNNL_INSTALL_PREFIX}/deps/fbgemm"
-    ARCHIVE_FILE "${CMAKE_STATIC_LIBRARY_PREFIX}asmjit${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    ALIAS "fbgemm::asmjit")
-  zendnnl_add_dependency(NAME cpuinfo
-    PATH "${ZENDNNL_INSTALL_PREFIX}/deps/fbgemm"
-    ARCHIVE_FILE "${CMAKE_STATIC_LIBRARY_PREFIX}cpuinfo${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    ALIAS "fbgemm::cpuinfo")
-  zendnnl_add_dependency(NAME fbgemm
-    PATH "${ZENDNNL_INSTALL_PREFIX}/deps/fbgemm"
-    ARCHIVE_FILE "${CMAKE_STATIC_LIBRARY_PREFIX}fbgemm${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    ALIAS "fbgemm::fbgemm_archive")
-
-  if(ZENDNNL_LIB_BUILD_ARCHIVE)
-    target_link_libraries(zendnnl_library INTERFACE "$<LINK_LIBRARY:WHOLE_ARCHIVE,fbgemm::fbgemm_archive>")
-    target_link_libraries(zendnnl_library INTERFACE fbgemm::asmjit)
-    target_link_libraries(zendnnl_library INTERFACE fbgemm::cpuinfo)
-  endif()
-  if(ZENDNNL_LIB_BUILD_SHARED)
-    target_link_libraries(zendnnl_shared_library INTERFACE fbgemm::fbgemm_archive)
-    target_link_libraries(zendnnl_shared_library INTERFACE fbgemm::asmjit)
-    target_link_libraries(zendnnl_shared_library INTERFACE fbgemm::cpuinfo)
-  endif()
-endif()
-
 # Must match the usage requirements of the installed package (PIC from
 # zendnnl/src/CMakeLists.txt, directory include dirs from
 # find_install_dependencies in cmake/ZenDnnlMacros.cmake), so a framework
@@ -468,7 +430,7 @@ set_target_properties(fwk_zendnnl
 
 # Reminder only: fwk_zendnnl cannot have dependencies yet at this point.
 if(ZENDNNL_AOCLDLP_INJECT_DIR OR ZENDNNL_ONEDNN_INJECT_DIR
-   OR ZENDNNL_PARLOOPER_INJECT_DIR OR ZENDNNL_FBGEMM_INJECT_DIR)
+   OR ZENDNNL_PARLOOPER_INJECT_DIR)
   message(AUTHOR_WARNING "(ZENDNNL) dependencies are injected; make fwk_zendnnl depend on the targets that build them.")
 endif()
 
@@ -492,10 +454,4 @@ endif()
 
 if(ZENDNNL_DEPENDS_PARLOOPER)
   add_dependencies(zendnnl_parlooper_deps fwk_zendnnl)
-endif()
-
-if(ZENDNNL_DEPENDS_FBGEMM)
-  add_dependencies(zendnnl_asmjit_deps fwk_zendnnl)
-  add_dependencies(zendnnl_cpuinfo_deps fwk_zendnnl)
-  add_dependencies(zendnnl_fbgemm_deps fwk_zendnnl)
 endif()

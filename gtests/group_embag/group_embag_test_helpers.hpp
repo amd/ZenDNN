@@ -152,7 +152,7 @@ bool compare_group_outputs(GroupTensors &g, uint64_t output_rows,
  *  Pins `thread_algo` for the call by setting `ZENDNNL_EMBAG_THREAD_ALGO`
  *  via an RAII guard.  The env var is the source of truth because
  *  `group_embedding_bag_direct` re-reads it on every call through
- *  `embag_config_t::set_env_config()`; the guard saves and restores
+ *  `embag_config_t::set_env_thread_config()`; the guard saves and restores
  *  the previous env value so consecutive tests do not leak scheduler
  *  state.
  */

@@ -25,7 +25,6 @@ set(lowoha_embag_public_headers
   lowoha_embedding_bag.hpp)
 
 set(lowoha_embag_private_headers
-  fbgemm_kernel.hpp
   dispatch_kernel.hpp
   lowoha_embag_ref_kernel.hpp)
 

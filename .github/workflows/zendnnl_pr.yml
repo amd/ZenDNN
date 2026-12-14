@@ -1033,7 +1033,7 @@ jobs:
           |& tee "$GITHUB_WORKSPACE/msvc_build_output.log"
 
         # The first build also fetches and builds the dependencies
-        # (aocl-utils, AOCL-DLP, oneDNN, FBGEMM, GoogleTest), so it
+        # (aocl-utils, AOCL-DLP, oneDNN, GoogleTest), so it
         # takes a while. Artifacts are installed under build-msvc/install/.
         "$CMAKE" --build build-msvc --parallel $ZENDNNL_CI_BUILD_NPROC |& tee -a "$GITHUB_WORKSPACE/msvc_build_output.log"
 

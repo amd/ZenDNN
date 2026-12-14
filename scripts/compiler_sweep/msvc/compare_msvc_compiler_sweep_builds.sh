@@ -46,8 +46,8 @@
 # Each build is checked to be the build type its folder names ("buildtype"):
 #
 #     - ZENDNNL_BUILD_TYPE, and the CMAKE_BUILD_TYPE of zendnnl, examples,
-#       benchdnn and aoclutils, is the build type; aocldlp, onednn, gtest and
-#       fbgemm are Release in every build type, and so is aoclutils in
+#       benchdnn and aoclutils, is the build type; aocldlp, onednn and gtest
+#       are Release in every build type, and so is aoclutils in
 #       MinSizeRel and RelWithAssert builds, which it does not accept
 #     - every zendnnl, examples, benchdnn and aoclutils compile statement has
 #       the build type's flags: Release /O2 /Ob2 and /DNDEBUG without /Zi,
@@ -194,7 +194,7 @@ EXPECTED_compiler=()
 # (cmake/ExternProj*.cmake). In Debug builds the Release ones use the debug C
 # runtime, which check_single checks. json gets no build type.
 TYPED_PROJECTS=(zendnnl examples benchdnn aoclutils)
-RELEASE_PROJECTS=(aocldlp onednn gtest fbgemm)
+RELEASE_PROJECTS=(aocldlp onednn gtest)
 # Build types in which aoclutils, which rejects them, is configured as Release.
 AOCLUTILS_RELEASE_TYPES=(minsizerel relwithassert)
 

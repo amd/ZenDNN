@@ -11,7 +11,7 @@ Unlike the standard EmbeddingBag operator which uses the operator factory patter
 - Minimal execution overhead — no operator / context object lifecycle on the hot path
 - FP32, BF16, FP16, INT8, and INT4 (S4 / U4 packed) embedding tables
 - Sum, mean, and max aggregation, plus a pure-lookup mode
-- Native AVX-512 and AVX-512-FP16 kernels with optional FBGEMM dispatch, and an AVX2 kernel for FP32 and BF16 on CPUs without AVX-512
+- Native AVX-512 and AVX-512-FP16 kernels, and an AVX2 kernel for FP32 and BF16 on CPUs without AVX-512
 - Quantized INT8 / INT4 embeddings with per-row scale + zero-point (FP16 or FP32)
 - Group batching of multiple embedding-bag operations in a single call
 - Direct control over execution parameters (data types, threads, padding index)
@@ -136,7 +136,7 @@ All vectors must have the same length; element `i` describes the `i`-th embeddin
 |--------------------------------|-------------|
 | `status_t::success`            | Operation completed successfully |
 | `status_t::failure`            | Validation or runtime error (check logs for details) |
-| `status_t::isa_unsupported`    | No kernel the host can run covers the request: FP16 without AVX-512-FP16, or INT8 / INT4 outside FBGEMM without AVX-512F and AVX512-BF16. `group_embedding_bag_direct` checks every operation before running any of them |
+| `status_t::isa_unsupported`    | No native kernel the host can run covers the request: FP16 without AVX-512-FP16, or INT8 / INT4 without AVX-512F and AVX512-BF16. This applies only to the native kernel path; an explicit `embag_kernel_t::reference` request bypasses these ISA gates and runs the scalar reference kernel, so it does not return `isa_unsupported` for these types. `group_embedding_bag_direct` checks every operation before running any of them |
 
 
 ## Parameters Structure
@@ -202,32 +202,32 @@ enum class embag_algo_t {
 
 **Notes:**
 - **Quantized tables (INT8 / INT4):** Per-row `scale` and `zero_point` are stored appended after the row bytes. For INT4 (s4 / u4), two 4-bit values are packed per byte. The scale/ZP element type is controlled by `fp16_scale_bias`.
-- **FP16 tables/output:** Require AVX-512-FP16. On unsupported hardware the API returns `status_t::isa_unsupported`.
-- **CPUs without AVX-512F and AVX512-BF16:** FP32 and BF16 tables and outputs run on an AVX2 kernel (requires AVX2), and INT8 / INT4 tables return `status_t::isa_unsupported` unless the FBGEMM kernel handles them. CPUs with both extensions use the native kernels.
+- **FP16 tables/output (native kernels):** Require AVX-512-FP16. On unsupported hardware the native kernel path returns `status_t::isa_unsupported`. Explicitly selecting `embag_kernel_t::reference` bypasses this gate and runs the scalar reference kernel, subject to the build's baseline ISA requirements.
+- **Native kernels on CPUs without AVX-512F and AVX512-BF16:** FP32 and BF16 tables and outputs run on an AVX2 kernel (requires AVX2), and INT8 / INT4 tables return `status_t::isa_unsupported`. CPUs with both extensions use the native kernels. Selecting `embag_kernel_t::reference` bypasses these dispatch gates, but Clang and MSVC builds still require AVX-512 because they compile the library with AVX-512 enabled.
 
 ### Indices and Offsets
 
-- **Indices** (`s32` or `s64`): A flat array of length `num_indices`. Each value must be in `[0, num_embeddings)` (or equal to `padding_idx` to be skipped). The FBGEMM kernel checks this and returns `status_t::failure` when an index is out of range; the native kernels do not check.
-- **Offsets** (`s32` or `s64`): Bag boundaries. By default the array has length `num_bags`, with bag `b` covering indices `[offsets[b], offsets[b+1])` and the last bag implicitly ending at `num_indices`. Set `include_last_offset = true` for the PyTorch-style layout where `offsets` has length `num_bags + 1` and the final offset equals `num_indices` explicitly.
+- **Indices** (`s32` or `s64`): A flat array of length `num_indices`. Each value must be in `[0, num_embeddings)` or equal to a non-negative `padding_idx` to be skipped; negative indices are always rejected. The native and reference API paths validate all indices and supplied offsets before writing output and return `status_t::failure` on invalid data. A grouped call rejected by this index/offset preflight leaves every table's output untouched; failures during dispatch may leave partial output.
+- **Offsets** (`s32` or `s64`, the same type as the indices): Non-decreasing bag boundaries within `[0, num_indices]`. By default the array has length `num_bags`, with bag `b` covering `[offsets[b], offsets[b+1])` and the last bag implicitly ending at `num_indices`. With `include_last_offset = true`, the array has length `num_bags + 1` and its final offset must equal `num_indices`. Invalid boundaries or mismatched index/offset types return `status_t::failure` before output is written.
 
 ### Padding Index
 
-Set `params.padding_idx` to a non-negative value to skip any index equal to that value — it is excluded from the aggregation **and** from the mean denominator. This is the standard way to handle variable-length sequences (a common convention is to pad with index `0`). FBGEMM has no padding index, so sums with a padding index run on the native kernels even when `fbgemm` is selected.
+Set `params.padding_idx` to a non-negative value to skip any index equal to that value — it is excluded from the aggregation **and** from the mean denominator. This is the standard way to handle variable-length sequences (a common convention is to pad with index `0`).
+
+> **Behavior change — `-1` indices are no longer skipped.** `padding_idx = -1` (the default) means padding is *disabled*. Earlier native and reference paths silently skipped any index equal to `-1` because it matched the `padding_idx` sentinel. The preflight now rejects every negative index with `status_t::failure` before any output is written. Callers that used `-1` as an in-band "empty slot" marker must either set `padding_idx` to a non-negative row index and use that value as the marker, or remove those entries (and adjust `offsets`) before the call.
 
 ### Kernel Selection
 
 ```cpp
 enum class embag_kernel_t {
   none             = -1,   // Auto-select (recommended)
-  dynamic_dispatch =  0,   // Reserved (falls back to fbgemm)
-  auto_tuner       =  1,   // Reserved (falls back to fbgemm)
-  native           =  2,   // Native AVX-512 / AVX-512-FP16 kernels
-  fbgemm           =  3,   // FBGEMM kernel (default for FP32 / BF16)
-  reference        =  4    // Scalar reference (debugging / portability)
+  dynamic_dispatch =  0,   // Reserved (falls back to native)
+  native           =  1,   // Native AVX-512 / AVX-512-FP16 kernels (default)
+  reference        =  2    // Scalar reference (debugging / portability)
 };
 ```
 
-Leave `params.kernel = embag_kernel_t::none` for auto-selection (`fbgemm` for FP32/BF16, native AVX-512 for FP16/INT4/INT8). Override at runtime with the environment variable `ZENDNNL_EMBAG_ALGO`. The FBGEMM kernel is compiled in only when ZenDNN is built with `-DZENDNNL_DEPENDS_FBGEMM=ON` (off by default); in other builds, `fbgemm` requests run the native kernel. On CPUs without AVX-512F and AVX512-BF16, the native kernel is the AVX2 one for FP32/BF16; `ZENDNNL_EMBAG_ISA=avx2` selects it on AVX-512 hosts as well, for testing.
+Leave `params.kernel = embag_kernel_t::none` for auto-selection (the native kernels). Override at runtime with the environment variable `ZENDNNL_EMBAG_ALGO`. On CPUs without AVX-512F and AVX512-BF16, the native kernel is the AVX2 one for FP32/BF16; `ZENDNNL_EMBAG_ISA=avx2` selects it on AVX-512 hosts as well, for testing.
 
 
 ## Usage Examples
@@ -586,6 +586,7 @@ FP16 embedding bag requires **AVX-512-FP16** and **GCC >= 12**. On hardware with
 | **F32 FMA** (`-DZENDNNL_NATIVE_F32_ACCUM=ON`) | GCC >= 12 | AVX-512F     | FP32 (`__m512`)    | `embag_avx512_kernel`           | 16 elements / ZMM |
 
 - **F16 FMA mode** keeps the entire reduction loop in `__m512h`, performing FMA / max / division natively in FP16. Conversions to/from FP32 happen only at the load/store boundary.
+- **FP32-table / FP16-output exception:** A `sum` from an FP32 table to an FP16 output with `padding_idx < 0` (no padding) accumulates in FP32 in both the native and reference paths, even in the default F16 FMA build, and narrows to FP16 only on store. This avoids premature FP16 overflow: an FP32 value such as `70000` narrows to `inf` on load in FP16, so rows of `+70000` and `-70000` would sum to `NaN`. Sums with a non-negative `padding_idx`, and `mean` / `max`, keep the F16 FMA kernel. This exception is specific to the Low Overhead API; the Tensor Operator API does not apply it.
 - **F32 FMA mode** widens FP16 inputs to FP32 on load, accumulates in `__m512`, and narrows back to FP16 on store. Slower but bit-reproducible against the FP32 reference path. The CMake flag is library-wide and also covers the LowOHA normalization operator's F16 FMA fast path.
 
 ### Quantized INT8 / INT4 with FP16 Output
@@ -599,12 +600,12 @@ The same two-path mechanism applies when quantized tables (s8, s4, u4) produce F
 
 On AMD hardware, every Zen 4+ CPU supports AVX-512F + AVX-512_BF16, so the FP32 fallback runs anywhere AVX-512F is available.
 
-> **Precision note:** F16 FMA mode accumulates in half-precision; intermediate results may differ slightly from the F32 fallback due to FP16 rounding at every accumulation step. For reproducibility studies, build with `-DZENDNNL_NATIVE_F32_ACCUM=ON`.
+> **Precision note:** F16 FMA mode accumulates in half-precision; intermediate results may differ slightly from the F32 fallback due to FP16 rounding at every accumulation step. The unpadded FP32-table / FP16-output `sum` described above is the exception and already accumulates in FP32. For reproducibility studies, build with `-DZENDNNL_NATIVE_F32_ACCUM=ON`.
 
 
 ## Performance Considerations
 
-- **Algorithm Selection:** Leave `params.kernel = embag_kernel_t::none` for auto-selection (`fbgemm` for FP32/BF16 in builds with FBGEMM, otherwise native; native AVX-512 for FP16/INT4/INT8). Override at runtime with `ZENDNNL_EMBAG_ALGO`.
+- **Algorithm Selection:** Leave `params.kernel = embag_kernel_t::none` for auto-selection (the native kernels). Override at runtime with `ZENDNNL_EMBAG_ALGO`.
 - **Threading:** `params.num_threads` controls intra-op parallelism (`0` = auto, honors `OMP_NUM_THREADS`). The kernel splits work across **table rows**, **bags**, or **CCDs** depending on the selected thread algorithm (overridable via `ZENDNNL_EMBAG_THREAD_ALGO`).
 - **Memory Layout:** Embedding tables are **contiguous row-major** `[R, D]`. For quantized INT8 / INT4 tables, each row layout is: `D` data values, then `scale`, then `zero_point` (FP16 or FP32 each, controlled by `fp16_scale_bias`).
 - **Output Stride:** `params.dst_stride` defaults to `embedding_dim`; override only when writing into a wider, padded buffer.
@@ -657,6 +658,11 @@ The operator performs the following validations (always-on, regardless of `ZENDN
 4. **Data types:** `dtypes.table` and `dtypes.output` must be specified (not `data_type_t::none`).
 5. **Offsets:** `offsets != nullptr` when `algo != embag_algo_t::none`.
 6. **F16 ISA:** When either `dtypes.table` or `dtypes.output` is `f16`, the host must expose AVX-512-FP16 (returns `status_t::isa_unsupported` otherwise).
+7. **Index range:** Every index must be in `[0, num_embeddings)` or equal a non-negative `padding_idx`. Negative indices (including `-1` with the default `padding_idx = -1`) return `status_t::failure`.
+8. **Offsets:** Supplied offsets must be non-decreasing and within `[0, num_indices]`. With `include_last_offset`, `offsets[num_bags]` is the end of the last bag and may be less than `num_indices`; indices past it are ignored. Violations return `status_t::failure`.
+9. **Index/offset types:** `dtypes.indices` and `dtypes.offsets` must match; a mismatch returns `status_t::failure`. Index and offset types other than `s32` / `s64` are rejected by the dispatch as unimplemented.
+
+Checks 7–9 run before any output is written (for a grouped call, before any table writes), so a rejected call leaves the destination untouched. These checks are stricter than in earlier releases, which read out of bounds on bad indices or offsets and skipped `-1` indices; callers that previously relied on that behavior now receive `status_t::failure`.
 
 ## Diagnostics and Profiling
 

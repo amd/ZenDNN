@@ -890,7 +890,7 @@ Passing `--lowoha false` no longer enables the regular reorder + matmul path; it
 
 ### Group Embedding Bag Tests
  - Group Embedding Bag TestSuite has the following testcases: F32_F32, F32_BF16, F32_F16, BF16_F32, BF16_BF16, F16_F32, F16_F16, INT8_F32, INT8_BF16, INT8_F16, S4_F32, S4_BF16, S4_F16, U4_F32, U4_BF16, U4_F16
- - Each parameterized case picks a thread strategy (`batch_threaded`, `table_threaded`, `ccd_threaded`, `hybrid_threaded`) uniformly at random per test parameter and pins it for the call via `ZENDNNL_EMBAG_THREAD_ALGO` (an RAII guard in `group_embag/group_embag_test_helpers.cpp` saves and restores the env var). The dispatcher reads the pinned value back through `embag_config_t::set_env_config()`, so all four schedulers are exercised across runs.
+ - Each parameterized case picks a thread strategy (`batch_threaded`, `table_threaded`, `ccd_threaded`, `hybrid_threaded`) uniformly at random per test parameter and pins it for the call via `ZENDNNL_EMBAG_THREAD_ALGO` (an RAII guard in `group_embag/group_embag_test_helpers.cpp` saves and restores the env var). The dispatcher reads the pinned value back through `embag_config_t::set_env_thread_config()`, so all four schedulers are exercised across runs.
 
 > **Note:** F16 tests (F32_F16, F16_F32, F16_F16, INT8_F16, S4_F16, U4_F16) require **AVX512-FP16** support. On platforms without AVX512-FP16, these tests are automatically skipped (`GTEST_SKIP`).
 

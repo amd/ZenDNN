@@ -121,7 +121,7 @@ static inline __m512 embag_bf16x16_to_fp32(__m256i bf16) {
   - Computed via reciprocal-multiply (1/wt_sum then vmulps) instead of
     vdivps — vdivps has very low throughput on a single divider port,
     while vmulps runs at 1/cycle. Adds ~1 ULP rounding vs true division;
-    standard tradeoff used by PyTorch / FBGEMM.
+    standard tradeoff used by PyTorch.
 
   Approximate register footprint:
 

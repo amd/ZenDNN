@@ -21,7 +21,6 @@ if(ZENDNNL_BUILD_DEPS)
   include(ExternProjAOCLDLP)
   include(ExternProjONEDNN)
   include(ExternProjPARLOOPER)
-  include(ExternProjFBGEMM)
   include(ExternProjGTEST)
 else()
   message(STATUS

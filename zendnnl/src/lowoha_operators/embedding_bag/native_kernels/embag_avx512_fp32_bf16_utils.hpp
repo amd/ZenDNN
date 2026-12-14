@@ -122,7 +122,7 @@ static inline __m512 embag_bf16x16_to_fp32(__m256i bf16) {
   - Computed via reciprocal-multiply (1/wt_sum then vmulps) instead of
     vdivps — vdivps has very low throughput on a single divider port,
     while vmulps runs at 1/cycle. Adds ~1 ULP rounding vs true division;
-    standard tradeoff used by PyTorch / FBGEMM.
+    standard tradeoff used by PyTorch.
 
   Approximate register footprint:
 
@@ -161,7 +161,7 @@ void embag_avx512_kernel(
     const int tail = width % simd_width;
     constexpr int prefetch_distance = 8;
     bool is_embedding = (offsets == nullptr) ? true : false;
-    int outer_loop = is_embedding ? indsz : offsz;
+    int64_t outer_loop = is_embedding ? indsz : offsz;
 
     const int acc_size = full_blocks + (tail > 0 ? 1 : 0);
 
@@ -170,7 +170,7 @@ void embag_avx512_kernel(
         __m512 *acc = (__m512 *)_mm_malloc(sizeof(__m512) * acc_size, 64);
 
 #pragma omp for
-        for (int oi = 0; oi < outer_loop; ++oi) {
+        for (int64_t oi = 0; oi < outer_loop; ++oi) {
             int64_t start = is_embedding ? oi : offsets[oi];
             int64_t end = is_embedding
                     ? oi + 1
@@ -185,7 +185,7 @@ void embag_avx512_kernel(
                 acc[i] = _mm512_setzero_ps();
             }
 
-            for (int i = start; i < end; ++i) {
+            for (int64_t i = start; i < end; ++i) {
                 int64_t pf_i = i + prefetch_distance;
                 int64_t pf_idx = (pf_i < end) ? indices[pf_i] : padidx;
                 maybe_prefetch_input(input, pf_idx, width, padidx);

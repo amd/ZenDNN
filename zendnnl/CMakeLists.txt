@@ -41,7 +41,6 @@ set(ZENDNNL_FWK_BUILD OFF CACHE BOOL "framework build mode")
 set(ZENDNNL_AOCLDLP_INJECTED OFF CACHE BOOL "aocldlp injected")
 set(ZENDNNL_ONEDNN_INJECTED  OFF CACHE BOOL "onednn injected")
 set(ZENDNNL_PARLOOPER_INJECTED  OFF CACHE BOOL "parlooper injected")
-set(ZENDNNL_FBGEMM_INJECTED  OFF CACHE BOOL "fbgemm injected")
 
 # cmake variables
 set(CMAKE_VERBOSE_MAKEFILE ON CACHE BOOL "verbose makefile")

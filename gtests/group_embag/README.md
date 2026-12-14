@@ -2,7 +2,7 @@
 
 Self-contained gtest surface for the `group_embedding_bag_direct` LOWOHA API and the lookup-mode (group embedding) variant exercised through the same entry point.
 
-The single-table fixtures `TestEmbedding` (`gtests/test_embedding.cpp`) and `TestEmbag` (`gtests/test_embag.cpp`) do not exercise any of the group APIs; this folder is the only place where `group_embedding_bag_direct` is covered with numerical correctness checks across the dtype matrix.  Each test pins `ZENDNNL_EMBAG_THREAD_ALGO` via an RAII guard in `group_embag_test_helpers.cpp` so the four thread strategies (`batch_threaded`, `table_threaded`, `ccd_threaded`, `hybrid_threaded`) are exercised across runs — `embag_config_t::set_env_config()` is called inside the dispatcher and reads back the pinned value.
+The single-table fixtures `TestEmbedding` (`gtests/test_embedding.cpp`) and `TestEmbag` (`gtests/test_embag.cpp`) do not exercise any of the group APIs; this folder is the only place where `group_embedding_bag_direct` is covered with numerical correctness checks across the dtype matrix.  Each test pins `ZENDNNL_EMBAG_THREAD_ALGO` via an RAII guard in `group_embag_test_helpers.cpp` so the four thread strategies (`batch_threaded`, `table_threaded`, `ccd_threaded`, `hybrid_threaded`) are exercised across runs — `embag_config_t::set_env_thread_config()` is called inside the dispatcher and reads back the pinned value.
 
 ---
 
@@ -127,4 +127,4 @@ If a helper would be reused across 2+ files, add it to `group_embag_test_helpers
 
 - **Don't grow `gtests/gtest_utils.{hpp,cpp}`** with group-embag-specific symbols; lift them into `group_embag_test_helpers.{hpp,cpp}` instead.
 - **Keep test files under ~1500 lines.** Split if they exceed that.
-- Grouped native and FBGEMM dispatch does not publish `embag_accum_type`. The LOWOHA reference backend passes accumulation mode per call. The operator execute path still records it for `ops::embag_ref_kernel` on the calling thread. Current group tests use a single dtype combo per call.
+- Grouped native dispatch does not publish `embag_accum_type`. The LOWOHA reference backend passes accumulation mode per call. The operator execute path still records it for `ops::embag_ref_kernel` on the calling thread. Current group tests use a single dtype combo per call.

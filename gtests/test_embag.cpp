@@ -55,10 +55,9 @@ protected:
                             + params.num_bags + params.num_indices
                             + static_cast<uint64_t>(params.algo)
                             + params.is_weights + params.strided)
-                    % 3) {
+                    % 2) {
                 case 0: kernel = embag_kernel_t::none; break;
-                case 1: kernel = embag_kernel_t::native; break;
-                default: kernel = embag_kernel_t::fbgemm; break;
+                default: kernel = embag_kernel_t::native; break;
             }
         }
         // LOWOHA-only mode: tests are masked when the user explicitly selects the
@@ -853,49 +852,11 @@ TEST_P(TestEmbag, U4_F16) {
     EXPECT_TRUE(is_test_successful);
 }
 
-#if ZENDNNL_DEPENDS_FBGEMM
 /** @fn TEST
- *  @brief FBGEMM rejects an index outside [0, num_embeddings) and stops
- *         before writing the rest of its output, so the LOWOHA call must
- *         return status_t::failure. The same call with valid indices
- *         succeeds.
+ *  @brief A sum with padding_idx set must skip the padding row on the native
+ *         kernel.
  */
-TEST(EmbagFbgemm, RejectedIndexReturnsFailure) {
-    constexpr uint64_t rows = 16, dim = 8, bags = 2;
-    std::vector<float> table(rows * dim, 1.0f);
-    std::vector<int64_t> indices = {0, 1, 2, 3};
-    std::vector<int64_t> offsets = {0, 2};
-    std::vector<float> out(bags * dim, 0.0f);
-
-    embag_params_t params;
-    params.dtypes.table = data_type_t::f32;
-    params.dtypes.output = data_type_t::f32;
-    params.algo = embag_algo_t::sum;
-    params.num_embeddings = rows;
-    params.embedding_dim = dim;
-    params.num_indices = indices.size();
-    params.num_bags = bags;
-    params.dst_stride = dim;
-    params.kernel = embag_kernel_t::fbgemm;
-
-    ASSERT_EQ(embedding_bag_direct(table.data(), indices.data(), offsets.data(),
-                      nullptr, out.data(), params),
-            status_t::success);
-    // Each bag sums two rows of ones.
-    EXPECT_TRUE(std::all_of(
-            out.begin(), out.end(), [](float v) { return v == 2.0f; }));
-
-    indices[3] = static_cast<int64_t>(rows);
-    EXPECT_EQ(embedding_bag_direct(table.data(), indices.data(), offsets.data(),
-                      nullptr, out.data(), params),
-            status_t::failure);
-}
-
-/** @fn TEST
- *  @brief FBGEMM has no padding index, so a sum with padding_idx set must
- *         skip the padding row even when FBGEMM is requested.
- */
-TEST(EmbagFbgemm, PaddedSumSkipsPaddingRow) {
+TEST(EmbagNative, PaddedSumSkipsPaddingRow) {
     constexpr uint64_t rows = 4, dim = 16, bags = 1;
     // Row r holds r + 1.
     std::vector<float> table(rows * dim);
@@ -916,7 +877,7 @@ TEST(EmbagFbgemm, PaddedSumSkipsPaddingRow) {
     params.num_bags = bags;
     params.padding_idx = 0;
     params.dst_stride = dim;
-    params.kernel = embag_kernel_t::fbgemm;
+    params.kernel = embag_kernel_t::native;
 
     ASSERT_EQ(embedding_bag_direct(table.data(), indices.data(), offsets.data(),
                       nullptr, out.data(), params),
@@ -925,7 +886,269 @@ TEST(EmbagFbgemm, PaddedSumSkipsPaddingRow) {
     EXPECT_TRUE(std::all_of(
             out.begin(), out.end(), [](float v) { return v == 5.0f; }));
 }
-#endif
+
+/** @fn TEST
+ *  @brief An unpadded sum from an FP32 table to an FP16 output accumulates in
+ *         FP32 on the native and reference kernels, so rows outside the FP16
+ *         range that cancel give 0 rather than NaN.
+ */
+TEST(EmbagNative, F32ToF16SumAccumulatesInF32) {
+    if (!zendnnl_platform_info().get_avx512_f16_status()
+            || !can_use_avx512_embag_kernel()
+            || embag_isa_env_requests_avx2()) {
+        GTEST_SKIP() << "Requires enabled native AVX-512 and AVX512-FP16.";
+    }
+    // 40 columns: one full 32-wide FP16 block plus a tail.
+    constexpr uint64_t rows = 2, dim = 40, bags = 1;
+    std::vector<float> table(rows * dim);
+    std::fill_n(table.begin(), dim, 70000.0f);
+    std::fill_n(table.begin() + dim, dim, -70000.0f);
+    const std::vector<int64_t> indices = {0, 1};
+    const std::vector<int64_t> offsets = {0};
+
+    for (embag_kernel_t kernel :
+            {embag_kernel_t::native, embag_kernel_t::reference}) {
+        const auto run_case
+                = [&](const auto &case_indices, const auto &case_offsets,
+                          data_type_t index_dtype) {
+            SCOPED_TRACE(index_dtype == data_type_t::s32 ? "s32" : "s64");
+            embag_params_t params;
+            params.dtypes.table = data_type_t::f32;
+            params.dtypes.output = data_type_t::f16;
+            params.dtypes.indices = index_dtype;
+            params.dtypes.offsets = index_dtype;
+            params.algo = embag_algo_t::sum;
+            params.num_embeddings = rows;
+            params.embedding_dim = dim;
+            params.num_indices = case_indices.size();
+            params.num_bags = bags;
+            params.dst_stride = dim;
+            params.kernel = kernel;
+
+            std::vector<uint16_t> out(bags * dim, 0xFFFF);
+            ASSERT_EQ(embedding_bag_direct(table.data(), case_indices.data(),
+                              case_offsets.data(), nullptr, out.data(), params),
+                    status_t::success);
+            for (uint64_t c = 0; c < dim; ++c) {
+                EXPECT_EQ(float16_t::f16_to_f32_val(out[c]), 0.0f)
+                        << (kernel == embag_kernel_t::native ? "native"
+                                                             : "reference")
+                        << " kernel, column " << c;
+            }
+        };
+        run_case(std::vector<int32_t> {0, 1}, std::vector<int32_t> {0},
+                data_type_t::s32);
+        run_case(indices, offsets, data_type_t::s64);
+    }
+}
+
+/** @fn TEST
+ *  @brief The reference kernel rejects an index and offset pair with
+ *         different types and leaves the output untouched.
+ */
+TEST(EmbagReference, MismatchedIndexOffsetTypesFail) {
+    constexpr uint64_t rows = 16, dim = 8, bags = 2;
+    std::vector<float> table(rows * dim, 1.0f);
+    std::vector<int32_t> indices = {0, 1, 2, 3};
+    std::vector<int64_t> offsets = {0, 2};
+    std::vector<float> out(bags * dim, -1.0f);
+
+    embag_params_t params;
+    params.dtypes.table = data_type_t::f32;
+    params.dtypes.output = data_type_t::f32;
+    params.dtypes.indices = data_type_t::s32;
+    params.dtypes.offsets = data_type_t::s64;
+    params.algo = embag_algo_t::sum;
+    params.num_embeddings = rows;
+    params.embedding_dim = dim;
+    params.num_indices = indices.size();
+    params.num_bags = bags;
+    params.dst_stride = dim;
+    params.kernel = embag_kernel_t::reference;
+
+    EXPECT_EQ(embedding_bag_direct(table.data(), indices.data(), offsets.data(),
+                      nullptr, out.data(), params),
+            status_t::failure);
+    EXPECT_TRUE(std::all_of(
+            out.begin(), out.end(), [](float v) { return v == -1.0f; }));
+}
+
+namespace {
+
+constexpr float kEmbagSentinel = -1.0f;
+
+/** Inputs for one native sum call over an FP32 table, with the output
+ *  pre-filled with a sentinel so a rejected call can be shown to write
+ *  nothing. */
+template <typename IndexType, typename OffsetType>
+struct native_sum_case_t {
+    static constexpr uint64_t rows = 16, dim = 8;
+    std::vector<float> table = std::vector<float>(rows * dim, 1.0f);
+    std::vector<IndexType> indices;
+    std::vector<OffsetType> offsets;
+    std::vector<float> out;
+    embag_params_t params;
+
+    native_sum_case_t(std::vector<IndexType> idx, std::vector<OffsetType> off,
+            uint64_t bags, bool include_last_offset, int64_t padding_idx = -1)
+        : indices(std::move(idx))
+        , offsets(std::move(off))
+        , out(bags * dim, kEmbagSentinel) {
+        params.dtypes.table = data_type_t::f32;
+        params.dtypes.output = data_type_t::f32;
+        params.dtypes.indices = std::is_same<IndexType, int32_t>::value
+                ? data_type_t::s32
+                : data_type_t::s64;
+        params.dtypes.offsets = std::is_same<OffsetType, int32_t>::value
+                ? data_type_t::s32
+                : data_type_t::s64;
+        params.algo = embag_algo_t::sum;
+        params.num_embeddings = rows;
+        params.embedding_dim = dim;
+        params.num_indices = indices.size();
+        params.num_bags = bags;
+        params.include_last_offset = include_last_offset;
+        params.padding_idx = padding_idx;
+        params.dst_stride = dim;
+        params.kernel = embag_kernel_t::native;
+    }
+
+    status_t run() {
+        return embedding_bag_direct(table.data(), indices.data(),
+                offsets.data(), nullptr, out.data(), params);
+    }
+
+    bool output_untouched() const {
+        return std::all_of(out.begin(), out.end(),
+                [](float v) { return v == kEmbagSentinel; });
+    }
+};
+
+/** Run every rejection case through embedding_bag_direct and through a
+ *  group call that pairs the bad table with a valid one. Every output must
+ *  stay untouched on rejection, including the valid table's in the group. */
+template <typename IndexType, typename OffsetType>
+void expect_native_rejections() {
+    using case_t = native_sum_case_t<IndexType, OffsetType>;
+    using idx_t = std::vector<IndexType>;
+    using off_t_ = std::vector<OffsetType>;
+
+    const struct {
+        const char *name;
+        idx_t indices;
+        off_t_ offsets;
+        uint64_t bags;
+        bool include_last_offset;
+        int64_t padding_idx;
+    } bad_cases[] = {
+            {"index equal to num_embeddings", {0, 1, 16, 3}, {0, 2}, 2, false,
+                    -1},
+            {"index far above num_embeddings", {0, 1, 1000, 3}, {0, 2}, 2,
+                    false, -1},
+            {"negative index, padding disabled", {0, -1, 2, 3}, {0, 2}, 2,
+                    false, -1},
+            {"negative index, padding enabled", {0, -2, 2, 3}, {0, 2}, 2, false,
+                    5},
+            {"out-of-range index that is not the padding index", {0, 99, 2, 3},
+                    {0, 2}, 2, false, 98},
+            {"negative offset", {0, 1, 2, 3}, {-1, 2}, 2, false, -1},
+            {"decreasing offsets", {0, 1, 2, 3}, {2, 1}, 2, false, -1},
+            {"offset above num_indices", {0, 1, 2, 3}, {0, 5}, 2, false, -1},
+            {"last offset above num_indices", {0, 1, 2, 3}, {0, 2, 5}, 2, true,
+                    -1},
+            {"last offset below an earlier offset", {0, 1, 2, 3}, {0, 3, 2}, 2,
+                    true, -1},
+    };
+
+    for (const auto &c : bad_cases) {
+        SCOPED_TRACE(c.name);
+
+        case_t single(c.indices, c.offsets, c.bags, c.include_last_offset,
+                c.padding_idx);
+        EXPECT_EQ(single.run(), status_t::failure);
+        EXPECT_TRUE(single.output_untouched());
+
+        // Valid table first, so it would write before the bad one is seen if
+        // validation ran per table at dispatch time.
+        case_t good({0, 1, 2, 3}, {0, 2}, 2, false);
+        case_t bad(c.indices, c.offsets, c.bags, c.include_last_offset,
+                c.padding_idx);
+        EXPECT_EQ(group_embedding_bag_direct(
+                          {good.table.data(), bad.table.data()},
+                          {good.indices.data(), bad.indices.data()},
+                          {good.offsets.data(), bad.offsets.data()},
+                          {nullptr, nullptr}, {good.out.data(), bad.out.data()},
+                          {good.params, bad.params}),
+                status_t::failure);
+        EXPECT_TRUE(good.output_untouched());
+        EXPECT_TRUE(bad.output_untouched());
+    }
+}
+
+/** The same shapes the rejection cases perturb, made valid, so a rejection
+ *  above cannot come from a problem unrelated to the data under test. */
+template <typename IndexType, typename OffsetType>
+void expect_native_acceptances() {
+    using case_t = native_sum_case_t<IndexType, OffsetType>;
+
+    case_t plain({0, 1, 15, 3}, {0, 2}, 2, false);
+    EXPECT_EQ(plain.run(), status_t::success);
+    EXPECT_FALSE(plain.output_untouched());
+
+    case_t last_offset({0, 1, 2, 3}, {0, 2, 4}, 2, true);
+    EXPECT_EQ(last_offset.run(), status_t::success);
+    EXPECT_FALSE(last_offset.output_untouched());
+
+    // With include_last_offset, a final offset below num_indices is valid.
+    // The trailing index belongs to no bag and must not reach the output.
+    // Row r holds r + 1, so reading index 3 would change bag 1.
+    case_t short_last({0, 1, 2, 3}, {0, 1, 2}, 2, true);
+    for (uint64_t r = 0; r < case_t::rows; ++r) {
+        std::fill_n(short_last.table.begin() + r * case_t::dim, case_t::dim,
+                static_cast<float>(r + 1));
+    }
+    EXPECT_EQ(short_last.run(), status_t::success);
+    EXPECT_FALSE(short_last.output_untouched());
+    for (uint64_t c = 0; c < case_t::dim; ++c) {
+        EXPECT_EQ(short_last.out[c], 1.0f);
+        EXPECT_EQ(short_last.out[case_t::dim + c], 2.0f);
+    }
+
+    // An out-of-range index equal to a non-negative padding_idx is skipped
+    // by the kernel and never reads the table.
+    case_t padded({0, 99, 2, 3}, {0, 2}, 2, false, 99);
+    // Back row 99 with distinguishable data, keeping num_embeddings at 16, so
+    // a kernel that reads the padding row would change the sums.
+    padded.table.resize(100 * case_t::dim, 1.0f);
+    std::fill_n(padded.table.begin() + 99 * case_t::dim, case_t::dim, 1000.0f);
+    EXPECT_EQ(padded.run(), status_t::success);
+    EXPECT_FALSE(padded.output_untouched());
+    for (uint64_t c = 0; c < case_t::dim; ++c) {
+        EXPECT_EQ(padded.out[c], 1.0f);
+        EXPECT_EQ(padded.out[case_t::dim + c], 2.0f);
+    }
+}
+
+} // namespace
+
+/** @fn TEST
+ *  @brief The native path rejects out-of-range indices and malformed offsets
+ *         for s32 and s64 indices and offsets, and leaves every
+ *         output untouched, including in a grouped call.
+ */
+TEST(EmbagNative, RejectsInvalidIndicesAndOffsets) {
+    expect_native_rejections<int32_t, int32_t>();
+    expect_native_rejections<int64_t, int64_t>();
+}
+
+/** @fn TEST
+ *  @brief Valid indices and offsets still pass the native validation for s32
+ *         and s64, so the rejection tests exercise the data checks.
+ */
+TEST(EmbagNative, AcceptsValidIndicesAndOffsets) {
+    expect_native_acceptances<int32_t, int32_t>();
+    expect_native_acceptances<int64_t, int64_t>();
+}
 
 /** @fn INSTANTIATE_TEST_SUITE_P
  *  @brief Triggers Embag parameterized test suite

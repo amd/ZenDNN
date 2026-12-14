@@ -374,9 +374,7 @@ enum class embag_kernel_t : int32_t {
     none = -1, /*!< No kernel selected */
     dynamic_dispatch = 0, /*!< Dynamic dispatch */
     native = 1, /*!< Native kernel */
-    fbgemm = 2, /*!< FBGEMM kernel */
-    reference = 3, /*!< Reference kernel */
-    auto_tuner = 4, /*!< Auto-tuner */
+    reference = 2, /*!< Reference kernel */
     kernel_count /*!< Kernel count */
 };
 
@@ -428,6 +426,16 @@ public:
     status_t set_user_config(json config_json) override;
     void set_env_config() override;
 
+    /** @brief Reads ZENDNNL_EMBAG_ALGO (kernel and accumulation type only).
+   *
+   * Emits the ZENDNNL_EMBAG_ALGO migration warnings. Call it only when the
+   * environment is choosing the kernel.
+   */
+    void set_env_kernel_config();
+
+    /** @brief Reads ZENDNNL_EMBAG_THREAD_ALGO (thread algorithm only). */
+    void set_env_thread_config();
+
     /** @brief Sets embedding bag kernel.
   *
   * @param kernel The Embedding Bag kernel to set.
@@ -458,7 +466,7 @@ public:
    * invocation, so group_embedding_bag_direct can run mixed F16/F32
    * reference kernels from an OpenMP parallel region.
    * lowoha::dispatch_avx512_kernel does not publish it either: that
-   * function runs native and FBGEMM kernels from the same parallel region,
+   * function runs native kernels from the same parallel region,
    * and a process-wide write would race. kernel_select refreshes this
    * singleton only while params.kernel is still none, which the group
    * path does on the calling thread before entering that region.

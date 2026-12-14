@@ -3793,9 +3793,7 @@ status_t embag_kernel_test(tensor_t &table_tensor, tensor_t &indices_tensor,
                 // Use algo directly (embag_algo_t is aliased to common::embag_algo_t)
                 params.algo = algo;
                 // Forward the requested kernel (none → kernel_select /
-                // ZENDNNL_EMBAG_ALGO; native / reference pin DUT; fbgemm
-                // requests FBGEMM and falls back to native when it is not
-                // built or can_use_fbgemm() rejects the case).
+                // ZENDNNL_EMBAG_ALGO; native / reference pin DUT).
                 params.kernel = kernel;
 
                 // Set dimensions
@@ -3959,9 +3957,7 @@ status_t embedding_kernel_test(tensor_t &table_tensor, tensor_t &indices_tensor,
                 params.fp16_scale_bias = fp16_scale_bias;
                 params.dst_stride = output_tensor.get_stride()[0];
                 // Forward the requested kernel (none → kernel_select /
-                // ZENDNNL_EMBAG_ALGO; native / reference pin DUT; fbgemm
-                // requests FBGEMM and falls back to native when it is not
-                // built or can_use_fbgemm() rejects the case).
+                // ZENDNNL_EMBAG_ALGO; native / reference pin DUT).
                 params.kernel = kernel;
 
                 log_info(

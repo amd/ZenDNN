@@ -53,8 +53,8 @@
 # Each build is checked to be the build type its folder names ("buildtype"):
 #
 #     - ZENDNNL_BUILD_TYPE, and the CMAKE_BUILD_TYPE of zendnnl, examples and
-#       benchdnn, is the build type; aocldlp, aoclutils, onednn and fbgemm
-#       are Release in every build type
+#       benchdnn, is the build type; aocldlp, aoclutils and onednn are
+#       Release in every build type
 #     - every zendnnl, examples and benchdnn compile command has the build
 #       type's flags: Release -O3 and -DNDEBUG without -g, RelWithDebInfo
 #       -O2, -g and -DNDEBUG, Debug -g without -O or -DNDEBUG, MinSizeRel
@@ -215,7 +215,7 @@ EXPECTED_compiler=(
 # built as Release whatever it is (cmake/ExternProj*.cmake; aoclutils gets no
 # build type and defaults to Release). gtest and json get no build type.
 TYPED_PROJECTS=(zendnnl examples benchdnn)
-RELEASE_PROJECTS=(aocldlp aoclutils onednn fbgemm)
+RELEASE_PROJECTS=(aocldlp aoclutils onednn)
 
 # --------------------------------------------------------------------------
 # helpers

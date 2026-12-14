@@ -130,19 +130,17 @@ inline static embag_kernel_t kernel_select(embag_params_t &params) {
     int32_t algo = static_cast<int32_t>(params.kernel);
     if (params.kernel == embag_kernel_t::none) {
         embag_config_t &embag_config = embag_config_t::instance();
-        embag_config.set_env_config();
+        embag_config.set_env_kernel_config();
         algo = embag_config.get_kernel();
     }
 
-    // Default to fbgemm kernel if none specified
+    // Default to native kernel if none specified
     embag_kernel_t kernel = (algo == static_cast<int32_t>(embag_kernel_t::none))
-            ? embag_kernel_t::fbgemm
+            ? embag_kernel_t::native
             : static_cast<embag_kernel_t>(algo);
 
-    // TODO: Add auto_tuner kernel selection
-    if (kernel == embag_kernel_t::auto_tuner
-            || kernel == embag_kernel_t::dynamic_dispatch) {
-        kernel = embag_kernel_t::fbgemm;
+    if (kernel == embag_kernel_t::dynamic_dispatch) {
+        kernel = embag_kernel_t::native;
     }
 
     // Update params with selected kernel
@@ -165,7 +163,7 @@ inline static eb_thread_algo_t thread_algo_select() {
 
     // Get config instance and initialize from environment
     embag_config_t &embag_config = embag_config_t::instance();
-    embag_config.set_env_config();
+    embag_config.set_env_thread_config();
 
     int32_t algo = static_cast<int32_t>(embag_config.get_thread_algo());
 
@@ -230,6 +228,132 @@ inline static status_t validate_embag_inputs(const void *table,
 }
 
 /**
+ * @brief Check every index against [0, num_embeddings)
+ *
+ * An index equal to a non-negative params.padding_idx is skipped by every
+ * kernel and never reads the table, so it is accepted outside the row range.
+ * A negative padding_idx (default -1) means padding is disabled, so negative
+ * indices are always rejected.
+ */
+template <typename IndexType>
+static bool embag_indices_in_range(
+        const IndexType *indices, const embag_params_t &params) {
+    const uint64_t num_embeddings = params.num_embeddings;
+    const int64_t padding_idx = params.padding_idx;
+    bool ok = true;
+    for (uint64_t i = 0; i < params.num_indices; ++i) {
+        const int64_t idx = static_cast<int64_t>(indices[i]);
+        // A negative index fails the unsigned compare too.
+        ok &= (padding_idx >= 0 && idx == padding_idx)
+                || (idx >= 0 && static_cast<uint64_t>(idx) < num_embeddings);
+    }
+    return ok;
+}
+
+/**
+ * @brief Check that the offsets split [0, num_indices) into num_bags
+ *        non-overlapping, ordered bags
+ *
+ * Without include_last_offset the last bag implicitly ends at num_indices, so
+ * only the num_bags leading offsets exist. With it, offsets[num_bags] is the
+ * end of the last bag and may fall short of num_indices; indices past it
+ * belong to no bag and are ignored.
+ */
+template <typename OffsetType>
+static bool embag_offsets_valid(
+        const OffsetType *offsets, const embag_params_t &params) {
+    const int64_t num_indices = static_cast<int64_t>(params.num_indices);
+    const uint64_t num_offsets
+            = params.num_bags + (params.include_last_offset ? 1 : 0);
+    int64_t prev = 0;
+    bool ok = true;
+    for (uint64_t i = 0; i < num_offsets; ++i) {
+        const int64_t off = static_cast<int64_t>(offsets[i]);
+        ok &= (off >= prev) && (off <= num_indices);
+        prev = off;
+    }
+    return ok;
+}
+
+/**
+ * @brief Reject indices and bag boundaries that the native kernels would
+ *        use to read outside the table or the indices array
+ *
+ * The native kernels do not check their inputs. Call this before dispatching
+ * to them, once per table in a grouped call and before any table writes its
+ * output. It covers the index and offset types the native kernels accept
+ * (s32 and s64); other types are left for the dispatch to reject as
+ * unimplemented.
+ *
+ * @return status_t::success when every index lies in [0, num_embeddings)
+ *         (or equals a non-negative padding_idx) and, for a reduction, the
+ *         offsets are non-decreasing and bounded by num_indices (a final
+ *         offset below num_indices is allowed with include_last_offset);
+ *         status_t::failure otherwise. A negative index, including -1 with
+ *         the default padding_idx = -1, is a failure.
+ */
+inline static status_t validate_embag_index_data(const void *indices,
+        const void *offsets, const embag_params_t &params) {
+    if (indices == nullptr) {
+        log_error("embedding_bag_direct: indices pointer is null");
+        return status_t::failure;
+    }
+    // The native kernels consume offsets whenever the pointer is non-null,
+    // whatever the algo, so validate any supplied buffer. A reduction
+    // additionally requires one.
+    const bool has_offsets
+            = (offsets != nullptr) || params.algo != embag_algo_t::none;
+    if (has_offsets && offsets == nullptr) {
+        log_error(
+                "embedding_bag_direct: offsets required for reduction "
+                "operations");
+        return status_t::failure;
+    }
+
+    // Neither kernel family handles an index and offset pair of different
+    // types. The reference kernel would silently drop the offsets.
+    if (has_offsets && params.dtypes.indices != params.dtypes.offsets) {
+        log_error(
+                "embedding_bag_direct: indices and offsets must have the "
+                "same data type");
+        return status_t::failure;
+    }
+
+    bool indices_ok = true;
+    if (params.dtypes.indices == data_type_t::s64) {
+        indices_ok = embag_indices_in_range(
+                static_cast<const int64_t *>(indices), params);
+    } else if (params.dtypes.indices == data_type_t::s32) {
+        indices_ok = embag_indices_in_range(
+                static_cast<const int32_t *>(indices), params);
+    }
+    if (!indices_ok) {
+        log_error(
+                "embedding_bag_direct: an index is outside "
+                "[0, num_embeddings)");
+        return status_t::failure;
+    }
+
+    if (!has_offsets) { return status_t::success; }
+
+    bool offsets_ok = true;
+    if (params.dtypes.offsets == data_type_t::s64) {
+        offsets_ok = embag_offsets_valid(
+                static_cast<const int64_t *>(offsets), params);
+    } else if (params.dtypes.offsets == data_type_t::s32) {
+        offsets_ok = embag_offsets_valid(
+                static_cast<const int32_t *>(offsets), params);
+    }
+    if (!offsets_ok) {
+        log_error(
+                "embedding_bag_direct: offsets must be non-decreasing and lie "
+                "within [0, num_indices]");
+        return status_t::failure;
+    }
+    return status_t::success;
+}
+
+/**
  * @brief Convert embag_algo_t to string for logging
  */
 inline static const char *algo_to_string(embag_algo_t algo) {
@@ -268,9 +392,7 @@ inline static const char *kernel_to_string(embag_kernel_t kernel) {
     switch (kernel) {
         case embag_kernel_t::none: return "none";
         case embag_kernel_t::dynamic_dispatch: return "dynamic_dispatch";
-        case embag_kernel_t::auto_tuner: return "auto_tuner";
         case embag_kernel_t::native: return "native";
-        case embag_kernel_t::fbgemm: return "fbgemm";
         case embag_kernel_t::reference: return "reference";
         default: return "unknown";
     }
@@ -308,6 +430,22 @@ inline bool can_use_f16_fma_kernel() {
 #else
     return false;
 #endif
+}
+
+/**
+ * @brief Whether an FP32-table, FP16-output sum must accumulate in FP32
+ *
+ * Unpadded sums of this type accumulate in FP32. The F16 FMA kernel
+ * accumulates in FP16, and an FP32 value outside the FP16 range (for
+ * example 70000) narrows to inf, so two rows of +70000 and -70000 would
+ * sum to NaN. Such sums use the FP32-accumulating native kernel instead,
+ * and the reference kernel follows the same choice. Padded sums keep the
+ * F16 FMA kernel.
+ */
+inline bool f32_to_f16_sum_accumulates_f32(const embag_params_t &params) {
+    return params.dtypes.table == data_type_t::f32
+            && params.dtypes.output == data_type_t::f16
+            && params.algo == embag_algo_t::sum && params.padding_idx < 0;
 }
 
 /**

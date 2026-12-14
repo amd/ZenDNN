@@ -245,7 +245,7 @@ ZENDNNL_HOT ZENDNNL_FLATTEN void embag_int4_w128_sum_specialized(
 
     const __m128i lo_mask = _mm_set1_epi8(0x0F);
     const bool is_embedding = (offsets == nullptr);
-    const int outer_loop = is_embedding ? indsz : offsz;
+    const int64_t outer_loop = is_embedding ? indsz : offsz;
 
     // Macro to unpack INT4 pairs and accumulate with FMA
 #define PROCESS_PAIR_U4(packed, acc_lo, acc_hi, scale_v, bias_v) \
@@ -265,7 +265,7 @@ ZENDNNL_HOT ZENDNNL_FLATTEN void embag_int4_w128_sum_specialized(
     } while (0)
 
 #pragma omp parallel for schedule(static)
-    for (int oi = 0; oi < outer_loop; ++oi) {
+    for (int64_t oi = 0; oi < outer_loop; ++oi) {
         const int64_t start = is_embedding ? oi : offsets[oi];
         const int64_t end = is_embedding
                 ? oi + 1
@@ -509,7 +509,7 @@ ZENDNNL_HOT void embag_avx512_int8_int4_kernel(const InType *__restrict input,
     const int acc_size = full_blocks + (tail > 0 ? 1 : 0);
     constexpr int prefetch_distance = 4; // Reduced for lower latency
     const bool is_embedding = (offsets == nullptr);
-    const int outer_loop = is_embedding ? indsz : offsz;
+    const int64_t outer_loop = is_embedding ? indsz : offsz;
 
     // Hoist loop-invariant computations
     const int quantized_size = IsInt4 ? (width + 1) / 2 : width;
@@ -521,7 +521,7 @@ ZENDNNL_HOT void embag_avx512_int8_int4_kernel(const InType *__restrict input,
             && "Width exceeds maximum supported size");
 
 #pragma omp parallel for schedule(static)
-    for (int oi = 0; oi < outer_loop; ++oi) {
+    for (int64_t oi = 0; oi < outer_loop; ++oi) {
         const int64_t start = is_embedding ? oi : offsets[oi];
         const int64_t end = is_embedding
                 ? oi + 1
@@ -825,7 +825,7 @@ ZENDNNL_HOT void embag_avx512_int8_int4_f16_fma_kernel(
     const int acc_size = full_blocks + (tail > 0 ? 1 : 0);
     constexpr int prefetch_distance = 4;
     const bool is_embedding = (offsets == nullptr);
-    const int outer_loop = is_embedding ? indsz : offsz;
+    const int64_t outer_loop = is_embedding ? indsz : offsz;
 
     const int quantized_size = IsInt4 ? (width + 1) / 2 : width;
     const int scale_bias_offset = fp16_scale_bias ? 4 : 8;
@@ -835,7 +835,7 @@ ZENDNNL_HOT void embag_avx512_int8_int4_f16_fma_kernel(
             && "Width exceeds maximum supported size");
 
 #pragma omp parallel for schedule(static)
-    for (int oi = 0; oi < outer_loop; ++oi) {
+    for (int64_t oi = 0; oi < outer_loop; ++oi) {
         const int64_t start = is_embedding ? oi : offsets[oi];
         const int64_t end = is_embedding
                 ? oi + 1

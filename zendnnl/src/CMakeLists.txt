@@ -105,16 +105,6 @@ if(ZENDNNL_LIB_BUILD_ARCHIVE)
     endif()
   endif()
 
-  if(ZENDNNL_DEPENDS_FBGEMM)
-    if(ZENDNNL_FWK_BUILD AND ZENDNNL_FBGEMM_INJECTED)
-      target_link_libraries(zendnnl_archive
-        PUBLIC "$<COMPILE_ONLY:fbgemm::fbgemm_archive>")
-    else()
-      target_link_libraries(zendnnl_archive
-        PUBLIC "$<LINK_LIBRARY:WHOLE_ARCHIVE,fbgemm::fbgemm_archive>")
-    endif()
-  endif()
-
 endif()
 
 # build shared lib
@@ -226,18 +216,6 @@ if(ZENDNNL_LIB_BUILD_SHARED)
       PUBLIC "$<COMPILE_ONLY:parlooper::parlooper_archive>")
   endif()
 
-  if(ZENDNNL_DEPENDS_FBGEMM)
-    if(ZENDNNL_FWK_BUILD AND ZENDNNL_FBGEMM_INJECTED)
-      target_link_libraries(zendnnl
-        PRIVATE fbgemm::fbgemm_archive)
-    else()
-      target_link_libraries(zendnnl
-        PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,fbgemm::fbgemm_archive>")
-    endif()
-    target_link_libraries(zendnnl
-      PUBLIC "$<COMPILE_ONLY:fbgemm::fbgemm_archive>")
-  endif()
-
 endif()
 
 zendnnl_public_compile_definitions(ZENDNNL_PUBLIC_COMPILE_DEFINITIONS)
@@ -286,12 +264,6 @@ if(ZENDNNL_DEPENDS_PARLOOPER)
   deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_PARLOOPER" "1")
 else()
   deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_PARLOOPER" "0")
-endif()
-
-if(ZENDNNL_DEPENDS_FBGEMM)
-  deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_FBGEMM" "1")
-else()
-  deps_flag_header_file(${zendnnl_inc_file} "ZENDNNL_DEPENDS_FBGEMM" "0")
 endif()
 
 add_subdirectory(common)
@@ -359,8 +331,6 @@ install(FILES "${CMAKE_MODULE_PATH}/ZenDnnlMacros.cmake"
 install(FILES "${CMAKE_MODULE_PATH}/FindAOCLDLP.cmake"
   DESTINATION zendnnl/lib/cmake)
 install(FILES "${CMAKE_MODULE_PATH}/FindPARLOOPER.cmake"
-  DESTINATION zendnnl/lib/cmake)
-install(FILES "${CMAKE_MODULE_PATH}/FindFBGEMM.cmake"
   DESTINATION zendnnl/lib/cmake)
 
 install(EXPORT zendnnl_targets
