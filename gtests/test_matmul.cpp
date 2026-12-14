@@ -65,54 +65,6 @@ float f16_epsilon(matmul_algo_t algo, uint64_t K, float max_ab, float epsilon) {
                     * std::sqrt(b / static_cast<double>(K)) * max_ab);
 }
 
-/// The values of t, an f16 tensor, widened to f32 into like, an f32 tensor
-/// of its size, order and strides; any other tensor as it is.
-tensor_t widened_to_f32(tensor_t t, tensor_t like) {
-    if (t.get_data_type() != data_type_t::f16) return t;
-    const uint16_t *from
-            = static_cast<const uint16_t *>(t.get_raw_handle_unsafe());
-    float *to = static_cast<float *>(like.get_raw_handle_unsafe());
-    const uint64_t n = t.get_buffer_sz_bytes() / sizeof(uint16_t);
-    for (uint64_t i = 0; i < n; ++i)
-        to[i] = zendnnl::common::float16_t::f16_to_f32_val(from[i]);
-    return like;
-}
-
-/// The reference of an f16 call on a CPU without AVX512-FP16, where the
-/// reference route takes no f16 operand: the reference over f32 copies of
-/// the call's f16 operands (input32, weight32 and out32 f32 tensors of the
-/// input's, the weight's and the output's geometry), its output rounded to
-/// f16 into an f16 output.
-status_t f16_reference_in_f32(tensor_factory_t &factory, tensor_t &input,
-        tensor_t input32, tensor_t &weight, tensor_t weight32, tensor_t &bias,
-        tensor_t &output, tensor_t out32,
-        const std::vector<post_op_type_t> &po_types,
-        const std::vector<tensor_t> &binary_tensors, bool use_LOWOHA,
-        matmul_algo_t algo, float alpha, float beta) {
-    tensor_t in = widened_to_f32(input, input32);
-    tensor_t wei = widened_to_f32(weight, weight32);
-    tensor_t b = widened_to_f32(bias,
-            factory.uniform_dist_tensor(
-                    bias.get_size(), data_type_t::f32, 1.0));
-    std::vector<tensor_t> bin;
-    for (const tensor_t &t : binary_tensors)
-        bin.push_back(widened_to_f32(t,
-                factory.uniform_dist_tensor(
-                        t.get_size(), data_type_t::f32, 1.0)));
-    tensor_t out = widened_to_f32(output, out32);
-    const status_t st = matmul_kernel_test(in, wei, b, out, po_types, bin,
-            use_LOWOHA, algo, alpha, beta, true);
-    if (st == status_t::success && output.get_data_type() == data_type_t::f16) {
-        const float *from
-                = static_cast<const float *>(out.get_raw_handle_unsafe());
-        uint16_t *to = static_cast<uint16_t *>(output.get_raw_handle_unsafe());
-        const uint64_t n = output.get_buffer_sz_bytes() / sizeof(uint16_t);
-        for (uint64_t i = 0; i < n; ++i)
-            to[i] = zendnnl::common::float16_t::f32_to_f16_val(from[i]);
-    }
-    return st;
-}
-
 } // namespace
 
 /** @brief TestMatmul is a test class to handle parameters */
@@ -1009,16 +961,9 @@ TEST_P(TestMatmul, F16_F16) {
             use_LOWOHA, algo, alpha, beta, true);
     if (ref_status == status_t::isa_unsupported
             && !zendnnl_platform_info().get_avx512_f16_status())
-        ref_status = f16_reference_in_f32(tensor_factory, input_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {m, k}, data_type_t::f32, 1.0, transA),
-                weight_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {k, n}, data_type_t::f32, 1.0, transB),
-                bias_tensor, output_tensor_ref,
-                tensor_factory.uniform_dist_tensor(
-                        {m, n}, data_type_t::f32, 1.0),
-                po_types, binary_tensors, use_LOWOHA, algo, alpha, beta);
+        ref_status = f16_reference_in_f32(input_tensor, weight_tensor,
+                bias_tensor, output_tensor_ref, po_types, binary_tensors,
+                use_LOWOHA, algo, alpha, beta);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
@@ -1070,14 +1015,9 @@ TEST_P(TestMatmul, F16_F32) {
             use_LOWOHA, algo, alpha, beta, true);
     if (ref_status == status_t::isa_unsupported
             && !zendnnl_platform_info().get_avx512_f16_status())
-        ref_status = f16_reference_in_f32(tensor_factory, input_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {m, k}, data_type_t::f32, 1.0, transA),
-                weight_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {k, n}, data_type_t::f32, 1.0, transB),
-                bias_tensor, output_tensor_ref, output_tensor_ref, po_types,
-                binary_tensors, use_LOWOHA, algo, alpha, beta);
+        ref_status = f16_reference_in_f32(input_tensor, weight_tensor,
+                bias_tensor, output_tensor_ref, po_types, binary_tensors,
+                use_LOWOHA, algo, alpha, beta);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
@@ -1356,16 +1296,9 @@ TEST_P(TestMatmul, F16_F16_Stride) {
             use_LOWOHA, algo, alpha, beta, true);
     if (ref_status == status_t::isa_unsupported
             && !zendnnl_platform_info().get_avx512_f16_status())
-        ref_status = f16_reference_in_f32(tensor_factory, input_tensor,
-                tensor_factory.uniform_dist_strided_tensor(
-                        {m, k}, stride_in, data_type_t::f32, 1.0, transA),
-                weight_tensor,
-                tensor_factory.uniform_dist_strided_tensor(
-                        {k, n}, stride_wt, data_type_t::f32, 1.0, transB),
-                bias_tensor, output_tensor_ref,
-                tensor_factory.uniform_dist_strided_tensor(
-                        {m, n}, stride_dst, data_type_t::f32, 1.0),
-                po_types, binary_tensors, use_LOWOHA, algo, alpha, beta);
+        ref_status = f16_reference_in_f32(input_tensor, weight_tensor,
+                bias_tensor, output_tensor_ref, po_types, binary_tensors,
+                use_LOWOHA, algo, alpha, beta);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
@@ -1451,16 +1384,9 @@ TEST_P(TestMatmul, INT8) {
     if (ref_status == status_t::isa_unsupported
             && output_dtype == data_type_t::f16
             && !zendnnl_platform_info().get_avx512_f16_status())
-        ref_status = f16_reference_in_f32(tensor_factory, input_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {m, k}, data_type_t::f32, 1.0, transA),
-                weight_tensor,
-                tensor_factory.uniform_dist_tensor(
-                        {k, n}, data_type_t::f32, 1.0, transB),
-                bias_tensor, output_tensor_ref,
-                tensor_factory.uniform_dist_tensor(
-                        {m, n}, data_type_t::f32, 1.0),
-                po_types, binary_tensors, use_LOWOHA, algo, 1.0, 0.0);
+        ref_status = f16_reference_in_f32(input_tensor, weight_tensor,
+                bias_tensor, output_tensor_ref, po_types, binary_tensors,
+                use_LOWOHA, algo, 1.0, 0.0);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, 1.0, 0.0);

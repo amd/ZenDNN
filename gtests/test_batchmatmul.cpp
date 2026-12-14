@@ -481,6 +481,13 @@ TEST_P(TestBatchMatmul, F16) {
             = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
     auto output_tensor_ref
             = tensor_factory.zero_tensor({batch_size, m, n}, out_dtype);
+    // The reference reads a copy of the weight taken before the kernel runs:
+    // a backend may pack a constant f16 weight in place (weight cache 2), and
+    // that is not limited to one algorithm or batch size. Copying the weight
+    // is far cheaper than the GEMM, and it lets the reference run after the
+    // kernel's refusal and isa_unsupported checks, so a skipped case does not
+    // pay for it.
+    tensor_t ref_weight_tensor = deep_copy_tensor(weight_tensor);
     status_t status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor, po_types, binary_tensors, use_LOWOHA,
             algo, alpha, beta);
@@ -488,9 +495,15 @@ TEST_P(TestBatchMatmul, F16) {
     if (status == status_t::isa_unsupported) {
         GTEST_SKIP() << "F16 not supported: requires F16-capable ISA";
     }
-    status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
+    status_t ref_status = matmul_kernel_test(input_tensor, ref_weight_tensor,
             bias_tensor, output_tensor_ref, po_types, binary_tensors,
             use_LOWOHA, algo, alpha, beta, true);
+    if (ref_status == status_t::isa_unsupported
+            && !zendnnl_platform_info().get_avx512_f16_status()) {
+        ref_status = f16_reference_in_f32(input_tensor, ref_weight_tensor,
+                bias_tensor, output_tensor_ref, po_types, binary_tensors,
+                use_LOWOHA, algo, alpha, beta);
+    }
     bool is_test_successful
             = (status == status_t::success && ref_status == status_t::success);
 

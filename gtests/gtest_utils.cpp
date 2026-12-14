@@ -15,6 +15,7 @@
 # *******************************************************************************/
 
 #include "gtest_utils.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -3739,6 +3740,71 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weight_tensor,
         return status_t::failure;
     }
     return status_t::success;
+}
+
+/// An uninitialised tensor of t's size, aligned size and order, of dtype.
+/// Its strides follow from them, so its buffer holds as many elements as t's
+/// own.
+static tensor_t tensor_of_geometry(const tensor_t &t, data_type_t dtype) {
+    return tensor_t()
+            .set_name("copy of " + t.get_name())
+            .set_size(t.get_size())
+            .set_aligned_size(t.get_aligned_size())
+            .set_order(t.get_order())
+            .set_data_type(dtype)
+            .set_storage()
+            .create();
+}
+
+tensor_t deep_copy_tensor(const tensor_t &t) {
+    tensor_t copy = tensor_of_geometry(t, t.get_data_type());
+    const uint64_t bytes
+            = std::min(t.get_buffer_sz_bytes(), copy.get_buffer_sz_bytes());
+    std::memcpy(copy.get_raw_handle_unsafe(), t.get_raw_handle_unsafe(), bytes);
+    return copy;
+}
+
+/// The values of t widened to a new f32 tensor of its geometry if t is f16;
+/// any other tensor as it is. Every element of the new buffer is written, and
+/// no more than it holds, whatever the padding or alignment of t's storage.
+static tensor_t widened_to_f32(const tensor_t &t) {
+    if (t.get_data_type() != data_type_t::f16) return t;
+    tensor_t wide = tensor_of_geometry(t, data_type_t::f32);
+    const uint16_t *from
+            = static_cast<const uint16_t *>(t.get_raw_handle_unsafe());
+    float *to = static_cast<float *>(wide.get_raw_handle_unsafe());
+    const uint64_t n = std::min(t.get_buffer_sz_bytes() / sizeof(uint16_t),
+            wide.get_buffer_sz_bytes() / sizeof(float));
+    for (uint64_t i = 0; i < n; ++i)
+        to[i] = zendnnl::common::float16_t::f16_to_f32_val(from[i]);
+    return wide;
+}
+
+status_t f16_reference_in_f32(tensor_t &input, tensor_t &weight, tensor_t &bias,
+        tensor_t &output, const std::vector<post_op_type_t> &po_types,
+        const std::vector<tensor_t> &binary_tensors, bool use_LOWOHA,
+        matmul_algo_t algo, float alpha, float beta) {
+    tensor_t in = widened_to_f32(input);
+    tensor_t wei = widened_to_f32(weight);
+    tensor_t b = widened_to_f32(bias);
+    std::vector<tensor_t> bin;
+    for (const tensor_t &t : binary_tensors)
+        bin.push_back(widened_to_f32(t));
+    // An f32 output is computed in place; an f16 one through a widened copy,
+    // which also carries the values a nonzero beta reads.
+    tensor_t out = widened_to_f32(output);
+    const status_t st = matmul_kernel_test(in, wei, b, out, po_types, bin,
+            use_LOWOHA, algo, alpha, beta, true);
+    if (st == status_t::success && output.get_data_type() == data_type_t::f16) {
+        const float *from
+                = static_cast<const float *>(out.get_raw_handle_unsafe());
+        uint16_t *to = static_cast<uint16_t *>(output.get_raw_handle_unsafe());
+        const uint64_t n = std::min(out.get_buffer_sz_bytes() / sizeof(float),
+                output.get_buffer_sz_bytes() / sizeof(uint16_t));
+        for (uint64_t i = 0; i < n; ++i)
+            to[i] = zendnnl::common::float16_t::f32_to_f16_val(from[i]);
+    }
+    return st;
 }
 
 // `group_matmul_kernel_test(...)` was lifted into

@@ -242,8 +242,10 @@ public:
                         shifted += 1;
                     }
 
+                    // A mantissa that rounds up to 1 << kF16MantBits carries
+                    // into the exponent field: the smallest normal.
                     f16_bits = static_cast<uint16_t>(sign)
-                            | static_cast<uint16_t>(shifted & kF16MantMask);
+                            | static_cast<uint16_t>(shifted);
                 }
             } else {
                 // Normal range: round-to-nearest-even

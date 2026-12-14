@@ -772,6 +772,21 @@ status_t matmul_kernel_test(tensor_t &input_tensor, tensor_t &weights,
         bool use_reference = false, int pack_format_b = 0,
         bool is_superblock = false);
 
+/// A tensor of t's size, aligned size, order and data type, holding a copy of
+/// its values. It owns its storage, so a kernel that rewrites t in place (a
+/// constant weight packed by a backend) leaves the copy as it was.
+tensor_t deep_copy_tensor(const tensor_t &t);
+
+/// The reference of an f16 call on a CPU without AVX512-FP16, where the
+/// reference route takes no f16 operand: the reference over f32 copies of
+/// the call's f16 operands, which it builds from each operand's own geometry
+/// (the transpose flag included), its output rounded to f16 into an f16
+/// output. An f32 output is computed in place.
+status_t f16_reference_in_f32(tensor_t &input, tensor_t &weight, tensor_t &bias,
+        tensor_t &output, const std::vector<post_op_type_t> &po_types,
+        const std::vector<tensor_t> &binary_tensors, bool use_LOWOHA,
+        matmul_algo_t algo, float alpha, float beta);
+
 /** @brief Fill every stored f32, bf16, or f16 element with a quiet NaN.
  *
  *  Integer destinations are left unchanged: NaN is not representable.

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/data_types.hpp"
+#include "common/float16.hpp"
 #include "memory/tensor.hpp"
 
 namespace {
@@ -91,6 +92,46 @@ TEST(MxDataTypes, FourBitIndexedHandlesAddressBytes) {
         EXPECT_THROW(t.get_raw_handle_unsafe({0, 1}), exception_t)
                 << dtype_info(dt);
     }
+}
+
+// f32 values at the top of the f16 subnormal range. The spacing there is
+// 2^-24 and the smallest normal is 2^-14 = 0x0400, so a value that rounds up
+// past the largest subnormal (0x03FF) carries into the exponent field.
+TEST(Float16Conversion, SubnormalRoundsUpToSmallestNormal) {
+    using zendnnl::common::float16_t;
+    // Well above halfway between 0x03FF and 0x0400: rounds up.
+    EXPECT_EQ(float16_t::f32_to_f16_val(
+                      std::ldexp(1.0f, -14) - std::ldexp(1.0f, -26)),
+            0x0400);
+    EXPECT_EQ(float16_t::f32_to_f16_val(
+                      -(std::ldexp(1.0f, -14) - std::ldexp(1.0f, -26))),
+            0x8400);
+}
+
+TEST(Float16Conversion, SubnormalHalfwayRoundsToEven) {
+    using zendnnl::common::float16_t;
+    // Exactly halfway between 0x03FF (odd) and 0x0400 (even): rounds to even.
+    const float half = std::ldexp(1.0f, -14) - std::ldexp(1.0f, -25);
+    EXPECT_EQ(float16_t::f32_to_f16_val(half), 0x0400);
+    EXPECT_EQ(float16_t::f32_to_f16_val(-half), 0x8400);
+    // Just above halfway rounds up.
+    EXPECT_EQ(float16_t::f32_to_f16_val(std::nextafter(half, 1.0f)), 0x0400);
+}
+
+TEST(Float16Conversion, SubnormalBelowHalfwayStaysSubnormal) {
+    using zendnnl::common::float16_t;
+    // Just below halfway stays on the largest subnormal.
+    const float half = std::ldexp(1.0f, -14) - std::ldexp(1.0f, -25);
+    EXPECT_EQ(float16_t::f32_to_f16_val(std::nextafter(half, 0.0f)), 0x03FF);
+    EXPECT_EQ(float16_t::f32_to_f16_val(-std::nextafter(half, 0.0f)), 0x83FF);
+}
+
+TEST(Float16Conversion, LargestSubnormalIsExact) {
+    using zendnnl::common::float16_t;
+    // 2^-14 - 2^-24 is representable: no rounding, no carry.
+    const float largest = std::ldexp(1.0f, -14) - std::ldexp(1.0f, -24);
+    EXPECT_EQ(float16_t::f32_to_f16_val(largest), 0x03FF);
+    EXPECT_EQ(float16_t::f32_to_f16_val(-largest), 0x83FF);
 }
 
 } // namespace
