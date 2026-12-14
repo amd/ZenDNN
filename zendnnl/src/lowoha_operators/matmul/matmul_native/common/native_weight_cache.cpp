@@ -2343,9 +2343,10 @@ rewrite_result_t rewrite_in_place(
 
 /// Weight cache mode 2 on a buffer with no image: rewrites it in place when
 /// its layout fits it (an AOCL prepack, or a contiguous bf16, f16 or s4
-/// weight).  done is set when the buffer is rewritten; an AOCL rewrite that
+/// weight, or one in a library buffer).  done is set when the buffer is
+/// rewritten; an AOCL rewrite that
 /// wrote nothing for want of memory or of the AOCL inverse is unimplemented
-/// (AOCL-DLP can still serve its own prepack), a bf16, f16 or s4 one leaves
+/// (AOCL-DLP can still serve its own prepack), any other one leaves
 /// r to the out-of-place cache, and so does a rewrite that would change none
 /// of the bytes a reload writes or whose record would hold too little to
 /// tell its image from the weight: the cache takes the layout the rewrite
@@ -2364,7 +2365,8 @@ status_t rewrite_if_fits(exclusive_lock_t &lock, const layout_request_t &r,
         if (!contiguous || used > aocl_capacity(w, r.capacity_bytes))
             return status_t::success;
     } else {
-        if (!native_format(w.wei_dt).cache.in_place || !contiguous)
+        if ((!native_format(w.wei_dt).cache.in_place && !w.library_buffer)
+                || !contiguous)
             return status_t::success;
         const size_t plain
                 = native_raw_weight_bytes(w.wei_dt, w.K, w.N, w.ldb, w.transB);

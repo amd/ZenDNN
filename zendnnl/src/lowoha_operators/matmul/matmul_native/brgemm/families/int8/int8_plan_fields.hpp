@@ -27,13 +27,14 @@ namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// Where a call that quantizes a bf16 / f32 source per token to s8
-/// quantizes it (int8_dq_fuse): separate, a pass before the tile region,
-/// which opens regions of its own; worker, in the tile region, each worker
-/// the whole source into buffers of its own before its units; shared, in
-/// the tile region, every thread of the region a share of the rows into
-/// the call's buffers, then one barrier before any unit.  Each gives the
-/// bits of the others.
+/// Where a call that quantizes a bf16 / f32 source to s8, per token or per
+/// group, quantizes it (int8_dq_fuse): separate, a pass before the tile
+/// region, which opens regions of its own; worker, in the tile region, each
+/// worker the whole source into buffers of its own before its units;
+/// shared, in the tile region, every thread of the region a share of the
+/// source (rows, or groups of a source scaled per group) into the call's
+/// buffers, then one barrier before any unit.  Each gives the bits of the
+/// others.
 enum class native_int8_dq_t : uint8_t { separate, worker, shared };
 
 /// The mode's name in the plan line and the plan dump.
@@ -71,8 +72,9 @@ struct native_int8_plan_t {
     bool bias_in_dequant = true; ///< permission; the call needs the gate
     /// The problem's: which INT8 keys the plan applies.
     native_int8_scheme_t scheme = native_int8_scheme_t::per_channel;
-    /// Where the call quantizes a bf16 / f32 source per token
-    /// (int8_dq_fuse); in the byte the alignment leaves free after scheme.
+    /// Where the call quantizes a bf16 / f32 source with a quantizer of the
+    /// region (kNativeSrcQuants, int8_dq_fuse); in the byte the alignment
+    /// leaves free after scheme.
     /// Permission: the call needs a source its tile region quantizes
     /// (native_int8_fuses_dq) and the memory of its buffers, else it
     /// quantizes first.

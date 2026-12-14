@@ -174,13 +174,16 @@ struct native_weight_ref_t {
     int pack_nr = 0;
     /// Effective weight cache mode (see get_native_layout): 0 packs for this
     /// call only, 1 uses the native layout cache, 2 rewrites the buffer in
-    /// place when the image fits it (a bf16, f16 or s4 raw weight, or an AOCL
-    /// prepack), else as 1 (an s8 or f32 raw weight, or a weight of padded
-    /// columns).
+    /// place when the image fits it (a bf16, f16 or s4 raw weight, a weight
+    /// in a library buffer, or an AOCL prepack), else as 1 (an s8 or f32 raw
+    /// weight, or a weight of padded columns).
     int32_t weight_cache_mode = 1;
     /// Writable bytes at weight (0: the logical extent, or for an AOCL
     /// prepack its size).
     size_t capacity_bytes = 0;
+    /// The buffer is the library's, sized for the image
+    /// (native_raw_weight_t::library_buffer).
+    bool library_buffer = false;
     /// The buffer holds the weight as an aocl_dlp_blocked prepack (or an
     /// image an earlier native call rewrote in place): the raw weight is its
     /// AOCL inverse, rows transB ? K : N elements apart.

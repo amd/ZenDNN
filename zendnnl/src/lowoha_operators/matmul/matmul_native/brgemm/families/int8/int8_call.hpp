@@ -29,6 +29,7 @@
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_plan_fields.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_src_quant.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/gemm_descriptor.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_format.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_int8_scheme.hpp"
@@ -199,22 +200,32 @@ struct native_int8_call_t {
     /// prepare_int8_call sets it back to separate, and quantizes the source
     /// itself, without memory for the region's buffers.  Of another mode,
     /// the region quantizes (quantize_int8_source) the rows rows of lda
-    /// values of dq_src_dt at dq_src, lda apart, each row as the quantizer
-    /// does, rounding its scale to dq_scale_dt and reading it back as the
-    /// tiles read a scale the quantizer stored; dq_scales, when set, takes
-    /// the scales in dq_scale_dt.  shared: into A and src_scale (dq_scales
-    /// itself where dq_scale_dt is f32), every thread of the region a share
-    /// of the rows; dq_scales is the caller's buffer, else src_buffers'.
-    /// worker: each worker w into its own buffers, dq_worker_bytes bytes at
-    /// dq_workers + w * dq_worker_bytes (rows, f32 scales and of a per-group
-    /// call its group shifts, each in whole cache lines), which its tiles
-    /// read (native_int8_source); A, src_scale and group_shift stay null,
-    /// and worker 0 writes the caller's buffer, dq_scales, when it gave one.
+    /// values of dq_src_dt at dq_src, lda apart, with quantizer dq_quant
+    /// (kNativeSrcQuants), each row as the separate pass does, into
+    /// dq_row_scales scales a row (one, or one per group of the call's),
+    /// rounding each to dq_scale_dt and reading it back as the tiles read a
+    /// scale the quantizer stored, and of a quantizer with zero points (to
+    /// u8) an s32 zero point a row; dq_scales, when set, takes the scales in
+    /// dq_scale_dt, a row's after the row before's, and dq_zps, when set,
+    /// the zero points.  shared: into A, src_scale (dq_scales itself where
+    /// dq_scale_dt is f32) and src_zp, every thread of the region a share
+    /// of the units (the values of one scale: rows, or groups of a source
+    /// scaled per group); dq_scales and src_zp are the caller's buffers,
+    /// else src_buffers'.  worker: each worker w into its own buffers,
+    /// dq_worker_bytes bytes at dq_workers + w * dq_worker_bytes (rows, f32
+    /// scales, the zero points of a quantizer with them and the group shifts
+    /// of a per-group call, each in whole cache lines), which its tiles read
+    /// (native_int8_source); A, src_scale, src_zp and group_shift stay
+    /// null, and worker 0 writes the caller's buffers, dq_scales and dq_zps,
+    /// when it gave them.
     native_int8_dq_t dq = native_int8_dq_t::separate;
+    native_src_quant_t dq_quant = native_src_quant_t::per_token;
+    int dq_row_scales = 1;
     const void *dq_src = nullptr;
     data_type_t dq_src_dt = data_type_t::none;
     void *dq_scales = nullptr;
     data_type_t dq_scale_dt = data_type_t::f32;
+    int32_t *dq_zps = nullptr;
     uint8_t *dq_workers = nullptr;
     size_t dq_worker_bytes = 0;
     /// The workers' buffers of a call that needs more than a thread keeps
@@ -224,12 +235,13 @@ struct native_int8_call_t {
 };
 
 /// The quantized source a tile of an INT8 call reads: rows lda apart, their
-/// scales and group shifts, laid out as native_int8_call_t's A, src_scale
-/// and group_shift.
+/// scales, group shifts and zero points, laid out as native_int8_call_t's
+/// A, src_scale, group_shift and src_zp.
 struct native_int8_source_t {
     const uint8_t *A = nullptr;
     const float *scale = nullptr;
     const int32_t *shift = nullptr;
+    const int32_t *zp = nullptr;
 };
 
 /// The source the calling thread last quantized as a worker of a call
@@ -240,7 +252,7 @@ native_int8_source_t native_worker_source();
 /// worker quantizes its own (native_int8_dq_t::worker), else the call's.
 inline native_int8_source_t native_int8_source(const native_int8_call_t &call) {
     if (call.dq == native_int8_dq_t::worker) return native_worker_source();
-    return {call.A, call.src_scale, call.group_shift};
+    return {call.A, call.src_scale, call.group_shift, call.src_zp};
 }
 
 /// The INT8 tile serves the call's weight, source and quantization params
@@ -397,26 +409,33 @@ void copy_int8_source(const void *src, int lds, bool trans, int M, int K,
 /// source (native_int8_dq_t::worker) its shifts are ready: it made them.
 void ready_group_shifts(const native_int8_call_t &call, int m0, int mr);
 
-/// The tile region of a call on route route can quantize its source
-/// (native_int8_call_t::dq): outside a parallel region, a bf16 / f32 source
-/// quantized to s8 per token, with an f32, bf16 or f16 scale per row and no
-/// zero point, on the kernels the quantizer runs for it
-/// (per_token_kernels_quantize), not transposed, lda K and K whole words of
-/// the weight's format; on s8_channel with the source read as it is (no
-/// u8_view), or on s4_group or s4_one_group, of a weight of no GGML format
-/// and without weight zero points.  The plan names the mode and the rows
-/// (native_int8_plan_t::dq); the caller checks that the call runs on the
-/// tiles, not the GEMV kernels, and is not a tile of a batched call.
+/// The tile region of a call on route route, of groups groups
+/// (decide_int8_call's), can quantize its source (native_int8_call_t::dq):
+/// outside a parallel region, a bf16 / f32 source whose scales and zero
+/// points one of the region's quantizers makes (native_src_quant_of: to s8
+/// per token or per group of the call's groups, without a source zero
+/// point buffer; to u8 per token, with a zero point a row), on the kernels
+/// the separate pass runs for them (row_kernels_quantize), not transposed,
+/// lda K and K whole words of the weight's format; to s8 on any INT8 route,
+/// but on s8_channel only with the source read as it is (no u8_view), and
+/// to u8 on the per-channel routes, whose tiles take a zero point a row; of
+/// a weight of any GGML format, and without weight zero points but the
+/// affine offset of one (native_ggml_offset: Q4_K).  The
+/// plan names the mode and the rows (native_int8_plan_t::dq); the caller
+/// checks that the call runs on the tiles, not the GEMV kernels, and is not
+/// a tile of a batched call.
 bool native_int8_fuses_dq(const GemmDescriptor &desc,
-        const matmul_params &params, native_route_t route, bool u8_view);
+        const matmul_params &params, native_route_t route, bool u8_view,
+        int groups);
 
 /// Quantizes the source of a call whose tile region quantizes it
-/// (native_int8_call_t::dq), as thread i of n: shared, the rows M * i / n
-/// .. M * (i + 1) / n of the call's M on thread i of the region's n threads
-/// (none for an i past them); worker, every row into the buffers of worker
-/// i of the region's n workers, whose tiles then read them
-/// (native_int8_source).  Allocates nothing and cannot fail: the call took
-/// its buffers before the region.
+/// (native_int8_call_t::dq), as thread i of n: shared, the units U * i / n
+/// .. U * (i + 1) / n of the call's U (M x dq_row_scales: rows, or groups of
+/// a source scaled per group) on thread i of the region's n threads (none
+/// for an i past them); worker, every unit into the buffers of worker i of
+/// the region's n workers, whose tiles then read them (native_int8_source).
+/// Allocates nothing and cannot fail: the call took its buffers before the
+/// region.
 void quantize_int8_source(const native_int8_call_t &call, int i, int n);
 
 /// The INT8 calls whose source the calling thread had quantized in mode dq:

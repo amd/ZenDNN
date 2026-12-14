@@ -76,6 +76,7 @@ status_t acquire_native_weight(const native_weight_ref_t &ref,
     raw.transB = transB;
     raw.pack_nr = pack_nr;
     raw.aocl_blocked = ref.aocl_blocked;
+    raw.library_buffer = ref.library_buffer;
     native_layout_t layout;
     const status_t st = get_native_layout(raw, ref.weight_cache_mode,
             ref.capacity_bytes, num_threads, layout, &ref.image);

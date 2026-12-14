@@ -74,13 +74,15 @@ struct native_int8_params_t {
     /// the call's products (M * N * K) are at least 30 Mi per thread (the
     /// rewrite is one more pass over the source); never elsewhere.
     int u8_src = -1;
-    /// int8_dq_fuse: where a call that quantizes a bf16 / f32 source per
-    /// token to s8 quantizes it (native_int8_dq_t): 0 in a pass before its
-    /// tile region; 1 in the region, each worker the whole source into
-    /// buffers of its own before its units; 2 in the region, every thread a
-    /// share of the rows into the call's buffers, then one barrier before
-    /// any unit; -1: 2.  Only a call of 2 to dq_fuse_max_m rows on the
-    /// routes the region quantizes for
+    /// int8_dq_fuse: where a call that quantizes a bf16 / f32 source with a
+    /// quantizer of the region (kNativeSrcQuants: to s8 per token or per
+    /// group, to u8 per token), quantizes it
+    /// (native_int8_dq_t): 0 in a pass before its tile region; 1 in the
+    /// region, each worker the whole source into buffers of its own before
+    /// its units; 2 in the region, every thread a share of the source (rows,
+    /// or groups of a source scaled per group) into the call's buffers, then
+    /// one barrier before any unit; -1: 2.  Only a call of 2 to
+    /// dq_fuse_max_m rows on the routes the region quantizes for
     /// (native_int8_plan_t::dq); the others quantize first.  Every value
     /// gives the bits of the pass.
     int dq_fuse = -1;
@@ -134,9 +136,10 @@ inline constexpr native_key_entry_t kNativeInt8Keys[] = {
         {81,
                 {"int8_u8_src", native_key_type_t::int32, -1, 1, 1, false,
                         kNativeKeyPerChannel}},
-        // Where a call quantizes a bf16 / f32 source per token, for the
-        // per-channel s8 calls and the s4 calls (per group) alike; -1: each
-        // by its rule.
+        // Where a call quantizes a bf16 / f32 source with a quantizer of the
+        // region, for the calls of every INT8 route alike, GGML formats
+        // included;
+        // -1: each by its rule.
         {86, {"int8_dq_fuse", native_key_type_t::int32, -1, 2, 1, false}},
         {87,
                 {"int8_dq_fuse_max_m", native_key_type_t::int32, -1,

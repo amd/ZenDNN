@@ -222,17 +222,13 @@ void native_note_default_route(const char *reason);
 ///
 /// quiet: the call is one tile of a batched call (bmm_native_execute), which
 /// logs the one line of the batched call itself: the tile logs none.
-/// handback_reason receives the reason when the call is handed back.  When
-/// report_handback is false that hand-back emits no default-route warning;
-/// the caller must report the terminal refusal itself.
 bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         int K, float alpha, const void *src, int lda, const void *weight,
         int ldb, const void *bias, float beta, void *dst, int ldc,
         bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const matmul_batch_params_t *batch = nullptr, bool quiet = false,
-        const char **handback_reason = nullptr, bool report_handback = true);
+        const matmul_batch_params_t *batch = nullptr, bool quiet = false);
 
 /// What native_layout_matmul does with the call, without running it and
 /// without a log line: false when the call is not the native BRGEMM's (or

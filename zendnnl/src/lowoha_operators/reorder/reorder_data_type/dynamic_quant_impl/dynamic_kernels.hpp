@@ -46,6 +46,14 @@ void dynamic_per_group_quant_bf16_s8_native(const uint16_t *src, int8_t *dst,
         float *scales, int64_t M, int64_t K, int64_t G);
 void dynamic_per_group_quant_f32_s8_native(const float *src, int8_t *dst,
         float *scales, int64_t M, int64_t K, int64_t G);
+// Their groups begin .. end of the {M, G} grid (group g of row m is m * G +
+// g), src, dst and scales those of row 0, on the calling thread: the share of
+// the work each thread of the kernels above runs.
+void dynamic_per_group_quant_bf16_s8_native_tasks(const uint16_t *src,
+        int8_t *dst, float *scales, int64_t K, int64_t G, int64_t begin,
+        int64_t end);
+void dynamic_per_group_quant_f32_s8_native_tasks(const float *src, int8_t *dst,
+        float *scales, int64_t K, int64_t G, int64_t begin, int64_t end);
 void dynamic_per_group_quant_f16_s8_native(const uint16_t *src, int8_t *dst,
         float *scales, int64_t M, int64_t K, int64_t G);
 void dynamic_per_group_quant_bf16_u8_native(const uint16_t *src, uint8_t *dst,

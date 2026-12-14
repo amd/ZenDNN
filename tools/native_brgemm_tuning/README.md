@@ -180,7 +180,7 @@ The checks that hold the families apart:
    decode: half of L1 where the weight fits the L2 of the plan's threads,
    one L2 a physical core, and the source rows of its row block fit one L2,
    else 125 percent of it, F16_PH tiles of two blocks from `f16_wide_min_m`
-   rows, the quantization of a source quantized per token in the tile region
+   rows, the quantization of a source quantized per token or per group in the tile region
    from 2 to 256 rows, see The quantization of the source), then the cost model's choice (`cost_model`, its margin
    `cm_gain_pct` and its inputs `cm_*`, the hardware ones derived from the L3
    domain unless set), and under the same switch a rule the model does not
@@ -503,24 +503,29 @@ gain at these sizes.
 
 ## The quantization of the source
 
-A call that quantizes a bf16 or f32 source per token to s8 (DA8W8 over an s8
-weight with per-channel scales, DA8W4 over an s4 weight in groups or of one
-group over K) quantizes it in a pass before its tile region, which opens
-regions of its own, or in the tile region itself. Where is a field of the
+A call that quantizes a bf16 or f32 source to s8, per token or per group of
+its groups (DA8W8 over an s8 weight with per-channel or per-group scales,
+DA8W4 over an s4 weight in groups or of one group over K, and a GGML weight,
+Q4_0, Q8_0 or Q4_K, whose source llama.cpp scales per group of 32), or to u8
+with a zero point per token (DA8W8 over an s8 weight with per-channel
+scales) quantizes it in a pass before its tile region, which opens regions of its
+own, or in the tile region itself. Where is a field of the
 plan (`int8_dq`: `separate`, `worker` or `shared`, in the plan dump as
 `dq=`), and every mode gives the bits of the others:
 
 | Key | What it sets | -1 |
 |---|---|---|
-| `int8_dq_fuse` | 0: the pass before the region. 1: each worker of the region quantizes the whole source into buffers of its own before its units. 2: every thread of the region quantizes a share of the rows into the call's buffers, then the threads meet at one barrier before any unit. | 2 |
+| `int8_dq_fuse` | 0: the pass before the region. 1: each worker of the region quantizes the whole source into buffers of its own before its units. 2: every thread of the region quantizes a share of the source (rows, or groups of a source scaled per group) into the call's buffers, then the threads meet at one barrier before any unit. | 2 |
 | `int8_dq_fuse_max_m` | The most rows of a call whose region quantizes its source; 0: none. | 256 |
 
-A call of one row (the GEMV kernels), a transposed source, a per-group s8
-weight and a GGML weight quantize first at any setting, as does a call
-whose source the region cannot take (a scale other than one per row, a
-zero point, rows other than K apart, a tile of a batched call, a call
-inside a parallel region, the u8 view of a per-channel plan) or whose
-buffers find no memory. The plan line names the mode each call took
+A call of one row (the GEMV kernels) and a transposed source quantize first
+at any setting, as does a call whose source the region cannot take (a
+scale per tensor, a source zero point buffer of a quantization to s8, a
+quantization to u8 off the per-channel routes, rows other than K apart,
+a tile of a batched call, a call inside a parallel region, the u8 view of
+a per-channel plan of a quantization to s8) or whose buffers find no
+memory; a source quantized to u8, with a zero point a row, the
+per-channel tiles read as it is, the u8 view or not. The plan line names the mode each call took
 (`int8_dq=`): the plan's, or `separate` where the region could not. By
 the rule a call of 2 to 256 rows quantizes in shares (`shared`): on 32
 and 64 threads it ran as fast as the pass or faster at every M up to 512,

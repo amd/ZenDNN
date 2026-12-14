@@ -224,24 +224,27 @@ status_t reorder_quantize_source(const matmul_params &params, const void *rows,
     return st;
 }
 
-bool allocate_quant_buffers(
-        size_t row_bytes, size_t scale_bytes, native_quant_buffers_t &buffers) {
+bool allocate_quant_buffers(size_t row_bytes, size_t scale_bytes,
+        size_t zp_bytes, native_quant_buffers_t &buffers) {
     reorder_quant_buffers_t held;
     if (!held.ensure_src(row_bytes)
-            || (scale_bytes != 0 && !held.ensure_scale(scale_bytes)))
+            || (scale_bytes != 0 && !held.ensure_scale(scale_bytes))
+            || (zp_bytes != 0 && !held.ensure_zp(zp_bytes)))
         return false;
     native_quant_buffers_t made;
     made.rows = std::exchange(held.src_buf, nullptr);
     made.scales = std::exchange(held.scale_buf, nullptr);
-    held.src_cap = held.scale_cap = 0;
+    made.zero_points = std::exchange(held.zp_buf, nullptr);
+    held.src_cap = held.scale_cap = held.zp_cap = 0;
     buffers = std::move(made);
     return true;
 }
 
-bool per_token_kernels_quantize(const matmul_params &params) {
+bool row_kernels_quantize(const matmul_params &params) {
     const int32_t algo = reorder::get_dynamic_quant_algo_override();
     return is_dynamic_quant_config(params)
-            && params.dtypes.compute == data_type_t::s8
+            && (params.dtypes.compute == data_type_t::s8
+                    || params.dtypes.compute == data_type_t::u8)
             && reorder::reorder_native_isa_available()
             && (algo == 0 || algo == 1);
 }
@@ -259,6 +262,32 @@ void quantize_rows_per_token(const void *src, data_type_t src_dt, int rows,
                     static_cast<const float *>(src) + m * k, dst + m * k,
                     scale + m, 1, K);
     }
+}
+
+void quantize_rows_per_token_u8(const void *src, data_type_t src_dt, int rows,
+        int K, uint8_t *dst, float *scale, int32_t *zp) {
+    const size_t k = static_cast<size_t>(K);
+    for (int m = 0; m < rows; ++m) {
+        if (src_dt == data_type_t::bf16)
+            reorder::dynamic_per_token_quant_bf16_u8_native(
+                    static_cast<const uint16_t *>(src) + m * k, dst + m * k,
+                    scale + m, zp + m, 1, K);
+        else
+            reorder::dynamic_per_token_quant_f32_u8_native(
+                    static_cast<const float *>(src) + m * k, dst + m * k,
+                    scale + m, zp + m, 1, K);
+    }
+}
+
+void quantize_groups(const void *src, data_type_t src_dt, int K, int groups,
+        int64_t g0, int64_t g1, int8_t *dst, float *scale) {
+    if (src_dt == data_type_t::bf16)
+        reorder::dynamic_per_group_quant_bf16_s8_native_tasks(
+                static_cast<const uint16_t *>(src), dst, scale, K, groups, g0,
+                g1);
+    else
+        reorder::dynamic_per_group_quant_f32_s8_native_tasks(
+                static_cast<const float *>(src), dst, scale, K, groups, g0, g1);
 }
 
 std::string post_op_names_text(const matmul_params &params) {

@@ -567,7 +567,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         matmul_gated_act_t gated_act, const matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
         const char *&reason, const matmul_batch_params_t *batch, bool quiet,
-        bool report_handback, native_matrix_tiles_t *prepared = nullptr) {
+        native_matrix_tiles_t *prepared = nullptr) {
     const matmul_algo_t requested_algo
             = native_brgemm_requested_algo(params, batch_count);
     // A native prepack is checked by this route whatever else the call carries
@@ -653,7 +653,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
         // on it, and says so itself when it does not.
         if (!CheckOnly && process_native
                 && params.lowoha_algo == matmul_algo_t::none && batch_count != 1
-                && !native_bmm_selected(params) && report_handback)
+                && !native_bmm_selected(params))
             note_default_route("a batched call");
         return false;
     }
@@ -689,6 +689,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
             || (in_place && aocl_prepacked_weight(params));
     ref.prepacked = source == native_source_t::prepacked;
     ref.capacity_bytes = params.wei_buffer_capacity_bytes;
+    ref.library_buffer = native_ggml_unpacked(params);
 
     // A concurrent first call may have rewritten the buffer since it was
     // classified; then no other route may read it either.  A call that does
@@ -704,8 +705,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
     if (reason != nullptr
             && (!requested || (out_of_scope(status) && hands_back()))
             && !image_now()) {
-        if (requested && !CheckOnly && report_handback)
-            note_default_route(reason);
+        if (requested && !CheckOnly) note_default_route(reason);
         return false;
     }
     std::string error_text;
@@ -747,8 +747,7 @@ ZENDNNL_ALWAYS_INLINE inline bool take_call(char layout, bool transA,
             reason = why != nullptr ? why : kernel_status_text(status);
             if (out_of_scope(status) && !image
                     && (!requested || hands_back())) {
-                if (requested && !CheckOnly && report_handback)
-                    note_default_route(reason);
+                if (requested && !CheckOnly) note_default_route(reason);
                 return false;
             }
             if (image) {
@@ -847,15 +846,12 @@ bool native_layout_matmul(char layout, bool transA, bool transB, int M, int N,
         bool is_weights_const, int batch_count, int num_threads,
         matmul_gated_act_t gated_act, matmul_params &params,
         zendnnl::profile::profiler_t *profiler, status_t &status,
-        const matmul_batch_params_t *batch, bool quiet,
-        const char **handback_reason, bool report_handback) {
+        const matmul_batch_params_t *batch, bool quiet) {
     const char *reason = nullptr;
-    const bool taken = take_call<false>(layout, transA, transB, M, N, K, alpha,
-            src, lda, weight, ldb, bias, beta, dst, ldc, is_weights_const,
-            batch_count, num_threads, gated_act, params, profiler, status,
-            reason, batch, quiet, report_handback);
-    if (handback_reason != nullptr) *handback_reason = taken ? nullptr : reason;
-    return taken;
+    return take_call<false>(layout, transA, transB, M, N, K, alpha, src, lda,
+            weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
+            num_threads, gated_act, params, profiler, status, reason, batch,
+            quiet);
 }
 
 void native_note_default_route(const char *reason) {
@@ -871,7 +867,7 @@ bool native_layout_check(char layout, bool transA, bool transB, int M, int N,
     return take_call<true>(layout, transA, transB, M, N, K, alpha, src, lda,
             weight, ldb, bias, beta, dst, ldc, is_weights_const, batch_count,
             num_threads, gated_act, params, nullptr, status, reason, nullptr,
-            false, true);
+            false);
 }
 
 bool native_layout_prepare(native_matrix_tiles_t &tiles, char layout,
@@ -885,7 +881,7 @@ bool native_layout_prepare(native_matrix_tiles_t &tiles, char layout,
             src, lda, weight, N, bias, beta, dst, ldc,
             /*is_weights_const=*/true, /*batch_count=*/1, /*num_threads=*/1,
             matmul_gated_act_t::none, params, nullptr, status, reason, nullptr,
-            /*quiet=*/false, /*report_handback=*/true, &tiles);
+            /*quiet=*/false, &tiles);
     return taken && status == status_t::success && tiles.ready();
 }
 

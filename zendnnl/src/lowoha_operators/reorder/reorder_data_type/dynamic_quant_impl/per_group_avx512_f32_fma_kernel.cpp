@@ -399,74 +399,76 @@ static inline void quant_one_group_bf16_s8(const uint16_t *grp_src,
 //==============================================================================
 
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
-void dynamic_per_group_quant_f32_s8_native(const float *src, int8_t *dst,
-        float *scales, int64_t M, int64_t K, int64_t G) {
-    if (M <= 0 || K <= 0 || G <= 0 || (K % G) != 0) return;
+void dynamic_per_group_quant_f32_s8_native_tasks(const float *src, int8_t *dst,
+        float *scales, int64_t K, int64_t G, int64_t begin, int64_t end) {
+    if (K <= 0 || G <= 0 || (K % G) != 0) return;
 
     const int64_t group_size = K / G;
-    const int64_t total_groups = M * G;
     const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
     const __m512 vinf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
 
-    zendnnl_parallel_for(0, total_groups, 1,
-            [&](int64_t begin, int64_t end)
-                    ZENDNNL_TARGET("avx512f,avx512bw,avx512vl") {
-        for (int64_t task = begin; task < end; ++task) {
-            const int64_t m = task / G;
-            const int64_t g = task - m * G;
-            const int64_t offset = m * K + g * group_size;
-            const float *grp_src = src + offset;
-            int8_t *grp_dst = dst + offset;
+    for (int64_t task = begin; task < end; ++task) {
+        const int64_t m = task / G;
+        const int64_t g = task - m * G;
+        const int64_t offset = m * K + g * group_size;
+        const float *grp_src = src + offset;
+        int8_t *grp_dst = dst + offset;
 
-            auto load_f32 = [&](int64_t j) ZENDNNL_TARGET(
-                                    "avx512f,avx512bw,avx512vl") {
-                return _mm512_loadu_ps(grp_src + j);
-            };
+        auto load_f32
+                = [&](int64_t j) ZENDNNL_TARGET("avx512f,avx512bw,avx512vl") {
+            return _mm512_loadu_ps(grp_src + j);
+        };
 
-            float absmax = group_absmax(load_f32, group_size, abs_mask, vinf);
-            int64_t j = group_size & ~int64_t {15};
-            for (; j < group_size; ++j) {
-                if (std::isfinite(grp_src[j]))
-                    absmax = std::max(absmax, std::abs(grp_src[j]));
-            }
-
-            float scale;
-            compute_symmetric_scale_pg(absmax, scale);
-            scales[task] = scale;
-
-            const __m512 vscale = _mm512_set1_ps(scale);
-            const bool cl_ok = (reinterpret_cast<uintptr_t>(grp_dst) & 63) == 0;
-
-            j = 0;
-            for (; j + 63 < group_size; j += 64) {
-                __m512i r0 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j), vscale));
-                __m512i r1 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 16), vscale));
-                __m512i r2 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 32), vscale));
-                __m512i r3 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 48), vscale));
-                store_4x16_s8_pg(grp_dst + j, _mm512_cvtepi32_epi8(r0),
-                        _mm512_cvtepi32_epi8(r1), _mm512_cvtepi32_epi8(r2),
-                        _mm512_cvtepi32_epi8(r3), cl_ok);
-            }
-            for (; j + 15 < group_size; j += 16) {
-                __m512i r = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j), vscale));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(grp_dst + j),
-                        _mm512_cvtepi32_epi8(r));
-            }
-            for (; j < group_size; ++j) {
-                if (!std::isfinite(grp_src[j])) {
-                    grp_dst[j] = 0;
-                    continue;
-                }
-                int32_t q = static_cast<int32_t>(
-                        std::nearbyint(grp_src[j] / scale));
-                grp_dst[j] = static_cast<int8_t>(q);
-            }
+        float absmax = group_absmax(load_f32, group_size, abs_mask, vinf);
+        int64_t j = group_size & ~int64_t {15};
+        for (; j < group_size; ++j) {
+            if (std::isfinite(grp_src[j]))
+                absmax = std::max(absmax, std::abs(grp_src[j]));
         }
+
+        float scale;
+        compute_symmetric_scale_pg(absmax, scale);
+        scales[task] = scale;
+
+        const __m512 vscale = _mm512_set1_ps(scale);
+        const bool cl_ok = (reinterpret_cast<uintptr_t>(grp_dst) & 63) == 0;
+
+        j = 0;
+        for (; j + 63 < group_size; j += 64) {
+            __m512i r0 = _mm512_cvtps_epi32(_mm512_div_ps(load_f32(j), vscale));
+            __m512i r1 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 16), vscale));
+            __m512i r2 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 32), vscale));
+            __m512i r3 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 48), vscale));
+            store_4x16_s8_pg(grp_dst + j, _mm512_cvtepi32_epi8(r0),
+                    _mm512_cvtepi32_epi8(r1), _mm512_cvtepi32_epi8(r2),
+                    _mm512_cvtepi32_epi8(r3), cl_ok);
+        }
+        for (; j + 15 < group_size; j += 16) {
+            __m512i r = _mm512_cvtps_epi32(_mm512_div_ps(load_f32(j), vscale));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(grp_dst + j),
+                    _mm512_cvtepi32_epi8(r));
+        }
+        for (; j < group_size; ++j) {
+            if (!std::isfinite(grp_src[j])) {
+                grp_dst[j] = 0;
+                continue;
+            }
+            int32_t q
+                    = static_cast<int32_t>(std::nearbyint(grp_src[j] / scale));
+            grp_dst[j] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+void dynamic_per_group_quant_f32_s8_native(const float *src, int8_t *dst,
+        float *scales, int64_t M, int64_t K, int64_t G) {
+    if (M <= 0 || K <= 0 || G <= 0 || (K % G) != 0) return;
+    zendnnl_parallel_for(0, M * G, 1, [&](int64_t begin, int64_t end) {
+        dynamic_per_group_quant_f32_s8_native_tasks(
+                src, dst, scales, K, G, begin, end);
     });
 }
 
@@ -504,77 +506,80 @@ void dynamic_per_group_quant_f32_s8_native(const float *src, int8_t *dst,
 //==============================================================================
 
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl")
-void dynamic_per_group_quant_bf16_s8_native(const uint16_t *src, int8_t *dst,
-        float *scales, int64_t M, int64_t K, int64_t G) {
-    if (M <= 0 || K <= 0 || G <= 0 || (K % G) != 0) return;
+void dynamic_per_group_quant_bf16_s8_native_tasks(const uint16_t *src,
+        int8_t *dst, float *scales, int64_t K, int64_t G, int64_t begin,
+        int64_t end) {
+    if (K <= 0 || G <= 0 || (K % G) != 0) return;
 
     const int64_t group_size = K / G;
-    const int64_t total_groups = M * G;
     const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
     const __m512 vinf = _mm512_set1_ps(std::numeric_limits<float>::infinity());
 
-    zendnnl_parallel_for(0, total_groups, 1,
-            [&](int64_t begin, int64_t end)
-                    ZENDNNL_TARGET("avx512f,avx512bw,avx512vl") {
-        for (int64_t task = begin; task < end; ++task) {
-            const int64_t m = task / G;
-            const int64_t g = task - m * G;
-            const int64_t offset = m * K + g * group_size;
-            const uint16_t *grp_src = src + offset;
-            int8_t *grp_dst = dst + offset;
+    for (int64_t task = begin; task < end; ++task) {
+        const int64_t m = task / G;
+        const int64_t g = task - m * G;
+        const int64_t offset = m * K + g * group_size;
+        const uint16_t *grp_src = src + offset;
+        int8_t *grp_dst = dst + offset;
 
-            auto load_f32 = [&](int64_t j) ZENDNNL_TARGET(
-                                    "avx512f,avx512bw,avx512vl") {
-                return bf16x16_to_f32_pg(_mm256_loadu_si256(
-                        reinterpret_cast<const __m256i *>(grp_src + j)));
-            };
+        auto load_f32
+                = [&](int64_t j) ZENDNNL_TARGET("avx512f,avx512bw,avx512vl") {
+            return bf16x16_to_f32_pg(_mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(grp_src + j)));
+        };
 
-            float absmax = group_absmax(load_f32, group_size, abs_mask, vinf);
-            int64_t j = group_size & ~int64_t {15};
-            for (; j < group_size; ++j) {
-                float v = common::bfloat16_t::bf16_to_f32_val(
-                        static_cast<int16_t>(grp_src[j]));
-                if (std::isfinite(v)) absmax = std::max(absmax, std::abs(v));
-            }
-
-            float scale;
-            compute_symmetric_scale_pg(absmax, scale);
-            scales[task] = scale;
-
-            const __m512 vscale = _mm512_set1_ps(scale);
-            const bool cl_ok = (reinterpret_cast<uintptr_t>(grp_dst) & 63) == 0;
-
-            j = 0;
-            for (; j + 63 < group_size; j += 64) {
-                __m512i r0 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j), vscale));
-                __m512i r1 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 16), vscale));
-                __m512i r2 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 32), vscale));
-                __m512i r3 = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j + 48), vscale));
-                store_4x16_s8_pg(grp_dst + j, _mm512_cvtepi32_epi8(r0),
-                        _mm512_cvtepi32_epi8(r1), _mm512_cvtepi32_epi8(r2),
-                        _mm512_cvtepi32_epi8(r3), cl_ok);
-            }
-            for (; j + 15 < group_size; j += 16) {
-                __m512i r = _mm512_cvtps_epi32(
-                        _mm512_div_ps(load_f32(j), vscale));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(grp_dst + j),
-                        _mm512_cvtepi32_epi8(r));
-            }
-            for (; j < group_size; ++j) {
-                float v = common::bfloat16_t::bf16_to_f32_val(
-                        static_cast<int16_t>(grp_src[j]));
-                if (!std::isfinite(v)) {
-                    grp_dst[j] = 0;
-                    continue;
-                }
-                int32_t q = static_cast<int32_t>(std::nearbyint(v / scale));
-                grp_dst[j] = static_cast<int8_t>(q);
-            }
+        float absmax = group_absmax(load_f32, group_size, abs_mask, vinf);
+        int64_t j = group_size & ~int64_t {15};
+        for (; j < group_size; ++j) {
+            float v = common::bfloat16_t::bf16_to_f32_val(
+                    static_cast<int16_t>(grp_src[j]));
+            if (std::isfinite(v)) absmax = std::max(absmax, std::abs(v));
         }
+
+        float scale;
+        compute_symmetric_scale_pg(absmax, scale);
+        scales[task] = scale;
+
+        const __m512 vscale = _mm512_set1_ps(scale);
+        const bool cl_ok = (reinterpret_cast<uintptr_t>(grp_dst) & 63) == 0;
+
+        j = 0;
+        for (; j + 63 < group_size; j += 64) {
+            __m512i r0 = _mm512_cvtps_epi32(_mm512_div_ps(load_f32(j), vscale));
+            __m512i r1 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 16), vscale));
+            __m512i r2 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 32), vscale));
+            __m512i r3 = _mm512_cvtps_epi32(
+                    _mm512_div_ps(load_f32(j + 48), vscale));
+            store_4x16_s8_pg(grp_dst + j, _mm512_cvtepi32_epi8(r0),
+                    _mm512_cvtepi32_epi8(r1), _mm512_cvtepi32_epi8(r2),
+                    _mm512_cvtepi32_epi8(r3), cl_ok);
+        }
+        for (; j + 15 < group_size; j += 16) {
+            __m512i r = _mm512_cvtps_epi32(_mm512_div_ps(load_f32(j), vscale));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(grp_dst + j),
+                    _mm512_cvtepi32_epi8(r));
+        }
+        for (; j < group_size; ++j) {
+            float v = common::bfloat16_t::bf16_to_f32_val(
+                    static_cast<int16_t>(grp_src[j]));
+            if (!std::isfinite(v)) {
+                grp_dst[j] = 0;
+                continue;
+            }
+            int32_t q = static_cast<int32_t>(std::nearbyint(v / scale));
+            grp_dst[j] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+void dynamic_per_group_quant_bf16_s8_native(const uint16_t *src, int8_t *dst,
+        float *scales, int64_t M, int64_t K, int64_t G) {
+    if (M <= 0 || K <= 0 || G <= 0 || (K % G) != 0) return;
+    zendnnl_parallel_for(0, M * G, 1, [&](int64_t begin, int64_t end) {
+        dynamic_per_group_quant_bf16_s8_native_tasks(
+                src, dst, scales, K, G, begin, end);
     });
 }
 

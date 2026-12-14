@@ -23,6 +23,7 @@
 
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_engine.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_format_desc.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -176,6 +177,12 @@ inline bool native_engine_offered(
 /// Detected once per process, on first use: by the layout rule, a native
 /// BRGEMM plan or a tuning file.
 const native_hw_t &native_hw();
+
+/// While hidden, native_hw() reports no isa (other than base), as on a CPU
+/// without it: the layout rule refuses the calls whose kernels need it
+/// (isa_unsupported).  Shown again, it reports the CPU's.  For tests;
+/// between calls.
+void native_hide_isa(native_isa_t isa, bool hidden);
 
 /// What the native BRGEMM plan reads on hw: hw.uarch with l3_domain_bytes 0
 /// when the CPU reports no L3, where the plan has no L3, and the topology of

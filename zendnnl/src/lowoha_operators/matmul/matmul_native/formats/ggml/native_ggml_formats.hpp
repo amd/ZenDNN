@@ -168,6 +168,19 @@ inline bool native_ggml_dense_native(const matmul_params &params) {
     return id != native_ggml_t::none && native_ggml(id).dense_native;
 }
 
+/// Whether a call's weight is the one the unpack made of a GGML pack (its
+/// mark, pack_format_b 0) of a format whose single calls the native BRGEMM
+/// serves: the library's buffer, sized for the native image
+/// (ggml_unpack_weight_capacity), which weight cache mode 2 rewrites in
+/// place whatever its storage format's cache rule.  A call over it that the
+/// native BRGEMM hands back reads it while it holds no image; over an image,
+/// which no other route reads, the call fails.
+inline bool native_ggml_unpacked(const matmul_params &params) {
+    if (params.packing.pack_format_b != 0) return false;
+    const native_ggml_t id = native_ggml_of(params, params.dtypes.wei);
+    return id != native_ggml_t::none && native_ggml(id).dense_native;
+}
+
 /// Bytes of a pack of GGML format id, which is not none, of N columns over K
 /// (K, N >= 1): ceil(K / block_k) blocks of block_bytes per column.
 constexpr size_t native_ggml_pack_bytes(native_ggml_t id, int K, int N) {

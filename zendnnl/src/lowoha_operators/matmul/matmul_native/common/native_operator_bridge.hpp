@@ -111,25 +111,40 @@ status_t reorder_quantize_source(const matmul_params &params, const void *rows,
 
 /// The buffers reorder_quantize_source allocates for the source it
 /// quantizes, allocated as it allocates them: row_bytes for the quantized
-/// rows and, unless 0, scale_bytes for their scales, which then belong to
-/// buffers.  False, buffers as they were, without memory for them.
-bool allocate_quant_buffers(
-        size_t row_bytes, size_t scale_bytes, native_quant_buffers_t &buffers);
+/// rows and, each unless 0, scale_bytes for their scales and zp_bytes for
+/// their zero points, which then belong to buffers.  False, buffers as they
+/// were, without memory for them.
+bool allocate_quant_buffers(size_t row_bytes, size_t scale_bytes,
+        size_t zp_bytes, native_quant_buffers_t &buffers);
 
 /// reorder_quantize_source quantizes the source of a call with params, of
-/// contiguous rows quantized to s8 with a scale per row, on
-/// reorder_direct's fused per-token kernels: a bf16 / f32 source the
-/// quantization takes (is_dynamic_quant_config) to s8, where
+/// contiguous rows quantized to s8 with a scale per row or per group of a
+/// row, or to u8 with a scale and a zero point per row, on reorder_direct's
+/// fused per-token and per-group kernels: a bf16 / f32 source the
+/// quantization takes (is_dynamic_quant_config) to s8 or u8, where
 /// reorder_native_isa_available holds, with ZENDNNL_DYNAMIC_QUANT_ALGO
 /// unset, 0 or 1.
-bool per_token_kernels_quantize(const matmul_params &params);
+bool row_kernels_quantize(const matmul_params &params);
 
-/// Those kernels' quantization of the rows rows of K values of src_dt (bf16
-/// or f32) at src, K apart, into s8 rows K apart at dst, the f32 scale of
-/// row m at scale[m]: a row at a time on the calling thread, which opens no
-/// parallel region.
+/// The per-token kernels' quantization of the rows rows of K values of
+/// src_dt (bf16 or f32) at src, K apart, into s8 rows K apart at dst, the
+/// f32 scale of row m at scale[m]: a row at a time on the calling thread,
+/// which opens no parallel region.
 void quantize_rows_per_token(const void *src, data_type_t src_dt, int rows,
         int K, int8_t *dst, float *scale);
+
+/// As quantize_rows_per_token, asymmetric: into u8 rows, with the s32 zero
+/// point of row m at zp[m].
+void quantize_rows_per_token_u8(const void *src, data_type_t src_dt, int rows,
+        int K, uint8_t *dst, float *scale, int32_t *zp);
+
+/// The per-group kernels' quantization of groups g0 .. g1 of such rows in
+/// groups groups of K / groups values (groups > 1, dividing K; group g of
+/// row m is m * groups + g), src, dst and scale those of row 0, the f32
+/// scale of group u at scale[u]: on the calling thread, which opens no
+/// parallel region.
+void quantize_groups(const void *src, data_type_t src_dt, int K, int groups,
+        int64_t g0, int64_t g1, int8_t *dst, float *scale);
 
 // ── Log text ────────────────────────────────────────────────────────────
 

@@ -55,15 +55,17 @@ ZENDNNL_ALWAYS_INLINE inline bool native_int8_tile_alpha_beta(
             || decision.scales_after_groups;
 }
 
-/// Where the call of plan p quantizes its source (native_int8_call_t::dq):
-/// in the plan's mode (native_int8_plan_t::dq) where its tile region can
-/// quantize it (native_int8_fuses_dq), else before the region.  For a call
-/// on the tiles that is not a tile of a batched call.
+/// Where the call of plan p, of decision, quantizes its source
+/// (native_int8_call_t::dq): in the plan's mode (native_int8_plan_t::dq)
+/// where its tile region can quantize it (native_int8_fuses_dq), else
+/// before the region.  For a call on the tiles that is not a tile of a
+/// batched call.
 ZENDNNL_ALWAYS_INLINE inline native_int8_dq_t native_int8_dq(
-        const native_execute_call_t &c, const native_plan_t &p) {
+        const native_execute_call_t &c, const native_int8_decision_t &decision,
+        const native_plan_t &p) {
     if (p.int8.dq == native_int8_dq_t::separate
-            || !native_int8_fuses_dq(
-                    c.desc, c.params, p.route, p.int8.src_u8 && !p.gemv))
+            || !native_int8_fuses_dq(c.desc, c.params, p.route,
+                    p.int8.src_u8 && !p.gemv, decision.groups))
         return native_int8_dq_t::separate;
     return p.int8.dq;
 }

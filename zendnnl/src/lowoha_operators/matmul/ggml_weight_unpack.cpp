@@ -31,6 +31,7 @@
 #include "ggml_weight_unpack.hpp"
 #include "lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/formats/ggml/native_ggml_formats.hpp"
 #if ZENDNNL_DEPENDS_AOCLDLP
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
@@ -298,17 +299,14 @@ uint8_t ggml_block_mark(int ggml_type) {
 
 // Bytes of the native BRGEMM's image of an N x K weight of the GGML format of
 // mark, stored as wei: the layout of its storage format where the native
-// BRGEMM serves the format's single calls and rewrites its storage format's
-// weights in place (native_ggml_desc_t::dense_native and the storage
-// format's cache.in_place); 0 for any other format or a weight the layout
-// does not hold.
+// BRGEMM serves the format's single calls (native_ggml_desc_t::dense_native),
+// which rewrites the unpack's buffer in place (native_ggml_unpacked); 0 for
+// any other format or a weight the layout does not hold.
 size_t ggml_native_image_bytes(
         uint8_t mark, data_type_t wei, int64_t N, int64_t K) {
     const native::native_ggml_t id = native::native_ggml_of(mark, wei);
     if (id == native::native_ggml_t::none) return 0;
-    const native::native_ggml_desc_t &g = native::native_ggml(id);
-    if (!g.dense_native || !native::native_format(g.storage).cache.in_place)
-        return 0;
+    if (!native::native_ggml(id).dense_native) return 0;
     if (N < 1 || K < 1 || N > std::numeric_limits<int>::max()
             || K > std::numeric_limits<int>::max())
         return 0;
@@ -846,10 +844,11 @@ int ggml_unpack_weight_buffer(const void *weight_data, int ggml_type,
 // Out-of-place GGML unpack: cache the raw weight (Q8_0 s8 or Q4 packed s4)
 // plus {K/32, N} scales and hand that buffer back UN-reordered (mem_format
 // 'n', pack_format_b cleared).  This function never reorders.  The buffer has
-// capacity for the blocked image used by the default route; native callers
-// cap their cache mode so their separately cached layout cannot overwrite this
-// shared raw representation.  Scales sit past the image capacity.  The packed
-// GGML allocation from the caller (often read-only) is never written.
+// capacity for the images of the default route and of the native BRGEMM
+// (ggml_weight_capacity), which rewrites it in place under a process-wide
+// blocked native mode (native_ggml_unpacked).  Scales sit past the image
+// capacity.  The packed GGML allocation from the
+// caller (often read-only) is never written.
 // n_tile_execute still reorders each N-tile from the raw bytes while the buffer
 // remains unreordered (`execute_tile` caps its tile WC to out-of-place).
 static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
@@ -884,6 +883,31 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
     if (!cached_buffer) {
         apilog_info("GGML raw unpack cache miss: N=", N, ", K=", K,
                 keep_packed_s4 ? " dtype=s4" : " dtype=s8");
+        // Only a miss reads the pack.  Its blocks are held while they are
+        // read, as those of a call handed to the default route are, and a
+        // pack whose blocks hold an image the native BRGEMM rewrote in place
+        // is not read.
+        native::native_weight_raw_hold_t pack_hold;
+        native::native_image_check_t found;
+        const size_t pack_bytes = native::native_ggml_pack_bytes(
+                native::native_ggml_of(ggml_block_mark(ggml_type),
+                        keep_packed_s4 ? data_type_t::s4 : data_type_t::s8),
+                K, N);
+        switch (pack_hold.hold(weight, pack_bytes, pack_bytes, &found)) {
+            case native::native_raw_read_t::done: break;
+            case native::native_raw_read_t::image:
+                log_error("GGML packed weights are not read: ",
+                        native::native_image_refusal(found),
+                        "; the image recorded at ", found.record, ", ",
+                        found.record_bytes,
+                        " bytes; no other route reads a buffer it rewrote");
+                return status_t::failure;
+            default:
+                log_error(
+                        "GGML packed weights: no memory to hold the pack "
+                        "while it is read");
+                return status_t::failure;
+        }
         // Canonical [ weight capacity | bf16 scales ] buffer.  Q4_0 stays
         // packed signed s4; Q8_0 is native s8.  Either layout is the raw
         // per-group weight the N-tile DLP path reorders, with enough room

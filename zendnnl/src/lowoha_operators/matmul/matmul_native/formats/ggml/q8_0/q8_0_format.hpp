@@ -27,10 +27,10 @@ namespace native {
 
 /// GGML Q8_0: blocks of 32 values of K (an fp16 scale and 32 bytes of
 /// values), unpacked to the s8 format with one bf16 weight scale per block;
-/// its single calls unpack on the default route.
+/// the native BRGEMM serves its single calls.
 inline constexpr native_ggml_desc_t kNativeQ8_0Format = {native_ggml_t::q8_0,
         "q8_0", native_format_t::s8, kGgmlTypeQ8_0,
-        {32, 34, 32, native_scale_t::bf16, native_offset_t::none}, false};
+        {32, 34, 32, native_scale_t::bf16, native_offset_t::none}, true};
 
 static_assert(static_cast<int>(native_ggml_t::q8_0) == 2,
         "tuning files hold the id of Q8_0 (the rule feature ggml)");

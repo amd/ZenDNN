@@ -284,74 +284,99 @@ constexpr size_t whole_lines(size_t n) {
     return (n + 63) & ~size_t {63};
 }
 
-/// Rows m0 .. m1 of the source of a call whose tile region quantizes it
-/// (native_int8_call_t::dq), quantized as the quantizer quantizes them:
-/// row m into rows + m * lda, its scale rounded to dq_scale_dt and read back
-/// into scale[m] as a tile reads a scale the quantizer stored, and the
-/// rounded scale into out[m] in dq_scale_dt when out is set (scale may be
-/// out, of f32).
-void quantize_rows(const native_int8_call_t &call, int m0, int m1,
-        uint8_t *rows, float *scale, void *out) {
-    if (m0 >= m1) return;
-    const size_t K = static_cast<size_t>(call.lda);
-    const size_t esz = call.dq_src_dt == data_type_t::bf16 ? 2 : 4;
-    quantize_rows_per_token(
-            static_cast<const uint8_t *>(call.dq_src) + m0 * K * esz,
-            call.dq_src_dt, m1 - m0, call.lda,
-            reinterpret_cast<int8_t *>(rows) + m0 * K, scale + m0);
-    for (int m = m0; m < m1; ++m) {
+/// Units u0 .. u1 of the source of a call whose tile region quantizes it
+/// (native_int8_call_t::dq), quantized as the separate pass quantizes them,
+/// with the call's quantizer (a unit: the values of one scale, a row or a
+/// group of one, dq_row_scales a row): into the rows at rows, lda apart,
+/// each unit's scale rounded to dq_scale_dt and read back into scale[u] as
+/// a tile reads a scale the quantizer stored, and the rounded scale into
+/// out[u] in dq_scale_dt when out is set (scale may be out, of f32); the
+/// zero point of a quantizer with zero points into zp[u], and into
+/// zp_out[u] when zp_out is set.
+void quantize_units(const native_int8_call_t &call, int64_t u0, int64_t u1,
+        uint8_t *rows, float *scale, void *out, int32_t *zp, int32_t *zp_out) {
+    if (u0 >= u1) return;
+    native_src_quant(call.dq_quant)
+            .units(call.dq_src, call.dq_src_dt, call.lda, call.dq_row_scales,
+                    u0, u1, rows, scale, zp);
+    if (zp_out != nullptr) std::copy(zp + u0, zp + u1, zp_out + u0);
+    for (int64_t i = u0; i < u1; ++i) {
         if (call.dq_scale_dt == data_type_t::bf16) {
             const uint16_t b = static_cast<uint16_t>(
-                    bfloat16_t::f32_to_bf16_val(scale[m]));
-            if (out != nullptr) static_cast<uint16_t *>(out)[m] = b;
-            scale[m] = static_cast<float>(bfloat16_t::from_bits(b));
+                    bfloat16_t::f32_to_bf16_val(scale[i]));
+            if (out != nullptr) static_cast<uint16_t *>(out)[i] = b;
+            scale[i] = static_cast<float>(bfloat16_t::from_bits(b));
         } else if (call.dq_scale_dt == data_type_t::f16) {
             const uint16_t h
-                    = zendnnl::common::narrow_f32_scale_to_f16(scale[m]);
-            if (out != nullptr) static_cast<uint16_t *>(out)[m] = h;
-            scale[m] = static_cast<float>(float16_t::from_bits(h));
+                    = zendnnl::common::narrow_f32_scale_to_f16(scale[i]);
+            if (out != nullptr) static_cast<uint16_t *>(out)[i] = h;
+            scale[i] = static_cast<float>(float16_t::from_bits(h));
         } else if (out != nullptr) {
-            static_cast<float *>(out)[m] = scale[m];
+            static_cast<float *>(out)[i] = scale[i];
         }
     }
 }
 
 /// Takes the buffers the tile region of call, of at most nt threads,
-/// quantizes its M x K source at src into (native_int8_call_t::dq), and
-/// sets A, src_scale, rows, lda and the dq fields: shared, the rows and
-/// (without the caller's buffer of the scales) the scales into
-/// call.src_buffers, as the quantizer allocates them; worker, the buffers
-/// of nt workers, of the calling thread, with the group shifts of groups
-/// groups a row (0: none).  False without memory for them, the call then
-/// left to the separate pass.
+/// quantizes its M x K source at src into (native_int8_call_t::dq) with the
+/// quantizer of its source scales and zero points over its groups groups
+/// (0: none), and sets A, src_scale, src_zp, rows, lda and the dq fields:
+/// shared, the rows and (without the caller's buffers of them) the scales
+/// and zero points into call.src_buffers, as the quantizer allocates them;
+/// worker, the buffers of nt workers, of the calling thread, with the group
+/// shifts of groups groups a row and the zero points of a quantizer with
+/// them.  False without memory for them, the call then left to the
+/// separate pass.
 bool take_region_buffers(const matmul_params &params, int M, int K, int groups,
         int nt, const void *src, native_int8_call_t &call) {
     const auto &sc = params.quant_params.src_scale;
+    const auto &zp = params.quant_params.src_zp;
     const size_t m = static_cast<size_t>(M);
     const size_t rows = m * static_cast<size_t>(K);
     if (dq_buffers_refused()) return false;
+    call.dq_quant = native_src_quant_of(params, M, groups);
+    if (call.dq_quant == native_src_quant_t::none) {
+        assert(!"native_int8_fuses_dq took scales no quantizer makes");
+        return false;
+    }
+    call.dq_row_scales = native_src_quant_row_scales(call.dq_quant, groups);
+    const size_t scales = m * static_cast<size_t>(call.dq_row_scales);
+    const bool zero_points = native_src_quant(call.dq_quant).zero_points;
     call.dq_src = src;
     call.dq_src_dt = params.dtypes.src;
     call.dq_scale_dt = sc.dt;
     call.dq_scales = const_cast<void *>(sc.buff);
+    call.dq_zps = zero_points
+            ? const_cast<int32_t *>(static_cast<const int32_t *>(zp.buff))
+            : nullptr;
     call.rows = M;
     call.lda = K;
     if (call.dq == native_int8_dq_t::shared) {
-        const size_t scale_bytes = sc.buff == nullptr ? m * size_of(sc.dt) : 0;
-        if (!allocate_quant_buffers(rows, scale_bytes, call.src_buffers))
+        const size_t scale_bytes
+                = sc.buff == nullptr ? scales * size_of(sc.dt) : 0;
+        const size_t zp_bytes
+                = zero_points && zp.buff == nullptr ? m * sizeof(int32_t) : 0;
+        if (!allocate_quant_buffers(
+                    rows, scale_bytes, zp_bytes, call.src_buffers))
             return false;
         if (sc.buff == nullptr) call.dq_scales = call.src_buffers.scales;
+        if (zero_points)
+            call.src_zp = zp.buff != nullptr
+                    ? call.dq_zps
+                    : static_cast<const int32_t *>(
+                              call.src_buffers.zero_points);
         call.A = static_cast<const uint8_t *>(call.src_buffers.rows);
         if (sc.dt == data_type_t::f32) {
             call.src_scale = static_cast<const float *>(call.dq_scales);
         } else {
-            call.scale_buf.resize(m);
+            call.scale_buf.resize(scales);
             call.src_scale = call.scale_buf.data();
         }
         return true;
     }
-    // A worker's rows, scales and group shifts.
-    const size_t bytes = whole_lines(rows) + whole_lines(m * sizeof(float))
+    // A worker's rows, scales, zero points and group shifts.
+    const size_t bytes = whole_lines(rows) + whole_lines(scales * sizeof(float))
+            + (zero_points ? whole_lines(m * sizeof(int32_t)) : 0)
             + whole_lines(m * static_cast<size_t>(groups) * sizeof(int32_t));
     const size_t workers = static_cast<size_t>(std::max(1, nt));
     if (bytes > std::numeric_limits<size_t>::max() / workers) return false;
@@ -847,13 +872,19 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
                     dq_workers > 0 ? std::min(nt, dq_workers) : nt, src, call))
         call.dq = native_int8_dq_t::separate;
     if (call.dq != native_int8_dq_t::separate) {
+        const bool zero_points = native_src_quant(call.dq_quant).zero_points;
         assert(!desc.transA && desc.lda == K && K % f.geometry.k_per_word == 0
-                && (!u8_view
-                        || !native_of_class<native_route_class_t::channel>(
-                                route)));
+                && (zero_points ? native_of_class<
+                                          native_route_class_t::channel>(route)
+                                : !u8_view
+                                        || !native_of_class<
+                                                native_route_class_t::channel>(
+                                                route)));
         a = call.A;
         lda = K;
-        a_dt = data_type_t::s8;
+        a_dt = zero_points ? data_type_t::u8 : data_type_t::s8;
+        // The region makes the zero points (take_region_buffers).
+        src_zp = nullptr;
         ++t_dq_calls[static_cast<int>(call.dq)];
     } else if (src_dt == data_type_t::bf16 || src_dt == data_type_t::f32) {
         const status_t st = quantize_source(desc, params, src, nt, copy_block,
@@ -888,7 +919,15 @@ status_t prepare_int8_call(const GemmDescriptor &desc,
 
     if (call.dq != native_int8_dq_t::separate) {
         // Set by take_region_buffers: null where each worker has its own.
-        call.src_scale_stride = 1;
+        call.src_scale_stride = call.dq_row_scales;
+        call.src_scale_group_stride
+                = native_src_quant(call.dq_quant).grouped ? 1 : 0;
+        if (native_src_quant(call.dq_quant).zero_points) {
+            call.src_zp_stride = 1;
+            // The zero points are made after this: the term exact for any of
+            // them wherever the int32 sums are exact.
+            call.wide_zp = K <= kMaxSafeInt8AccumK;
+        }
     } else if (src_scale->buff == nullptr) {
         call.src_scale = &kUnitScale;
         call.src_scale_stride = 0;
@@ -1081,31 +1120,34 @@ void ready_group_shifts(const native_int8_call_t &call, int m0, int mr) {
 }
 
 bool native_int8_fuses_dq(const GemmDescriptor &desc,
-        const matmul_params &params, native_route_t route, bool u8_view) {
+        const matmul_params &params, native_route_t route, bool u8_view,
+        int groups) {
     const int M = desc.M, K = desc.K;
     if (M < 2 || omp_in_parallel()) return false;
     const auto &qp = params.quant_params;
     if (!dynamic_source(params) || desc.transA || desc.lda != K
-            || !quant_param_is_per_token(qp.src_scale, M)
-            || !native_float_dt(qp.src_scale.dt) || qp.src_zp.buff != nullptr
-            || qp.wei_zp.buff != nullptr
-            || native_ggml_of(params, desc.wei_dt) != native_ggml_t::none)
+            || (qp.wei_zp.buff != nullptr && !native_ggml_offset(desc, params)))
         return false;
-    const bool channel = route == native_route_t::s8_channel && !u8_view;
-    const bool s4 = route == native_route_t::s4_group
-            || route == native_route_t::s4_one_group;
-    return (channel || s4)
-            && K % native_format(desc.wei_dt).geometry.k_per_word == 0
-            && per_token_kernels_quantize(params);
+    const native_src_quant_t quant = native_src_quant_of(params, M, groups);
+    if (quant == native_src_quant_t::none || native_route(route).schemes == 0)
+        return false;
+    if (native_src_quant(quant).zero_points
+                    ? !native_of_class<native_route_class_t::channel>(route)
+                    : qp.src_zp.buff != nullptr
+                            || (route == native_route_t::s8_channel && u8_view))
+        return false;
+    return K % native_format(desc.wei_dt).geometry.k_per_word == 0
+            && row_kernels_quantize(params);
 }
 
 void quantize_int8_source(const native_int8_call_t &call, int i, int n) {
     const int M = call.rows;
+    const int64_t units = static_cast<int64_t>(M) * call.dq_row_scales;
     if (call.dq == native_int8_dq_t::shared) {
-        const int m0 = static_cast<int>(static_cast<int64_t>(M) * i / n);
-        const int m1 = static_cast<int>(static_cast<int64_t>(M) * (i + 1) / n);
-        quantize_rows(call, m0, m1, const_cast<uint8_t *>(call.A),
-                const_cast<float *>(call.src_scale), call.dq_scales);
+        quantize_units(call, units * i / n, units * (i + 1) / n,
+                const_cast<uint8_t *>(call.A),
+                const_cast<float *>(call.src_scale), call.dq_scales,
+                const_cast<int32_t *>(call.src_zp), nullptr);
         return;
     }
     assert(call.dq == native_int8_dq_t::worker);
@@ -1114,16 +1156,23 @@ void quantize_int8_source(const native_int8_call_t &call, int i, int n) {
     uint8_t *const rows
             = call.dq_workers + static_cast<size_t>(i) * call.dq_worker_bytes;
     float *const scale = reinterpret_cast<float *>(rows + whole_lines(m * K));
-    int32_t *const shift
-            = reinterpret_cast<int32_t *>(reinterpret_cast<uint8_t *>(scale)
-                    + whole_lines(m * sizeof(float)));
-    quantize_rows(call, 0, M, rows, scale, i == 0 ? call.dq_scales : nullptr);
+    uint8_t *const after_scales = reinterpret_cast<uint8_t *>(scale)
+            + whole_lines(m * static_cast<size_t>(call.dq_row_scales)
+                    * sizeof(float));
+    const bool zero_points = native_src_quant(call.dq_quant).zero_points;
+    int32_t *const zp
+            = zero_points ? reinterpret_cast<int32_t *>(after_scales) : nullptr;
+    int32_t *const shift = reinterpret_cast<int32_t *>(after_scales
+            + (zero_points ? whole_lines(m * sizeof(int32_t)) : 0));
+    quantize_units(call, 0, units, rows, scale,
+            i == 0 ? call.dq_scales : nullptr, zp,
+            i == 0 ? call.dq_zps : nullptr);
     const bool shifts = call.scheme == native_int8_scheme_t::per_group;
     if (shifts)
         for (size_t r = 0; r < m; ++r)
             row_group_shifts(rows + r * K, call.groups, call.group_quads * 4,
                     call.shift_bits, shift + r * call.groups);
-    t_worker_source = {rows, scale, shifts ? shift : nullptr};
+    t_worker_source = {rows, scale, shifts ? shift : nullptr, zp};
 }
 
 native_int8_source_t native_worker_source() {

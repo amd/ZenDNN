@@ -812,11 +812,12 @@ status_t validate_matmul_direct_inputs(const void *src, const void *weight,
         // is_sym_quant_config does not recognise it yet, but the unpack keeps
         // packed s4 and the call runs on the s8×s4 sym_quant kernel.  The
         // blocked native BRGEMM applies mish on the single calls of the GGML
-        // formats it serves (native_ggml_dense_native).
+        // formats it serves (native_ggml_dense_native), under its own checks
+        // (native): those of a call it hands back are the default route's.
         else if (po.po_type == post_op_type_t::mish) {
             if (!dlp_int8_path_checked) {
                 const int batch_count = std::max(Batch_A, Batch_B);
-                const bool native_ggml = batch_count == 1
+                const bool native_ggml = native && batch_count == 1
                         && native::native_ggml_dense_native(params)
                         && native::native_brgemm_requested_algo(
                                    params, batch_count)

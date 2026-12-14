@@ -71,8 +71,8 @@ WIDE_MIN_M = 32
 WIDE_UNEVEN_NUM, WIDE_UNEVEN_DEN = 9, 8
 U8_SRC_MIN_M = 64
 U8_SRC_MIN_WORK = 30 << 20
-# Where a call quantizes a bf16 / f32 source per token (native_int8_plan_t::dq, Plan.int8_dq): the most rows of a
-# call whose tile region quantizes it at int8_dq_fuse_max_m -1 (kInt8DqFuseMaxM).
+# Where a call quantizes a bf16 / f32 source per token or per group (native_int8_plan_t::dq, Plan.int8_dq): the
+# most rows of a call whose tile region quantizes it at int8_dq_fuse_max_m -1 (kInt8DqFuseMaxM).
 DQ_FUSE_MAX_M = 256
 # The modes of int8_dq_fuse 0, 1 and 2 (native_int8_dq_t).
 DQ_MODES = ("separate", "worker", "shared")
@@ -197,15 +197,21 @@ def schedule_terms(c: PlanCtx, q: Plan) -> ScheduleTerms:
 
 
 def dq_mode(c: PlanCtx) -> str:
-    """dq_mode (int8_plan.cpp): where the calls of the context's problem quantize a source they quantize per token
-    (Plan.int8_dq): in their tile region for a bf16 / f32 source the call quantizes, not transposed, of 2 to
-    int8_dq_fuse_max_m rows (-1: DQ_FUSE_MAX_M), on the per-channel s8 route or a route of the s4 kernels, of a
-    weight of no GGML format; by int8_dq_fuse, at -1 a share of the rows each ("shared")."""
+    """dq_mode (int8_plan.cpp): where the calls of the context's problem quantize a source they quantize with a
+    quantizer of the region, per token or per group (Plan.int8_dq): in their tile region for a bf16 / f32 source
+    the call quantizes, not transposed, of 2 to int8_dq_fuse_max_m rows (-1: DQ_FUSE_MAX_M), on any route of the
+    INT8 or s4 kernels, GGML formats included; by int8_dq_fuse, at -1 a share of the source each ("shared").  A
+    library whose schema lists no quantizers of the region (src_quants: a build before them) takes the region on
+    the per-channel s8 route and the routes of the s4 kernels alone, of a weight of no GGML format."""
     p, hp, route = c.p, c.hp, c.route
     max_m = DQ_FUSE_MAX_M if hp["int8_dq_fuse_max_m"] < 0 else hp["int8_dq_fuse_max_m"]
-    fused = route.family == "int4" or (route.family == "int8" and route.cls == "channel")
-    if (not fused or not p.dynamic or p.src not in ("bf16", "f32") or p.trans_a or p.dtype in GGML_FAMILIES
-            or not 2 <= p.m <= max_m or hp["int8_dq_fuse"] == 0):
+    if c.schema.src_quants:
+        fused = route.family in ("int8", "int4")
+    else:
+        fused = ((route.family == "int4" or (route.family == "int8" and route.cls == "channel"))
+                 and p.dtype not in GGML_FAMILIES)
+    if (not fused or not p.dynamic or p.src not in ("bf16", "f32") or p.trans_a or not 2 <= p.m <= max_m
+            or hp["int8_dq_fuse"] == 0):
         return "separate"
     return DQ_MODES[hp["int8_dq_fuse"]] if hp["int8_dq_fuse"] > 0 else "shared"
 
@@ -213,7 +219,7 @@ def dq_mode(c: PlanCtx) -> str:
 def dq_taken(q: Plan, p: Problem) -> str:
     """The mode a call of plan q quantizes its source in, as its line names it (int8_dq): the plan's, else separate
     where the tile region cannot take the source whatever the plan (native_int8_fuses_dq): the u8 view of a
-    per-channel plan, a K of part of a weight word, the GEMV kernels."""
+    per-channel plan (the problems' sources quantize to s8), a K of part of a weight word, the GEMV kernels."""
     if (q.int8_dq == "separate" or q.gemv or (p.int8_scheme == "per_channel" and q.int8_src_u8)
             or p.k % FORMATS[p.dtype]["k_per_word"] != 0):
         return "separate"

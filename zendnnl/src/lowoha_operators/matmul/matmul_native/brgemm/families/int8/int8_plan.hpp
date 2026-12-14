@@ -52,10 +52,10 @@ native_schedule_terms_t native_int8_schedule_terms(
 /// them): the rows per call of the route's kernels at most int8_mr, the
 /// widths, the pass budget of the int8_l2_pct share of L2, the pinned K
 /// pass, the direct store, the bias placement, the scheme, and where the
-/// call quantizes a source it quantizes per token (int8_dq_fuse and
-/// int8_dq_fuse_max_m; -1: in the tile region from 2 rows to
-/// kInt8DqFuseMaxM, a share of the rows each, on the per-channel s8 route
-/// and the routes of the s4 kernels).
+/// call quantizes a source it quantizes with a quantizer of the region
+/// (kNativeSrcQuants; int8_dq_fuse and int8_dq_fuse_max_m; -1: in the tile
+/// region from 2 rows
+/// to kInt8DqFuseMaxM, a share of the source each, on every INT8 route).
 void native_int8_plan_defaults(const native_plan_ctx_t &c, native_plan_t &q);
 
 /// The fields of the per-channel tile, the INT8 L1 pass of a per-channel

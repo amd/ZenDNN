@@ -229,6 +229,11 @@
     "cols": 64,
     "max_mr": 6
   },
+  "src_quants": [
+    {"name": "per_token", "grouped": false, "zero_points": false},
+    {"name": "per_group", "grouped": true, "zero_points": false},
+    {"name": "per_token_u8", "grouped": false, "zero_points": true}
+  ],
   "tuning_file": {
     "format": "zendnnl-native-brgemm-tuning",
     "version": 2,

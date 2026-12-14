@@ -944,10 +944,10 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
     const void *exec_weight = weight;
     const matmul_algo_t requested_algo = native::native_brgemm_requested_algo(
             call.params, call.batch_count);
-    const bool native_only_ggml = call.batch_count == 1
+    const bool unpack_first = call.batch_count == 1
             && native::native_ggml_dense_native(call.params)
             && requested_algo == matmul_algo_t::native_brgemm_blocked;
-    if (native_only_ggml) {
+    if (unpack_first) {
         const status_t unpacked = unpack_ggml_for_matmul(exec_weight, N, K, ldb,
                 transB, call.params, is_weights_const, batch_params.Batch_B);
         // Let execution report malformed GGML input through its normal
@@ -970,11 +970,7 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
             ldc, is_weights_const, call.batch_count, num_threads,
             call.run_gated_act ? gated_act->act : matmul_gated_act_t::none,
             call.params, status, why);
-    if (!native_checked && !native_only_ggml) return status_t::success;
-    if (!native_checked && status == status_t::success) {
-        status = status_t::failure;
-        why = "a selected GGML call handed back by the native BRGEMM";
-    }
+    if (!native_checked) return status_t::success;
     if (reason != nullptr) *reason = why;
     return status;
 }
@@ -1129,13 +1125,13 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     };
     const matmul_algo_t requested_native_algo
             = native::native_brgemm_requested_algo(exec_params, batch_count);
+    // A call the native BRGEMM hands back takes the default route over the
+    // unpacked weight while it holds no image (native_ggml_unpacked).
     if (batch_count == 1 && native::native_ggml_dense_native(exec_params)
             && requested_native_algo == matmul_algo_t::native_brgemm_blocked) {
         const status_t unpacked = unpack_ggml();
         if (unpacked != status_t::success) return unpacked;
     }
-    const bool ggml_algo3_only = ggml_unpacked
-            && requested_native_algo == matmul_algo_t::native_brgemm_blocked;
     // A selected native route that sees the original pack of such a GGML
     // format may hand it back.  Its actual downstream reader uses the
     // normalized allocation, so defer the raw hold and cache-mode cap until
@@ -1149,14 +1145,22 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
     // MXFP4 is never among them: its one backend is the custom kernel.
     native::native_weight_raw_hold_t handed_back_weight;
     const bool native_selected = native::native_brgemm_selected(exec_params);
+    // A call of a process-wide native mode that does not select the native
+    // BRGEMM reads a GGML pack only in its unpack, which holds the pack's
+    // blocks while it reads them; with one hold per thread, the call holds
+    // the unpacked weight instead, once that exists.
+    const bool hold_unpacked = matmul_config_t::is_native_brgemm_algo()
+            && !native_selected && exec_params.packing.pack_format_b == 1;
     if (matmul_config_t::is_native_brgemm_algo() && !native_selected) {
         // A non-native prepack or explicitly selected backend still shares
         // this process with in-place native packing. Hold/check its complete
         // weight span before another reader can consume it.
-        const status_t held = native::native_hold_handed_back_weight(
-                handed_back_weight, layout, weight, K, N, ldb, transB,
-                exec_params, &exec_batch_params);
-        if (held != status_t::success) return held;
+        if (!hold_unpacked) {
+            const status_t held = native::native_hold_handed_back_weight(
+                    handed_back_weight, layout, weight, K, N, ldb, transB,
+                    exec_params, &exec_batch_params);
+            if (held != status_t::success) return held;
+        }
         exec_params.weight_cache_type
                 = std::min<int32_t>(exec_params.weight_cache_type, 1);
     }
@@ -1185,26 +1189,13 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
                 = native::native_brgemm_requested(exec_params, batch_count);
         const bool native_prepacked = is_native_prepacked_weight(exec_params);
         status_t native_status = status_t::success;
-        const char *native_handback_reason = nullptr;
         if (native::native_layout_matmul(layout, transA, transB, M, N, K, alpha,
                     src, lda, exec_weight, ldb, bias, beta, dst, ldc,
                     is_weights_const, batch_count, num_threads,
                     run_gated_act ? gated_act->act : matmul_gated_act_t::none,
                     exec_params, is_profile ? &profiler : nullptr,
-                    native_status, &exec_batch_params, /*quiet=*/false,
-                    &native_handback_reason,
-                    /*report_handback=*/!ggml_algo3_only)) {
+                    native_status, &exec_batch_params)) {
             return native_status;
-        }
-        if (ggml_algo3_only) {
-            log_error(
-                    "matmul_direct: native BRGEMM did not serve the GGML "
-                    "ALGO-3 call (",
-                    native_handback_reason != nullptr ? native_handback_reason
-                                                      : "unimplemented",
-                    "); the call is native-only and cannot fall back");
-            return native_status == status_t::success ? status_t::failure
-                                                      : native_status;
         }
         // The other routes read f16 operands only with AVX512-FP16.  The
         // tiles of a batched call on raw weights run below, on the native
@@ -1365,7 +1356,7 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         const status_t unpacked = unpack_ggml();
         if (unpacked != status_t::success) return unpacked;
     }
-    if (defer_ggml_hold && ggml_unpacked) {
+    if ((defer_ggml_hold || hold_unpacked) && ggml_unpacked) {
         const status_t held = native::native_hold_handed_back_weight(
                 handed_back_weight, layout, exec_weight, K, N, ldb, transB,
                 exec_params, &exec_batch_params);

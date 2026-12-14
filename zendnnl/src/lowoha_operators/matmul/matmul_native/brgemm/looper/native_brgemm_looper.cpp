@@ -1095,7 +1095,8 @@ status_t run_tiles(const GemmDescriptor &desc,
     std::optional<native_int8_operands_t> int8_op;
     if (c.int8) {
         native_int8_operands_t &op = int8_op.emplace();
-        if (!CheckOnly && !gemv && !quiet) op.call.dq = native_int8_dq(c, p);
+        if (!CheckOnly && !gemv && !quiet)
+            op.call.dq = native_int8_dq(c, decision, p);
         st = native_int8_prepare(
                 c, decision, p, bias_in_dequant, ep, shift_store, op, why);
         if (st != status_t::success) return st;

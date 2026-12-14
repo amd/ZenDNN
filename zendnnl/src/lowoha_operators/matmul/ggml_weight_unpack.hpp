@@ -69,8 +69,8 @@ int64_t ggml_unpack_weight_buffer_size(
 /// weight it unpacks and marks mark (kGgmlTypeQ4_0, kGgmlTypeQ4_K or
 /// kGgmlTypeQ8_0), its wei_buffer_capacity_bytes, before its scales: room
 /// for the raw weight and the default route's images of it, and for a GGML
-/// format whose single calls the native BRGEMM serves over a storage format
-/// it rewrites in place, the native BRGEMM's image (the descriptors of
+/// format whose single calls the native BRGEMM serves, the native BRGEMM's
+/// image, which it writes in place (the descriptors of
 /// matmul_native/formats/); 0 for another mark.
 size_t ggml_unpack_weight_capacity(uint8_t mark, int64_t N, int64_t K);
 
@@ -162,7 +162,7 @@ status_t validate_ggml_packed_inputs(const matmul_params &params,
  * allocated raw matrix — s8 [N, K] for Q8_0, packed s4 [N, K/2] for Q4_0 —
  * with writable capacity covering the matching AOCL sym-quant blocked image
  * (Q8_0 also covers the custom-kernel INT8 pack) and the native BRGEMM's
- * image where its format says so (ggml_unpack_weight_capacity), then
+ * image (ggml_unpack_weight_capacity), then
  * {K/32, N} bf16 scales past that capacity.  params.mem_format_b is 'n', packing.pack_format_b /
  * is_superblock are cleared, packing.ggml_type names the block format
  * (kGgmlTypeQ4_0, kGgmlTypeQ4_K or kGgmlTypeQ8_0), dtypes.wei stays s8 or s4,
@@ -175,6 +175,10 @@ status_t validate_ggml_packed_inputs(const matmul_params &params,
  * Uses an LRU cache keyed on the tuple
  *   (trans, K, N, ldb, weight pointer, ggml type, is_superblock)
  * so the same packed buffer is unpacked once.  M is not part of the key.
+ * Only a miss (every call with is_weights_const false) reads the pack, which
+ * it holds while it reads it (native_weight_raw_hold_t): the unpack fails
+ * where the pack's blocks hold an image the native BRGEMM rewrote in place,
+ * which no other route reads, and where no memory is left for the hold.
  *
  * Precondition: trans must be 't' (GGML stores weights as N x K row-major,
  * i.e. the transpose of B).  The activation dtype is not an input.  Cold

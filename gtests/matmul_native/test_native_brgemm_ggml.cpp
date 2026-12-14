@@ -16,16 +16,19 @@
 
 // The GGML formats on the native BRGEMM.  Q4_0 and Q4_K, each in plain blocks
 // and in superblocks of 8 rows, run through matmul_direct on the blocked
-// native BRGEMM from their packs, and Q8_0 from the weight its unpack makes,
-// marked as the unpack marks it; each result is compared with a reference
-// that dequantizes the GGML blocks as GGML defines them (Q4_0 d * (q - 8),
-// Q8_0 d * q, Q4_K d * sc * q - dmin * m).  Then the marks the unpack leaves,
+// native BRGEMM from their packs, and Q8_0 from its pack and from the weight
+// its unpack makes, marked as the unpack marks it; each result is compared
+// with a reference that dequantizes the GGML blocks as GGML defines them
+// (Q4_0 d * (q - 8), Q8_0 d * q, Q4_K d * sc * q - dmin * m).  Then a bf16
+// source the call quantizes, per token or per group of 32, in each mode of
+// its quantization against the separate pass; the marks the unpack leaves,
 // the GGML format of the planner's problem and its family, and the plans of
 // each GGML format's family against those of its storage format's.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -370,7 +373,27 @@ TEST(NativeBrgemmGgml, Q8_0MarkedMatchesTheDequantizedBlocks) {
         expect_near(dst, reference(s, M, deq), "Q8_0");
     }
     mm::clear_matmul_weight_caches();
-    // The packed weight keeps its route, the default one.
+    // The pack itself on the blocked native BRGEMM, which unpacks it first
+    // (dense_native); on a copy, which the unpack may rewrite in place.
+    for (const int M : kM) {
+        SCOPED_TRACE("M " + std::to_string(M) + " from the pack");
+        const source_t s(M);
+        std::vector<uint8_t> copy = pack;
+        mm::matmul_params p = call_params(s, M, data_type_t::s8);
+        p.packing.pack_format_b = 1;
+        std::vector<float> dst;
+        ASSERT_EQ(run(s, M, copy.data(), p, dst), status_t::success);
+        expect_near(dst, reference(s, M, deq), "Q8_0 from the pack");
+        // The unpack's cached weight, the one the call read.
+        const void *unpacked = copy.data();
+        ASSERT_EQ(
+                mm::unpack_ggml_weights_and_cache(unpacked, kN, kK, kK, 't', p),
+                status_t::success);
+        EXPECT_GE(nt::native_layouts(unpacked), 1u)
+                << "the Q8_0 pack did not run on the native BRGEMM";
+        mm::clear_matmul_weight_caches();
+    }
+    // The packed weight without the native BRGEMM takes the default route.
     for (const int M : kM) {
         SCOPED_TRACE("M " + std::to_string(M) + " on the default route");
         const source_t s(M);
@@ -381,6 +404,175 @@ TEST(NativeBrgemmGgml, Q8_0MarkedMatchesTheDequantizedBlocks) {
         ASSERT_EQ(run(s, M, pack.data(), packed, dst), status_t::success);
         expect_near(dst, reference(s, M, deq), "Q8_0 on the default route");
     }
+    mm::clear_matmul_weight_caches();
+}
+
+/// A bf16 source of M rows for a call that quantizes it, of values that
+/// vary along K, so the scales of its groups of 32 differ.
+std::vector<uint16_t> float_source(int M) {
+    std::vector<uint16_t> a(static_cast<size_t>(M) * kK);
+    for (size_t i = 0; i < a.size(); ++i)
+        a[i] = static_cast<uint16_t>(
+                zendnnl::common::bfloat16_t::f32_to_bf16_val(
+                        static_cast<float>(
+                                static_cast<int>((i * 7919 + i / 37) % 2001)
+                                - 1000)
+                        / 256.0f));
+    return a;
+}
+
+/// A GGML weight of the native BRGEMM: its name, the weight a call reads (a
+/// pack, or the weight Q8_0's unpack makes) and the params that mark it.
+struct ggml_weight_t {
+    const char *what;
+    const void *weight;
+    mm::matmul_params p;
+};
+
+/// What a call over a GGML weight, of a bf16 source it quantizes, gave: its
+/// status, its bf16 destination, the source scales it wrote back and the
+/// mode it took (the one whose count rose by one).
+struct quantized_t {
+    status_t status = status_t::failure;
+    std::vector<uint16_t> dst;
+    std::vector<uint8_t> scales;
+    nat::native_int8_dq_t dq = nat::native_int8_dq_t::separate;
+    bool counted = false;
+};
+
+/// The call of M rows of src over w on threads threads, its source scaled
+/// per token or per group of 32 (per_group) in scale_dt, on the blocked
+/// native BRGEMM; refuse: its region finds no memory for its buffers.
+quantized_t run_quantized(const ggml_weight_t &w,
+        const std::vector<uint16_t> &src, int M, bool per_group,
+        data_type_t scale_dt, int threads, bool refuse) {
+    using dq_t = nat::native_int8_dq_t;
+    mm::matmul_params p = w.p;
+    p.dtypes.src = data_type_t::bf16;
+    p.dtypes.dst = data_type_t::bf16;
+    p.dtypes.compute = data_type_t::s8;
+    p.dynamic_quant = true;
+    const int cols = per_group ? kGroups : 1;
+    quantized_t r;
+    r.scales.assign(static_cast<size_t>(M) * cols
+                    * (scale_dt == data_type_t::f32 ? 4 : 2),
+            0);
+    p.quant_params.src_scale.buff = r.scales.data();
+    p.quant_params.src_scale.dt = scale_dt;
+    p.quant_params.src_scale.dims = {M, cols};
+    p.lowoha_algo = matmul_algo_t::native_brgemm_blocked;
+    p.num_threads = threads;
+    r.dst.assign(static_cast<size_t>(M) * kN, 0);
+    const auto counts = [] {
+        return std::vector<uint64_t> {nat::native_int8_dq_calls(dq_t::separate),
+                nat::native_int8_dq_calls(dq_t::worker),
+                nat::native_int8_dq_calls(dq_t::shared)};
+    };
+    const std::vector<uint64_t> before = counts();
+    if (refuse) nat::native_fail_next_dq_buffers(1);
+    mm::matmul_batch_params_t batch;
+    // matmul_direct itself: run_matmul_direct's check of a refusal prepares
+    // the call too, and quantizes its source once more.
+    r.status = mm::matmul_direct('r', false, true, M, kN, kK, 1.0f, src.data(),
+            kK, w.weight, kK, nullptr, 0.0f, r.dst.data(), kN, true, batch, p);
+    const std::vector<uint64_t> after = counts();
+    int rose = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (after[i] == before[i] + 1) {
+            r.dq = static_cast<dq_t>(i);
+            ++rose;
+        } else if (after[i] != before[i]) {
+            rose = 2;
+        }
+    }
+    r.counted = rose == 1;
+    return r;
+}
+
+// A GGML call whose source the call quantizes, per token or per group of 32
+// values (llama.cpp's layout), gives the bytes of the separate pass, in the
+// destination and in the scales it writes back, in the mode its plan takes:
+// shared by the rule, each worker the whole source under int8_dq_fuse=1 (in
+// a child: the planner reads the keys once).  The reference is the call
+// whose region finds no memory for its buffers, which quantizes first.
+// Plain blocks and superblocks of Q4_0 and Q4_K, and the weight Q8_0's
+// unpack makes.
+TEST(NativeBrgemmGgml, AQuantizedSourceGivesThePassBytesInEveryMode) {
+    if (!native_isa()) GTEST_SKIP() << "needs the native BRGEMM's INT8 kernels";
+    using dq_t = nat::native_int8_dq_t;
+    mm::clear_matmul_weight_caches();
+    const grouped_t w4(-8, 7);
+    const grouped_t w8(-127, 127);
+    const q4_k_t wk;
+    std::vector<uint8_t> q4_0(static_cast<size_t>(kN) * kGroups * 18);
+    std::vector<uint8_t> q4_0x8(q4_0.size());
+    std::vector<uint8_t> q8_0(static_cast<size_t>(kN) * kGroups * 34);
+    repack_weights_q4_0(w4.q.data(), w4.scale.data(), kN, kK, q4_0.data());
+    repack_weights_q4_0_superblock(
+            w4.q.data(), w4.scale.data(), kN, kK, q4_0x8.data());
+    repack_weights_q8_0(w8.q.data(), w8.scale.data(), kN, kK, q8_0.data());
+    const std::vector<block_q4_k_t> q4_k = wk.plain();
+    const std::vector<block_q4_kx8_t> q4_kx8 = wk.superblocks();
+    std::vector<ggml_weight_t> weights;
+    mm::matmul_params s4;
+    s4.dtypes.wei = data_type_t::s4;
+    s4.packing.pack_format_b = 1;
+    weights.push_back({"Q4_0", q4_0.data(), s4});
+    s4.packing.is_superblock = true;
+    weights.push_back({"block_q4_0x8", q4_0x8.data(), s4});
+    s4.packing.ggml_type = mm::kGgmlTypeQ4_K;
+    weights.push_back({"block_q4_Kx8", q4_kx8.data(), s4});
+    s4.packing.is_superblock = false;
+    weights.push_back({"Q4_K", q4_k.data(), s4});
+    mm::matmul_params s8;
+    s8.dtypes.wei = data_type_t::s8;
+    s8.packing.pack_format_b = 1;
+    const void *q8_0_weight = q8_0.data();
+    ASSERT_EQ(
+            mm::unpack_ggml_weights_and_cache(q8_0_weight, kN, kK, kK, 't', s8),
+            status_t::success);
+    weights.push_back({"Q8_0", q8_0_weight, s8});
+    const auto compare = [&](dq_t want) {
+        int bad = 0, i = 0;
+        for (const ggml_weight_t &w : weights)
+            for (const int M : {2, 8, 33, 65})
+                for (const bool per_group : {false, true}) {
+                    // Each scale type and team with both granularities.
+                    const data_type_t scale_dt = (i / 2) % 2 == 0
+                            ? data_type_t::f32
+                            : data_type_t::bf16;
+                    const int threads = (i / 4) % 2 == 0 ? 4 : 8;
+                    ++i;
+                    const std::string what = std::string(w.what) + " M "
+                            + std::to_string(M)
+                            + (per_group ? " per group" : " per token");
+                    const std::vector<uint16_t> src = float_source(M);
+                    const quantized_t ref = run_quantized(
+                            w, src, M, per_group, scale_dt, threads, true);
+                    const quantized_t got = run_quantized(
+                            w, src, M, per_group, scale_dt, threads, false);
+                    const auto fail = [&](const char *why) {
+                        std::fprintf(stderr, "%s: %s\n", what.c_str(), why);
+                        ++bad;
+                    };
+                    if (ref.status != status_t::success
+                            || got.status != status_t::success) {
+                        fail("not served");
+                        continue;
+                    }
+                    if (!ref.counted || ref.dq != dq_t::separate)
+                        fail("the reference did not quantize first");
+                    if (!got.counted || got.dq != want)
+                        fail("the call did not take the plan's mode");
+                    if (got.dst != ref.dst) fail("the destination differs");
+                    if (got.scales != ref.scales)
+                        fail("the source scales differ");
+                }
+        return bad;
+    };
+    if (!nt::in_child()) { EXPECT_EQ(compare(dq_t::shared), 0); }
+    nt::expect_in_child({{"ZENDNNL_MATMUL_NATIVE_CONFIG", "int8_dq_fuse=1"}},
+            [&] { return compare(dq_t::worker); }, "int8_dq_fuse=1");
     mm::clear_matmul_weight_caches();
 }
 
@@ -465,13 +657,16 @@ TEST(NativeBrgemmGgml, TheUnpackMarksEachBlockFormat) {
 }
 
 // The single calls the native BRGEMM serves over a GGML pack are those of the
-// formats that say so (native_ggml_desc_t::dense_native): an s4 weight's
-// (Q4_0, or Q4_K under its selector) and a weight without a type under Q4_K's
-// selector; a Q8_0 pack unpacks on the default route.
+// formats that say so (native_ggml_desc_t::dense_native), every GGML format:
+// an s4 weight's (Q4_0, or Q4_K under its selector), an s8 weight's (Q8_0;
+// none under Q4_K's selector) and a weight's without a type (Q8_0, or Q4_K
+// under its selector).  The weight the unpack made of such a pack, which
+// its mark names (Q4_0 and Q4_K on s4, Q8_0 on s8), is the library's buffer
+// the native BRGEMM rewrites in place (native_ggml_unpacked).
 TEST(NativeBrgemmGgml, EachFormatSaysWhetherTheNativeBrgemmServesIt) {
     EXPECT_TRUE(nat::native_ggml(nat::native_ggml_t::q4_0).dense_native);
     EXPECT_TRUE(nat::native_ggml(nat::native_ggml_t::q4_k).dense_native);
-    EXPECT_FALSE(nat::native_ggml(nat::native_ggml_t::q8_0).dense_native);
+    EXPECT_TRUE(nat::native_ggml(nat::native_ggml_t::q8_0).dense_native);
     for (int packed = 0; packed <= 2; ++packed)
         for (int t = 0; t <= static_cast<int>(data_type_t::f8_e8m0); ++t)
             for (int selector = 0; selector < 256; ++selector) {
@@ -479,11 +674,21 @@ TEST(NativeBrgemmGgml, EachFormatSaysWhetherTheNativeBrgemmServesIt) {
                 p.dtypes.wei = static_cast<data_type_t>(t);
                 p.packing.pack_format_b = packed;
                 p.packing.ggml_type = static_cast<uint8_t>(selector);
+                const data_type_t wei = p.dtypes.wei;
                 const bool served = packed == 1
-                        && (p.dtypes.wei == data_type_t::s4
-                                || (selector == mm::kGgmlTypeQ4_K
-                                        && p.dtypes.wei == data_type_t::none));
+                        && (wei == data_type_t::s4 || wei == data_type_t::none
+                                || (wei == data_type_t::s8
+                                        && selector != mm::kGgmlTypeQ4_K));
                 ASSERT_EQ(nat::native_ggml_dense_native(p), served)
+                        << "pack_format_b " << packed << " weight type " << t
+                        << " selector " << selector;
+                const bool unpacked = packed == 0
+                        && ((wei == data_type_t::s4
+                                    && (selector == mm::kGgmlTypeQ4_0
+                                            || selector == mm::kGgmlTypeQ4_K))
+                                || (wei == data_type_t::s8
+                                        && selector == mm::kGgmlTypeQ8_0));
+                ASSERT_EQ(nat::native_ggml_unpacked(p), unpacked)
                         << "pack_format_b " << packed << " weight type " << t
                         << " selector " << selector;
             }
@@ -588,14 +793,15 @@ TEST(NativeBrgemmGgml, TheRegistryRefusesAModuleOffItsStorage) {
 }
 
 // The unpack's buffer holds the native BRGEMM's image of a weight of each
-// GGML format whose single calls it serves over a storage format it rewrites
-// in place (dense_native and cache.in_place), at an N of whole blocks of 32
-// columns or not, and a weight it unpacks states that capacity.
+// GGML format whose single calls it serves (dense_native), which it rewrites
+// in place whatever the storage format (native_ggml_unpacked), at an N of
+// whole blocks of 32 columns or not, and a weight it unpacks states that
+// capacity.
 TEST(NativeBrgemmGgml, TheUnpackHoldsTheNativeImage) {
     int formats = 0;
     for (const nat::native_ggml_desc_t &g : nat::kNativeGgmlFormats) {
         const nat::native_format_desc_t &s = nat::native_format(g.storage);
-        if (!g.dense_native || !s.cache.in_place) continue;
+        if (!g.dense_native) continue;
         ++formats;
         for (const int N : {1, 8, 31, 32, 40, 96, 100, 4104})
             for (const int blocks : {1, 2, 16}) {
@@ -844,15 +1050,12 @@ TEST(NativeBrgemmGgml, EachFamilyPlansAsItsStorageFormatAtEqualKeys) {
                             const nat::native_problem_t plain
                                     = problem(wei, 0, M, N, K, threads, f32);
                             ASSERT_EQ(marked.ggml, k.ggml);
-                            // But a GGML weight's calls quantize their
-                            // source before the tile region.
-                            nat::native_plan_t twin
-                                    = nat::heuristic_plan(plain, u, storage);
-                            twin.int8.dq = nat::native_int8_dq_t::separate;
                             EXPECT_EQ(plan_text(nat::heuristic_plan(
                                                         marked, u, own),
                                               marked),
-                                    plan_text(twin, plain))
+                                    plan_text(nat::heuristic_plan(
+                                                      plain, u, storage),
+                                            plain))
                                     << g.name << " " << s.first << " M=" << M
                                     << " N=" << N << " K=" << K
                                     << " threads=" << threads;

@@ -497,11 +497,37 @@ int native_hw_domain_cores(const native_hw_t &hw) {
     return std::max(1, hw.l3_domain_threads / (hw.smt > 0 ? hw.smt : 1));
 }
 
-const native_hw_t &native_hw() {
+namespace {
+
+/// native_hw()'s object.
+native_hw_t &hw_object() {
     // Never destroyed: calls may still plan while static objects are
     // destroyed.
-    static const native_hw_t *const hw = new native_hw_t(detect_hw());
+    static native_hw_t *const hw = new native_hw_t(detect_hw());
     return *hw;
+}
+
+} // namespace
+
+const native_hw_t &native_hw() {
+    return hw_object();
+}
+
+void native_hide_isa(native_isa_t isa, bool hidden) {
+    UarchParams &u = hw_object().uarch;
+    static const UarchParams detected = u;
+    switch (isa) {
+        case native_isa_t::base: return;
+        case native_isa_t::avx512_bf16:
+            u.avx512bf16 = !hidden && detected.avx512bf16;
+            return;
+        case native_isa_t::avx512_vnni:
+            u.avx512vnni = !hidden && detected.avx512vnni;
+            return;
+        case native_isa_t::avx512_fp16:
+            u.avx512fp16 = !hidden && detected.avx512fp16;
+            return;
+    }
 }
 
 namespace {

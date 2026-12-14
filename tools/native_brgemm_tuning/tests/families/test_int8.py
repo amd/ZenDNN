@@ -372,11 +372,17 @@ class TestSourceQuantization(unittest.TestCase):
     def test_the_rule_and_the_keys(self):
         self.assertEqual(int8.DQ_FUSE_MAX_M, 256)
         s4 = {"s4g": dict(group=128, scale_bytes=2), "s4one": dict(group=0, scale_bytes=2)}
-        for dtype in ("s8", "s4g", "s4one"):
+        # Every route of the INT8 and s4 kernels: per-channel and per-group s8, s4 of groups and of one group, and
+        # the GGML formats over theirs.
+        for dtype in ("s8", "s8g", "s4g", "s4one", "q4_0", "q8_0", "q4_k"):
             for k in (512, 2048, 4096, 14336):
                 for m in range(1, 265):
-                    extra = dict(s4[dtype], group=s4[dtype]["group"] or k) if dtype in s4 else {}
-                    p = Problem("s4" if dtype in s4 else "s8", m, 4096, k, **extra)
+                    if dtype in s4:
+                        p = Problem("s4", m, 4096, k, **dict(s4[dtype], group=s4[dtype]["group"] or k))
+                    elif dtype == "s8g":
+                        p = Problem("s8", m, 4096, k, int8_scheme="per_group")
+                    else:
+                        p = Problem(dtype, m, 4096, k)
                     rule = "shared" if 2 <= m <= 256 else "separate"
                     self.assertEqual(builtin(p).int8_dq, rule, p)
                     forced = 2 <= m <= 128
@@ -388,12 +394,10 @@ class TestSourceQuantization(unittest.TestCase):
                     self.assertEqual(plan_of("int8_dq_fuse_max_m=0", p).int8_dq, "separate", p)
                     self.assertEqual(plan_of("int8_dq_fuse_max_m=16", p).int8_dq,
                                      rule if m <= 16 else "separate", p)
-        # A source the call does not quantize, a transposed one, a per-group s8 weight, a GGML weight and a
-        # float weight: none, whatever the keys say.
+        # A source the call does not quantize, a transposed one and a float weight: none, whatever the keys say.
         forced = "int8_dq_fuse=2"
         for p in (Problem("s8", 8, 4096, 4096, src="s8"), Problem("s8", 8, 4096, 4096, trans_a=True),
-                  Problem("s8", 8, 4096, 4096, int8_scheme="per_group"), Problem("q4_0", 8, 4096, 4096),
-                  Problem("q8_0", 8, 4096, 4096), Problem("bf16", 8, 4096, 4096)):
+                  Problem("bf16", 8, 4096, 4096)):
             self.assertEqual(plan_of(forced, p).int8_dq, "separate", p)
         # The team does not move it, and every mode keeps the plan's other fields.
         for threads in (1, 2, 7, 128):
@@ -405,6 +409,19 @@ class TestSourceQuantization(unittest.TestCase):
         before = type(SCHEMA)(dict(SCHEMA.doc, keys=[k for k in SCHEMA.doc["keys"]
                                                     if not k["name"].startswith("int8_dq_fuse")]), "before")
         self.assertEqual(PL.builtin_plan(Problem("s8", 8, 4096, 4096), UARCH, before).int8_dq, "separate")
+        # A build whose schema lists no quantizers of the region (src_quants) takes the region on the per-channel
+        # s8 route and the s4 routes alone, of a weight of no GGML format.
+        self.assertEqual(SCHEMA.src_quants, ["per_token", "per_group", "per_token_u8"])
+        per_token = type(SCHEMA)({k: v for k, v in SCHEMA.doc.items() if k != "src_quants"}, "per token")
+        self.assertEqual(per_token.src_quants, [])
+        for p, rule in ((Problem("s8", 8, 4096, 4096), "shared"),
+                        (Problem("s8", 8, 4096, 4096, int8_scheme="per_group"), "separate"),
+                        (Problem("s4", 8, 4096, 4096, group=128, scale_bytes=2), "shared"),
+                        (Problem("s4", 8, 4096, 4096, group=4096, scale_bytes=2), "shared"),
+                        (Problem("q4_0", 8, 4096, 4096), "separate"), (Problem("q8_0", 8, 4096, 4096), "separate"),
+                        (Problem("q4_k", 8, 4096, 4096), "separate")):
+            self.assertEqual(builtin(p).int8_dq, "shared", p)
+            self.assertEqual(PL.builtin_plan(p, UARCH, per_token).int8_dq, rule, p)
 
     def test_the_mode_is_part_of_the_work(self):
         # Each mode is a plan of its own to the search, which tries every one and the problem's rows as the

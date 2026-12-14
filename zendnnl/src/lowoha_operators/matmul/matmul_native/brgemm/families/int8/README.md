@@ -33,7 +33,7 @@ per call come from the route table), and these hooks (`int8_plan.hpp`,
 `fields`, sets the INT8 tile's fields every plan carries (the rows per call
 by the route, the widths, the pass budget, the pinned K pass, the direct
 store, the bias placement, the scheme, and where the call quantizes a
-source it quantizes per token, below); the plan dump prints them for the
+source it quantizes, below); the plan dump prints them for the
 plans of the INT8 tile only, so a change of what it writes rewrites the
 fixtures of INT8 and of the families that build on it, as a change of this
 module. `native_int8_pass_quads` (`int8_plan.cpp`, declared in
@@ -72,21 +72,23 @@ is the one of a build before them.
 
 ### Where a source is quantized
 
-A call that quantizes a bf16 / f32 source per token to s8 (DA8W8 on the
-per-channel s8 route, DA8W4 on the s4 routes, of a group or of one group
-over K) quantizes it before its tile region, in the pass of the matmul's
-reorder quantization, which opens regions of its own, or in the tile
-region (`native_int8_dq_t`, the plan field `dq`, set by
-`native_int8_plan_defaults`):
+A call that quantizes a bf16 / f32 source to s8, per token or per group
+of its groups, on any INT8 route (DA8W8 on the per-channel and per-group
+s8 routes, DA8W4 on the s4 routes, of a group or of one group over K, and
+the GGML formats Q4_0, Q8_0 and Q4_K on theirs), or to u8 with a zero point
+per token on the per-channel routes (asymmetric DA8W8) quantizes it before its
+tile region, in the pass of the matmul's reorder quantization, which opens
+regions of its own, or in the tile region (`native_int8_dq_t`, the plan
+field `dq`, set by `native_int8_plan_defaults`):
 
 | Mode | `int8_dq_fuse` | The region |
 |---|---|---|
 | `separate` | 0 | none: `prepare_int8_call` quantizes the source first |
-| `worker` | 1 | each worker quantizes the whole source, its rows, scales and group shifts, into buffers of its own (of the calling thread up to `kInt8DqWorkerKeepBytes`, else the call's own) before its units, which read them (`native_int8_source`); worker 0 writes the caller's scale buffer |
-| `shared` | 2 | every thread of the region (those without units too) quantizes a share of the rows into the call's buffers, allocated before the region as the reorder quantization allocates them, then one barrier; the units read them as those of the pass, the group shifts by `ready_group_shifts` |
+| `worker` | 1 | each worker quantizes the whole source, its rows, scales, zero points and group shifts, into buffers of its own (of the calling thread up to `kInt8DqWorkerKeepBytes`, else the call's own) before its units, which read them (`native_int8_source`); worker 0 writes the caller's scale and zero-point buffers |
+| `shared` | 2 | every thread of the region (those without units too) quantizes a share of the source's units, the values of one scale each (rows of a source scaled per token, groups of one scaled per group, so that a call of few rows and many groups spreads its groups over the threads), into the call's buffers, allocated before the region as the reorder quantization allocates them, then one barrier; the units read them as those of the pass, the group shifts by `ready_group_shifts` |
 
 At -1 the rule takes the region for 2 to `int8_dq_fuse_max_m` rows (-1:
-`kInt8DqFuseMaxM`, 256; 0: none), a share of the rows each (shared). The
+`kInt8DqFuseMaxM`, 256; 0: none), a share of the source each (shared). The
 bound is in `int8_plan.cpp`: on 32 and 64 threads the shared mode ran as
 fast as the pass or faster at every M up to 512, most at the fewest rows,
 its gain shrinking with M; above the bound a prefill's calls keep the pass.
@@ -95,18 +97,34 @@ smallest sources, by a few percent with the weights streamed from memory,
 and lost from a few rows on. The
 plan's mode is a permission: the call (`native_int8_dq`, then
 `prepare_int8_call`) quantizes first where the region cannot take its
-source (`native_int8_fuses_dq`: a scale other than one per row of f32, bf16
-or f16, a zero point, rows other than K apart or transposed, K not whole
-words, the u8 view of a per-channel plan, a GGML weight, kernels other than
-the reorder's per-token kernels, a call inside a parallel region, a tile of
-a batched call, the GEMV kernels) or where it finds no memory for the
-region's buffers, which it takes before the region: the region allocates
-nothing and cannot fail. Each row is quantized by the reorder's per-token
-kernel and its scale rounded to the caller's type and read back as the
-pass does, so every mode gives the bits of the pass, in the output and in
-the scales written back. The region is the call's one region
-(`native_run_cpu_team` with an entry step, `native_entry_step_t`). The plan
-line names the mode each call took (`int8_dq=`).
+source (`native_int8_fuses_dq`: scales no quantizer of the region makes,
+per tensor, a source zero point of a quantization to s8, a quantization to
+u8 off the per-channel routes, rows other than K apart or transposed, K
+not whole words, the u8 view of a per-channel plan of a quantization to
+s8, weight zero points other than Q4_K's offsets, kernels other than the
+reorder's per-token and per-group kernels, a call inside a parallel
+region, a tile of a batched call, the GEMV kernels) or where it finds no
+memory for the region's buffers, which it takes before the region: the
+region allocates nothing and cannot fail. The region's quantizers are the
+rows of `kNativeSrcQuants` (`int8_src_quant.hpp`), each by the scales and
+zero points of the call's source (`native_src_quant_of`): to s8,
+`per_token`, a scale a row ({M, 1}), and `per_group`, a scale per group of
+the call's groups ({M, G}, llama.cpp's layout of a GGML call's source among
+them); to u8, `per_token_u8`, a scale and an s32 zero point a row. Each
+runs the reorder's kernel of its scales on a range of its units (the
+values of one scale: a row, or a group of one) on the calling thread, the
+same code the pass runs on each thread's share, and each scale is rounded
+to the caller's type and read back as the pass does, so every mode gives
+the bits of the pass, in the output and in the scales and zero points
+written back. The zero points are made in the region, after the call is
+prepared: the per-channel tiles take their int64 zero-point term at a K
+the int32 sums hold (`wide_zp`), exact for any zero point, where the pass
+takes the int32 term for zero points that fit it, which is exact there
+too, so the sums are the same. A quantizer of other scales is a row with
+its kernels, and the region, the gate and the plan stay as they are. The
+region is the call's one region (`native_run_cpu_team` with
+an entry step, `native_entry_step_t`). The plan line names the mode each
+call took (`int8_dq=`).
 
 ## Keys
 
@@ -150,6 +168,12 @@ first ones and their code) are in
   `u8_view` the s8 source rewritten as u8, `src_flipped`; or the buffers of
   a source the tile region quantizes, which `quantize_int8_source` fills in
   the region, and `native_int8_fuses_dq`, whether the region can take it).
+- `int8_src_quant.hpp`: the region's quantizers (`kNativeSrcQuants`, a row
+  per `native_src_quant_t`, and `native_src_quant_of`, the one of a call's
+  source scales and zero points), each with the reorder's kernels of its
+  scales (`quantize_rows_per_token`, `quantize_groups`,
+  `quantize_rows_per_token_u8` of `common/native_operator_bridge.hpp`), each
+  over a range of units on the calling thread.
 - `int8_exec.hpp`: `native_int8_dq` (the plan's mode where the region can
   quantize the source, else `separate`), `native_int8_prepare`, once per call
   (the call's operands, with the u8 view of a plan of `src_u8` unless the

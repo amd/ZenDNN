@@ -39,6 +39,7 @@
 
 #include "common/zendnnl_global.hpp"
 #include "lowoha_operators/common/omp_thread_control.hpp"
+#include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_src_quant.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/int8/int8_tile_plan.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/families/native_uarch_flags.hpp"
 #include "lowoha_operators/matmul/matmul_native/brgemm/kernel/bf16/bf16_brgemm_ukernel.hpp"
@@ -3649,6 +3650,14 @@ nlohmann::ordered_json schema_json() {
     // kernels of that width.
     doc["int8_wide"] = {{"cols", kNativeInt8WideCols},
             {"max_mr", native_int8_ukernel_max_mr(kNativeInt8WideNv)}};
+    // The quantizers of a source the INT8 tile region runs: a build without
+    // them quantizes there per token alone, on the per-channel s8 and the s4
+    // routes, of a weight of no GGML format.
+    nlohmann::ordered_json src_quants = nlohmann::ordered_json::array();
+    for (const native_src_quant_desc_t &q : kNativeSrcQuants)
+        src_quants.push_back({{"name", q.name}, {"grouped", q.grouped},
+                {"zero_points", q.zero_points}});
+    doc["src_quants"] = src_quants;
     // The items of a version 3 file's uarch block: per path its fields, then
     // the memory terms, which a file gives both of, the items of the
     // machine's identity (0 or 1 each), the accel terms (a rate per op,
@@ -3964,6 +3973,10 @@ TEST(NativeConfigSchema, SchemaDump) {
     EXPECT_EQ(doc.at("int8_wide").at("cols"), kNativeInt8WideCols);
     EXPECT_EQ(doc.at("int8_wide").at("max_mr"),
             native_int8_ukernel_max_mr(kNativeInt8WideNv));
+    ASSERT_EQ(doc.at("src_quants").size(), std::size(kNativeSrcQuants));
+    for (size_t i = 0; i < std::size(kNativeSrcQuants); ++i)
+        EXPECT_EQ(doc.at("src_quants").at(i).at("name"),
+                kNativeSrcQuants[i].name);
     EXPECT_EQ(doc.at("uarch").at("int8_wide_dot"),
             native_has_flag(
                     native_plan_uarch().flags, kNativeInt8WideDotFlag.id));

@@ -52,6 +52,10 @@ struct native_raw_weight_t {
     /// weight holds the raw weight as an aocl_dlp_blocked prepack (bf16, or
     /// s8 packed for a u8 source), which the AOCL inverse rebuilds with ldb.
     bool aocl_blocked = false;
+    /// The buffer is the library's, sized for the image (the unpack's of a
+    /// GGML pack, native_ggml_unpacked): weight cache mode 2 rewrites it in
+    /// place whatever its format's cache rule.  Not part of a layout's key.
+    bool library_buffer = false;
 };
 
 /// Where the layout of a raw weight lives.  owned is set when the pack
@@ -125,8 +129,9 @@ struct native_image_check_t {
 ///      lookup, are served the old layout until such a change is found or
 ///      clear_native_weight_caches drops it.  Reaching the capacity logs one
 ///      warning line per process;
-///   2: as 1, except that a bf16, f16 or s4 weight whose layout fits its
-///      buffer (contiguous ldb, wei_inplace_fits with capacity_bytes; an f16
+///   2: as 1, except that a bf16, f16 or s4 weight, or one in a library
+///      buffer (an s8 weight there too), whose layout fits its buffer
+///      (contiguous ldb, wei_inplace_fits with capacity_bytes; an f16
 ///      layout is the raw weight's size, an s4 layout when K is a multiple
 ///      of 8) is rewritten in
 ///      place and recorded, and so is an aocl_blocked weight with a
@@ -139,8 +144,8 @@ struct native_image_check_t {
 ///      lies in a record (at its start or inside it), only a cached layout
 ///      packed from that image or naming that record serves it.  A rewrite
 ///      that finds no memory for the checks its record keeps of the image
-///      writes nothing: the bf16, f16 or s4 weight is then cached out of
-///      place, and the aocl_blocked one is unimplemented.  Nor does a
+///      writes nothing: the weight is then cached out of place, but for an
+///      aocl_blocked one, which is unimplemented.  Nor does a
 ///      rewrite whose image would equal the weight's own bytes at every byte
 ///      a reload of the weight writes (a non-transposed f16 weight of N and
 ///      ldb 32, an all-zero or constant weight): reading the buffer as the

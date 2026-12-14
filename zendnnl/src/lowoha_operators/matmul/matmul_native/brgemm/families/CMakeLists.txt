@@ -47,6 +47,7 @@ set(headers
   int8/int8_plan.hpp
   int8/int8_plan_fields.hpp
   int8/int8_s4_plan.hpp
+  int8/int8_src_quant.hpp
   int8/int8_tile.hpp
   int8/int8_tile_internal.hpp
   int8/int8_tile_plan.hpp

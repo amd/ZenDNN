@@ -109,9 +109,14 @@ format's; what is the GGML format's own:
   groups of `group_k`, and its affine term, `native_offset_t`: none, or
   Q4_K's f32 offset M' per group, which the INT8 call takes with the group's
   source sum, `S * dot(A, q - 8) - M' * sum(A)`), and whether the native
-  BRGEMM serves a single call over its packs (`dense_native`: Q4_0 and Q4_K
-  yes, Q8_0 not yet). Its module pins its id (`static_assert`): a tuning
-  file stores it (the rule feature `ggml`).
+  BRGEMM serves a single call over its packs (`dense_native`: Q4_0, Q4_K and
+  Q8_0). Under ALGO 3 such a call unpacks first. The unpacked weight is the
+  library's buffer, which the native BRGEMM rewrites in place at weight
+  cache mode 2 under a process-wide blocked native mode, whatever its
+  storage format's cache rule (`native_ggml_unpacked`, the weight cache's
+  `library_buffer`); a call it hands back takes the default route over that
+  weight while it holds no image, and fails over one. Its module pins its id
+  (`static_assert`): a tuning file stores it (the rule feature `ggml`).
 - `ggml/native_ggml_formats.hpp`, their registry: `kNativeGgmlFormats` in
   `native_ggml_t` order, with checks that a row is the format of its id, that
   every format has its row, that each mark is its own, that each format's
@@ -270,10 +275,9 @@ so that it is tuned apart from the other types.
    over a storage format whose kernels apply it, `native_contract_t::offsets`)
    and a `static_assert` that pins its id, in `formats/CMakeLists.txt`, and
    its row in `kNativeGgmlFormats` (`ggml/native_ggml_formats.hpp`), which checks
-   them. Its `dense_native` turns on the native BRGEMM for its single calls;
-   where its storage format's weights are rewritten in place
-   (`cache.in_place`), the unpack's buffer holds the native image as the
-   descriptors give it (`ggml_unpack_weight_capacity`: the storage format's
+   them. Its `dense_native` turns on the native BRGEMM for its single calls,
+   and the unpack's buffer then holds the native image as the descriptors
+   give it (`ggml_unpack_weight_capacity`: the storage format's
    `native_packed_bytes` at `kNativeLayoutPackNr`), so the image is written
    in place.
 4. **Its planner family** under `brgemm/families/ggml/<fmt>/`: its row of the

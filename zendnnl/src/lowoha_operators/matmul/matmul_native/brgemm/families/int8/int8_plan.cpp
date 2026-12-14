@@ -91,22 +91,20 @@ constexpr int64_t kInt8U8SrcMinWork = int64_t {30} << 20;
 constexpr int kInt8DqFuseMaxM = 256;
 
 /// Where the calls of the context's problem quantize a source the call
-/// quantizes per token (native_int8_plan_t::dq): in their tile region for
-/// a bf16 / f32 source the call quantizes, not transposed, of 2 to
-/// int8_dq_fuse_max_m rows (-1: kInt8DqFuseMaxM), on the per-channel s8
-/// route or a route of the s4 kernels, of a weight of no GGML format; by
-/// int8_dq_fuse, at -1 a share of the rows each (shared).  Each worker
-/// quantizing the whole source (worker, int8_dq_fuse 1) beat the shares
-/// only for the smallest sources, by a few percent with the weights
-/// streamed from memory, and lost from a few rows on.
+/// quantizes with a quantizer of the region (native_int8_plan_t::dq,
+/// kNativeSrcQuants: to s8 per token or per group, to u8 per token): in
+/// their tile region for a
+/// bf16 / f32 source the call quantizes, not transposed, of 2 to
+/// int8_dq_fuse_max_m rows (-1: kInt8DqFuseMaxM), on any INT8 route, GGML
+/// formats included; by int8_dq_fuse, at -1 a share of the source each
+/// (shared).  Each worker quantizing the whole source (worker, int8_dq_fuse
+/// 1) beat the shares only for the smallest sources, by a few percent with
+/// the weights streamed from memory, and lost from a few rows on.
 native_int8_dq_t dq_mode(const native_plan_ctx_t &c) {
     const native_problem_t &p = c.p;
     const native_int8_params_t &hp = c.hp.int8;
     const int max_m = hp.dq_fuse_max_m < 0 ? kInt8DqFuseMaxM : hp.dq_fuse_max_m;
-    const bool route = c.route == native_route_t::s8_channel
-            || c.route == native_route_t::s4_group
-            || c.route == native_route_t::s4_one_group;
-    if (!route || !p.dynamic_quant || p.trans_a || p.ggml != native_ggml_t::none
+    if (native_route(c.route).schemes == 0 || !p.dynamic_quant || p.trans_a
             || p.M < 2 || p.M > max_m || hp.dq_fuse == 0)
         return native_int8_dq_t::separate;
     return hp.dq_fuse == 1 ? native_int8_dq_t::worker

@@ -846,6 +846,10 @@ class Schema:
         wide = doc.get("int8_wide") or {}
         self.int8_wide_cols = int(wide.get("cols") or 0)
         self.int8_wide_max_mr = int(wide.get("max_mr") or 0)
+        # The quantizers of a source the INT8 tile region runs (kNativeSrcQuants); none in a dump of a build
+        # before them, whose region quantizes per token alone, on the per-channel s8 and the s4 routes, of a
+        # weight of no GGML format.
+        self.src_quants = [str(q.get("name", "")) for q in doc.get("src_quants") or []]
         tables = _descriptions(doc)
         # The GGML formats of the dump's ggml block; none in a dump of a build without them, even one whose other
         # formats are the fixture's (_descriptions).
