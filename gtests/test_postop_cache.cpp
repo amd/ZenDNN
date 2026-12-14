@@ -1538,6 +1538,9 @@ TEST(PostopCacheSymQuantDst, DstScaleAndZeroPointRefreshOnHit) {
                 p.dtypes.src = data_type_t::s8;
                 p.dtypes.wei = data_type_t::s8;
                 p.dtypes.dst = dst_dt;
+                // The post-op metadata cache lives in AOCL DLP; raw INT8
+                // calls otherwise default to native BRGEMM.
+                p.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
                 p.weight_cache_type = 1;
                 p.num_threads = 1;
                 p.quant_params.src_scale.buff = src_scale.data();

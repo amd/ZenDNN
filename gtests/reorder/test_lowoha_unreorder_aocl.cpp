@@ -578,10 +578,54 @@ TEST(AoclUnreorderGuard, PrepackRejectsMismatchedSymmetricIdentity) {
     };
 
     EXPECT_EQ(prepack_size(data_type_t::s8, data_type_t::f32, 4), 0u);
-    EXPECT_EQ(prepack_size(data_type_t::s4, data_type_t::bf16, 4), 0u);
     EXPECT_EQ(prepack_size(data_type_t::s8, data_type_t::bf16, 16), 0u);
     EXPECT_EQ(prepack_size(data_type_t::s4, data_type_t::s8, 6), 0u);
 }
+
+#if ZENDNNL_DEPENDS_AOCLDLP
+// BF16xS4 WOQ accepts and ignores the group: its layout has no groups.
+// AOCL-only: without AOCL-DLP the dense fallback sizes the packed buffer at
+// 1 byte per s4 element, which overruns the (K*N+1)/2-byte source.
+TEST(AoclUnreorderGuard, PrepackWoqIgnoresSymmetricGroup) {
+    reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.prepack.format_tag.format = zendnnl::lowoha::packed_format::aocl_dlp;
+    rp.prepack.wei_dtype = data_type_t::s4;
+    rp.prepack.src_dtype = data_type_t::bf16;
+    rp.prepack.K = kGuardK;
+    rp.prepack.N = kGuardN;
+    rp.prepack.ldb = kGuardN;
+    const size_t ungrouped = weight_prepack_size(rp);
+    if (ungrouped == 0) {
+        GTEST_SKIP() << "BF16xS4 AOCL reorder is unavailable";
+    }
+
+    std::vector<uint8_t> raw((kGuardK * kGuardN + 1) / 2);
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<uint8_t>(i * 37 + 11);
+    // Aligned and zeroed, so padding bytes compare equal.
+    const auto alloc_packed = [&]() {
+        void *ptr = zendnnl_aligned_alloc(64, ungrouped);
+        if (ptr) std::memset(ptr, 0, ungrouped);
+        return std::unique_ptr<void, void (*)(void *)>(
+                ptr, zendnnl_aligned_free);
+    };
+    auto packed_ungrouped = alloc_packed();
+    auto packed_grouped = alloc_packed();
+    ASSERT_NE(packed_ungrouped, nullptr);
+    ASSERT_NE(packed_grouped, nullptr);
+    ASSERT_EQ(reorder_direct(raw.data(), packed_ungrouped.get(), rp),
+            status_t::success);
+
+    rp.prepack.sym_group_size = 4;
+    ASSERT_EQ(weight_prepack_size(rp), ungrouped);
+    ASSERT_EQ(reorder_direct(raw.data(), packed_grouped.get(), rp),
+            status_t::success);
+    EXPECT_EQ(std::memcmp(
+                      packed_grouped.get(), packed_ungrouped.get(), ungrouped),
+            0);
+}
+#endif
 
 // ──────────────────────────────────────────────────────────────────
 // ldb < N, K or N <= 0, or a null pointer -> failure.

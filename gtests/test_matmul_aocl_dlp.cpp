@@ -334,6 +334,52 @@ TEST_F(AoclDlpPostOpCache, OneLayoutAtOneAndSeveralRows) {
 
 namespace {
 
+// The process algorithm for a call on algo: AOCL-DLP blocked when the call
+// names none, so no implicit native default takes it.
+matmul_algo_t aocl_process_algo(matmul_algo_t algo) {
+    return algo == matmul_algo_t::none ? matmul_algo_t::aocl_dlp_blocked
+                                       : matmul_algo_t::none;
+}
+
+// Scoped process-wide BMM algorithm (ZENDNNL_BMM_ALGO).
+class bmm_algo_pin_t {
+public:
+    explicit bmm_algo_pin_t(matmul_algo_t algo)
+        : prev_(zendnnl::common::matmul_config_t::instance().get_bmm_algo()) {
+        zendnnl::common::matmul_config_t::instance().set_bmm_algo(
+                static_cast<int32_t>(algo));
+    }
+    ~bmm_algo_pin_t() {
+        zendnnl::common::matmul_config_t::instance().set_bmm_algo(prev_);
+    }
+    bmm_algo_pin_t(const bmm_algo_pin_t &) = delete;
+    bmm_algo_pin_t &operator=(const bmm_algo_pin_t &) = delete;
+
+private:
+    int32_t prev_;
+};
+
+// Scoped custom kernel route off, so no call reaches one-op grouped AUTO.
+class custom_kernel_route_off_t {
+public:
+    custom_kernel_route_off_t()
+        : prev_(zendnnl::common::matmul_config_t::instance()
+                          .get_custom_kernel_route()) {
+        zendnnl::common::matmul_config_t::instance().set_custom_kernel_route(
+                false);
+    }
+    ~custom_kernel_route_off_t() {
+        zendnnl::common::matmul_config_t::instance().set_custom_kernel_route(
+                prev_);
+    }
+    custom_kernel_route_off_t(const custom_kernel_route_off_t &) = delete;
+    custom_kernel_route_off_t &operator=(const custom_kernel_route_off_t &)
+            = delete;
+
+private:
+    bool prev_;
+};
+
 uint16_t to_bf16(float f) {
     uint32_t u;
     std::memcpy(&u, &f, sizeof(u));
@@ -638,6 +684,9 @@ struct int8_call_t {
         p.dtypes.compute = compute;
         p.dynamic_quant = dynamic;
         p.lowoha_algo = algo;
+        // The model reads the weight as given, so AOCL-DLP must not pack it
+        // in place.
+        p.weight_cache_type = 1;
         p.quant_params.src_scale = src_scale_dt == data_type_t::bf16
                 ? quant(src_scale_bf16.data(), data_type_t::bf16,
                           src_scale_dims)
@@ -657,9 +706,14 @@ struct int8_call_t {
         return p;
     }
 
+    // Process-wide AOCL with no per-call algorithm, or on algo.
     status_t run() {
         const mm::matmul_params p = params();
         mm::matmul_batch_params_t batch;
+        const native_brgemm_test::algo_pin_t process(aocl_process_algo(algo));
+        // See alpha_beta_call_t::run: the custom-kernel route must be off, or
+        // ZENDNNL_MATMUL_WEIGHT_CACHE=1 would let one-op grouped AUTO take it.
+        const custom_kernel_route_off_t no_custom_kernel;
         return mm::matmul_direct('r', false, false, M, N, K, 1.0f, src.data(),
                 K, weight.data(), N, nullptr, 0.0f, dst.data(), N,
                 weights_const, batch, p);
@@ -891,8 +945,6 @@ TEST(AoclDlpPerGroupWeights, UnservedCallsFail) {
                 c.wei_scale_dims
                         = k.G == 0 ? dims_t {4 * c.N} : dims_t {k.G, c.N};
                 c.prepare();
-                // The default route, whatever algorithm the process runs.
-                const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
                 EXPECT_EQ(c.run(), status_t::unimplemented);
                 EXPECT_TRUE(c.dst_untouched());
             }
@@ -968,7 +1020,6 @@ TEST(AoclDlpPerGroupWeights, Bf16WeightScales) {
             for (const P t : k.ops)
                 c.postops.push_back(eltwise_op(t));
             c.prepare();
-            const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
             if (k.served) {
                 ASSERT_EQ(c.run(), status_t::success);
                 c.expect_model();
@@ -1048,7 +1099,7 @@ struct float_call_t {
             store(dst, dt, i, c0[i]);
     }
 
-    // On the default route whatever algorithm the process runs, or on algo.
+    // Process-wide AOCL with no per-call algorithm, or on algo.
     status_t run() {
         mm::matmul_params p;
         p.dtypes.src = dt;
@@ -1059,9 +1110,7 @@ struct float_call_t {
         p.postop_ = postops;
         p.num_threads = num_threads;
         mm::matmul_batch_params_t batch;
-        const native_brgemm_test::algo_pin_t process(algo == matmul_algo_t::none
-                        ? matmul_algo_t::aocl_dlp_blocked
-                        : matmul_algo_t::none);
+        const native_brgemm_test::algo_pin_t process(aocl_process_algo(algo));
         return mm::matmul_direct(layout, false, false, M, N, K, alpha,
                 src.data(), K, weight.data(), N,
                 bias ? bias_values.data() : nullptr, beta, dst.data(), N, true,
@@ -1277,25 +1326,24 @@ TEST(AoclDlpUnmappedPostOps, Int8ChainsRunOnTheReferenceKernel) {
                     initial, [&c](matmul_algo_t a, std::vector<uint8_t> &d) {
                 c.algo = a;
                 c.dst = d;
-                const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
                 const status_t st = c.run();
                 d = c.dst;
                 return st;
             });
             c.algo = matmul_algo_t::none;
             c.dst = initial;
-            const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
             ASSERT_EQ(c.run(), status_t::success);
             c.expect_model();
         }
 }
 
 // Calls of other kinds the reference kernel serves: the bytes of the same
-// call with lowoha_algo reference on the default route, aocl_dlp and
-// aocl_dlp_blocked.
+// call with lowoha_algo reference with no per-call algorithm (the process
+// pinned to AOCL-DLP), aocl_dlp and aocl_dlp_blocked.
 TEST(AoclDlpUnmappedPostOps, ReferenceKernelServesOtherCalls) {
     using P = post_op_type_t;
-    const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
+    const native_brgemm_test::algo_pin_t process(
+            matmul_algo_t::aocl_dlp_blocked);
     const int M = 4, N = 64, K = 128;
     values_t r(5);
     {
@@ -1352,6 +1400,9 @@ TEST(AoclDlpUnmappedPostOps, ReferenceKernelServesOtherCalls) {
             mm::matmul_batch_params_t batches;
             batches.Batch_A = B;
             batches.Batch_B = B;
+            // Process-wide AOCL for the batched call without an algorithm,
+            // whose default is the native BRGEMM.
+            const bmm_algo_pin_t bmm(matmul_algo_t::aocl_dlp);
             return mm::matmul_direct('r', false, false, M, N, K, 1.0f, a.data(),
                     K, b.data(), N, nullptr, 0.0f, d.data(), N, false, batches,
                     p);
@@ -1504,7 +1555,8 @@ TEST(AoclDlpUnmappedPostOps, CallsTheReferenceKernelDoesNotServeFail) {
             mm::matmul_params p = c.params();
             if (k.src_dims.empty()) p.quant_params.src_scale = {};
             mm::matmul_batch_params_t batch;
-            const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
+            const native_brgemm_test::algo_pin_t process(
+                    aocl_process_algo(algo));
             EXPECT_EQ(mm::matmul_direct('r', false, false, c.M, c.N, c.K, 1.0f,
                               c.src.data(), c.K, c.weight.data(), c.N, nullptr,
                               0.0f, c.dst.data(), c.N, true, batch, p),
@@ -1612,7 +1664,6 @@ TEST(AoclDlpUnmappedPostOps, SoftmaxOfLargeRowsIsFinite) {
                 c.algo = algo;
                 c.postops = {eltwise_op(post_op_type_t::softmax)};
                 c.prepare();
-                const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
                 ASSERT_EQ(c.run(), status_t::success);
                 c.expect_model();
             }
@@ -1859,6 +1910,9 @@ struct alpha_beta_call_t {
         p.dtypes.dst = dst_dt;
         p.dtypes.bias = data_type_t::f32;
         p.lowoha_algo = algo;
+        // The model reads the weight as given, so AOCL-DLP must not pack it
+        // in place.
+        p.weight_cache_type = 1;
         if (dynamic) {
             p.dynamic_quant = true;
             p.dtypes.compute = data_type_t::s8;
@@ -1881,9 +1935,14 @@ struct alpha_beta_call_t {
                 batch, p);
     }
 
-    // The default route, whatever algorithm the process runs.
+    // Process-wide AOCL with no per-call algorithm, or on algo.
     status_t run() {
-        const native_brgemm_test::algo_pin_t unset(matmul_algo_t::none);
+        const native_brgemm_test::algo_pin_t process(aocl_process_algo(algo));
+        // single_matmul_group_routable accepts a call only while the process
+        // custom-kernel route is on and the call's weight cache mode equals the
+        // process's. The per-call mode 1 keeps these calls off it at the default
+        // WEIGHT_CACHE=2, but not under ZENDNNL_MATMUL_WEIGHT_CACHE=1.
+        const custom_kernel_route_off_t no_custom_kernel;
         return run_call();
     }
 

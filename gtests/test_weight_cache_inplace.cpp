@@ -55,6 +55,7 @@
 #include "common/op_config.hpp"
 #include "gtest_utils.hpp"
 #include "lowoha_operators/matmul/backends/aocl/aocl_kernel.hpp"
+#include "matmul_native/native_brgemm_test_utils.hpp"
 
 namespace {
 
@@ -118,6 +119,11 @@ TEST_F(TestWeightCacheInplace, Cached1D_InPlaceWeightMutation) {
     auto output_tensor_ref = tensor_factory.uniform_dist_tensor(
             {m, n}, data_type_t::bf16, 2.0);
 
+    const size_t plain_bytes = static_cast<size_t>(k) * static_cast<size_t>(n);
+    const auto *wei_bytes = static_cast<const int8_t *>(
+            weight_tensor.get_raw_handle_unsafe());
+    const std::vector<int8_t> pristine(wei_bytes, wei_bytes + plain_bytes);
+
     // Reference FIRST, on the pristine weight buffer: the WEIGHT_CACHE=2 run below
     // reorders those weights IN PLACE, so computing the reference afterwards would
     // read the mutated (blocked) bytes and produce a wrong baseline.
@@ -132,6 +138,9 @@ TEST_F(TestWeightCacheInplace, Cached1D_InPlaceWeightMutation) {
     // ZENDNNL_ZP_COMP_CACHE=0 in the environment. Both are restored on scope exit.
     WeightCacheGuard wc_guard(2);
     ZpCompCacheGuard zp_guard(true);
+    // Pin the process algo to the call's algo: at the default-native process
+    // algo, this u8 x s8 call is capped at WC=1 and never reorders in place.
+    const native_brgemm_test::algo_pin_t process(algo);
 
     // Run the matmul repeatedly on the SAME weight buffer. matmul_kernel_test
     // warms up (reordering the weights in place on the first touch) and runs the
@@ -160,6 +169,10 @@ TEST_F(TestWeightCacheInplace, Cached1D_InPlaceWeightMutation) {
                 << " — in-place reorder corrupted "
                    "the zero-point compensation";
     }
+    // Without this, the iterations above could pass on an out-of-place pack.
+    EXPECT_NE(std::memcmp(wei_bytes, pristine.data(), plain_bytes), 0)
+            << "WEIGHT_CACHE=2 left the s8 weight raw; the in-place reuse "
+               "above was not exercised";
 }
 
 // The AOCL DLP m_hint / nt_hint pair changes the packed panel width, so
@@ -286,7 +299,8 @@ TEST_F(TestWeightCacheInplace, DeclaredCapacityRewritesInt8BufferInPlace) {
 
 // 130x130 u8 is larger than k*n, so cap 0 stays raw and a declared
 // capacity mutates. The output must still match the reference.
-// The custom-kernel route is off so this call is not capped at WC=1.
+// The custom-kernel route is off and the process algo is pinned, so this call
+// is not capped at WC=1 by the custom-kernel or default-native INT8 route.
 TEST_F(TestWeightCacheInplace, MatmulDirectDeclaredCapacityInPlaceMatchesRef) {
     const uint64_t m = 32, k = 130, n = 130;
     const bool use_LOWOHA = true;
@@ -377,6 +391,7 @@ TEST_F(TestWeightCacheInplace, MatmulDirectDeclaredCapacityInPlaceMatchesRef) {
     WeightCacheGuard wc_guard(2);
     ZpCompCacheGuard zp_guard(true);
     CustomKernelRouteGuard route_off(false);
+    const native_brgemm_test::algo_pin_t process(algo);
     matmul_batch_params_t batch;
 
     std::vector<int8_t> plain_buf(pristine);
@@ -466,6 +481,11 @@ TEST_F(TestWeightCacheInplace, Uncached1D_ZpCompCacheOff_InPlaceRefused) {
     auto output_tensor_ref = tensor_factory.uniform_dist_tensor(
             {m, n}, data_type_t::bf16, 2.0);
 
+    const size_t plain_bytes = static_cast<size_t>(k) * static_cast<size_t>(n);
+    const auto *wei_bytes = static_cast<const int8_t *>(
+            weight_tensor.get_raw_handle_unsafe());
+    const std::vector<int8_t> pristine(wei_bytes, wei_bytes + plain_bytes);
+
     // Reference first, on pristine weights (see the note in the test above).
     status_t ref_status = matmul_kernel_test(input_tensor, weight_tensor,
             bias_tensor, output_tensor_ref, po_types, binary_tensors,
@@ -475,6 +495,9 @@ TEST_F(TestWeightCacheInplace, Uncached1D_ZpCompCacheOff_InPlaceRefused) {
 
     WeightCacheGuard wc_guard(2);
     ZpCompCacheGuard zp_guard(false);
+    // Pin the process algo to the call's algo, so the u8 x s8 call is not
+    // capped at WC=1 and the refusal below is what keeps the buffer raw.
+    const native_brgemm_test::algo_pin_t process(algo);
 
     constexpr int kIterations = 3;
     for (int iter = 0; iter < kIterations; ++iter) {
@@ -497,6 +520,9 @@ TEST_F(TestWeightCacheInplace, Uncached1D_ZpCompCacheOff_InPlaceRefused) {
                    "when the compensation is re-derived from the weights on "
                    "every call";
     }
+    EXPECT_EQ(std::memcmp(wei_bytes, pristine.data(), plain_bytes), 0)
+            << "in-place reorder ran with ZENDNNL_ZP_COMP_CACHE=0; the "
+               "compensation is re-derived from the weights on every call";
 }
 
 // Shared BMM tiles sum raw columns for a nonzero s8 source zero-point.

@@ -381,6 +381,10 @@ TEST(QuantLayoutValidation, SourceScalesJudgedByCount) {
 
 TEST(QuantLayoutValidation, ZeroPointsAndDestinationScalesPerTensor) {
     validation_call_t c(data_type_t::u8, data_type_t::s8, data_type_t::u8);
+    // Per-tensor-only source zero points are the rule of the non-native
+    // routes (here AOCL DLP); raw INT8 calls otherwise default to native
+    // BRGEMM, which also accepts per-row {M,1}.
+    c.params.lowoha_algo = matmul_algo_t::aocl_dlp_blocked;
     c.params.quant_params.src_scale = quant({1});
     c.params.quant_params.wei_scale = quant({c.N});
     c.params.quant_params.src_zp = quant({1}, g_zero_points, data_type_t::s32);
