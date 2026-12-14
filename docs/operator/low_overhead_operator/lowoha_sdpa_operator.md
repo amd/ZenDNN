@@ -187,29 +187,37 @@ calls continue through their normal floating-point paths, so mixed-dtype
 workloads are unaffected. Both flags require the flash backend; requesting
 either with another kernel returns `status_t::unimplemented`.
 
-The public tensor data types do not change. Internally, with `is_qk_quant`:
+The public tensor data types do not change. Internally, the INT8 matmuls run
+on the INT8 custom kernel, and their K and V operands are quantized while
+they are packed into its layout: once per (batch, K/V head, 32-key block),
+inside the flash loop's parallel region, so every query tile and every query
+head of a GQA group reads the same packed blocks. With `is_qk_quant`:
 
-- Q and K are quantized once per head to symmetric s8 with one scale per token,
-  through a single LOWOHA `group_dynamic_quant` call.
-- Q×K^T uses s8×s8 on the INT8 custom kernel by default (`matmul_direct` with
-  `ZENDNNL_SDPA_INT8_CK=0`, see [runtime_env.md](../../runtime_env.md)) and
-  writes dequantized FP32 scores.
+- K is quantized per token to symmetric s8 while it is packed, and each query
+  tile quantizes its own Q rows per token to the u8 (s8 + 128) the custom
+  kernel reads.
+- Q×K^T writes dequantized FP32 scores.
 - The attention scale is folded into the per-token Q dequantization scales.
 
 With `is_pv_quant`:
 
-- V is quantized once per KV head to per-channel s8. All V heads are processed
-  by one grouped per-channel `group_dynamic_quant` call across the configured
-  SDPA thread team.
+- V is quantized to s8 with one scale per channel over all keys of its head
+  while it is packed.
 - The online-softmax exponential loop writes its known `[0, 1]` output directly
   as u8 with scale `1/255`, avoiding a separate probability min/max scan or
   reorder.
-- probability×V uses u8×s8 (the INT8 custom kernel by default, AOCL-DLP with
-  `ZENDNNL_SDPA_INT8_CK=0`) and accumulates dequantized FP32 output.
+- probability×V runs u8×s8 and accumulates dequantized FP32 output.
 
 When `is_pv_quant` is set without `is_qk_quant`, Q×K^T stays on the BF16 GEMM
 with the attention scale folded into its alpha, and only the V and probability
-tensors are quantized.
+tensors are quantized. When `is_qk_quant` is set without `is_pv_quant`,
+probability×V stays on the BF16 GEMM.
+
+The variable-length path keeps the up-front scheme: Q and K are quantized per
+token and V per channel by grouped LOWOHA `group_dynamic_quant` calls before
+the flash loop, and its INT8 matmuls pack B on every call, on the INT8 custom
+kernel by default or on AOCL-DLP with `ZENDNNL_SDPA_INT8_CK=0` (see
+[runtime_env.md](../../runtime_env.md)).
 
 Online softmax max/sum reductions and the running output accumulator remain
 FP32 in every combination. Both paths require an AOCL-DLP-enabled build and
@@ -358,7 +366,7 @@ The kernel implements the online softmax flash attention algorithm, which avoids
 
 2. **Online Softmax**: For each Q tile, the kernel iterates over KV tiles and maintains running statistics (row-wise max and sum) to compute the softmax incrementally. When a new KV tile produces a larger max, the previously accumulated output is rescaled.
 
-3. **Memory Efficiency**: Scratch memory per thread is `O(q_split × kv_split + q_split × head_dim)` instead of `O(S × S)` for the full attention matrix. Scratch buffers are thread-local and reused across calls. The dynamic-INT8 path is the exception: its quantized Q/K/V buffers are whole-tensor, `O(batch × heads × seq_len × head_dim)`, and therefore grow with sequence length — see **Scratch memory** below.
+3. **Memory Efficiency**: Scratch memory per thread is `O(q_split × kv_split + q_split × head_dim)` instead of `O(S × S)` for the full attention matrix. Scratch buffers are thread-local and reused across calls. The dynamic-INT8 path is the exception: its packed K/V buffers are whole-tensor, `O(batch × kv_heads × kv_seq_len × head_dim)`, and therefore grow with sequence length (the variable-length path also keeps a whole-tensor quantized Q) — see **Scratch memory** below.
 
 4. **Parallelization**: The outer loop over `batch × heads × q_tiles` work items is parallelized with `#pragma omp parallel for schedule(static)`.
 
@@ -827,14 +835,21 @@ int lowoha_sdpa_varlen_example() {
    The table gives the preferred `q_split_size`; the kernel then fits it to the thread count. Each (batch, head, query tile) is one task, and the busiest thread runs `ceil(tasks / threads)` of them, so few heads (EmbeddingGemma has 3) can leave threads idle or give some threads one extra tile. The kernel tries the preferred size and every smaller multiple of 8 down to 32, costs each as `ceil(tasks / threads) × (q_split + 12)`, where the 12 rows stand for the fixed per-tile work (packing the K/V blocks, softmax setup; measured on Turin and Venice), and keeps the cheapest, preferring the larger size on a tie. It never picks a size larger than the preferred one, so shapes that already fill the threads are unchanged, and sliding-window tiles never grow past 64 rows, which keeps the KV band each tile visits narrow. For example, one 2048-token EmbeddingGemma sequence (3 heads) runs 24 full-attention tasks of 256 rows; on 16 threads the kernel switches to 128-row tiles (48 tasks, 3 per thread) and on 32 threads to 208-row tiles (30 tasks, at most one per thread). Its window layers run 96 tasks of 64 rows and are unchanged.
 
 2. **Scratch memory**: Each calling thread retains grow-only scratch storage
-   that is reused across calls. The dynamic-INT8 path also retains its
-   quantized Q/K/V, scale, FP32 tile, and BF16/u8 probability buffers, avoiding
+   that is reused across calls. The dynamic-INT8 paths also retain their
+   quantized operands, scale, FP32 tile, and BF16/u8 probability buffers, avoiding
    repeated allocation and value-initialization for stable or smaller shapes.
    Call `sdpa_flash_cpu_free_scratch()` on the owning thread to release all
    retained flash scratch storage eagerly. With the BF16 custom kernel (on
    unless `ZENDNNL_SDPA_BF16_CK=0`), each worker thread also keeps one packed
    32-column B block of the custom-kernel GEMM (`ceil(K/2) * 128` bytes, 32 KB
-   for 512-key tiles) until it exits. With the INT8 custom kernel (on unless
+   for 512-key tiles) until it exits. The dynamic-INT8 path retains the
+   packed K and V of every (batch, K/V head), about `kv_seq_len * head_dim`
+   bytes each (K rounds `kv_seq_len` up to a multiple of 32 keys, so a short
+   sequence still takes `32 * head_dim` bytes) plus their per-key and
+   per-channel scales and the per-block V column maxima (`head_dim` floats
+   per 32 keys), and the tiles of every worker, including their U8 Q tiles;
+   it keeps no whole-tensor Q copy.
+   On the variable-length path, with the INT8 custom kernel (on unless
    `ZENDNNL_SDPA_INT8_CK=0`), each worker thread keeps one packed INT8 B block
    (`ceil(K/4) * 128` bytes, 16 KB for 512-key tiles) and the U8 copy of its Q
    tile (rows * head_dim bytes, 128 KB for 512 x 256) until it exits.

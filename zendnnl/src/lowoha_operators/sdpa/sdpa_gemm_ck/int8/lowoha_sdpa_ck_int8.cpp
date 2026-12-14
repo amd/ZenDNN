@@ -31,7 +31,9 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace zendnnl {
@@ -104,8 +106,9 @@ CK_I8_INLINE inline void quad_step(__m512i (&acc)[MR][2],
     }
 }
 
-/// C[MR][nv] = epilogue(A[MR][K] * one packed block), U8 A, nv <= 32.
-template <int MR>
+/// C[MR][nv] = epilogue(A[MR][K] * one packed block), U8 A, nv <= 32; with
+/// `Acc`, C += epilogue(...).
+template <int MR, bool Acc>
 CK_I8_NOINLINE void tile(const uint8_t *__restrict a, int64_t lda,
         const int8_t *__restrict b, int64_t k, float *__restrict c, int64_t ldc,
         int nv, const epilogue_t &ep) {
@@ -145,20 +148,34 @@ CK_I8_NOINLINE void tile(const uint8_t *__restrict a, int64_t lda,
     for (int m = 0; m < MR; ++m) {
         const __m512 rs
                 = _mm512_set1_ps(ep.row_scale ? ep.row_scale[m] : ep.scale);
-        const __m512 f0 = _mm512_mul_ps(
+        __m512 f0 = _mm512_mul_ps(
                 _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[m][0], comp0)),
                 _mm512_mul_ps(rs, cs0));
-        const __m512 f1 = _mm512_mul_ps(
+        __m512 f1 = _mm512_mul_ps(
                 _mm512_cvtepi32_ps(_mm512_sub_epi32(acc[m][1], comp1)),
                 _mm512_mul_ps(rs, cs1));
+        if constexpr (Acc) {
+            // The explicitly rounded add cannot be contracted into an FMA
+            // with the scaling above, so C + epilogue rounds twice, as a
+            // separate addition of the stored epilogue does.
+            constexpr int rne = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+            f0 = _mm512_add_round_ps(
+                    _mm512_maskz_loadu_ps(m0, c + m * ldc), f0, rne);
+            f1 = _mm512_add_round_ps(
+                    _mm512_maskz_loadu_ps(m1, c + m * ldc + 16), f1, rne);
+        }
         _mm512_mask_storeu_ps(c + m * ldc, m0, f0);
         _mm512_mask_storeu_ps(c + m * ldc + 16, m1, f1);
     }
 }
 
-/// Tile kernels by row count.
-constexpr tile_fn kTiles[kMR + 1] = {nullptr, tile<1>, tile<2>, tile<3>,
-        tile<4>, tile<5>, tile<6>, tile<7>, tile<8>};
+/// Tile kernels by row count, storing C or (kTilesAcc) adding to it.
+constexpr tile_fn kTiles[kMR + 1] = {nullptr, tile<1, false>, tile<2, false>,
+        tile<3, false>, tile<4, false>, tile<5, false>, tile<6, false>,
+        tile<7, false>, tile<8, false>};
+constexpr tile_fn kTilesAcc[kMR + 1]
+        = {nullptr, tile<1, true>, tile<2, true>, tile<3, true>, tile<4, true>,
+                tile<5, true>, tile<6, true>, tile<7, true>, tile<8, true>};
 
 /// dst = src + 128 bytewise (S8 to the U8 `vpdpbusd` reads), `n` bytes.
 CK_I8_NOINLINE void offset_s8(const int8_t *src, int64_t n, uint8_t *dst) {
@@ -178,9 +195,10 @@ CK_I8_NOINLINE void offset_s8(const int8_t *src, int64_t n, uint8_t *dst) {
 // Packers.
 // ---------------------------------------------------------------------------
 
-/// K x N row-major B (V): interleaves rows 4q..4q+3 of each column.
-CK_I8_NOINLINE void pack_rows(
-        int64_t k, int64_t n, const int8_t *b, int64_t ldb, int8_t *out) {
+/// K x N row-major B (V): interleaves rows 4q..4q+3 of each column. The
+/// 32-column blocks are `col_stride` bytes apart.
+CK_I8_NOINLINE void pack_rows(int64_t k, int64_t n, const int8_t *b,
+        int64_t ldb, int8_t *out, int64_t col_stride) {
     const int64_t kq = quads(k);
     for (int64_t q = 0; q < kq; ++q) {
         const int8_t *row[4];
@@ -212,7 +230,7 @@ CK_I8_NOINLINE void pack_rows(
                             _mm512_cvtepu16_epi32(
                                     _mm512_extracti64x4_epi64(p23, 1)),
                             16));
-            int8_t *dst = out + (o * kq + q) * 4 * kNR;
+            int8_t *dst = out + o * col_stride + q * 4 * kNR;
             _mm512_storeu_si512(dst, lo);
             _mm512_storeu_si512(dst + 4 * 16, hi);
         }
@@ -286,6 +304,132 @@ CK_I8_NOINLINE void pack_cols(int64_t k, int64_t n, const int8_t *b,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Quantizers of the dense flash path. They reproduce the reorder op's dynamic
+// quantizers code for code (per token: dynamic_per_token_quant_bf16_s8_native;
+// per channel: quantize_bf16_s8_rows_with_scales), which the variable-length
+// path uses, so both paths feed the GEMMs the same operands.
+// ---------------------------------------------------------------------------
+
+CK_I8_INLINE inline __m512 load_bf16(const uint16_t *x) {
+    return _mm512_castsi512_ps(
+            _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                      reinterpret_cast<const __m256i *>(x))),
+                    16));
+}
+
+inline float bf16_value(uint16_t x) {
+    const uint32_t u = uint32_t(x) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+CK_I8_INLINE inline __m512 abs_ps(__m512 x) {
+    return _mm512_castsi512_ps(_mm512_and_si512(
+            _mm512_castps_si512(x), _mm512_set1_epi32(0x7fffffff)));
+}
+
+/// Lanes of |x| that are finite.
+CK_I8_INLINE inline __mmask16 finite_lanes(__m512 abs_x) {
+    return _mm512_cmp_ps_mask(abs_x,
+            _mm512_set1_ps(std::numeric_limits<float>::infinity()), _CMP_LT_OQ);
+}
+
+/// x[0, n) as one group: scale = max|x| / 127 over the finite values (max|x|
+/// and the scale floored at 1e-10), codes RNE(x / scale) by true division,
+/// non-finite values to 0. `Flip` adds 128 to the codes (the U8 Q that
+/// `vpdpbusd` reads). Returns the scale.
+template <bool Flip>
+CK_I8_NOINLINE float quantize_row_impl(
+        const uint16_t *x, int64_t n, uint8_t *y) {
+    __m512 am = _mm512_setzero_ps();
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        const __m512 a = abs_ps(load_bf16(x + j));
+        am = _mm512_mask_max_ps(am, finite_lanes(a), am, a);
+    }
+    float absmax = _mm512_reduce_max_ps(am);
+    for (int64_t t = j; t < n; ++t) {
+        const float v = bf16_value(x[t]);
+        if (std::isfinite(v)) absmax = std::max(absmax, std::abs(v));
+    }
+    if (absmax < 1e-10f) absmax = 1e-10f;
+    float scale = absmax / 127.0f;
+    if (scale < 1e-10f) scale = 1e-10f;
+
+    const __m512 vs = _mm512_set1_ps(scale);
+    const __m128i flip = _mm_set1_epi8(Flip ? char(0x80) : char(0));
+    for (j = 0; j + 16 <= n; j += 16) {
+        // NaN and infinities convert to INT_MIN, whose low byte is 0.
+        const __m128i q = _mm512_cvtepi32_epi8(
+                _mm512_cvtps_epi32(_mm512_div_ps(load_bf16(x + j), vs)));
+        _mm_storeu_si128(
+                reinterpret_cast<__m128i *>(y + j), _mm_xor_si128(q, flip));
+    }
+    for (; j < n; ++j) {
+        const float v = bf16_value(x[j]);
+        const int8_t q = std::isfinite(v)
+                ? static_cast<int8_t>(
+                          static_cast<int32_t>(std::nearbyint(v / scale)))
+                : int8_t(0);
+        y[j] = static_cast<uint8_t>(
+                static_cast<uint8_t>(q) ^ (Flip ? 0x80 : 0));
+    }
+    return scale;
+}
+
+/// absmax[c] = max(absmax[c], |v[r][c]|) over the finite values of `rows`
+/// rows `ldv` apart.
+CK_I8_NOINLINE void column_absmax_impl(const uint16_t *v, int64_t ldv,
+        int64_t rows, int64_t dv, float *absmax) {
+    const int64_t vc = dv / 16 * 16;
+    for (int64_t c = 0; c < vc; c += 16) {
+        __m512 am = _mm512_loadu_ps(absmax + c);
+        for (int64_t r = 0; r < rows; ++r) {
+            const __m512 a = abs_ps(load_bf16(v + r * ldv + c));
+            am = _mm512_mask_max_ps(am, finite_lanes(a), am, a);
+        }
+        _mm512_storeu_ps(absmax + c, am);
+    }
+    for (int64_t c = vc; c < dv; ++c) {
+        for (int64_t r = 0; r < rows; ++r) {
+            const float x = bf16_value(v[r * ldv + c]);
+            if (std::isfinite(x)) absmax[c] = std::max(absmax[c], std::fabs(x));
+        }
+    }
+}
+
+/// `rows` rows of dv channels to S8 with per-channel scales, codes
+/// clamp(RNE(x / scale), -128, 127), non-finite values to 0.
+CK_I8_NOINLINE void quantize_rows_channel_impl(const uint16_t *v, int64_t ldv,
+        int64_t rows, int64_t dv, const float *scales, int8_t *y, int64_t ldy) {
+    const __m512i lo = _mm512_set1_epi32(-128), hi = _mm512_set1_epi32(127);
+    const int64_t vc = dv / 16 * 16;
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint16_t *row = v + r * ldv;
+        int8_t *out = y + r * ldy;
+        for (int64_t c = 0; c < vc; c += 16) {
+            __m512 x = load_bf16(row + c);
+            x = _mm512_maskz_mov_ps(finite_lanes(abs_ps(x)), x);
+            __m512i q = _mm512_cvtps_epi32(
+                    _mm512_div_ps(x, _mm512_loadu_ps(scales + c)));
+            q = _mm512_max_epi32(lo, _mm512_min_epi32(hi, q));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(out + c),
+                    _mm512_cvtepi32_epi8(q));
+        }
+        for (int64_t c = vc; c < dv; ++c) {
+            const float x = bf16_value(row[c]);
+            int32_t q = 0;
+            if (std::isfinite(x)) {
+                q = static_cast<int32_t>(std::nearbyint(x / scales[c]));
+                q = std::max(-128, std::min(127, q));
+            }
+            out[c] = static_cast<int8_t>(q);
+        }
+    }
+}
+
 #undef CK_I8_INLINE
 #undef CK_I8_NOINLINE
 
@@ -353,9 +497,98 @@ bool pv(const uint8_t *p, const int8_t *v, float *out, int64_t m, int64_t n,
     count_int8_call();
     gemm_blocks<false>(m, n, kv, p, kv, out, n, nullptr, p_scale, v_scales,
             block, [&](int64_t n0, int nv, int8_t *block, int32_t *) {
-        pack_rows(kv, nv, v + n0, n, block);
+        pack_rows(kv, nv, v + n0, n, block, block_bytes(kv));
     });
     return true;
+}
+
+size_t kt_block_bytes(int64_t d) {
+    return size_t(block_bytes(d));
+}
+
+size_t v_block_bytes(int64_t kv) {
+    return size_t(block_bytes(kv));
+}
+
+float quantize_row(const bfloat16_t *x, int64_t n, bool u8, uint8_t *y) {
+    const auto *raw = reinterpret_cast<const uint16_t *>(x);
+    return u8 ? quantize_row_impl<true>(raw, n, y)
+              : quantize_row_impl<false>(raw, n, y);
+}
+
+void column_absmax(const bfloat16_t *v, int64_t ldv, int64_t rows, int64_t dv,
+        float *absmax) {
+    column_absmax_impl(
+            reinterpret_cast<const uint16_t *>(v), ldv, rows, dv, absmax);
+}
+
+void channel_scales(const float *absmax, int64_t dv, float *scales) {
+    for (int64_t c = 0; c < dv; ++c)
+        scales[c] = std::max(absmax[c] / 127.0f, 1.0e-10f);
+}
+
+void quant_pack_kt(int64_t d, int64_t nk, const bfloat16_t *k, int64_t ldk,
+        int8_t *stage, int8_t *block, int32_t *comp, float *scales) {
+    const auto *raw = reinterpret_cast<const uint16_t *>(k);
+    for (int64_t r = 0; r < kNR; ++r)
+        scales[r] = r < nk ? quantize_row_impl<false>(raw + r * ldk, d,
+                                     reinterpret_cast<uint8_t *>(stage + r * d))
+                           : 0.f;
+    pack_cols(d, nk, stage, d, block, comp);
+    for (int j = 0; j < kNR; ++j)
+        comp[j] *= 128;
+}
+
+void quant_pack_v(int64_t nk, int64_t dv, const bfloat16_t *v, int64_t ldv,
+        const float *scales, int8_t *stage, int8_t *packed,
+        int64_t col_stride) {
+    quantize_rows_channel_impl(reinterpret_cast<const uint16_t *>(v), ldv, nk,
+            dv, scales, stage, dv);
+    pack_rows(nk, dv, stage, dv, packed, col_stride);
+}
+
+void qk_packed(int64_t m, int64_t n, int64_t d, const uint8_t *q, int64_t ldq,
+        const int8_t *kt, int64_t kt_stride, const int32_t *comp,
+        const float *q_scales, const float *k_scales, float *scores,
+        int64_t ldc) {
+    if (m <= 0 || n <= 0) return;
+    count_int8_call();
+    for (int64_t n0 = 0; n0 < n; n0 += kNR) {
+        const int nv = int(std::min<int64_t>(kNR, n - n0));
+        const int8_t *block = kt + n0 / kNR * kt_stride;
+        epilogue_t ep {comp + n0, q_scales, 1.f, k_scales + n0};
+        int64_t r = 0;
+        for (; r + kMR <= m; r += kMR) {
+            ep.row_scale = q_scales + r;
+            kTiles[kMR](q + r * ldq, ldq, block, d, scores + r * ldc + n0, ldc,
+                    nv, ep);
+        }
+        if (r < m) {
+            ep.row_scale = q_scales + r;
+            kTiles[m - r](q + r * ldq, ldq, block, d, scores + r * ldc + n0,
+                    ldc, nv, ep);
+        }
+    }
+}
+
+void pv_packed(int64_t m, int64_t n, int64_t kv, const uint8_t *p, int64_t ldp,
+        const int8_t *v, int64_t col_stride, float p_scale,
+        const float *v_scales, float *out, int64_t ldo, bool accumulate) {
+    if (m <= 0 || n <= 0) return;
+    count_int8_call();
+    const tile_fn *fns = accumulate ? kTilesAcc : kTiles;
+    for (int64_t n0 = 0; n0 < n; n0 += kNR) {
+        const int nv = int(std::min<int64_t>(kNR, n - n0));
+        const int8_t *block = v + n0 / kNR * col_stride;
+        const epilogue_t ep {nullptr, nullptr, p_scale, v_scales + n0};
+        int64_t r = 0;
+        for (; r + kMR <= m; r += kMR)
+            fns[kMR](p + r * ldp, ldp, block, kv, out + r * ldo + n0, ldo, nv,
+                    ep);
+        if (r < m)
+            fns[m - r](p + r * ldp, ldp, block, kv, out + r * ldo + n0, ldo, nv,
+                    ep);
+    }
 }
 
 } // namespace int8

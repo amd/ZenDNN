@@ -45,8 +45,8 @@ enum class mode_t {
 mode_t bf16_mode();
 
 /// INT8 mode on an AVX512-VNNI/BW/VL CPU (off otherwise): the INT8 matmuls of
-/// the dynamic-INT8 flash path run on CK unless `ZENDNNL_SDPA_INT8_CK` is
-/// false. The variable is read once.
+/// the variable-length dynamic-INT8 flash path run on CK unless
+/// `ZENDNNL_SDPA_INT8_CK` is false. The variable is read once.
 mode_t int8_mode();
 
 /// BF16 kernels. They need AVX512-BF16/BW/VL: callers check `bf16_mode()`
@@ -78,8 +78,10 @@ bool gemm(int64_t m, int64_t n, int64_t k, float alpha, const bfloat16_t *a,
 
 } // namespace bf16
 
-/// INT8 kernels for the dynamic-INT8 flash path, packing B on the fly. They
-/// need AVX512-VNNI/BW/VL: callers check `int8_mode()` first.
+/// INT8 kernels of the dynamic-INT8 flash paths. They need AVX512-VNNI/BW/VL:
+/// the variable-length path checks `int8_mode()` before `qk` / `pv`, which
+/// pack B on the fly, and the dense path, which runs the prepacked kernels,
+/// is only entered with that ISA.
 namespace int8 {
 
 /// scores[M, N] = (Q * K^T)[m, n] * q_scales[m] * k_scales[n], with S8 Q
@@ -92,6 +94,58 @@ bool qk(const int8_t *q, const int8_t *k, float *scores, int64_t m, int64_t n,
 /// returns false without touching `out` for M of 1.
 bool pv(const uint8_t *p, const int8_t *v, float *out, int64_t m, int64_t n,
         int64_t kv, float p_scale, const float *v_scales);
+
+// Prepacked operands of the dense flash path. K^T is packed per
+// 32-key block ([ceil(d/4)][32][4] S8, `kt_block_bytes(d)` bytes). V is packed
+// per 32-channel block over all keys of a head ([ceil(kv/4)][32][4] S8,
+// `v_block_bytes(kv)` bytes), so any key range that starts on a quad is
+// addressable. The quantizers match the reorder op's per-token and
+// per-channel ones code for code.
+
+using zendnnl::common::bfloat16_t;
+
+size_t kt_block_bytes(int64_t d);
+size_t v_block_bytes(int64_t kv);
+
+/// BF16 x[0, n) per token: S8 codes, or U8 codes (S8 + 128) with `u8`, to y;
+/// returns the scale.
+float quantize_row(const bfloat16_t *x, int64_t n, bool u8, uint8_t *y);
+
+/// absmax[c] = max(absmax[c], |v[r][c]|) over the finite values of `rows`
+/// BF16 rows of dv channels, `ldv` elements apart.
+void column_absmax(const bfloat16_t *v, int64_t ldv, int64_t rows, int64_t dv,
+        float *absmax);
+
+/// Per-channel scales max(absmax / 127, 1e-10).
+void channel_scales(const float *absmax, int64_t dv, float *scales);
+
+/// Quantizes nk <= 32 BF16 keys (rows `ldk` elements apart, d each) per
+/// token through `stage` (32 x d bytes) and packs them as one K^T block.
+/// Writes the 32 key scales and 128 x the 32 column sums (0 past nk).
+void quant_pack_kt(int64_t d, int64_t nk, const bfloat16_t *k, int64_t ldk,
+        int8_t *stage, int8_t *block, int32_t *comp, float *scales);
+
+/// Quantizes nk BF16 V rows (`ldv` elements apart, dv channels) with the
+/// per-channel `scales` through `stage` (nk x dv bytes) and packs them from
+/// the first quad of `packed`, the 32-channel blocks `col_stride` bytes
+/// apart. Rows past nk in the last quad are zero.
+void quant_pack_v(int64_t nk, int64_t dv, const bfloat16_t *v, int64_t ldv,
+        const float *scales, int8_t *stage, int8_t *packed, int64_t col_stride);
+
+/// scores[M, N] = ((Q + 128) * K^T - comp[n]) * q_scales[m] * k_scales[n]:
+/// U8 Q (rows `ldq` apart), N keys of K^T blocks `kt_stride` bytes apart from
+/// `kt`, comp / k_scales from the same first key.
+void qk_packed(int64_t m, int64_t n, int64_t d, const uint8_t *q, int64_t ldq,
+        const int8_t *kt, int64_t kt_stride, const int32_t *comp,
+        const float *q_scales, const float *k_scales, float *scores,
+        int64_t ldc);
+
+/// out[M, N] (+= with `accumulate`) (P * V)[m, n] * p_scale * v_scales[n]:
+/// U8 P (rows `ldp` apart) over kv keys of V packed from quad `v`, the
+/// 32-channel blocks `col_stride` bytes apart.
+void pv_packed(int64_t m, int64_t n, int64_t kv, const uint8_t *p, int64_t ldp,
+        const int8_t *v, int64_t col_stride, float p_scale,
+        const float *v_scales, float *out, int64_t ldo, bool accumulate);
 
 } // namespace int8
 
