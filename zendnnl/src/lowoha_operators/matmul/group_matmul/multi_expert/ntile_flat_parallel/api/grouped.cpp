@@ -274,8 +274,12 @@ const char *check_grouped(const grouped_args &a, grouped_spec_t &s) {
             if (f.N_down[e] != s.w2.N || f.ldb_down[e] != s.w2.ldb)
                 return "non_uniform_operations";
             if (f.down_weight[e] == nullptr) return "shape";
-            if (e < static_cast<int>(f.down_zp.size())
-                    && f.down_zp[e].buff != nullptr) {
+            if ((e < static_cast<int>(f.down_zp.size())
+                        && f.down_zp[e].buff != nullptr)
+                    || (e < static_cast<int>(f.down_global_scale.size())
+                            && (f.down_global_scale[e].buff != nullptr
+                                    || f.down_global_scale[e].dt
+                                            != data_type_t::none))) {
                 return "unsupported_quantization";
             }
             const bool scaled = e < static_cast<int>(f.down_scale.size())

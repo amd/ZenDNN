@@ -47,6 +47,8 @@ uint32_t size_of(data_type_t data_type) {
             return sizeof(prec_traits<data_type_t::f4_e2m1>::type);
         case data_type_t::f8_e8m0:
             return sizeof(prec_traits<data_type_t::f8_e8m0>::type);
+        case data_type_t::f8_e4m3:
+            return sizeof(prec_traits<data_type_t::f8_e4m3>::type);
     }
 
     return 0;
@@ -69,6 +71,7 @@ std::string dtype_info(data_type_t data_type) {
         case data_type_t::u4: return "u4";
         case data_type_t::f4_e2m1: return "f4_e2m1";
         case data_type_t::f8_e8m0: return "f8_e8m0";
+        case data_type_t::f8_e4m3: return "f8_e4m3";
     }
 
     return 0;

@@ -35,6 +35,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -224,7 +225,7 @@ TEST_P(CkUkernelMxfp4None, MatchesScalarReference) {
                               : nullptr,
                     with_bias ? ck::BiasKind::fp32 : ck::BiasKind::none, out,
                     f32_out ? ck::OutputType::kF32 : ck::OutputType::kBf16, N,
-                    nullptr, 0, K, group_size, sums.data());
+                    nullptr, 0, K, group_size, sums.data(), 1.0f);
         }
 
         for (int m = 0; m < MR; ++m)
@@ -532,7 +533,8 @@ TEST(CkUkernelMxfp4, BitExactVsKernelModel) {
                                             : ck::OutputType::kBf16,
                                     gated ? 0 : c.N, gated ? out : nullptr,
                                     gated ? half : 0, c.K, group_size,
-                                    sums.data() + static_cast<size_t>(m0) * G);
+                                    sums.data() + static_cast<size_t>(m0) * G,
+                                    1.0f);
                         }
                     }
 
@@ -589,7 +591,7 @@ TEST(CkUkernelMxfp4, ExtremeScalesStayFinite) {
         fn(A.data(), K, bp, &src_scale, ck::ScaleKind::kF32, nullptr,
                 ck::BiasKind::none, C.data() + ob * pack_nr,
                 ck::OutputType::kBf16, N, nullptr, 0, K, group_size,
-                sums.data());
+                sums.data(), 1.0f);
     }
     const float ordinary = 32.0f * 6.0f * std::ldexp(1.0f, -130);
     for (int n = 0; n < N; ++n)
@@ -628,7 +630,7 @@ TEST(CkUkernelMxfp4, PerBlockZeroDotIgnoresOverflowingScale) {
                 ck::ScaleKind::kF32, nullptr, ck::BiasKind::none,
                 out == ck::OutputType::kF32 ? static_cast<void *>(C_f32.data())
                                             : static_cast<void *>(C.data()),
-                out, N, nullptr, 0, K, group_size, sums.data());
+                out, N, nullptr, 0, K, group_size, sums.data(), 1.0f);
         for (int n = 0; n < N; ++n)
             EXPECT_EQ(out == ck::OutputType::kF32 ? C_f32[n]
                                                   : static_cast<float>(C[n]),
@@ -660,7 +662,8 @@ TEST(CkUkernelMxfp4, LargeKStaysFinite) {
     std::vector<float> C(N, 0.0f);
     fn(A.data(), K, static_cast<const int8_t *>(slab.p), &src_scale,
             ck::ScaleKind::kF32, nullptr, ck::BiasKind::none, C.data(),
-            ck::OutputType::kF32, N, nullptr, 0, K, group_size, sums.data());
+            ck::OutputType::kF32, N, nullptr, 0, K, group_size, sums.data(),
+            1.0f);
     for (int n = 0; n < N; ++n)
         EXPECT_EQ(C[n], 25568477184.0f) << "n=" << n;
 }
@@ -705,7 +708,7 @@ TEST(CkUkernelMxfp4, LoweredOblockKeepsSmallResults) {
                     out == ck::OutputType::kF32
                             ? static_cast<void *>(C_f32.data())
                             : static_cast<void *>(C.data()),
-                    out, N, nullptr, 0, K, group_size, sums.data());
+                    out, N, nullptr, 0, K, group_size, sums.data(), 1.0f);
             for (int n = 0; n < N; ++n) {
                 const float got = out == ck::OutputType::kF32
                         ? C_f32[n]
@@ -770,7 +773,7 @@ TEST_P(CkUkernelMxfp4Gated, MatchesCanonicalReference) {
             fn(A.data(), K, bp, ss.data(), ck::ScaleKind::kF32, nullptr,
                     ck::BiasKind::none, nullptr, ck::OutputType::kBf16, 0,
                     C.data() + ob * (pack_nr / 2), half, K, group_size,
-                    sums.data());
+                    sums.data(), 1.0f);
         }
 
         for (int m = 0; m < MR; ++m)
@@ -881,7 +884,7 @@ TEST(CkUkernelMxfp4, GatedEpilogueFollowsTheActivationKnobs) {
                     ck::BiasKind::none,
                     pre.data() + static_cast<size_t>(m0) * N + ob * pack_nr,
                     ck::OutputType::kF32, N, nullptr, 0, K, group_size,
-                    sums.data() + static_cast<size_t>(m0) * G);
+                    sums.data() + static_cast<size_t>(m0) * G, 1.0f);
 
     struct Knobs {
         int tanh, fast;
@@ -910,7 +913,7 @@ TEST(CkUkernelMxfp4, GatedEpilogueFollowsTheActivationKnobs) {
                             C.data() + static_cast<size_t>(m0) * half
                                     + ob * (pack_nr / 2),
                             half, K, group_size,
-                            sums.data() + static_cast<size_t>(m0) * G);
+                            sums.data() + static_cast<size_t>(m0) * G, 1.0f);
             std::vector<uint16_t> got(C.size());
             for (size_t i = 0; i < C.size(); ++i)
                 got[i] = bf16_bits(C[i]);
@@ -943,6 +946,141 @@ TEST(CkUkernelMxfp4, GatedEpilogueFollowsTheActivationKnobs) {
     }
 }
 
+namespace {
+
+// Every positive finite f8_e4m3 byte occurs, subnormals included; 0x7F is
+// NaN and never a scale.
+uint8_t e4m3_at(int g, int n) {
+    return static_cast<uint8_t>((g * 37 + n * 11) % 0x7F);
+}
+double e4m3_value(uint8_t b) {
+    const int e = (b >> 3) & 0xF;
+    const int m = b & 7;
+    return e == 0 ? std::ldexp(m, -9) : std::ldexp(1.0 + m / 8.0, e - 7);
+}
+
+} // namespace
+
+// NVFP4's scales: the E4M3 kernels decode each block scale exactly and apply
+// global / 2 at the store.
+TEST(CkUkernelMxfp4, E4M3ScalesMatchTheirExactValue) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    constexpr int K = 128, group_size = 16, G = K / group_size;
+    constexpr float global = 0.37f;
+    constexpr auto kNv = ck::kW4FormatNvfp4;
+    for (const int pack_nr : {32, 64}) {
+        const int NV = pack_nr / 16;
+        const int N = pack_nr * 2;
+        const std::vector<int8_t> wsrc = build_packed(K, N, K, true);
+        std::vector<uint8_t> e4(static_cast<size_t>(G) * N);
+        for (int g = 0; g < G; ++g)
+            for (int n = 0; n < N; ++n)
+                e4[static_cast<size_t>(g) * N + n] = e4m3_at(g, n);
+        Slab slab(ck::packed_weight_size_w4(K, N, pack_nr, group_size, kNv));
+        ASSERT_NE(slab.p, nullptr);
+        ASSERT_EQ(ck::prepack_weight_into_w4(wsrc.data(), K, N, K, pack_nr,
+                          true, false, group_size, slab.p, kNv, e4.data(), N),
+                status_t::success);
+        const size_t ob_bytes
+                = ck::w4_oblock_bytes(K, pack_nr, group_size, kNv);
+
+        for (const bool per_block : {false, true}) {
+            for (int MR = 1; MR <= ck::max_mr_for_nv_mxfp4(NV); ++MR) {
+                const auto fn = ck::select_mxfp4_ukernel(MR, NV,
+                        ck::ActivationKind::none, per_block,
+                        ck::W4ScaleStore::kE4M3InPack);
+                ASSERT_NE(fn, nullptr) << "MR=" << MR << " NV=" << NV;
+                std::vector<uint8_t> A(static_cast<size_t>(MR) * K);
+                for (int m = 0; m < MR; ++m)
+                    for (int k = 0; k < K; ++k)
+                        A[static_cast<size_t>(m) * K + k]
+                                = static_cast<uint8_t>(a_at(m, k));
+                const int groups = per_block ? G : 1;
+                std::vector<float> ss(static_cast<size_t>(MR) * groups);
+                for (int m = 0; m < MR; ++m)
+                    for (int g = 0; g < groups; ++g)
+                        ss[static_cast<size_t>(m) * groups + g]
+                                = per_block ? sscale_at(m, g) : sscale_at(m);
+                std::vector<int32_t> sums(static_cast<size_t>(MR) * G);
+                ck::s8_group_sums(A.data(), K, MR, K, group_size, sums.data());
+                std::vector<float> C(static_cast<size_t>(MR) * N, 0.0f);
+                for (int ob = 0; ob < N / pack_nr; ++ob)
+                    fn(A.data(), K,
+                            static_cast<const int8_t *>(slab.p) + ob * ob_bytes,
+                            ss.data(), ck::ScaleKind::kF32, nullptr,
+                            ck::BiasKind::none, C.data() + ob * pack_nr,
+                            ck::OutputType::kF32, N, nullptr, 0, K, group_size,
+                            sums.data(), global);
+
+                for (int m = 0; m < MR; ++m)
+                    for (int n = 0; n < N; ++n) {
+                        double ref = 0.0;
+                        for (int g = 0; g < G; ++g) {
+                            long s32 = 0;
+                            for (int k = g * group_size;
+                                    k < (g + 1) * group_size; ++k)
+                                s32 += static_cast<long>(a_at(m, k))
+                                        * kE2M1ToInt8x2[nib_at(k, n)];
+                            ref += static_cast<double>(s32)
+                                    * e4m3_value(e4m3_at(g, n))
+                                    * (per_block ? sscale_at(m, g) : 1.0);
+                        }
+                        ref *= (per_block ? 1.0 : sscale_at(m)) * global * 0.5;
+                        const double got = C[static_cast<size_t>(m) * N + n];
+                        ASSERT_LT(std::fabs(got - ref)
+                                        / std::max(1.0, std::fabs(ref)),
+                                1e-5)
+                                << "pack_nr=" << pack_nr
+                                << " per_block=" << per_block << " MR=" << MR
+                                << " m=" << m << " n=" << n << " ref=" << ref
+                                << " got=" << got;
+                    }
+            }
+        }
+    }
+}
+
+// A row factor past f32's range, 2^80 * 2^50 / 2, with outputs in range: the
+// store takes the f64 path without narrowing the factor first, so no
+// overflow is raised and a trapping caller would not abort.
+TEST(CkUkernelMxfp4, E4M3FactorPastF32RaisesNoOverflow) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    constexpr int K = 32, group_size = 16, G = K / group_size;
+    constexpr int pack_nr = 32, NV = pack_nr / 16, N = pack_nr;
+    constexpr uint8_t kE4M3MinSubnormal = 0x01; // 2^-9
+    constexpr auto kNv = ck::kW4FormatNvfp4;
+    const float global = std::ldexp(1.0f, 50);
+    const std::vector<int8_t> wsrc = build_packed(K, N, K, true);
+    const std::vector<uint8_t> e4(
+            static_cast<size_t>(G) * N, kE4M3MinSubnormal);
+    Slab slab(ck::packed_weight_size_w4(K, N, pack_nr, group_size, kNv));
+    ASSERT_NE(slab.p, nullptr);
+    ASSERT_EQ(ck::prepack_weight_into_w4(wsrc.data(), K, N, K, pack_nr, true,
+                      false, group_size, slab.p, kNv, e4.data(), N),
+            status_t::success);
+    const auto fn = ck::select_mxfp4_ukernel(1, NV, ck::ActivationKind::none,
+            false, ck::W4ScaleStore::kE4M3InPack);
+    ASSERT_NE(fn, nullptr);
+    // One unit source value keeps each output a small code times 2^120.
+    std::vector<uint8_t> A(K, 0);
+    A[0] = 1;
+    const float ss = std::ldexp(1.0f, 80);
+    std::vector<int32_t> sums(G);
+    ck::s8_group_sums(A.data(), K, 1, K, group_size, sums.data());
+    std::vector<float> C(N, 0.0f);
+    std::feclearexcept(FE_OVERFLOW);
+    fn(A.data(), K, static_cast<const int8_t *>(slab.p), &ss,
+            ck::ScaleKind::kF32, nullptr, ck::BiasKind::none, C.data(),
+            ck::OutputType::kF32, N, nullptr, 0, K, group_size, sums.data(),
+            global);
+    EXPECT_FALSE(std::fetestexcept(FE_OVERFLOW));
+    for (int n = 0; n < N; ++n)
+        ASSERT_EQ(C[n],
+                std::ldexp(
+                        static_cast<float>(kE2M1ToInt8x2[nib_at(0, n)]), 120))
+                << "n=" << n;
+}
+
 // Selector bounds: every (MR, NV, act, source-scale layout) the
 // dispatcher's table asks for is instantiated, and nothing past the register
 // budget.
@@ -956,9 +1094,17 @@ TEST(CkUkernelMxfp4, SelectorRefusesOutOfRange) {
                         ck::ActivationKind::gelu_and_mul}) {
             for (const bool per_block : {false, true}) {
                 for (int mr = 1; mr <= max_mr; ++mr) {
-                    EXPECT_NE(ck::select_mxfp4_ukernel(mr, NV, act, per_block),
+                    for (const auto scales : {ck::W4ScaleStore::kE8M0InPack,
+                                 ck::W4ScaleStore::kE4M3InPack}) {
+                        EXPECT_NE(ck::select_mxfp4_ukernel(
+                                          mr, NV, act, per_block, scales),
+                                nullptr)
+                                << "NV=" << NV << " MR=" << mr;
+                    }
+                    EXPECT_EQ(ck::select_mxfp4_ukernel(mr, NV, act, per_block,
+                                      ck::W4ScaleStore::kExternal),
                             nullptr)
-                            << "NV=" << NV << " MR=" << mr;
+                            << "E2M1 weights never read external scales";
                 }
                 EXPECT_EQ(ck::select_mxfp4_ukernel(
                                   max_mr + 1, NV, act, per_block),

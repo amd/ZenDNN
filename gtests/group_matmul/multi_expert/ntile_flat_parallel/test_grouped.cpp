@@ -928,6 +928,19 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
                     second([](call_args &a, int i) {
         a.params[i].quant_params.src_scale.dims[1] = 1;
     })},
+            {"down global scale", fused,
+                    [&output_scale](call_args &a) {
+        a.fused.down_global_scale.resize(a.fused.down_weight.size());
+        auto &global = a.fused.down_global_scale[1];
+        global.buff = &output_scale;
+        global.dt = data_type_t::f32;
+        global.dims = {1};
+    }},
+            {"down global scale without its buffer", fused,
+                    [](call_args &a) {
+        a.fused.down_global_scale.resize(a.fused.down_weight.size());
+        a.fused.down_global_scale[1].dt = data_type_t::f32;
+    }},
             {"Op1 rows narrower than its output", fused,
                     [](call_args &a) {
         for (int &ld : a.ldc)

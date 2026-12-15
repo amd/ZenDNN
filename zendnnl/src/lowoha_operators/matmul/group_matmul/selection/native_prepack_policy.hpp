@@ -56,7 +56,8 @@ inline bool grouped_native_ck_eligible(const std::vector<bool> &transA,
     const custom_kernel::KernelVariant variant = grp_matmul_ck_weight_variant(
             d.src, d.wei, d.dst, params[rep].dynamic_quant, d.compute,
             is_static_u8s8_quant_config(params[rep]),
-            is_aocl_prepacked_weight(params[rep]), K[rep], N[rep]);
+            is_aocl_prepacked_weight(params[rep]), K[rep], N[rep],
+            params[rep].quant_params.wei_scale.dt);
     if (variant == custom_kernel::KernelVariant::kUnsupported) return false;
 
     const bool gated = fused_act != grp_matmul_gated_act_t::none;
@@ -72,7 +73,8 @@ inline bool grouped_native_ck_eligible(const std::vector<bool> &transA,
                 = grp_matmul_ck_weight_variant(expert_d.src, expert_d.wei,
                         expert_d.dst, params[i].dynamic_quant, expert_d.compute,
                         is_static_u8s8_quant_config(params[i]),
-                        is_aocl_prepacked_weight(params[i]), K[i], N[i]);
+                        is_aocl_prepacked_weight(params[i]), K[i], N[i],
+                        params[i].quant_params.wei_scale.dt);
         if (expert_variant != variant || expert_d.src != d.src
                 || expert_d.wei != d.wei || expert_d.dst != d.dst
                 || params[i].dynamic_quant != params[rep].dynamic_quant

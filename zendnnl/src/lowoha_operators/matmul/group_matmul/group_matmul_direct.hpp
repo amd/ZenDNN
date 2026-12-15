@@ -553,6 +553,9 @@ struct grp_matmul_fused_moe_params {
             down_scale; ///< Per-expert Op2 weight scale (down_weight[i]'s scale tensor).
     std::vector<down_weight_quant_t>
             down_zp; ///< Per-expert Op2 weight zero-point (asymmetric quant only; empty for sym).
+    /// Per-expert Op2 f32 `wei_global_scale`, which an NVFP4 down weight
+    /// requires and every other format refuses; same sizing rule as above.
+    std::vector<down_weight_quant_t> down_global_scale;
 
     // ─── Op2 output mode selection (dst_down behaviour) ──────────────────
     //

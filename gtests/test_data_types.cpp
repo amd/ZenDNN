@@ -14,7 +14,8 @@
 # * limitations under the License.
 # *******************************************************************************/
 
-// Unit tests for the OCP MX element and scale types: f4_e2m1 and f8_e8m0.
+// Unit tests for the four-bit element types and their block scales: f4_e2m1
+// with f8_e8m0 (MXFP4) and f8_e4m3 (NVFP4).
 
 #include <gtest/gtest.h>
 
@@ -30,6 +31,7 @@ namespace {
 using zendnnl::common::data_type_t;
 using zendnnl::common::dtype_info;
 using zendnnl::common::is_4bit;
+using zendnnl::common::is_e4m3_nan;
 using zendnnl::common::kE2M1ToInt8x2;
 using zendnnl::common::size_of;
 using zendnnl::error_handling::exception_t;
@@ -48,8 +50,10 @@ float e2m1_reference(uint8_t code) {
 TEST(MxDataTypes, StorageAndNames) {
     EXPECT_EQ(size_of(data_type_t::f4_e2m1), 1u);
     EXPECT_EQ(size_of(data_type_t::f8_e8m0), 1u);
+    EXPECT_EQ(size_of(data_type_t::f8_e4m3), 1u);
     EXPECT_EQ(dtype_info(data_type_t::f4_e2m1), "f4_e2m1");
     EXPECT_EQ(dtype_info(data_type_t::f8_e8m0), "f8_e8m0");
+    EXPECT_EQ(dtype_info(data_type_t::f8_e4m3), "f8_e4m3");
 }
 
 TEST(MxDataTypes, FourBitTypesPackTwoPerByte) {
@@ -58,6 +62,17 @@ TEST(MxDataTypes, FourBitTypesPackTwoPerByte) {
     EXPECT_TRUE(is_4bit(data_type_t::f4_e2m1));
     EXPECT_FALSE(is_4bit(data_type_t::s8));
     EXPECT_FALSE(is_4bit(data_type_t::f8_e8m0));
+    EXPECT_FALSE(is_4bit(data_type_t::f8_e4m3));
+}
+
+// Only the custom kernel reads these, so every other backend refuses them.
+TEST(MxDataTypes, MxTypesAreTheCodesAndBothBlockScales) {
+    EXPECT_TRUE(is_mx_type(data_type_t::f4_e2m1));
+    EXPECT_TRUE(is_mx_type(data_type_t::f8_e8m0));
+    EXPECT_TRUE(is_mx_type(data_type_t::f8_e4m3));
+    EXPECT_FALSE(is_mx_type(data_type_t::s4));
+    EXPECT_FALSE(is_mx_type(data_type_t::s8));
+    EXPECT_FALSE(is_mx_type(data_type_t::bf16));
 }
 
 TEST(MxDataTypes, E2M1TableIsTwiceTheOcpValue) {
@@ -65,6 +80,16 @@ TEST(MxDataTypes, E2M1TableIsTwiceTheOcpValue) {
         EXPECT_EQ(static_cast<float>(kE2M1ToInt8x2[code]),
                 2.0f * e2m1_reference(static_cast<uint8_t>(code)))
                 << "code " << code;
+    }
+}
+
+// The NaN codes are the only non-finite E4M3 bytes, and the two that an
+// NVFP4 scale buffer may never carry.
+TEST(MxDataTypes, E4M3NaNIsExponentAndMantissaAllOnes) {
+    for (int byte = 0; byte < 256; ++byte) {
+        const bool nan = (byte & 0x7F) == 0x7F;
+        EXPECT_EQ(is_e4m3_nan(static_cast<uint8_t>(byte)), nan)
+                << "byte " << byte;
     }
 }
 

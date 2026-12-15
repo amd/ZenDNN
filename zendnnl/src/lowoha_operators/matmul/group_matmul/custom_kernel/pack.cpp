@@ -819,7 +819,7 @@ bool pack_int8_vnni_inplace_reverse(int8_t *weight, int K, int N, int ldb,
     return true;
 }
 
-// ── W4 nibble pack (s4 and MXFP4) ─────────────────────────────────
+// ── W4 nibble pack (s4, MXFP4 and NVFP4) ──────────────────────────
 // Writes the layout documented in pack.hpp, reading the caller's
 // buffer through the same linear-index convention `cvt_s4_to_s8` uses
 // (`transB ? n*ldb + k : k*ldb + n`, even index → low nibble).
@@ -886,6 +886,23 @@ inline bool pack_e8m0_scale_tail(const uint8_t *e8m0_scale, int scale_ld, int G,
     return true;
 }
 
+// An NVFP4 o-block's scale tail: the f8_e4m3 bytes verbatim in pack column
+// order.  E4M3 tops out at 448, so no o-block is lowered and the shift byte
+// stays the zero the tail starts as.  False on a NaN scale.
+template <typename Canon>
+inline bool pack_e4m3_scale_tail(const uint8_t *e4m3_scale, int scale_ld, int G,
+        int pack_nr, int n_base, Canon canon, uint8_t *srow) {
+    for (int g = 0; g < G; ++g) {
+        const uint8_t *src = e4m3_scale + static_cast<size_t>(g) * scale_ld;
+        for (int n = 0; n < pack_nr; ++n) {
+            const uint8_t byte = src[canon(n_base + n)];
+            if (zendnnl::common::is_e4m3_nan(byte)) return false;
+            srow[static_cast<size_t>(g) * pack_nr + n] = byte;
+        }
+    }
+    return true;
+}
+
 // `Interleave` is the gate/up split-halves semantic of the bf16 and
 // int8 packs: output column `2i+0` reads canonical `i`, `2i+1` reads
 // `N/2 + i`.  Compensation and in-pack scales are written AFTER the
@@ -893,16 +910,16 @@ inline bool pack_e8m0_scale_tail(const uint8_t *e8m0_scale, int scale_ld, int G,
 template <bool Interleave, W4CodeKind Code, W4ScaleStore Scales>
 inline bool pack_w4_vnni_impl(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, int group_size, int8_t *packed,
-        const uint8_t *e8m0_scale, int scale_ld) {
+        const uint8_t *scale_bytes, int scale_ld) {
     constexpr W4Format kFmt {Code, Scales};
-    static_assert(kFmt == kW4FormatS4 || kFmt == kW4FormatMxfp4,
+    static_assert(kFmt == kW4FormatS4 || kFmt == kW4FormatMxfp4
+                    || kFmt == kW4FormatNvfp4,
             "pack_w4_vnni_impl: not a W4 format the kernels implement");
     // s4 is stored biased so the kernel recovers the sign with one
     // subtract; E2M1 is stored verbatim because its kernel maps the raw
     // code through a LUT, which needs no bias to undo.
     constexpr uint8_t kStoreBias = (Code == W4CodeKind::kS4) ? 0x08u : 0x00u;
     constexpr bool kComp = (Code == W4CodeKind::kS4);
-    constexpr bool kScalesInPack = (Scales == W4ScaleStore::kE8M0InPack);
     const int K_oct = K / kW4Octet;
     const int G = K / group_size;
     const int n_blocks = N / pack_nr;
@@ -934,8 +951,12 @@ inline bool pack_w4_vnni_impl(const int8_t *weight, int K, int N, int ldb,
         // in-pack scale rows end in padding, so either must start zeroed.
         std::memset(tail, 0, tail_bytes_in_oblock);
 
-        if constexpr (kScalesInPack) {
-            if (!pack_e8m0_scale_tail(e8m0_scale, scale_ld, G, pack_nr, n_base,
+        if constexpr (Scales == W4ScaleStore::kE8M0InPack) {
+            if (!pack_e8m0_scale_tail(scale_bytes, scale_ld, G, pack_nr, n_base,
+                        canon, reinterpret_cast<uint8_t *>(tail)))
+                return false;
+        } else if constexpr (Scales == W4ScaleStore::kE4M3InPack) {
+            if (!pack_e4m3_scale_tail(scale_bytes, scale_ld, G, pack_nr, n_base,
                         canon, reinterpret_cast<uint8_t *>(tail)))
                 return false;
         }
@@ -980,11 +1001,16 @@ inline bool pack_w4_vnni_impl(const int8_t *weight, int K, int N, int ldb,
 template <bool Interleave>
 inline bool pack_w4_vnni_fmt(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, int group_size, int8_t *packed, W4Format fmt,
-        const uint8_t *e8m0_scale, int scale_ld) {
+        const uint8_t *scale_bytes, int scale_ld) {
     if (fmt == kW4FormatMxfp4) {
         return pack_w4_vnni_impl<Interleave, W4CodeKind::kE2M1,
                 W4ScaleStore::kE8M0InPack>(weight, K, N, ldb, pack_nr, transB,
-                group_size, packed, e8m0_scale, scale_ld);
+                group_size, packed, scale_bytes, scale_ld);
+    }
+    if (fmt == kW4FormatNvfp4) {
+        return pack_w4_vnni_impl<Interleave, W4CodeKind::kE2M1,
+                W4ScaleStore::kE4M3InPack>(weight, K, N, ldb, pack_nr, transB,
+                group_size, packed, scale_bytes, scale_ld);
     }
     return pack_w4_vnni_impl<Interleave, W4CodeKind::kS4,
             W4ScaleStore::kExternal>(
@@ -993,20 +1019,22 @@ inline bool pack_w4_vnni_fmt(const int8_t *weight, int K, int N, int ldb,
 
 bool pack_w4_vnni(const int8_t *weight, int K, int N, int ldb, int pack_nr,
         bool transB, bool interleave_split_halves, int group_size,
-        int8_t *packed, W4Format fmt, const uint8_t *e8m0_scale, int scale_ld) {
+        int8_t *packed, W4Format fmt, const uint8_t *scale_bytes,
+        int scale_ld) {
     return interleave_split_halves
             ? pack_w4_vnni_fmt<true>(weight, K, N, ldb, pack_nr, transB,
-                      group_size, packed, fmt, e8m0_scale, scale_ld)
+                      group_size, packed, fmt, scale_bytes, scale_ld)
             : pack_w4_vnni_fmt<false>(weight, K, N, ldb, pack_nr, transB,
-                      group_size, packed, fmt, e8m0_scale, scale_ld);
+                      group_size, packed, fmt, scale_bytes, scale_ld);
 }
 
 // Only the formats the kernels implement, with their scales present exactly
 // when the layout stores them.
 inline bool w4_format_args_valid(
-        W4Format fmt, int N, const uint8_t *e8m0_scale, int scale_ld) {
+        W4Format fmt, int N, const uint8_t *scale_bytes, int scale_ld) {
     if (fmt == kW4FormatS4) return true;
-    return fmt == kW4FormatMxfp4 && e8m0_scale != nullptr && scale_ld >= N;
+    return (fmt == kW4FormatMxfp4 || fmt == kW4FormatNvfp4)
+            && scale_bytes != nullptr && scale_ld >= N;
 }
 
 // Shape gate shared by every W4 entry point.  The extra requirement
@@ -2055,7 +2083,7 @@ void clear_custom_kernel_pack_cache_int8() {
 status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, bool interleave_split_halves, int group_size,
         const int8_t **out_packed, bool *was_hit_out, bool disable_cache,
-        W4Format fmt, const uint8_t *e8m0_scale, int scale_ld) {
+        W4Format fmt, const uint8_t *scale_bytes, int scale_ld) {
 
     if (was_hit_out != nullptr) *was_hit_out = false;
 
@@ -2089,10 +2117,10 @@ status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
                 " for transB=", (transB ? "true" : "false"), ")");
         return status_t::failure;
     }
-    if (!w4_format_args_valid(fmt, N, e8m0_scale, scale_ld)) {
+    if (!w4_format_args_valid(fmt, N, scale_bytes, scale_ld)) {
         log_error(
-                "custom_kernel pack w4: MXFP4 needs its f8_e8m0 {G, N} "
-                "scales with ld >= N=",
+                "custom_kernel pack w4: MXFP4 and NVFP4 need their "
+                "one-byte {G, N} scales with ld >= N=",
                 N);
         return status_t::failure;
     }
@@ -2122,9 +2150,9 @@ status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
         }
         if (!pack_w4_vnni(weight, K, N, ldb, pack_nr, transB,
                     interleave_split_halves, group_size,
-                    static_cast<int8_t *>(raw), fmt, e8m0_scale, scale_ld)) {
+                    static_cast<int8_t *>(raw), fmt, scale_bytes, scale_ld)) {
             zendnnl_aligned_free(raw);
-            log_error("custom_kernel pack w4: an MXFP4 scale is NaN");
+            log_error("custom_kernel pack w4: a block scale is NaN");
             return status_t::failure;
         }
         *out_packed = static_cast<const int8_t *>(raw);
@@ -2157,28 +2185,37 @@ status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
     static_assert(sizeof(size_t) >= 8,
             "W4 pack cache key packs group_size into the upper 32 bits "
             "of extra_hash and needs a 64-bit size_t.");
-    // The two formats pack the SAME pointer to different bytes, so without
-    // this bit an s4 entry could be served to an MXFP4 lookup and produce
-    // silent-wrong output.
+    // The formats pack the SAME pointer to different bytes, so without
+    // these bits an s4 entry could be served to an MXFP4 or NVFP4 lookup
+    // and produce silent-wrong output.
     static constexpr uint32_t kMxfp4FormatMarker = 0x00200000U;
+    static constexpr uint32_t kNvfp4FormatMarker = 0x02000000U;
     static_assert((kCustomKernelW4Marker & kMxfp4FormatMarker) == 0u,
             "kMxfp4FormatMarker collides with kCustomKernelW4Marker — pick "
             "a clear bit (positions 0-13, 16, 21, or 24-29).");
+    static_assert((kCustomKernelW4Marker & kNvfp4FormatMarker) == 0u
+                    && (kNvfp4FormatMarker
+                               & (kTransBMarker | kInterleaveSplitMarker
+                                       | kMxfp4FormatMarker))
+                            == 0u,
+            "kNvfp4FormatMarker collides with another key bit — pick a "
+            "clear bit (positions 7-13 or 26-29).");
     const uint32_t variant_bits = static_cast<uint32_t>(pack_nr)
             | (transB ? kTransBMarker : 0u)
             | (interleave_split_halves ? kInterleaveSplitMarker : 0u)
-            | (fmt == kW4FormatMxfp4 ? kMxfp4FormatMarker : 0u);
+            | (fmt == kW4FormatMxfp4 ? kMxfp4FormatMarker : 0u)
+            | (fmt == kW4FormatNvfp4 ? kNvfp4FormatMarker : 0u);
     const size_t extra_hash
             = static_cast<size_t>(kCustomKernelW4Marker | variant_bits)
             | (static_cast<size_t>(static_cast<uint32_t>(group_size)) << 32);
     Key_matmul key(weight, static_cast<unsigned>(N), static_cast<unsigned>(K),
             extra_hash);
     key.ldb = static_cast<unsigned>(ldb);
-    // A pack that embeds its scales (MXFP4's) has the scale buffer and its
+    // A pack that embeds its scales (MXFP4's, NVFP4's) has the scale buffer and its
     // row stride in its identity; the s4 key leaves `m`, `lda` and `algo`
     // unused, which carry them here.
     if (w4_scales_in_pack(fmt)) {
-        const auto sp = reinterpret_cast<uintptr_t>(e8m0_scale);
+        const auto sp = reinterpret_cast<uintptr_t>(scale_bytes);
         key.m = static_cast<unsigned>(sp & 0xFFFFFFFFu);
         key.lda = static_cast<unsigned>(static_cast<uint64_t>(sp) >> 32);
         key.algo = static_cast<uint32_t>(scale_ld);
@@ -2214,9 +2251,9 @@ status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
 
     if (!pack_w4_vnni(weight, K, N, ldb, pack_nr, transB,
                 interleave_split_halves, group_size, static_cast<int8_t *>(raw),
-                fmt, e8m0_scale, scale_ld)) {
+                fmt, scale_bytes, scale_ld)) {
         zendnnl_aligned_free(raw);
-        log_error("custom_kernel pack w4: an MXFP4 scale is NaN");
+        log_error("custom_kernel pack w4: a block scale is NaN");
         return status_t::failure;
     }
     // Pack outside the cache lock. The loser of a duplicate-miss race
@@ -2380,7 +2417,7 @@ size_t packed_weight_size_w4(
 
 status_t prepack_weight_into_w4(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, bool interleave_split_halves, int group_size,
-        void *dst, W4Format fmt, const uint8_t *e8m0_scale, int scale_ld) {
+        void *dst, W4Format fmt, const uint8_t *scale_bytes, int scale_ld) {
     if (weight == nullptr || dst == nullptr
             || !prepack_shape_valid(K, N, pack_nr) || ldb <= 0) {
         log_error(
@@ -2408,17 +2445,17 @@ status_t prepack_weight_into_w4(const int8_t *weight, int K, int N, int ldb,
                 " smaller than minimum row stride (", min_ldb, ")");
         return status_t::failure;
     }
-    if (!w4_format_args_valid(fmt, N, e8m0_scale, scale_ld)) {
+    if (!w4_format_args_valid(fmt, N, scale_bytes, scale_ld)) {
         log_error(
-                "prepack_weight_into_w4: MXFP4 needs its f8_e8m0 {G, N} "
-                "scales with ld >= N=",
+                "prepack_weight_into_w4: MXFP4 and NVFP4 need their "
+                "one-byte {G, N} scales with ld >= N=",
                 N);
         return status_t::failure;
     }
     if (!pack_w4_vnni(weight, K, N, ldb, pack_nr, transB,
                 interleave_split_halves, group_size, static_cast<int8_t *>(dst),
-                fmt, e8m0_scale, scale_ld)) {
-        log_error("prepack_weight_into_w4: an MXFP4 scale is NaN");
+                fmt, scale_bytes, scale_ld)) {
+        log_error("prepack_weight_into_w4: a block scale is NaN");
         return status_t::failure;
     }
     return status_t::success;

@@ -182,6 +182,7 @@ struct PrepackRequest {
     // `params[0]`.
     data_type_t src_dtype = data_type_t::none;
     data_type_t wei_dtype = data_type_t::none;
+    data_type_t wei_scale_dtype = data_type_t::none;
     data_type_t dst_dtype = data_type_t::none;
 
     // Active / total slicing.  Under the uniform-eager semantic the
@@ -458,6 +459,7 @@ inline PrepackRequest build_prepack_params(
                 p.pack_scales, p.pack_scale_ld);
         p.src_dtype = params[rep].dtypes.src;
         p.wei_dtype = params[rep].dtypes.wei;
+        p.wei_scale_dtype = params[rep].quant_params.wei_scale.dt;
         p.dst_dtype = params[rep].dtypes.dst;
         p.bias_dtype = params[rep].dtypes.bias;
         // Capacity is declared PER weight pointer, but prepack warms every
@@ -564,7 +566,7 @@ inline PrepackRequest build_prepack_params(
         // A format whose pack holds its scales is per-group even with one
         // group (K = 32 for MXFP4).
         const auto *w4 = matmul::custom_kernel::w4_format_entry(
-                params[rep].dtypes.wei);
+                params[rep].dtypes.wei, ws.dt);
         const bool one_group_counts = w4 != nullptr
                 && matmul::custom_kernel::w4_scales_in_pack(w4->fmt);
         if (ws.buff != nullptr && ws.dims.size() == 2

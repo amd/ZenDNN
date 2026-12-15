@@ -90,4 +90,5 @@ set(lowoha_group_matmul_sources ${lowoha_group_matmul_sources} PARENT_SCOPE)
 
 set(lowoha_group_matmul_public_headers
   group_matmul/group_matmul_direct.hpp
+  group_matmul/custom_kernel/w4_format.hpp
   PARENT_SCOPE)

@@ -16,7 +16,8 @@
 
 /// @file test_e2m1_group_matmul.cpp
 /// @brief End-to-end `group_matmul_direct` and `matmul_direct` with MXFP4
-/// weights (f4_e2m1 codes, f8_e8m0 scales): the custom kernel against an f32
+/// weights (f4_e2m1 codes, f8_e8m0 scales) and NVFP4 weights (f8_e4m3 scales
+/// and an f32 global per expert): the custom kernel against an f32
 /// dequantized reference over the contract's source, source-scale, bias,
 /// layout and destination choices, the fused-MoE down projection, the
 /// prepack warm of idle experts, the prompt tile under the u8-source switch,
@@ -42,6 +43,7 @@
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/executors/n_tile/n_tile_knobs.hpp"
+#include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/prepack/lowoha_prepack.hpp"
@@ -63,6 +65,20 @@ constexpr float kCanaryF32 = -1.0e30f;
 constexpr float kE2M1Value[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f,
         6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
 
+constexpr int kNvfp4Block = 16;
+constexpr uint8_t kE4M3NaN = 0x7F;
+constexpr uint8_t kE4M3Max = 0x7E; // 448
+constexpr uint8_t kE4M3MinSubnormal = 0x01; // 2^-9
+
+// E4M3 with bias 7, subnormal at exponent field 0, written out for the same
+// reason as the table above.
+float e4m3_value(uint8_t b) {
+    const int e = (b >> 3) & 0xF, m = b & 7;
+    const float v = e == 0 ? std::ldexp(m / 8.0f, -6)
+                           : std::ldexp(1.0f + m / 8.0f, e - 7);
+    return (b & 0x80) != 0 ? -v : v;
+}
+
 float bf16_to_f32(uint16_t bits) {
     return static_cast<float>(bfloat16_t::from_bits(bits));
 }
@@ -76,26 +92,44 @@ bool all_canary(const std::vector<uint16_t> &v) {
             v.begin(), v.end(), [](uint16_t x) { return x == kCanary; });
 }
 
-/// One expert's MXFP4 weight: f4_e2m1 codes two per byte, the even linear
-/// index in the low nibble ([N, K/2] for transB, else [K, N/2]), its f8_e8m0
-/// `{K/32, N}` scales exactly as a checkpoint stores them, and the
-/// dequantized [N, K] weight the reference multiplies by.
+/// One expert's MXFP4 or NVFP4 weight: f4_e2m1 codes two per byte, the even
+/// linear index in the low nibble ([N, K/2] for transB, else [K, N/2]), its
+/// one-byte `{K/block, N}` scales and NVFP4 global exactly as a checkpoint
+/// stores them, and the dequantized [N, K] weight the reference multiplies by.
 struct Mxfp4Weight {
     std::vector<uint8_t> codes;
-    std::vector<uint8_t> e8m0;
+    std::vector<uint8_t> scales;
+    float global = 1.0f;
     std::vector<float> dequant;
+
+    float scale_value(size_t i, bool nvfp4) const {
+        return nvfp4 ? e4m3_value(scales[i]) * global
+                     : std::ldexp(1.0f, scales[i] - 127);
+    }
 };
 
-Mxfp4Weight make_weight(std::mt19937 &rng, int N, int K, bool transB = true) {
-    const int G = K / kGroup;
+Mxfp4Weight make_weight(std::mt19937 &rng, int N, int K, bool transB = true,
+        bool nvfp4 = false) {
+    const int block = nvfp4 ? kNvfp4Block : kGroup;
+    const int G = K / block;
     Mxfp4Weight w;
     w.codes.assign(static_cast<size_t>(N) * K / 2, 0);
-    w.e8m0.resize(static_cast<size_t>(G) * N);
+    w.scales.resize(static_cast<size_t>(G) * N);
     w.dequant.resize(static_cast<size_t>(N) * K);
     std::uniform_int_distribution<int> nib(0, 15);
-    std::uniform_int_distribution<int> exp2(-3, 2);
-    for (auto &e : w.e8m0) {
-        e = static_cast<uint8_t>(127 + exp2(rng));
+    if (nvfp4) {
+        // Normal E4M3 from 2^-3 to 3.75 with every mantissa, so a scale that
+        // is not a power of two is decoded too, and a global that differs
+        // per expert.
+        std::uniform_int_distribution<int> exp_field(4, 8), mant(0, 7);
+        for (auto &s : w.scales)
+            s = static_cast<uint8_t>(exp_field(rng) << 3 | mant(rng));
+        w.global = std::uniform_real_distribution<float>(0.25f, 2.0f)(rng);
+    } else {
+        std::uniform_int_distribution<int> exp2(-3, 2);
+        for (auto &e : w.scales) {
+            e = static_cast<uint8_t>(127 + exp2(rng));
+        }
     }
     for (int n = 0; n < N; ++n) {
         for (int k = 0; k < K; ++k) {
@@ -104,9 +138,9 @@ Mxfp4Weight make_weight(std::mt19937 &rng, int N, int K, bool transB = true) {
                                       : static_cast<size_t>(k) * N + n;
             w.codes[idx / 2]
                     |= static_cast<uint8_t>(idx % 2 == 0 ? code : code << 4);
-            const int e = w.e8m0[static_cast<size_t>(k / kGroup) * N + n];
-            w.dequant[static_cast<size_t>(n) * K + k]
-                    = kE2M1Value[code] * std::ldexp(1.0f, e - 127);
+            w.dequant[static_cast<size_t>(n) * K + k] = kE2M1Value[code]
+                    * w.scale_value(
+                            static_cast<size_t>(k / block) * N + n, nvfp4);
         }
     }
     return w;
@@ -183,11 +217,18 @@ struct Mxfp4Variant {
     bool f32_src = false;
     bool per_block = false;
     bool f32_dst = false;
+    bool nvfp4 = false;
+
+    int block() const { return nvfp4 ? kNvfp4Block : kGroup; }
+    data_type_t scale_dt() const {
+        return nvfp4 ? data_type_t::f8_e4m3 : data_type_t::f8_e8m0;
+    }
 
     std::string name() const {
-        return std::string(s8_src        ? "s8"
-                               : f32_src ? "f32"
-                                         : "bf16")
+        return std::string(nvfp4 ? "NVFP4, " : "")
+                + (s8_src                 ? "s8"
+                                : f32_src ? "f32"
+                                          : "bf16")
                 + " src, " + dtype_info(src_scale_dt)
                 + (per_block ? " per-block" : "") + " src scale, bias "
                 + dtype_info(bias_dt) + (transB ? ", transB" : ", K-major")
@@ -245,7 +286,7 @@ struct Mxfp4Call {
         bias.resize(E);
         bias_f32.resize(E);
         for (size_t e = 0; e < E; ++e) {
-            weights.push_back(make_weight(rng, Ns[e], K, v.transB));
+            weights.push_back(make_weight(rng, Ns[e], K, v.transB, v.nvfp4));
             const int m_e = std::max(rows[e], 1);
             const size_t mk = static_cast<size_t>(m_e) * K;
             src_bf16[e].resize(mk);
@@ -254,8 +295,8 @@ struct Mxfp4Call {
                 src_bf16[e][i] = f32_to_bf16(x(rng));
                 src_f32[e][i] = bf16_to_f32(src_bf16[e][i]);
             }
-            const size_t n_scales
-                    = static_cast<size_t>(m_e) * (v.per_block ? K / kGroup : 1);
+            const size_t n_scales = static_cast<size_t>(m_e)
+                    * (v.per_block ? K / v.block() : 1);
             src_scale[e].assign(n_scales, 0.0f);
             src_scale_bf16[e].assign(n_scales, 0);
             if (v.s8_src) quantize_source(e, m_e);
@@ -271,7 +312,7 @@ struct Mxfp4Call {
     // source.
     void quantize_source(size_t e, int m_e) {
         src_s8[e].resize(src_f32[e].size());
-        const int span = v.per_block ? kGroup : K;
+        const int span = v.per_block ? v.block() : K;
         const int spans = K / span;
         for (int m = 0; m < m_e; ++m) {
             for (int g = 0; g < spans; ++g) {
@@ -354,10 +395,15 @@ struct Mxfp4Call {
                 ? static_cast<const void *>(src_scale_bf16[e].data())
                 : static_cast<const void *>(src_scale[e].data());
         p.quant_params.src_scale.dt = v.src_scale_dt;
-        p.quant_params.src_scale.dims = {m_e, v.per_block ? K / kGroup : 1};
-        p.quant_params.wei_scale.buff = weights[e].e8m0.data();
-        p.quant_params.wei_scale.dt = data_type_t::f8_e8m0;
-        p.quant_params.wei_scale.dims = {K / kGroup, Ns[e]};
+        p.quant_params.src_scale.dims = {m_e, v.per_block ? K / v.block() : 1};
+        p.quant_params.wei_scale.buff = weights[e].scales.data();
+        p.quant_params.wei_scale.dt = v.scale_dt();
+        p.quant_params.wei_scale.dims = {K / v.block(), Ns[e]};
+        if (v.nvfp4) {
+            p.quant_params.wei_global_scale.buff = &weights[e].global;
+            p.quant_params.wei_global_scale.dt = data_type_t::f32;
+            p.quant_params.wei_global_scale.dims = {1};
+        }
         p.lowoha_algo = inner;
         return p;
     }
@@ -467,7 +513,7 @@ struct Mxfp4FusedCall {
         const size_t E = M.size();
         std::mt19937 rng(seed + 4);
         for (size_t e = 0; e < E; ++e) {
-            w2.push_back(make_weight(rng, N2, I));
+            w2.push_back(make_weight(rng, N2, I, /*transB=*/true, v.nvfp4));
             out.emplace_back(
                     static_cast<size_t>(std::max(M[e], 1)) * N2, kCanary);
             if (v.f32_dst)
@@ -487,13 +533,19 @@ struct Mxfp4FusedCall {
         fused.bias_down.assign(E, nullptr);
         fused.down_weight.resize(E);
         fused.down_scale.resize(E);
+        if (v.nvfp4) fused.down_global_scale.resize(E);
         fused.dst_down.resize(E);
         fused.ldc_down.assign(E, N2);
         for (size_t e = 0; e < E; ++e) {
             fused.down_weight[e] = w2[e].codes.data();
-            fused.down_scale[e].buff = w2[e].e8m0.data();
-            fused.down_scale[e].dt = data_type_t::f8_e8m0;
-            fused.down_scale[e].dims = {I / kGroup, N2};
+            fused.down_scale[e].buff = w2[e].scales.data();
+            fused.down_scale[e].dt = v.scale_dt();
+            fused.down_scale[e].dims = {I / v.block(), N2};
+            if (v.nvfp4) {
+                fused.down_global_scale[e].buff = &w2[e].global;
+                fused.down_global_scale[e].dt = data_type_t::f32;
+                fused.down_global_scale[e].dims = {1};
+            }
             fused.dst_down[e] = v.f32_dst
                     ? static_cast<void *>(out_f32[e].data())
                     : static_cast<void *>(out[e].data());
@@ -559,54 +611,115 @@ void expect_custom_kernel_path(const std::string &label) {
             << "execution_path=" << path;
 }
 
-void expect_custom_kernel_serves(
-        const std::vector<int> &rows, int K, int N, const std::string &label) {
+void expect_custom_kernel_serves(const std::vector<int> &rows, int K, int N,
+        const std::string &label, Mxfp4Variant v = {}) {
     moe_test_utils::AlgoEnvGuard auto_algo(0);
     moe_test_utils::CustomKernelOverride ck_on(true);
     reset_grp_matmul_caches();
-    Mxfp4Call call(rows, K, N, /*seed=*/17);
+    Mxfp4Call call(rows, K, N, /*seed=*/17, v);
     moe_test_utils::ExecutionPathCaptureGuard capture;
     ASSERT_EQ(call.run(), status_t::success) << label;
     expect_custom_kernel_path(label);
     call.expect_matches_reference(label);
 }
 
-/// Whether the custom kernel's cache already holds this weight's MXFP4 pack,
-/// under the key the runtime looks it up with.  A miss packs it.
-bool mxfp4_pack_cached(const uint8_t *codes, const uint8_t *e8m0, int K, int N,
-        bool interleave) {
+/// Each variant through both entries, grouped at decode and prompt sizes
+/// and `matmul_direct` at a small and a large M.
+void expect_variants_match_reference(
+        const std::vector<Mxfp4Variant> &variants, uint32_t seed) {
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    for (const Mxfp4Variant &v : variants) {
+        for (const std::vector<int> &rows :
+                {std::vector<int> {1, 3, 0, 2}, std::vector<int> {64, 0, 48}}) {
+            const std::string label
+                    = v.name() + ", grouped M[0]=" + std::to_string(rows[0]);
+            reset_grp_matmul_caches();
+            Mxfp4Call call(rows, /*K=*/256, /*N=*/128, ++seed, v);
+            moe_test_utils::ExecutionPathCaptureGuard capture;
+            ASSERT_EQ(call.run(), status_t::success) << label;
+            expect_custom_kernel_path(label);
+            call.expect_matches_reference(label);
+        }
+        for (const int M : {4, 128}) {
+            const std::string label
+                    = v.name() + ", matmul_direct M=" + std::to_string(M);
+            reset_grp_matmul_caches();
+            Mxfp4Call call({M}, /*K=*/256, /*N=*/128, ++seed, v);
+            moe_test_utils::ExecutionPathCaptureGuard capture;
+            ASSERT_EQ(call.run_direct(), status_t::success) << label;
+            expect_custom_kernel_path(label);
+            call.expect_matches_reference(label);
+        }
+    }
+}
+
+/// The source-scale and destination choices MXFP4 shares with W4A8: an f32
+/// source, per-block source scales and an f32 destination, alone and together.
+std::vector<Mxfp4Variant> source_and_destination_variants(bool nvfp4) {
+    std::vector<Mxfp4Variant> out;
+    for (const int src : {0, 1, 2}) // bf16, f32, s8
+        for (const bool per_block : {false, true})
+            for (const bool f32_dst : {false, true}) {
+                if (src == 0 && !per_block && !f32_dst) continue;
+                Mxfp4Variant v;
+                v.s8_src = src == 2;
+                v.f32_src = src == 1;
+                v.per_block = per_block;
+                v.f32_dst = f32_dst;
+                v.bias_dt = data_type_t::f32;
+                v.src_scale_dt
+                        = per_block ? data_type_t::bf16 : data_type_t::f32;
+                v.nvfp4 = nvfp4;
+                out.push_back(v);
+            }
+    return out;
+}
+
+/// Whether the custom kernel's cache already holds this weight's MXFP4 or
+/// NVFP4 pack, under the key the runtime looks it up with.  A miss packs it.
+bool mxfp4_pack_cached(const uint8_t *codes, const uint8_t *scales, int K,
+        int N, bool interleave, bool nvfp4 = false) {
     const int8_t *packed = nullptr;
     bool hit = false;
     const status_t s
             = ck::get_or_pack_weight_w4(reinterpret_cast<const int8_t *>(codes),
                     K, N, /*ldb=*/K, ck::plan_pack_nr(K, N), /*transB=*/true,
-                    interleave, kGroup, &packed, &hit, /*disable_cache=*/false,
-                    ck::kW4FormatMxfp4, e8m0, N);
+                    interleave, nvfp4 ? kNvfp4Block : kGroup, &packed, &hit,
+                    /*disable_cache=*/false,
+                    nvfp4 ? ck::kW4FormatNvfp4 : ck::kW4FormatMxfp4, scales, N);
     return s == status_t::success && hit;
 }
 
-bool mxfp4_pack_cached(const Mxfp4Weight &w, int K, int N, bool interleave) {
-    return mxfp4_pack_cached(w.codes.data(), w.e8m0.data(), K, N, interleave);
+bool mxfp4_pack_cached(const Mxfp4Weight &w, int K, int N, bool interleave,
+        bool nvfp4 = false) {
+    return mxfp4_pack_cached(
+            w.codes.data(), w.scales.data(), K, N, interleave, nvfp4);
 }
 
-/// Experts stacked as the routed MoE API takes them: codes [E, N, K/2] and
-/// E8M0 scales [E, K/32, N].
+/// Experts stacked as the routed MoE API takes them: codes [E, N, K/2],
+/// scales [E, K/block, N] and, for NVFP4, globals [E, 1].
 struct StackedMxfp4 {
     int K, N;
+    bool nvfp4;
     std::vector<Mxfp4Weight> w;
     std::vector<uint8_t> codes, scales;
+    std::vector<float> globals;
 
-    StackedMxfp4(std::mt19937 &rng, int E, int N_, int K_) : K(K_), N(N_) {
+    StackedMxfp4(std::mt19937 &rng, int E, int N_, int K_, bool nvfp4_ = false)
+        : K(K_), N(N_), nvfp4(nvfp4_) {
         for (int e = 0; e < E; ++e) {
-            w.push_back(make_weight(rng, N, K));
+            w.push_back(make_weight(rng, N, K, /*transB=*/true, nvfp4));
             codes.insert(codes.end(), w[e].codes.begin(), w[e].codes.end());
-            scales.insert(scales.end(), w[e].e8m0.begin(), w[e].e8m0.end());
+            scales.insert(scales.end(), w[e].scales.begin(), w[e].scales.end());
+            globals.push_back(w[e].global);
         }
     }
 
     bool cached(int e, bool interleave) const {
         return mxfp4_pack_cached(codes.data() + w[e].codes.size() * e,
-                scales.data() + w[e].e8m0.size() * e, K, N, interleave);
+                scales.data() + w[e].scales.size() * e, K, N, interleave,
+                nvfp4);
     }
 
     group_matmul_projection_params projection(
@@ -618,8 +731,15 @@ struct StackedMxfp4 {
         proj.weight = codes.data();
         proj.ldb = K;
         proj.params = mxfp4_params(scales.data(), K, N, src_scale, T);
-        proj.params.quant_params.wei_scale.dims
-                = {static_cast<int64_t>(w.size()), K / kGroup, N};
+        const int64_t E = static_cast<int64_t>(w.size());
+        auto &qp = proj.params.quant_params;
+        if (nvfp4) {
+            qp.wei_scale.dt = data_type_t::f8_e4m3;
+            qp.wei_global_scale.buff = globals.data();
+            qp.wei_global_scale.dt = data_type_t::f32;
+            qp.wei_global_scale.dims = {E, 1};
+        }
+        qp.wei_scale.dims = {E, K / (nvfp4 ? kNvfp4Block : kGroup), N};
         return proj;
     }
 };
@@ -757,32 +877,7 @@ TEST(GroupMatmulMxfp4, DecodeCallHoistsTheGroupSums) {
 // contract offers, through both entries, at decode and prompt sizes.
 TEST(GroupMatmulMxfp4, ContractVariantsMatchDequantReference) {
     if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
-    moe_test_utils::AlgoEnvGuard auto_algo(0);
-    moe_test_utils::CustomKernelOverride ck_on(true);
-    uint32_t seed = 101;
-    for (const Mxfp4Variant &v : contract_variants()) {
-        for (const std::vector<int> &rows :
-                {std::vector<int> {1, 3, 0, 2}, std::vector<int> {64, 0, 48}}) {
-            const std::string label
-                    = v.name() + ", grouped M[0]=" + std::to_string(rows[0]);
-            reset_grp_matmul_caches();
-            Mxfp4Call call(rows, /*K=*/256, /*N=*/128, ++seed, v);
-            moe_test_utils::ExecutionPathCaptureGuard capture;
-            ASSERT_EQ(call.run(), status_t::success) << label;
-            expect_custom_kernel_path(label);
-            call.expect_matches_reference(label);
-        }
-        for (const int M : {4, 128}) {
-            const std::string label
-                    = v.name() + ", matmul_direct M=" + std::to_string(M);
-            reset_grp_matmul_caches();
-            Mxfp4Call call({M}, /*K=*/256, /*N=*/128, ++seed, v);
-            moe_test_utils::ExecutionPathCaptureGuard capture;
-            ASSERT_EQ(call.run_direct(), status_t::success) << label;
-            expect_custom_kernel_path(label);
-            call.expect_matches_reference(label);
-        }
-    }
+    expect_variants_match_reference(contract_variants(), 101);
 }
 
 // The entries MXFP4 shares with W4A8: an f32 source under dynamic
@@ -791,44 +886,8 @@ TEST(GroupMatmulMxfp4, ContractVariantsMatchDequantReference) {
 // prompt sizes.
 TEST(GroupMatmulMxfp4, SourceScaleAndDestinationVariantsMatchDequantReference) {
     if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
-    moe_test_utils::AlgoEnvGuard auto_algo(0);
-    moe_test_utils::CustomKernelOverride ck_on(true);
-    uint32_t seed = 301;
-    for (const int src : {0, 1, 2}) // bf16, f32, s8
-        for (const bool per_block : {false, true})
-            for (const bool f32_dst : {false, true}) {
-                if (src == 0 && !per_block && !f32_dst) continue;
-                Mxfp4Variant v;
-                v.s8_src = src == 2;
-                v.f32_src = src == 1;
-                v.per_block = per_block;
-                v.f32_dst = f32_dst;
-                v.bias_dt = data_type_t::f32;
-                v.src_scale_dt
-                        = per_block ? data_type_t::bf16 : data_type_t::f32;
-                for (const std::vector<int> &rows :
-                        {std::vector<int> {1, 3, 0, 2},
-                                std::vector<int> {64, 0, 48}}) {
-                    const std::string label = v.name()
-                            + ", grouped M[0]=" + std::to_string(rows[0]);
-                    reset_grp_matmul_caches();
-                    Mxfp4Call call(rows, /*K=*/256, /*N=*/128, ++seed, v);
-                    moe_test_utils::ExecutionPathCaptureGuard capture;
-                    ASSERT_EQ(call.run(), status_t::success) << label;
-                    expect_custom_kernel_path(label);
-                    call.expect_matches_reference(label);
-                }
-                for (const int M : {4, 128}) {
-                    const std::string label = v.name()
-                            + ", matmul_direct M=" + std::to_string(M);
-                    reset_grp_matmul_caches();
-                    Mxfp4Call call({M}, /*K=*/256, /*N=*/128, ++seed, v);
-                    moe_test_utils::ExecutionPathCaptureGuard capture;
-                    ASSERT_EQ(call.run_direct(), status_t::success) << label;
-                    expect_custom_kernel_path(label);
-                    call.expect_matches_reference(label);
-                }
-            }
+    expect_variants_match_reference(
+            source_and_destination_variants(/*nvfp4=*/false), 301);
 }
 
 // A fused MoE whose gate/up source has one scale per row and block
@@ -1310,7 +1369,7 @@ TEST(GroupMatmulMxfp4, NaNScaleFailsTheCall) {
     moe_test_utils::CustomKernelOverride ck_on(true);
     reset_grp_matmul_caches();
     Mxfp4Call call({1, 2}, /*K=*/256, /*N=*/128, 43);
-    call.weights[1].e8m0[5] = zendnnl::common::kE8M0NaN;
+    call.weights[1].scales[5] = zendnnl::common::kE8M0NaN;
     EXPECT_NE(call.run(), status_t::success);
 }
 
@@ -1348,7 +1407,7 @@ TEST(GroupMatmulMxfp4, ExtremeScalesStayFinite) {
         Mxfp4Call call({2}, K, N, 89, s8_src);
         std::fill(call.weights[0].codes.begin(), call.weights[0].codes.end(),
                 0x77); // every code is 6.0
-        std::fill(call.weights[0].e8m0.begin(), call.weights[0].e8m0.end(),
+        std::fill(call.weights[0].scales.begin(), call.weights[0].scales.end(),
                 250); // 2^123
         std::fill(call.src_s8[0].begin(), call.src_s8[0].end(), 1);
         std::fill(call.src_scale[0].begin(), call.src_scale[0].end(),
@@ -1360,17 +1419,16 @@ TEST(GroupMatmulMxfp4, ExtremeScalesStayFinite) {
     }
 }
 
-// The routed MoE API slices stacked [E, N, K/2] codes per expert as
-// four-bit bytes and hands each expert to the custom kernel.
-TEST(GroupMatmulMxfp4, RoutedMoeServesEveryExpert) {
-    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+namespace {
+
+void expect_routed_moe_serves_every_expert(bool nvfp4) {
     constexpr int E = 4, T = 4, K = 256, N = 128;
     moe_test_utils::AlgoEnvGuard auto_algo(0);
     moe_test_utils::CustomKernelOverride ck_on(true);
     reset_grp_matmul_caches();
     std::mt19937 rng(13);
     std::uniform_real_distribution<float> x(-1.0f, 1.0f);
-    const StackedMxfp4 stacked(rng, E, N, K);
+    const StackedMxfp4 stacked(rng, E, N, K, nvfp4);
     std::vector<uint16_t> src(static_cast<size_t>(T) * K);
     std::vector<float> src_f32(src.size());
     for (size_t i = 0; i < src.size(); ++i) {
@@ -1400,6 +1458,47 @@ TEST(GroupMatmulMxfp4, RoutedMoeServesEveryExpert) {
                 = reference_matmul(row, 1, K, stacked.w[ids[t]].dequant, N);
         EXPECT_LT(relative_error(got, want), 2e-2)
                 << "token " << t << ", expert " << ids[t];
+    }
+}
+
+} // namespace
+
+// The routed MoE API slices stacked [E, N, K/2] codes per expert as
+// four-bit bytes and hands each expert to the custom kernel.
+TEST(GroupMatmulMxfp4, RoutedMoeServesEveryExpert) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_routed_moe_serves_every_expert(/*nvfp4=*/false);
+}
+
+// MXFP4 reads no weight global, so one is refused in any shape; NVFP4's is
+// sliced per expert only from {E, 1}, and a bare {E} has no expert axis to
+// slice along.
+TEST(GroupMatmulMxfp4, RoutedMoeRefusesAWeightGlobalScale) {
+    constexpr int E = 4, T = 4, K = 256, N = 128;
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    for (const bool nvfp4 : {false, true}) {
+        reset_grp_matmul_caches();
+        std::mt19937 rng(17);
+        const StackedMxfp4 stacked(rng, E, N, K, nvfp4);
+        const std::vector<uint16_t> src(
+                static_cast<size_t>(T) * K, f32_to_bf16(0.5f));
+        const std::vector<int32_t> ids {1, 2, 3, 0};
+        const std::vector<float> topk_weights(T, 1.0f);
+        const std::vector<float> globals(E, 0.5f);
+        std::vector<uint16_t> out(static_cast<size_t>(T) * N, kCanary);
+        std::vector<float> src_scale;
+        group_matmul_projection_params proj = stacked.projection(src_scale, T);
+        proj.params.quant_params.wei_global_scale.buff = globals.data();
+        proj.params.quant_params.wei_global_scale.dt = data_type_t::f32;
+        proj.params.quant_params.wei_global_scale.dims = {E};
+        group_matmul_routing_params routing;
+        routing.topk_ids = ids.data();
+        routing.topk_weights = topk_weights.data();
+        EXPECT_NE(routed_fused_moe_direct('r', false, src.data(), K, T, E,
+                          /*topk=*/1, out.data(), N, proj, routing),
+                status_t::success)
+                << (nvfp4 ? "NVFP4" : "MXFP4");
+        EXPECT_TRUE(all_canary(out)) << (nvfp4 ? "NVFP4" : "MXFP4");
     }
 }
 
@@ -1640,7 +1739,7 @@ void expect_malformed_down_scales_refused() {
     }
     reset_grp_matmul_caches();
     F call({8, 8}, 85);
-    std::vector<float> f32_scale(call.w2[1].e8m0.size(), 1.0f);
+    std::vector<float> f32_scale(call.w2[1].scales.size(), 1.0f);
     call.fused.down_scale[1].buff = f32_scale.data();
     call.fused.down_scale[1].dt = data_type_t::f32;
     EXPECT_NE(call.run(), status_t::success) << "f32 down scales";
@@ -1726,7 +1825,8 @@ void expect_fused_down_mx_roles_refused() {
 
 // f4_e2m1 is only ever a weight, and f8_e8m0 only the scale of an f4_e2m1
 // weight; any other use is refused on both entries before a backend that
-// would read the type as another one sees it.  Each case is a well-formed
+// would read the type as another one sees it.  A weight global scale no
+// format reads yet is refused the same way.  Each case is a well-formed
 // MXFP4 call with one role changed.
 void expect_mx_roles_refused() {
     constexpr int M = 4, K = 256, N = 128;
@@ -1766,6 +1866,18 @@ void expect_mx_roles_refused() {
         po.dtype = data_type_t::f8_e8m0;
         po.dims = {M, N};
         p.postop_.push_back(po);
+    };
+    const float global = 0.5f;
+    const auto global_scale = [&](matmul_params &p) {
+        p.quant_params.wei_global_scale.buff = &global;
+        p.quant_params.wei_global_scale.dt = data_type_t::f32;
+        p.quant_params.wei_global_scale.dims = {1};
+    };
+    std::vector<uint8_t> e4(static_cast<size_t>(K / 16) * N, 0x38);
+    const auto nvfp4_scales = [&](matmul_params &p) {
+        p.quant_params.wei_scale.buff = e4.data();
+        p.quant_params.wei_scale.dt = data_type_t::f8_e4m3;
+        p.quant_params.wei_scale.dims = {K / 16, N};
     };
     struct Case {
         const char *name;
@@ -1861,6 +1973,53 @@ void expect_mx_roles_refused() {
                     [&](matmul_params &p) {
         w4a8_call(p);
         mx_quant(p.quant_params.wei_zp, {K / kGroup, N});
+    }, w4.data(), nullptr},
+            {"an MXFP4 call with a weight global scale", global_scale,
+                    w4.data(), nullptr},
+            {"a bf16 call with a weight global scale",
+                    [&](matmul_params &p) {
+        bf16_call(p);
+        global_scale(p);
+    }, w16.data(), nullptr},
+            {"a W4A8 call with a weight global scale",
+                    [&](matmul_params &p) {
+        w4a8_call(p);
+        global_scale(p);
+    }, w4.data(), nullptr},
+            {"an f8_e4m3 weight",
+                    [](matmul_params &p) {
+        p.dtypes.wei = data_type_t::f8_e4m3;
+        p.dtypes.compute = data_type_t::none;
+        p.dynamic_quant = false;
+    }, e4.data(), nullptr},
+            {"W4A8 s4 with f8_e4m3 scales",
+                    [&](matmul_params &p) {
+        nvfp4_scales(p);
+        p.dtypes.wei = data_type_t::s4;
+    }, w4.data(), nullptr},
+            {"a bf16 call with an f8_e4m3 bias",
+                    [&](matmul_params &p) {
+        bf16_call(p);
+        p.dtypes.bias = data_type_t::f8_e4m3;
+    }, w16.data(), mx_buf.data()},
+            {"an f8_e4m3 binary-add post-op",
+                    [&](matmul_params &p) {
+        binary_add(p);
+        p.postop_.back().dtype = data_type_t::f8_e4m3;
+    }, w4.data(), nullptr},
+            {"an NVFP4 call without its weight global scale", nvfp4_scales,
+                    w4.data(), nullptr},
+            {"an NVFP4 call with a {2} weight global scale",
+                    [&](matmul_params &p) {
+        nvfp4_scales(p);
+        global_scale(p);
+        p.quant_params.wei_global_scale.dims = {2};
+    }, w4.data(), nullptr},
+            {"an NVFP4 call with a bf16 weight global scale",
+                    [&](matmul_params &p) {
+        nvfp4_scales(p);
+        global_scale(p);
+        p.quant_params.wei_global_scale.dt = data_type_t::bf16;
     }, w4.data(), nullptr},
     };
     for (const Case &c : cases) {
@@ -2133,8 +2292,8 @@ void expect_refusals_without_diagnostics() {
     std::vector<uint16_t> d1(static_cast<size_t>(M) * N1, kCanary);
     std::vector<float> ss0, ss1;
     const std::vector<matmul_params> chain {
-            mxfp4_params(w0.e8m0.data(), K0, N0, ss0, M),
-            mxfp4_params(w1.e8m0.data(), N0, N1, ss1, M)};
+            mxfp4_params(w0.scales.data(), K0, N0, ss0, M),
+            mxfp4_params(w1.scales.data(), N0, N1, ss1, M)};
     EXPECT_NE(group_matmul_direct({'r', 'r'}, {false, false}, {true, true},
                       {M, M}, {N0, N1}, {K0, N0}, {1.0f, 1.0f}, {src.data()},
                       {K0, N0}, {w0.codes.data(), w1.codes.data()}, {K0, N0},
@@ -2234,7 +2393,7 @@ TEST(GroupMatmulMxfp4, NonE8M0ScalesAreRefused) {
     moe_test_utils::AlgoEnvGuard auto_algo(0);
     reset_grp_matmul_caches();
     Mxfp4Call call({4}, /*K=*/256, /*N=*/128, 71);
-    std::vector<float> f32_scale(call.weights[0].e8m0.size(), 1.0f);
+    std::vector<float> f32_scale(call.weights[0].scales.size(), 1.0f);
     std::vector<matmul_params> p = call.params();
     p[0].quant_params.wei_scale.buff = f32_scale.data();
     p[0].quant_params.wei_scale.dt = data_type_t::f32;
@@ -2245,6 +2404,30 @@ TEST(GroupMatmulMxfp4, NonE8M0ScalesAreRefused) {
                     256, nullptr, 0.0f, call.dst[0].data(), 128, true,
                     matmul_batch_params_t {}, p[0]),
             status_t::success);
+}
+
+// The block width comes from the format table, so a descriptor sized for any
+// other width is refused before a pack could read it.
+TEST(GroupMatmulMxfp4, BlockScaleViewTakesTheWidthFromTheFormat) {
+    static_assert(kMxfp4BlockSize == 32, "OCP MX blocks are 32 wide");
+    const int K = 256, N = 64;
+    std::vector<uint8_t> scales(static_cast<size_t>(K / 16) * N, 127);
+    matmul_params p;
+    p.dtypes.wei = data_type_t::f4_e2m1;
+    p.quant_params.wei_scale.buff = scales.data();
+    p.quant_params.wei_scale.dt = data_type_t::f8_e8m0;
+    p.quant_params.wei_scale.dims = {K / 32, N};
+    const uint8_t *buf = nullptr;
+    int ld = 0;
+    ASSERT_TRUE(w4_block_scale_view(p, K, N, buf, ld));
+    EXPECT_EQ(buf, scales.data());
+    EXPECT_EQ(ld, N);
+
+    p.quant_params.wei_scale.dims = {K / 16, N};
+    EXPECT_FALSE(w4_block_scale_view(p, K, N, buf, ld));
+    p.quant_params.wei_scale.dims = {K / 32, N};
+    p.dtypes.wei = data_type_t::s4;
+    EXPECT_FALSE(w4_block_scale_view(p, K, N, buf, ld));
 }
 
 TEST(GroupMatmulMxfp4, MxTypesOutsideTheirRolesAreRefused) {
@@ -2318,5 +2501,419 @@ TEST(GroupMatmulMxfp4, LegacyOperatorsRefuseE2M1Tensors) {
     if (!reorder.is_bad_object()) {
         reorder.set_output("reorder_output", reordered);
         EXPECT_NE(reorder.execute(), status_t::success) << "reorder";
+    }
+}
+
+namespace {
+
+Mxfp4Variant nvfp4_variant() {
+    Mxfp4Variant v;
+    v.nvfp4 = true;
+    return v;
+}
+
+std::vector<Mxfp4Variant> nvfp4_contract_variants() {
+    std::vector<Mxfp4Variant> out = contract_variants();
+    for (auto &v : out)
+        v.nvfp4 = true;
+    return out;
+}
+
+} // namespace
+
+// Each expert's global differs, so a kernel that dropped it, halved it twice,
+// or read another expert's would miss the reference.
+TEST(GroupMatmulNvfp4, DecodeMatchesDequantReference) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_custom_kernel_serves(
+            {1, 3, 0, 2}, /*K=*/256, /*N=*/128, "decode", nvfp4_variant());
+}
+
+TEST(GroupMatmulNvfp4, PromptMatchesDequantReference) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_custom_kernel_serves(
+            {64, 0, 48, 96}, /*K=*/256, /*N=*/128, "prompt", nvfp4_variant());
+}
+
+TEST(GroupMatmulNvfp4, ContractVariantsMatchDequantReference) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_variants_match_reference(nvfp4_contract_variants(), 501);
+}
+
+// Per-block source scales follow the weight's 16-wide blocks, {M, K/16}.
+TEST(GroupMatmulNvfp4, SourceScaleAndDestinationVariantsMatchDequantReference) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_variants_match_reference(
+            source_and_destination_variants(/*nvfp4=*/true), 701);
+}
+
+// The down projection takes its own per-expert global through
+// `down_global_scale`.
+TEST(GroupMatmulNvfp4, FusedMoeMatchesDequantReference) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    for (const std::vector<int> &M :
+            {std::vector<int> {1, 3, 0, 2}, std::vector<int> {64, 0, 48}}) {
+        reset_grp_matmul_caches();
+        Mxfp4FusedCall fused(M, 801, /*active=*/0, {}, nvfp4_variant());
+        moe_test_utils::ExecutionPathCaptureGuard capture;
+        ASSERT_EQ(fused.run(), status_t::success) << "M[0]=" << M[0];
+        expect_custom_kernel_path("fused M[0]=" + std::to_string(M[0]));
+        fused.expect_matches_reference();
+    }
+}
+
+// Op1's admission never sees `down_global_scale`, so a missing or malformed
+// one is refused before Op1 packs, not by Op2 after Op1 has run.
+TEST(GroupMatmulNvfp4, FusedDownWithoutGlobalIsRefusedBeforeOp1) {
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    WeightCacheGuard wc(1);
+    using F = Mxfp4FusedCall;
+    const std::vector<std::pair<const char *, std::function<void(F &)>>> cases {
+            {"no down_global_scale",
+                    [](F &c) { c.fused.down_global_scale.clear(); }},
+            {"expert 1 without a global",
+                    [](F &c) { c.fused.down_global_scale[1].buff = nullptr; }},
+            {"a NaN global",
+                    [](F &c) {
+        c.w2[1].global = std::numeric_limits<float>::quiet_NaN();
+    }},
+            {"an infinite global",
+                    [](F &c) {
+        c.w2[1].global = std::numeric_limits<float>::infinity();
+    }},
+            {"a {2} global",
+                    [](F &c) {
+        for (auto &g : c.fused.down_global_scale)
+            g.dims = {2};
+    }},
+            {"a bf16 global",
+                    [](F &c) {
+        for (auto &g : c.fused.down_global_scale)
+            g.dt = data_type_t::bf16;
+    }},
+    };
+    for (const auto &[name, edit] : cases) {
+        reset_grp_matmul_caches();
+        F call({8, 8}, 813, /*active=*/0, {}, nvfp4_variant());
+        edit(call);
+        EXPECT_NE(call.run(), status_t::success) << name;
+        EXPECT_TRUE(call.outputs_untouched()) << name;
+        if (!ck::avx512vnni_available()) continue;
+        for (int e = 0; e < 2; ++e)
+            EXPECT_FALSE(mxfp4_pack_cached(call.op1.weights[e], call.K,
+                    call.N13, /*interleave=*/true, true))
+                    << name << ", gate/up expert " << e << " was packed";
+    }
+}
+
+// The routed MoE API slices stacked {E, 1} globals with the codes and scales.
+TEST(GroupMatmulNvfp4, RoutedMoeServesEveryExpert) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    expect_routed_moe_serves_every_expert(/*nvfp4=*/true);
+}
+
+// Gate/up and down through the routed API, fused (reduced output) and not
+// (slot rows), with sparse shuffled experts that each slice their own two
+// globals; an active expert's bad down global fails before either packs.
+TEST(GroupMatmulNvfp4, RoutedTwoProjectionsSliceEachExpertsGlobals) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    constexpr int E = 6, T = 4, topk = 2, K = 256, I = 128;
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    WeightCacheGuard wc(1);
+    std::mt19937 rng(29);
+    std::uniform_real_distribution<float> x(-1.0f, 1.0f);
+    const StackedMxfp4 up(rng, E, 2 * I, K, /*nvfp4=*/true);
+    const StackedMxfp4 down(rng, E, K, I, /*nvfp4=*/true);
+    std::vector<uint16_t> src(static_cast<size_t>(T) * K);
+    std::vector<float> src_f32(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = f32_to_bf16(x(rng));
+        src_f32[i] = bf16_to_f32(src[i]);
+    }
+    // Experts 1 and 4 idle; 5 serves three slots.
+    const std::vector<int32_t> ids {5, 2, 0, 5, 3, 2, 5, 0};
+    const std::vector<float> topk_weights {
+            0.75f, 0.25f, 0.5f, 0.5f, 0.375f, 0.625f, 1.0f, 0.0f};
+    std::vector<std::vector<float>> slot_want(ids.size());
+    for (size_t s = 0; s < ids.size(); ++s) {
+        const int t = static_cast<int>(s) / topk, e = ids[s];
+        const std::vector<float> row(
+                src_f32.begin() + t * K, src_f32.begin() + (t + 1) * K);
+        const auto h13 = reference_matmul(row, 1, K, up.w[e].dequant, 2 * I);
+        std::vector<float> h(I);
+        for (int i = 0; i < I; ++i)
+            h[i] = h13[i] / (1.0f + std::exp(-h13[i])) * h13[I + i];
+        slot_want[s] = reference_matmul(h, 1, I, down.w[e].dequant, K);
+    }
+    grp_matmul_gated_act_params act;
+    act.act = grp_matmul_gated_act_t::silu_and_mul;
+
+    // Only an active expert's NaN is refused; an idle expert's is never read.
+    // Expert -2 stands for a missing down global buffer.
+    const std::vector<std::pair<std::string, int>> down_global_cases {{"", -1},
+            {", idle expert's down global NaN", 4},
+            {", active expert's down global NaN", 3},
+            {", no down global buffer", -2}};
+    for (const bool reduce : {true, false}) {
+        for (const auto &[variant, bad_expert] : down_global_cases) {
+            const std::string name
+                    = std::string(reduce ? "reduced" : "slots") + variant;
+            const bool refused = bad_expert == 3 || bad_expert == -2;
+            reset_grp_matmul_caches();
+            std::vector<float> scale1, scale2;
+            std::vector<float> down_globals = down.globals;
+            if (bad_expert >= 0)
+                down_globals[bad_expert]
+                        = std::numeric_limits<float>::quiet_NaN();
+            const group_matmul_projection_params p1 = up.projection(scale1, T);
+            group_matmul_projection_params p2 = down.projection(scale2, T);
+            p2.params.quant_params.wei_global_scale.buff
+                    = bad_expert == -2 ? nullptr : down_globals.data();
+            group_matmul_routing_params routing;
+            routing.topk_ids = ids.data();
+            routing.topk_weights = topk_weights.data();
+            routing.reduce_output = reduce;
+            const int rows = reduce ? T : T * topk;
+            std::vector<uint16_t> out(static_cast<size_t>(rows) * K, kCanary);
+            moe_test_utils::ExecutionPathCaptureGuard capture;
+            const status_t st = routed_fused_moe_direct('r', false, src.data(),
+                    K, T, E, topk, out.data(), K, p1, routing, &p2, &act);
+            if (refused) {
+                EXPECT_NE(st, status_t::success) << name;
+                EXPECT_TRUE(all_canary(out)) << name;
+                for (const int e : {0, 2, 3, 5}) {
+                    EXPECT_FALSE(up.cached(e, true) || up.cached(e, false))
+                            << name << ", gate/up expert " << e << " packed";
+                }
+                continue;
+            }
+            ASSERT_EQ(st, status_t::success) << name;
+            expect_custom_kernel_path(name);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> want(K, 0.0f);
+                if (reduce) {
+                    for (int k = 0; k < topk; ++k) {
+                        const size_t s = static_cast<size_t>(r) * topk + k;
+                        for (int n = 0; n < K; ++n)
+                            want[n] += topk_weights[s] * slot_want[s][n];
+                    }
+                } else {
+                    want = slot_want[r];
+                }
+                const std::vector<uint16_t> got(
+                        out.begin() + r * K, out.begin() + (r + 1) * K);
+                EXPECT_LT(relative_error(got, want), 5e-2)
+                        << name << ", row " << r;
+            }
+        }
+    }
+}
+
+// The prepack warm keys on the scale dtype, so idle NVFP4 experts are packed
+// ahead under the NVFP4 cache key, on both projections of a fused call.
+TEST(GroupMatmulNvfp4, IdleTailExpertsArePackedAhead) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    WeightCacheGuard wc(1);
+    constexpr int K = 256, N = 128;
+
+    reset_grp_matmul_caches();
+    Mxfp4Call call({2, 3, 0, 0}, K, N, 803, nvfp4_variant());
+    std::vector<matmul_params> p = call.params();
+    for (auto &pp : p) {
+        pp.active_matmul = 2;
+        pp.total_matmul = 4;
+    }
+    ASSERT_EQ(call.run(p), status_t::success);
+    call.expect_matches_reference("two of four active");
+    for (int e = 0; e < 4; ++e)
+        EXPECT_TRUE(mxfp4_pack_cached(call.weights[e], K, N, false, true))
+                << "expert " << e;
+
+    reset_grp_matmul_caches();
+    Mxfp4FusedCall fused({8, 8, 0, 0}, 805, /*active=*/2, {}, nvfp4_variant());
+    ASSERT_EQ(fused.run(), status_t::success);
+    fused.expect_matches_reference();
+    for (int e = 0; e < 4; ++e) {
+        EXPECT_TRUE(mxfp4_pack_cached(fused.op1.weights[e], fused.K, fused.N13,
+                /*interleave=*/true, true))
+                << "fused gate/up, expert " << e;
+        EXPECT_TRUE(
+                mxfp4_pack_cached(fused.w2[e], fused.I, fused.N2, false, true))
+                << "fused down, expert " << e;
+    }
+}
+
+// Admission checks only the active experts, so the warm must not pack an idle
+// entry of the other format with the active experts' scale decode and block.
+TEST(GroupMatmulNvfp4, IdleTailOfTheOtherFormatIsNotPacked) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    WeightCacheGuard wc(1);
+    constexpr int K = 256, N = 128;
+    for (const bool nvfp4 : {true, false}) {
+        reset_grp_matmul_caches();
+        Mxfp4Variant v, other;
+        v.nvfp4 = nvfp4;
+        other.nvfp4 = !nvfp4;
+        Mxfp4Call call({2, 3, 0, 0}, K, N, 815, v);
+        Mxfp4Call idle({0, 0, 0, 0}, K, N, 817, other);
+        // Sized for the finer block and valid in both formats (E4M3 1.0), so
+        // the probe's pack on a miss reads in bounds and cannot itself fail.
+        idle.weights[3].scales.assign(
+                static_cast<size_t>(K / kNvfp4Block) * N, 0x38);
+        std::vector<matmul_params> p = call.params();
+        p[3] = idle.expert_params(3);
+        for (auto &pp : p) {
+            pp.active_matmul = 2;
+            pp.total_matmul = 4;
+        }
+        const std::string name = nvfp4 ? "NVFP4 call" : "MXFP4 call";
+        ASSERT_EQ(call.run(p), status_t::success) << name;
+        call.expect_matches_reference(name);
+        EXPECT_TRUE(mxfp4_pack_cached(call.weights[2], K, N, false, nvfp4))
+                << name;
+        EXPECT_FALSE(mxfp4_pack_cached(call.weights[3].codes.data(),
+                idle.weights[3].scales.data(), K, N, false, nvfp4))
+                << name;
+    }
+}
+
+// One kernel instantiation serves a call, so MXFP4 and NVFP4 experts cannot
+// share one, whichever comes first.
+TEST(GroupMatmulNvfp4, MixedWithMxfp4ExpertsIsRefused) {
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    for (const size_t other : {0, 1}) {
+        reset_grp_matmul_caches();
+        Mxfp4Call call({2, 2}, /*K=*/256, /*N=*/128, 807, nvfp4_variant());
+        Mxfp4Call mx({2, 2}, /*K=*/256, /*N=*/128, 809);
+        std::vector<matmul_params> p = call.params();
+        p[other] = mx.expert_params(other);
+        call.fill_canary();
+        EXPECT_NE(call.run(p), status_t::success) << "MXFP4 expert " << other;
+        EXPECT_TRUE(call.dst_untouched()) << "MXFP4 expert " << other;
+    }
+}
+
+// E4M3's two NaN bytes are refused by the pack, and with it the only backend.
+TEST(GroupMatmulNvfp4, NaNScaleFailsTheCall) {
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    for (const uint8_t nan :
+            {kE4M3NaN, static_cast<uint8_t>(0x80 | kE4M3NaN)}) {
+        reset_grp_matmul_caches();
+        Mxfp4Call call({1, 2}, /*K=*/256, /*N=*/128, 811, nvfp4_variant());
+        call.weights[1].scales[5] = nan;
+        EXPECT_NE(call.run(), status_t::success) << "byte " << int(nan);
+    }
+}
+
+// The largest normal and the smallest subnormal scale, each with a global
+// that brings the output back to an exact bf16 value:
+// K * 6.0 * 448 * 2^-10 = 672 and K * 6.0 * 2^-9 * 2^10 = 3072 at K = 256.
+TEST(GroupMatmulNvfp4, ExtremeScalesDecodeExactly) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    constexpr int K = 256, N = 128;
+    Mxfp4Variant v = nvfp4_variant();
+    v.s8_src = true;
+    const std::pair<uint8_t, float> cases[]
+            = {{kE4M3Max, std::ldexp(1.0f, -10)},
+                    {kE4M3MinSubnormal, std::ldexp(1.0f, 10)}};
+    for (const auto &[byte, global] : cases) {
+        const float want = K * 6.0f * e4m3_value(byte) * global;
+        for (const bool direct : {false, true}) {
+            reset_grp_matmul_caches();
+            Mxfp4Call call({2}, K, N, 813, v);
+            std::fill(call.weights[0].codes.begin(),
+                    call.weights[0].codes.end(), 0x77); // every code is 6.0
+            std::fill(call.weights[0].scales.begin(),
+                    call.weights[0].scales.end(), byte);
+            call.weights[0].global = global;
+            std::fill(call.src_s8[0].begin(), call.src_s8[0].end(), 1);
+            std::fill(call.src_scale[0].begin(), call.src_scale[0].end(), 1.0f);
+            ASSERT_EQ(
+                    direct ? call.run_direct() : call.run(), status_t::success);
+            for (const uint16_t got : call.dst[0])
+                ASSERT_EQ(bf16_to_f32(got), want)
+                        << "scale byte " << int(byte)
+                        << (direct ? ", matmul_direct" : ", grouped");
+        }
+    }
+}
+
+// Outputs in range whose scales leave f32's range when paired: both huge on a
+// 2^-10 accumulator, a huge source scale undone by a tiny or the smallest
+// global, mixed per-block scales, a tiny one restored by a large global, and
+// a zero global, which must give zero rather than inf * 0.
+TEST(GroupMatmulNvfp4, ExtremeSourceScaleAndGlobalStayInRange) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    constexpr int K = 256, N = 128;
+    constexpr float k6x448 = K * 6.0f * 448.0f; // 688128
+    struct Case {
+        const char *name;
+        bool one_code; // a single 0.5 per column, else 6.0 everywhere
+        uint8_t scale;
+        int src_exp;
+        int rest_exp; // per block, the blocks after the first
+        float global, want;
+        bool per_block_only;
+    };
+    const Case cases[] = {
+            {"both huge", true, kE4M3MinSubnormal, 80, 80, std::ldexp(1.0f, 50),
+                    std::ldexp(1.0f, 120), false},
+            {"global undoes source", false, kE4M3Max, 120, 120,
+                    std::ldexp(1.0f, -120), k6x448, false},
+            {"smallest global", false, kE4M3Max, 120, 120,
+                    std::ldexp(1.0f, -149), std::ldexp(k6x448, -29), false},
+            {"mixed block scales", false, kE4M3Max, 120, -120,
+                    std::ldexp(1.0f, -120), k6x448 / 16, true},
+            {"tiny source, large global", true, kE4M3MinSubnormal, -145, -145,
+                    std::ldexp(1.0f, 100), std::ldexp(1.0f, -55), false},
+            {"zero global", false, kE4M3Max, 120, 120, 0.0f, 0.0f, false},
+    };
+    for (const Case &c : cases) {
+        for (const bool per_block : {false, true}) {
+            if (c.per_block_only && !per_block) continue;
+            Mxfp4Variant v = nvfp4_variant();
+            v.s8_src = true;
+            v.per_block = per_block;
+            for (const bool direct : {false, true}) {
+                reset_grp_matmul_caches();
+                Mxfp4Call call({2}, K, N, 819, v);
+                Mxfp4Weight &w = call.weights[0];
+                std::fill(w.codes.begin(), w.codes.end(),
+                        c.one_code ? 0x00 : 0x77);
+                for (int n = 0; c.one_code && n < N; ++n) {
+                    const size_t idx
+                            = v.transB ? static_cast<size_t>(n) * K : n;
+                    w.codes[idx / 2]
+                            |= static_cast<uint8_t>(idx % 2 == 0 ? 0x01 : 0x10);
+                }
+                std::fill(w.scales.begin(), w.scales.end(), c.scale);
+                w.global = c.global;
+                std::fill(call.src_s8[0].begin(), call.src_s8[0].end(), 1);
+                const size_t G = per_block ? K / v.block() : 1;
+                for (size_t i = 0; i < call.src_scale[0].size(); ++i)
+                    call.src_scale[0][i] = std::ldexp(
+                            1.0f, i % G == 0 ? c.src_exp : c.rest_exp);
+                ASSERT_EQ(direct ? call.run_direct() : call.run(),
+                        status_t::success);
+                for (const uint16_t got : call.dst[0])
+                    ASSERT_EQ(bf16_to_f32(got), c.want)
+                            << c.name << (per_block ? ", per block" : "")
+                            << (direct ? ", matmul_direct" : ", grouped");
+            }
+        }
     }
 }

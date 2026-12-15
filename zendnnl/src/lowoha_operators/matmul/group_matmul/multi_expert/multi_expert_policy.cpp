@@ -53,7 +53,8 @@ bool grp_matmul_auto_algo3_quant_expert(const matmul_params &p, int K, int N) {
     }
     const auto v = grp_matmul_ck_weight_variant(p.dtypes.src, p.dtypes.wei,
             p.dtypes.dst, p.dynamic_quant, p.dtypes.compute,
-            /*static_u8s8=*/false, is_aocl_prepacked_weight(p), K, N);
+            /*static_u8s8=*/false, is_aocl_prepacked_weight(p), K, N,
+            q.wei_scale.dt);
     // The kernel reads one source scale per row.
     const auto &ss = q.src_scale.dims;
     if (ss.size() == 2 && ss[1] > 1) { return false; }

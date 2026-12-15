@@ -454,6 +454,30 @@ TEST(CkPackW4, FormatParticipatesInCacheKey) {
     ck::clear_custom_kernel_pack_cache_w4();
 }
 
+// f4_e2m1 alone no longer names a format, since NVFP4 shares it with MXFP4;
+// the scale type decides.  Only the custom kernel reads it either way.
+TEST(CkPackW4, WeightAndScaleTypeSelectTheFormat) {
+    using zendnnl::common::data_type_t;
+    for (const data_type_t scale : {data_type_t::f32, data_type_t::bf16}) {
+        const auto *s4 = ck::w4_format_entry(data_type_t::s4, scale);
+        ASSERT_NE(s4, nullptr);
+        EXPECT_EQ(s4->fmt, ck::kW4FormatS4);
+        EXPECT_EQ(s4->scale_block, 0);
+    }
+    const auto *mx
+            = ck::w4_format_entry(data_type_t::f4_e2m1, data_type_t::f8_e8m0);
+    ASSERT_NE(mx, nullptr);
+    EXPECT_EQ(mx->fmt, ck::kW4FormatMxfp4);
+    EXPECT_EQ(mx->scale_block, 32);
+    EXPECT_EQ(ck::w4_format_entry(data_type_t::f4_e2m1, data_type_t::f32),
+            nullptr);
+    EXPECT_EQ(ck::w4_format_entry(data_type_t::u4, data_type_t::f32), nullptr);
+
+    EXPECT_TRUE(ck::is_w4_weight(data_type_t::f4_e2m1));
+    EXPECT_TRUE(ck::w4_weight_is_ck_only(data_type_t::f4_e2m1));
+    EXPECT_FALSE(ck::w4_weight_is_ck_only(data_type_t::s4));
+}
+
 // s4 keeps its compensation layout byte for byte; MXFP4 replaces it with one
 // scale byte per (group, column) and one shift byte, padded to 64 per o-block.
 TEST(CkPackW4, Mxfp4TailIsOneScaleBytePerGroup) {
@@ -550,6 +574,81 @@ TEST(CkPackW4, Mxfp4LowersAnOblockThatWouldOverflow) {
     EXPECT_EQ(v.exp_shift(1), 0u);
     EXPECT_EQ(v.scale_byte(32, 0), 254 - 30 - 1);
     EXPECT_EQ(v.scale_byte(33, 1), 126u);
+}
+
+// NVFP4 keeps its E4M3 scales as they are, subnormals included: the kernel
+// decodes them and applies the halving with the global.  E4M3 cannot
+// overflow the sums, so the shift byte stays zero.
+TEST(CkPackW4, Nvfp4CopiesScalesVerbatim) {
+    const int K = 64, N = 64, gs = 16, nr = 32, ldb = K;
+    const std::vector<int8_t> src = build_packed(K, N, ldb, true);
+    std::vector<uint8_t> scales(static_cast<size_t>(K / gs) * N);
+    for (size_t i = 0; i < scales.size(); ++i)
+        scales[i] = static_cast<uint8_t>(i % 0x7F);
+    scales[0] = 0x01; // smallest subnormal, 2^-9
+    scales[1] = 0x7E; // 448, the largest finite
+    OwnedSlab slab(ck::packed_weight_size_w4(K, N, nr, gs, ck::kW4FormatNvfp4));
+    ASSERT_NE(slab.p, nullptr);
+    ASSERT_EQ(ck::prepack_weight_into_w4(src.data(), K, N, ldb, nr, true, false,
+                      gs, slab.p, ck::kW4FormatNvfp4, scales.data(), N),
+            status_t::success);
+    const PackedView v {static_cast<const int8_t *>(slab.p), K, N, nr, gs,
+            ck::kW4FormatNvfp4};
+    for (int col = 0; col < N; ++col)
+        for (int g = 0; g < K / gs; ++g)
+            ASSERT_EQ(v.scale_byte(col, g),
+                    scales[static_cast<size_t>(g) * N + col])
+                    << "col=" << col << " g=" << g;
+    EXPECT_EQ(v.exp_shift(0), 0u);
+    EXPECT_EQ(v.exp_shift(1), 0u);
+}
+
+// Both E4M3 NaN codes are refused, as is a missing scale buffer.
+TEST(CkPackW4, Nvfp4RefusesNaNOrMissingScales) {
+    const int K = 64, N = 32, gs = 16, nr = 32, ldb = K;
+    const std::vector<int8_t> src = build_packed(K, N, ldb, true);
+    std::vector<uint8_t> scales(static_cast<size_t>(K / gs) * N, 0x38);
+    OwnedSlab slab(ck::packed_weight_size_w4(K, N, nr, gs, ck::kW4FormatNvfp4));
+    ASSERT_NE(slab.p, nullptr);
+    const auto pack = [&](const uint8_t *s, int ld) {
+        return ck::prepack_weight_into_w4(src.data(), K, N, ldb, nr, true,
+                false, gs, slab.p, ck::kW4FormatNvfp4, s, ld);
+    };
+    EXPECT_EQ(pack(scales.data(), N), status_t::success);
+    EXPECT_EQ(pack(nullptr, 0), status_t::failure);
+    for (const uint8_t nan : {0x7F, 0xFF}) {
+        scales[3] = nan;
+        EXPECT_EQ(pack(scales.data(), N), status_t::failure) << int(nan);
+    }
+}
+
+// MXFP4 and NVFP4 read the same bytes as different scales, so one weight and
+// one scale buffer under the two formats are two packs, not one entry.
+TEST(CkPackW4, Mxfp4AndNvfp4DoNotShareACacheEntry) {
+    const int K = 64, N = 32, gs = 16, nr = 32, ldb = K;
+    const std::vector<int8_t> src = build_packed(K, N, ldb, true);
+    // 0x38: 1.0 as E4M3, 2^-71 as E8M0; valid under both.
+    const std::vector<uint8_t> scales(static_cast<size_t>(K / gs) * N, 0x38);
+    ck::clear_custom_kernel_pack_cache_w4();
+    const int8_t *pmx = nullptr;
+    const int8_t *pnv = nullptr;
+    bool hit_mx = true, hit_nv = true;
+    ASSERT_EQ(ck::get_or_pack_weight_w4(src.data(), K, N, ldb, nr, true, false,
+                      gs, &pmx, &hit_mx, false, ck::kW4FormatMxfp4,
+                      scales.data(), N),
+            status_t::success);
+    ASSERT_EQ(ck::get_or_pack_weight_w4(src.data(), K, N, ldb, nr, true, false,
+                      gs, &pnv, &hit_nv, false, ck::kW4FormatNvfp4,
+                      scales.data(), N),
+            status_t::success);
+    EXPECT_FALSE(hit_mx);
+    EXPECT_FALSE(hit_nv) << "NVFP4 must MISS, not reuse the MXFP4 pack";
+    EXPECT_NE(pmx, pnv);
+    const PackedView vmx {pmx, K, N, nr, gs, ck::kW4FormatMxfp4};
+    const PackedView vnv {pnv, K, N, nr, gs, ck::kW4FormatNvfp4};
+    EXPECT_EQ(vmx.scale_byte(0, 0), 0x37) << "E8M0 is halved";
+    EXPECT_EQ(vnv.scale_byte(0, 0), 0x38) << "E4M3 is not";
+    ck::clear_custom_kernel_pack_cache_w4();
 }
 
 // The pack reads row g of the scales at `g * scale_ld`, so the same buffer

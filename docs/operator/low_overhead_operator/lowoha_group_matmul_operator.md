@@ -136,7 +136,7 @@ decode (max_M ≤ 64)                    → ALGO 3 (N-tile)
 
 **Safety clamps:** ALGO 2 requires `m_tile_safe`; ALGO 3 requires `n_tile_safe`; either failure falls back to **ALGO 1**. When the prompt setting is unpinned (unset or `4`), an ALGO-3 MoE layer (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves; see `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` in `docs/runtime_env.md`) runs ALGO 3 in both phases; every other multi-expert prompt selects ALGO 1. Decode defaults to ALGO 3. An explicitly set phase knob outranks `ZENDNNL_GRP_MATMUL_ALGO`; the global applies only when that phase knob is unset.
 
-**MXFP4 (`f4_e2m1`) calls** always run ALGO 3, the only scheduler that engages the custom kernel, and nothing clamps them: a pin to another scheduler (ALGO 1, 2, 5 or 6), a call ALGO 3 cannot slice, or one the custom kernel refuses fails with the reason instead of falling back (see MXFP4 in `lowoha_matmul_operator.md`). N-tile flat parallel has no MXFP4 kernels: an MXFP4 call of two or more operations fails in a phase that requests it.
+**MXFP4 and NVFP4 (`f4_e2m1`) calls** always run ALGO 3, the only scheduler that engages the custom kernel, and nothing clamps them: a pin to another scheduler (ALGO 1, 2, 5 or 6), a call ALGO 3 cannot slice, or one the custom kernel refuses fails with the reason instead of falling back (see MXFP4 in `lowoha_matmul_operator.md`). N-tile flat parallel has no MXFP4 kernels: an MXFP4 call of two or more operations fails in a phase that requests it.
 
 Tiled algos (2/3) require row-major layout, uniform per-expert dtypes, and standard unpacked A and B (`mem_format_a=='n'`, `mem_format_b=='n'`, `pack_format_b==0`). ALGO 2 (M-tile) additionally supports the full quantization stack (WOQ, static W8A8, and dynamic INT8 with row-local src granularity — `{M, 1}` per-token or `{M, G}` per-group) and most post-ops; it rejects packed B, softmax/pooling, and dynamic-quant with non-row-local src granularity (per-tensor / per-column / per-channel). ALGO 3 (N-tile) supports dynamic or caller-prequantized INT8 when the source scale is row-local (`{M, 1}` per-token or `{M, G}` per-group) and the weight scale resolves the K axis (per-channel `{N}` / `{1, N}` or per-group `{G, N}`). `n_tile_supported` validates the pairing: per-token source works with per-channel or per-group weight scales, while per-group source requires a matching per-group weight scale. Per-group execution uses the AOCL per-tile path rather than the custom INT8 microkernel. Unsupported scale pairings, incompatible zero-points, pre-reordered weights, and unsupported buffer-bearing post-ops fall back safely. See the detailed quantization matrix and `n_tile_supported` for the exact boundaries. Rule 0.7 sends unpinned shape-rule prompts to ALGO 1; ALGO-3 MoE layers (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves) run ALGO 3 in both phases. Explicit ALGO 2/3 prompt pins remain subject to their safety clamps.
 
@@ -161,7 +161,7 @@ The library:
 1. **Computes** only the first `active_matmul` GEMMs (zero-M placeholders in the padded form are no-ops).
 2. **Pre-warms** the inner-kernel weight cache for **all** `total_matmul` slots ahead of time, so any expert that fires on a future call hits a warm cache (no on-the-fly reorder spike).
 
-**MXFP4 (`f4_e2m1`).** An MXFP4 pack embeds the expert's `f8_e8m0` scales, so the warm can pack an idle expert only from that expert's own `params[i].quant_params.wei_scale` and, in a fused MoE, `fused_moe.down_scale[i]`. Size `params` and `down_scale` to `total_matmul`, each entry with its scales: the warm skips an expert without them, or with a descriptor other than `f8_e8m0` `{K/32, N}` (`skipped_invalid`), and that expert is packed the first time it fires. The warm's log line names the format (`[GRP_MATMUL.PREPACK.W4A8 WARM] fmt=mxfp4`).
+**MXFP4 (`f4_e2m1`).** An MXFP4 pack embeds the expert's `f8_e8m0` scales, so the warm can pack an idle expert only from that expert's own `params[i].quant_params.wei_scale` and, in a fused MoE, `fused_moe.down_scale[i]`. Size `params` and `down_scale` to `total_matmul`, each entry with its scales: the warm skips an expert without them, or with a descriptor other than `f8_e8m0` `{K/32, N}` (`skipped_invalid`), and that expert is packed the first time it fires. The warm's log line names the format (`[GRP_MATMUL.PREPACK.W4A8 WARM] fmt=mxfp4`). NVFP4 warms the same way from `f8_e4m3` `{K/16, N}` scales (`fmt=nvfp4`); its global stays out of the pack, so the warm does not need it.
 
 Leave both fields at their default `0` to keep the legacy contract: `num_ops = M.size()`, all weight-side vectors must be exactly `num_ops` long, all of them fire.  The library still pre-warms the firing experts when `ZENDNNL_GRP_MATMUL_PREPACK=1` (default) — see [Environment variables](#environment-variables).
 
@@ -460,6 +460,7 @@ struct grp_matmul_fused_moe_params {
   };
   std::vector<down_weight_quant_t> down_scale;  // Per-expert weight scale for down_weight[i].
   std::vector<down_weight_quant_t> down_zp;     // Per-expert weight zero-point (asymmetric only).
+  std::vector<down_weight_quant_t> down_global_scale; // Per-expert f32 global (NVFP4 only).
 
   std::vector<void *> dst_down;           // Per-expert down_proj output [M, N_down[i]].
   std::vector<int> ldc_down;              // Leading dimension of dst_down per expert.
@@ -479,6 +480,7 @@ All required vectors must have size `num_ops` (matching the main Op1 vectors).  
 | `bias_dt_down` | Bias data type for Op2 (`none` = no bias; must match actual bias buffer dtype). |
 | `down_scale` | **Optional** per-expert weight scale tensor for `down_weight[i]` (the only Op2-specific quant artefact — every other quant knob except `dynamic_quant`, which Op2 derives, is inherited from `params[i]`).  Each entry holds `{buff, dt, dims}`.  Empty vector ⇒ Op2 weight un-quantized.  When populated, must hold ≥ `num_ops` entries; size-validated against partial-vector hazards.  See [Op2 quantization](#op2-quantization-optional) below. |
 | `down_zp`    | **Optional** per-expert weight zero-point for `down_weight[i]` (asymmetric quant only).  Same shape as `down_scale`.  Leave empty (or each entry's `dims` empty) for symmetric quant.  Size-validated independently of `down_scale`. |
+| `down_global_scale` | Per-expert f32 `wei_global_scale` for `down_weight[i]`, dims `{}` or `{1}`. Required by an NVFP4 down weight (an `f8_e4m3` `down_scale`), refused for every other format. Leave empty otherwise. See NVFP4 in `lowoha_matmul_operator.md`. |
 | `dst_down` | Per-expert output buffers for down_proj results. |
 | `ldc_down` | Leading dimension of each `dst_down[i]` (>= `N_down[i]`). |
 
@@ -541,6 +543,7 @@ The weight side is unaffected by this restriction.  `fused.down_scale[i]` / `fus
 | `fused_moe` | Must be `nullptr` to disable; non-null requires all required vectors populated |
 | `down_scale` | **Optional**.  Either empty (un-quantized Op2 weight) or size `>= num_ops`.  A non-empty undersized vector is rejected up front — a partial vector would silently leave the tail experts un-quantized and produce wrong numerics. |
 | `down_zp`    | **Optional**.  Same size rule as `down_scale`; empty for symmetric quant (sym S4 / s8). |
+| `down_global_scale` | NVFP4 only.  Same size rule as `down_scale`; each active expert's entry must be one f32 (`{}` or `{1}`), checked before either projection is packed. |
 
 ### C++ fused MoE example
 

@@ -422,11 +422,11 @@ struct single_expert_ck_t {
 /// `has_enough_single_expert_tiles(N, K, num_threads)`. `static_u8s8` marks
 /// the static U8xS8 form; `aocl_prepacked` marks an AOCL-DLP blocked weight,
 /// which the custom kernel converts through the matching family inverse.
-/// Defined in single_expert_policy.cpp.
+/// `wei_scale` tells MXFP4 from NVFP4. Defined in single_expert_policy.cpp.
 single_expert_ck_t grp_matmul_single_expert_ck(data_type_t src, data_type_t wei,
         data_type_t dst, bool dynamic_quant, data_type_t compute,
         bool static_u8s8, bool aocl_prepacked, int K = 0, int N = 0,
-        int num_threads = 0);
+        int num_threads = 0, data_type_t wei_scale = data_type_t::none);
 
 /// `grp_matmul_single_expert_ck` for one call's representative params.
 single_expert_ck_t grp_matmul_single_expert_ck(
@@ -461,7 +461,7 @@ single_expert_rule_pick grp_matmul_single_expert_auto_rule(
 /// policy covers both phases of this raw (not AOCL-prepacked) weight.
 bool grp_matmul_single_expert_prepack_layer(data_type_t src, data_type_t wei,
         data_type_t dst, bool dynamic_quant, data_type_t compute, int K, int N,
-        int num_threads);
+        int num_threads, data_type_t wei_scale = data_type_t::none);
 
 /// A call of exactly one expert in the pool (not one active expert of an
 /// MoE pool) on a raw BF16/FP16 weight whose both phases the single-expert

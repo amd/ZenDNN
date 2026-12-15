@@ -88,7 +88,7 @@ inline bool auto_algo3_layer(const PrepackRequest &p, int group_schedule) {
             && !p.N->empty()
             && grp_matmul_single_expert_prepack_layer(p.src_dtype, p.wei_dtype,
                     p.dst_dtype, p.dynamic_quant, p.compute_dtype, (*p.K)[0],
-                    (*p.N)[0], p.num_threads)
+                    (*p.N)[0], p.num_threads, p.wei_scale_dtype)
             && ck_eligible(p);
     const bool layer = single_dense
             || auto_algo3_family(p) != grp_matmul_algo3_family::none;
@@ -1032,7 +1032,8 @@ inline custom_kernel::PackProbeStats warm_custom(const PrepackRequest &p) {
     // Four-bit first, so it can never land in the int8 arena (whose slab
     // layout and length differ).
     const matmul::custom_kernel::W4FormatEntry *w4
-            = matmul::custom_kernel::w4_format_entry(p.wei_dtype);
+            = matmul::custom_kernel::w4_format_entry(
+                    p.wei_dtype, p.wei_scale_dtype);
     const custom_kernel::WarmDtypeFamily family = w4 != nullptr
             ? custom_kernel::WarmDtypeFamily::kW4
             : int8_aocl_warm_candidate(p)

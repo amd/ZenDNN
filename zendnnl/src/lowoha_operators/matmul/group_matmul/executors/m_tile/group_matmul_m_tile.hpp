@@ -815,10 +815,10 @@ inline bool m_tile_supported(const std::vector<char> &layout,
         // routable after an AOCL-prepacked weight is introduced.
         const bool aocl_prepacked_static_u8s8
                 = is_static_u8s8_quant_config(params[i]);
-        const auto aocl_prepacked_variant
-                = custom_kernel::resolve_variant(params[i].dtypes.src,
-                        params[i].dtypes.wei, params[i].dtypes.dst,
-                        params[i].dynamic_quant, params[i].dtypes.compute);
+        const auto aocl_prepacked_variant = custom_kernel::resolve_variant(
+                params[i].dtypes.src, params[i].dtypes.wei,
+                params[i].dtypes.dst, params[i].dynamic_quant,
+                params[i].dtypes.compute, params[i].quant_params.wei_scale.dt);
         const bool aocl_prepacked_sym_int8
                 = custom_kernel::is_int8_variant(aocl_prepacked_variant)
                 && !aocl_prepacked_static_u8s8

@@ -129,8 +129,8 @@ inline uint8_t e8m0_in_pack_max_exp(int G) {
 }
 
 /// Bytes after each o-block's nibble slab: `[G][pack_nr]` entries of
-/// `w4_tail_bytes_per_group_col` (s4's int32 compensation, MXFP4's scale
-/// byte).  In-pack scales end in the o-block's shift byte, padded to 64 so
+/// `w4_tail_bytes_per_group_col` (s4's int32 compensation, MXFP4's or
+/// NVFP4's scale byte).  In-pack scales end in the o-block's shift byte, padded to 64 so
 /// the next slab stays aligned.
 inline size_t w4_tail_bytes_per_oblock(
         int K, int pack_nr, int group_size, W4Format fmt) {
@@ -493,16 +493,17 @@ void free_owned_packed_weight_int8(const int8_t *packed);
 ///     same convention `cvt_s4_to_s8` uses, so the AOCL and CK paths
 ///     consume byte-identical caller buffers.
 ///   * `group_size` is required: > 0, multiple of 8, and divides K.
-///   * `fmt` is part of the cache key, so the same pointer can hold s4
-///     or MXFP4 without aliasing.
-///   * `e8m0_scale` / `scale_ld` are the caller's f8_e8m0 `{G, N}` scales,
-///     required exactly when `fmt.scales == kE8M0InPack`; the scale buffer
-///     is then part of the key too.  A NaN scale (0xFF) fails the pack.
+///   * `fmt` is part of the cache key, so the same pointer can hold s4,
+///     MXFP4 or NVFP4 without aliasing.
+///   * `scale_bytes` / `scale_ld` are the caller's one-byte `{G, N}` scales
+///     (f8_e8m0 for MXFP4, f8_e4m3 for NVFP4), required exactly when the
+///     format keeps its scales in the pack; the scale buffer is then part of
+///     the key too.  A NaN scale fails the pack.
 status_t get_or_pack_weight_w4(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, bool interleave_split_halves, int group_size,
         const int8_t **out_packed, bool *was_hit_out = nullptr,
         bool disable_cache = false, W4Format fmt = kW4FormatS4,
-        const uint8_t *e8m0_scale = nullptr, int scale_ld = 0);
+        const uint8_t *scale_bytes = nullptr, int scale_ld = 0);
 
 /// Free a buffer from `get_or_pack_weight_w4(..., disable_cache=true)`.
 /// Safe with `nullptr`.
@@ -518,7 +519,7 @@ size_t packed_weight_size_w4(
 status_t prepack_weight_into_w4(const int8_t *weight, int K, int N, int ldb,
         int pack_nr, bool transB, bool interleave_split_halves, int group_size,
         void *dst, W4Format fmt = kW4FormatS4,
-        const uint8_t *e8m0_scale = nullptr, int scale_ld = 0);
+        const uint8_t *scale_bytes = nullptr, int scale_ld = 0);
 
 /// W4 counterpart of `clear_custom_kernel_pack_cache_bf16()`, with the same
 /// quiescence contract: no in-flight W4A8 CK dispatch on any thread.

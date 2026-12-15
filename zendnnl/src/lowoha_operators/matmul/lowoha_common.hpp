@@ -188,12 +188,22 @@ struct matmul_quantization_params_t {
     matmul_quant_t src_zp; ///< Source tensor zero-point
     matmul_quant_t wei_zp; ///< Weight tensor zero-point
     matmul_quant_t dst_zp; ///< Destination tensor zero-point
+    /// Per-tensor f32 multiplier applied on top of `wei_scale`, as NVFP4's
+    /// global; each expert of a grouped call carries its own, and routed
+    /// MoE slices a stacked `{E, 1}` one per expert.
+    matmul_quant_t wei_global_scale;
 
     /**
    * @brief Default constructor for quantization parameters
    */
     matmul_quantization_params_t()
-        : src_scale(), wei_scale(), dst_scale(), src_zp(), wei_zp(), dst_zp() {}
+        : src_scale()
+        , wei_scale()
+        , dst_scale()
+        , src_zp()
+        , wei_zp()
+        , dst_zp()
+        , wei_global_scale() {}
 };
 
 /**

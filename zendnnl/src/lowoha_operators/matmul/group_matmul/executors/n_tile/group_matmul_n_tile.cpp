@@ -4124,8 +4124,9 @@ static bool has_ck_only_weight(const std::vector<const void *> &weight,
                 || is_native_prepacked_weight(params[i])) {
             return true;
         }
-        const auto *fmt = custom_kernel::w4_format_entry(params[i].dtypes.wei);
-        if (fmt != nullptr && fmt->ck_only) return true;
+        if (custom_kernel::w4_weight_is_ck_only(params[i].dtypes.wei)) {
+            return true;
+        }
     }
     return custom_kernel::any_weight_packed_in_place(weight, M);
 }
@@ -4749,8 +4750,10 @@ void n_tile_execute(const std::vector<char> &layout,
         // walks a different number or width of `{G, N}` scale rows.  A format
         // whose pack holds the scales (MXFP4) is exempt from the stride: the
         // pack copies each expert's at that expert's own stride.
-        const bool scales_in_pack = custom_kernel::w4_scales_in_pack(
-                custom_kernel::w4_format_entry(params[rep].dtypes.wei)->fmt);
+        const auto *w4
+                = custom_kernel::w4_format_entry(params[rep].dtypes.wei, ws.dt);
+        const bool scales_in_pack
+                = w4 != nullptr && custom_kernel::w4_scales_in_pack(w4->fmt);
         for (int i = 0; i < num_ops; ++i) {
             if (M[i] <= 0) continue;
             const auto &ss = params[i].quant_params.src_scale;
@@ -4779,13 +4782,16 @@ void n_tile_execute(const std::vector<char> &layout,
         if (!ck_w4_scale_group_mismatch && observed_src_groups > 0)
             ck_w4_src_scale_groups = observed_src_groups;
     }
-    // An MXFP4 pack stores the scales, so it reads the caller's raw f8_e8m0
-    // buffers; left empty for every other call, which `prepare_for_call`
-    // then ignores.
+    // An MXFP4 or NVFP4 pack stores the scales, so it reads the caller's raw
+    // one-byte buffers, and NVFP4 also takes each expert's global; both stay
+    // empty for every other call, which `prepare_for_call` then ignores.
     std::vector<const void *> ck_pack_scales;
     std::vector<int> ck_pack_scale_ld;
     grp_matmul_ck_pack_scales(params, rep, K, N, static_cast<size_t>(num_ops),
             ck_pack_scales, ck_pack_scale_ld);
+    std::vector<float> ck_wei_globals;
+    grp_matmul_ck_wei_globals(
+            params, M, rep, static_cast<size_t>(num_ops), ck_wei_globals);
 
     bool have_aocl_sym_metadata = false;
     for (int i = 0; i < num_ops; ++i) {
@@ -4877,7 +4883,8 @@ void n_tile_execute(const std::vector<char> &layout,
                                 || !is_grp_auto_mixed_inplace_active()),
                 ck_wei_caps, ck_w4_src_scale_groups, weights_aocl_sym_prepacked,
                 aocl_unreorder_group_size, ck_pack_scales, ck_pack_scale_ld,
-                weights_native_prepacked, caller_prepacked_pack_nr);
+                weights_native_prepacked, caller_prepacked_pack_nr,
+                params[rep].quant_params.wei_scale.dt, ck_wei_globals);
     }
     custom_kernel::Bf16DecodeRoute qwen_bf16_route
             = custom_kernel::Bf16DecodeRoute::none;
@@ -5661,10 +5668,9 @@ void n_tile_execute(const std::vector<char> &layout,
     const bool mxfp4_ck_only
             = grp_matmul_is_mxfp4(M, params, static_cast<size_t>(num_ops));
     if (mxfp4_ck_only && (!use_custom || any_int8_tile_falls_back)) {
-        apilog_error(
-                "n_tile_execute: MXFP4 runs only on the custom kernel, which "
-                "did "
-                "not serve ",
+        apilog_error("n_tile_execute: ",
+                grp_matmul_e2m1_label(M, params, static_cast<size_t>(num_ops)),
+                " runs only on the custom kernel, which did not serve ",
                 use_custom ? "every expert" : "this call",
                 " (kctx.enabled=", kctx.enabled,
                 "; see the preceding [GRP_MATMUL.CK REFUSED] line).  Failing "

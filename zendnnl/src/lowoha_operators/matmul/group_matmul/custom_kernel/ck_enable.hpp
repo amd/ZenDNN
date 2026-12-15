@@ -215,12 +215,12 @@ inline bool get_grp_matmul_custom_kernel_f16() {
 custom_kernel::KernelVariant grp_matmul_ck_weight_variant(data_type_t src,
         data_type_t wei, data_type_t dst, bool dynamic_quant,
         data_type_t compute, bool static_u8s8, bool aocl_prepacked, int K,
-        int N);
+        int N, data_type_t wei_scale);
 
 /// The weight scales the custom-kernel packs of operations `[0, count)`
 /// embed, for a four-bit format that stores them (`w4_scales_in_pack`):
 /// each one's buffer and row stride, or null and 0 where the format's scale
-/// descriptor rule refuses it (MXFP4: `mxfp4_scale_view`).  Leaves both
+/// descriptor rule refuses it (`w4_block_scale_view`).  Leaves both
 /// empty for every other call, judged by operation `rep`.  The runtime pack
 /// and the prepack warm both take them from here, so the warm keys every
 /// pack the way the runtime looks it up.
@@ -228,6 +228,14 @@ void grp_matmul_ck_pack_scales(const std::vector<matmul_params> &params,
         size_t rep, const std::vector<int> &K, const std::vector<int> &N,
         size_t count, std::vector<const void *> &scales,
         std::vector<int> &scale_ld);
+
+/// Each operation's f32 `wei_global_scale` for a format that reads one
+/// (`w4_takes_global_scale`, judged by operation `rep`), NaN where it is
+/// missing or malformed so `prepare_for_call` refuses, and for idle
+/// operations, whose descriptors are never read; empty otherwise.
+void grp_matmul_ck_wei_globals(const std::vector<matmul_params> &params,
+        const std::vector<int> &M, size_t rep, size_t count,
+        std::vector<float> &globals);
 
 /// The EFFECTIVE per-call custom-kernel verdict: the master knob folded
 /// with the family sub-toggle and the per-group disqualifier.
@@ -265,8 +273,9 @@ inline bool group_matmul_custom_kernel_candidate(const ParamsVec &params,
     // Start from the dispatcher's positive support table. A master-knob-only
     // verdict licenses mixed in-place and tight arenas for unrelated families
     // (for example F32), even though prepare_for_call must reject them.
-    const auto variant = custom_kernel::resolve_variant(
-            d.src, d.wei, d.dst, params[rep].dynamic_quant, d.compute);
+    const auto variant = custom_kernel::resolve_variant(d.src, d.wei, d.dst,
+            params[rep].dynamic_quant, d.compute,
+            params[rep].quant_params.wei_scale.dt);
     if (variant == custom_kernel::KernelVariant::kUnsupported) { return false; }
 
     const bool is_int8_call = custom_kernel::is_int8_variant(variant);
@@ -297,7 +306,8 @@ inline bool group_matmul_custom_kernel_candidate(const ParamsVec &params,
         }
         const auto &expert_d = params[i].dtypes;
         if (custom_kernel::resolve_variant(expert_d.src, expert_d.wei,
-                    expert_d.dst, params[i].dynamic_quant, expert_d.compute)
+                    expert_d.dst, params[i].dynamic_quant, expert_d.compute,
+                    params[i].quant_params.wei_scale.dt)
                 != variant) {
             return false;
         }

@@ -37,6 +37,11 @@
 /// unsigned byte by a signed one: the decoded weight is the unsigned
 /// operand, offset by 12, and the −12·Σ seed removes the offset.
 ///
+/// NVFP4 (`W4ScaleStore::kE4M3InPack`) runs the same loop with an f8_e4m3
+/// scale s per 16-element block and an f32 global per call:
+///
+///   C[m][v]    = Σ_g dot[m,g,v] · s[g][v] · src_scale[m] · global / 2 + bias[v]
+///
 /// Dispatcher-enforced shape contract, as for the s4 kernel: `group_size %
 /// 8 == 0` and `K % group_size == 0`, so every group is a whole number of
 /// K-octets; `N % pack_nr == 0` with `pack_nr ∈ {32, 64}`, `NV = pack_nr/16`.
@@ -68,11 +73,13 @@ namespace custom_kernel {
 ///     `Cout` holds `output`, bf16 or (act = none only) f32.
 ///   * `src_group_sums` — `s8_group_sums` of the MR source rows,
 ///     `[MR][K / group_size]`.
+///   * `wei_global` — the weight's f32 global as the checkpoint stores it;
+///     read by the E4M3 specializations only.
 using mxfp4_ukernel_fn_t = void (*)(const uint8_t *A, int lda,
         const int8_t *Bpacked, const void *src_scale, ScaleKind src_scale_kind,
         const void *bias, BiasKind bias_kind, void *Cout, OutputType output,
         int ldc, void *Cout_tight, int ldc_tight, int K, int group_size,
-        const int32_t *src_group_sums);
+        const int32_t *src_group_sums, float wei_global);
 
 /// Maximum MR under the 32-zmm budget: the K-loop holds `2*MR*NV`
 /// accumulators (f32 and s32 per group) plus 8 working registers.
@@ -82,10 +89,12 @@ inline int max_mr_for_nv_mxfp4(int NV) {
 
 /// Returns the specialization for `(MR ∈ 1..max_mr_for_nv_mxfp4(NV),
 /// NV ∈ {2, 4}, Act)`, with an s8 source and one source scale per row, or
-/// per row and block with `per_block_src_scale`; nullptr when not
-/// instantiated.  For act = none each one takes both outputs.
-mxfp4_ukernel_fn_t select_mxfp4_ukernel(
-        int MR, int NV, ActivationKind act, bool per_block_src_scale = false);
+/// per row and block with `per_block_src_scale`, reading scales stored as
+/// `scales` says; nullptr when not instantiated.  For act = none each one
+/// takes both outputs.
+mxfp4_ukernel_fn_t select_mxfp4_ukernel(int MR, int NV, ActivationKind act,
+        bool per_block_src_scale = false,
+        W4ScaleStore scales = W4ScaleStore::kE8M0InPack);
 
 } // namespace custom_kernel
 } // namespace matmul

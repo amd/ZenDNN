@@ -59,10 +59,17 @@ status_t grp_matmul_scan_mx_types(const std::vector<int> &M,
 bool grp_matmul_is_mxfp4(const std::vector<int> &M,
         const std::vector<matmul_params> &params, size_t num_ops);
 
-/// Refuses, before any work, an MXFP4 call the custom kernel cannot serve:
+/// The format label ("MXFP4", "NVFP4") of an f4_e2m1 call's first active
+/// expert, for the log lines of the paths both formats take.
+const char *grp_matmul_e2m1_label(const std::vector<int> &M,
+        const std::vector<matmul_params> &params, size_t num_ops);
+
+/// Refuses, before any work, an MXFP4 or NVFP4 call the custom kernel cannot
+/// serve:
 ///   * an active expert that is not f4_e2m1, or a sequential chain;
-///   * an expert whose weight scale is not f8_e8m0 `{K/32, N}`, which the
-///     pack reads in full;
+///   * an expert whose weight scale is not f8_e8m0 `{K/32, N}` or f8_e4m3
+///     `{K/16, N}`, which the pack reads in full, or not the first active
+///     expert's scale type;
 ///   * an expert outside the rest of the contract (`validate_mxfp4_inputs`);
 ///   * a grouped scheduler pinned to a scheduler ALGO other than 3, globally
 ///     or for the call's phase;
@@ -102,8 +109,10 @@ status_t grp_matmul_mxfp4_admit_tight_gated_store(const std::vector<int> &M,
 
 /// The operand half of `grp_matmul_mxfp4_admit`, also run on a projection the
 /// caller builds internally (the fused-MoE down projection): every active
-/// expert is f4_e2m1 with an f8_e8m0 `{K/32, N}` scale (`mxfp4_scale_view`),
-/// the pack width divides every N, and the expert count fits one call.
+/// expert is f4_e2m1 with the `{K/block, N}` scale its format reads
+/// (`w4_block_scale_view`: f8_e8m0 per 32 for MXFP4, f8_e4m3 per 16 for
+/// NVFP4), every expert has the first active one's scale type, the pack width
+/// divides every N, and the expert count fits one call.
 status_t grp_matmul_mxfp4_admit_operands(const std::vector<int> &M,
         const std::vector<int> &N, const std::vector<int> &K,
         const std::vector<matmul_params> &params, size_t num_ops);

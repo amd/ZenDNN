@@ -24,6 +24,7 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/selection/algo_select.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
+#include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe_internal.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder_utils.hpp"
@@ -283,6 +284,9 @@ status_t validate_projection(const group_matmul_projection_params &p) {
     if (p.beta != 0.0f || p.params.mem_format_b == 'r') {
         return status_t::unimplemented;
     }
+    // Each expert copies the projection's quant params and only the fields
+    // sliced per expert are its own, so an unread one must not get through.
+    if (!mx_types_in_role(p.params)) { return status_t::memory_bad_quant; }
     if ((p.params.dtypes.compute == data_type_t::s8
                 || p.params.dtypes.compute == data_type_t::u8)
             && (p.params.dtypes.wei == data_type_t::s8
@@ -761,6 +765,32 @@ status_t slice_expert_quant_into(
     return status_t::success;
 }
 
+/// An NVFP4 projection's sliced global for every active expert.  Checked
+/// before either projection runs: unfused, the first would otherwise run
+/// before the second's own check refused the call.
+status_t check_active_globals(const group_matmul_projection_params &p,
+        const std::vector<int> &active_experts, const int num_experts) {
+    const auto &q = p.params.quant_params;
+    if (!custom_kernel::w4_takes_global_scale(
+                p.params.dtypes.wei, q.wei_scale.dt)) {
+        return status_t::success;
+    }
+    matmul_quantization_params_t::matmul_quant_t g;
+    for (const int expert : active_experts) {
+        g.buff = q.wei_global_scale.buff;
+        g.dt = q.wei_global_scale.dt;
+        g.dims.assign(
+                q.wei_global_scale.dims.begin(), q.wei_global_scale.dims.end());
+        const status_t status
+                = slice_expert_quant(g, expert, num_experts, p.output_size);
+        if (status != status_t::success) { return status; }
+        if (!is_wei_global_scale_finite(g)) {
+            return status_t::memory_bad_quant;
+        }
+    }
+    return status_t::success;
+}
+
 status_t gather_source_quant(
         const matmul_quantization_params_t::matmul_quant_t &q,
         const std::vector<int> &token_rows, const size_t rows,
@@ -897,6 +927,9 @@ status_t build_projection_params(
         st = slice_expert_quant(p.quant_params.wei_zp, expert, num_experts,
                 projection.output_size);
         if (st != status_t::success) { return st; }
+        st = slice_expert_quant(p.quant_params.wei_global_scale, expert,
+                num_experts, projection.output_size);
+        if (st != status_t::success) { return st; }
         st = slice_expert_quant(p.quant_params.dst_scale, expert, num_experts,
                 projection.output_size);
         if (st != status_t::success) { return st; }
@@ -952,7 +985,8 @@ status_t build_projection_params(
     }
     // A pack that holds its scales warms an idle expert only from a tail
     // entry carrying them, in `expert_order` like the weight pointers.
-    const auto *w4 = custom_kernel::w4_format_entry(grouped_params.dtypes.wei);
+    const auto *w4 = custom_kernel::w4_format_entry(grouped_params.dtypes.wei,
+            grouped_params.quant_params.wei_scale.dt);
     if (w4 != nullptr && custom_kernel::w4_scales_in_pack(w4->fmt)
             && grouped_params.quant_params.wei_scale.buff != nullptr) {
         const size_t active = params.size();
@@ -1102,7 +1136,8 @@ status_t run_fused_grouped(const group_matmul_projection_params &primary,
     fused.bias_down.assign(active, nullptr);
     fused.bias_dt_down = secondary.params.dtypes.bias;
     const auto *down_w4
-            = custom_kernel::w4_format_entry(secondary.params.dtypes.wei);
+            = custom_kernel::w4_format_entry(secondary.params.dtypes.wei,
+                    secondary.params.quant_params.wei_scale.dt);
     const bool down_scales_in_pack = down_w4 != nullptr
             && custom_kernel::w4_scales_in_pack(down_w4->fmt);
     // The optional vectors are read as "present when non-empty", so a reused
@@ -1117,6 +1152,11 @@ status_t run_fused_grouped(const group_matmul_projection_params &primary,
         fused.down_zp.resize(active);
     } else {
         fused.down_zp.clear();
+    }
+    if (secondary.params.quant_params.wei_global_scale.buff != nullptr) {
+        fused.down_global_scale.resize(active);
+    } else {
+        fused.down_global_scale.clear();
     }
     const bool prequantized_source
             = primary.params.dtypes.src == data_type_t::s8
@@ -1159,6 +1199,13 @@ status_t run_fused_grouped(const group_matmul_projection_params &primary,
             status = slice_expert_quant_into(
                     secondary.params.quant_params.wei_zp, expert, num_experts,
                     secondary.output_size, fused.down_zp[a]);
+            if (status != status_t::success) { return status; }
+        }
+        if (!fused.down_global_scale.empty()) {
+            status = slice_expert_quant_into(
+                    secondary.params.quant_params.wei_global_scale, expert,
+                    num_experts, secondary.output_size,
+                    fused.down_global_scale[a]);
             if (status != status_t::success) { return status; }
         }
     }
@@ -1647,6 +1694,15 @@ status_t run_generic(const char layout_src, const bool trans_src,
                     0, static_cast<size_t>(final_width) * element_size);
         }
         return status_t::success;
+    }
+
+    status = check_active_globals(
+            *effective_primary, grouped.active_experts, num_experts);
+    if (status != status_t::success) { return status; }
+    if (secondary != nullptr) {
+        status = check_active_globals(
+                *secondary, grouped.active_experts, num_experts);
+        if (status != status_t::success) { return status; }
     }
 
     descriptor_scratch_t &descriptors = scratch.descriptors;

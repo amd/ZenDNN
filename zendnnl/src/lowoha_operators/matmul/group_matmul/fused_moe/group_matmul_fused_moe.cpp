@@ -605,6 +605,9 @@ inline status_t validate_fused_moe_inputs(
         return status_t::failure;
     if (!fused.down_zp.empty() && fused.down_zp.size() < num_ops)
         return status_t::failure;
+    if (!fused.down_global_scale.empty()
+            && fused.down_global_scale.size() < num_ops)
+        return status_t::failure;
     // Op1 dst/ldc — when caller-allocated must reach `num_ops`; when
     // library-managed (op1_internal) the vectors may be empty or sized
     // to at least `num_ops` (caller passed all-null placeholders).
@@ -835,7 +838,7 @@ inline status_t validate_fused_moe_inputs(
                     && params[i].quant_params.src_scale.buff != nullptr;
             // MXFP4's one backend, the custom kernel, computes every tuple
             // its contract admits.
-            if (!prequant_s8_op1 && !is_mxfp4_config(params[i])) {
+            if (!prequant_s8_op1 && !is_e2m1_config(params[i])) {
                 log_error(
                         "group_matmul_fused_moe: op1_internal requires "
                         "dtypes.src == dtypes.dst on params[",
@@ -1210,6 +1213,13 @@ inline status_t prepare_op2_dispatch(FusedMoEDispatchScratch &scratch,
             p.quant_params.wei_zp.dt = fused.down_zp[i].dt;
             p.quant_params.wei_zp.dims = fused.down_zp[i].dims;
         }
+        if (!fused.down_global_scale.empty()) {
+            p.quant_params.wei_global_scale.buff
+                    = fused.down_global_scale[i].buff;
+            p.quant_params.wei_global_scale.dt = fused.down_global_scale[i].dt;
+            p.quant_params.wei_global_scale.dims
+                    = fused.down_global_scale[i].dims;
+        }
         if (p.dynamic_quant) {
             const auto &scale_dims = params[i].quant_params.src_scale.dims;
             const bool op1_per_group
@@ -1281,7 +1291,8 @@ inline status_t prepare_op2_dispatch(FusedMoEDispatchScratch &scratch,
         ++rep;
     const custom_kernel::W4FormatEntry *down_w4 = num_ops > 0
             ? custom_kernel::w4_format_entry(
-                      scratch.params_down[rep].dtypes.wei)
+                      scratch.params_down[rep].dtypes.wei,
+                      scratch.params_down[rep].quant_params.wei_scale.dt)
             : nullptr;
     if (down_w4 != nullptr && custom_kernel::w4_scales_in_pack(down_w4->fmt)
             && fused.down_scale.size() > num_ops) {
@@ -1790,34 +1801,41 @@ status_t group_matmul_fused_moe_execute(
             scratch.params_down, M, fused.N_down, grp_matmul_gated_act_t::none);
     // `params_down` takes its dtypes from Op1, which group_matmul_direct has
     // role-checked, except the bias, weight scale and weight zero point,
-    // which come from `fused`.  Those, and the down scales an MXFP4 call
-    // packs, are checked here, before either projection is packed.
+    // which come from `fused`.  Those, and the down scales and global an
+    // E2M1 call packs and reads, are checked here, before either projection
+    // is packed.
     for (size_t i = 0; i < M.size(); ++i) {
         if (M[i] <= 0) continue;
         const matmul_params &p = scratch.params_down[i];
-        const data_type_t scale_dt = p.quant_params.wei_scale.dt;
-        if (is_mx_type(p.dtypes.bias) || is_mx_type(p.quant_params.wei_zp.dt)
-                || scale_dt == data_type_t::f4_e2m1
-                || (scale_dt == data_type_t::f8_e8m0
-                        && p.dtypes.wei != data_type_t::f4_e2m1)) {
+        if (!mx_types_in_role(p)) {
             log_error(
                     "group_matmul_fused_moe: the down projection of "
                     "operation ",
                     i,
-                    " has an f4_e2m1 or f8_e8m0 bias, zero point or scale; "
-                    "f8_e8m0 is the weight scale of an f4_e2m1 weight only");
+                    " has an MX bias, zero point or scale, or a "
+                    "wei_global_scale its format does not read; f8_e8m0 and "
+                    "f8_e4m3 are the weight scales of an f4_e2m1 weight only");
             return status_t::failure;
         }
-        if (p.dtypes.wei == data_type_t::f4_e2m1
-                && (p.quant_params.wei_zp.buff != nullptr
-                        || !mxfp4_bias_dtype_supported(p.dtypes.bias))) {
-            log_error(
-                    "group_matmul_fused_moe: the MXFP4 down projection of "
-                    "operation ",
-                    i,
+        if (p.dtypes.wei != data_type_t::f4_e2m1) continue;
+        const char *label
+                = custom_kernel::w4_e2m1_label(p.quant_params.wei_scale.dt);
+        if (p.quant_params.wei_zp.buff != nullptr
+                || !mxfp4_bias_dtype_supported(p.dtypes.bias)) {
+            log_error("group_matmul_fused_moe: the ", label,
+                    " down projection of operation ", i,
                     " takes no zero point and a none, f32, bf16 or f16 bias "
                     "(got bias ",
                     dtype_info(p.dtypes.bias), ")");
+            return status_t::failure;
+        }
+        if (custom_kernel::w4_takes_global_scale(
+                    p.dtypes.wei, p.quant_params.wei_scale.dt)
+                && !is_wei_global_scale_finite(
+                        p.quant_params.wei_global_scale)) {
+            log_error("group_matmul_fused_moe: the ", label,
+                    " down projection of operation ", i,
+                    " needs one finite f32 down_global_scale (dims {} or {1})");
             return status_t::failure;
         }
     }

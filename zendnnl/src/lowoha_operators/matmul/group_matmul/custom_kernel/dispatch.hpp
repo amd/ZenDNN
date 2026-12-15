@@ -232,6 +232,11 @@ enum class KernelVariant : uint8_t {
     kS8_MXFP4_BF16_SYM = 12,
     /// MXFP4 as above → f32 (act = none only).
     kS8_MXFP4_F32_SYM = 13,
+    /// NVFP4: src(s8, per-token or per-block) × wei(f4_e2m1, f8_e4m3 per
+    /// 16, f32 global per expert) → bf16.
+    kS8_NVFP4_BF16_SYM = 14,
+    /// NVFP4 as above → f32 (act = none only).
+    kS8_NVFP4_F32_SYM = 15,
 };
 
 /// Is this variant one of MXFP4's (bf16 or f32 dst)?
@@ -240,18 +245,31 @@ inline bool is_mxfp4_variant(KernelVariant v) noexcept {
             || v == KernelVariant::kS8_MXFP4_F32_SYM;
 }
 
-/// Is this variant in the W4A8 family?  Its members (s4 and MXFP4 weights,
-/// each with a bf16 or f32 dst, all with compute s8) share the nibble slab,
-/// the shape gates and the microkernel; each has its own `W4Format`.
+/// Is this variant one of NVFP4's (bf16 or f32 dst)?
+inline bool is_nvfp4_variant(KernelVariant v) noexcept {
+    return v == KernelVariant::kS8_NVFP4_BF16_SYM
+            || v == KernelVariant::kS8_NVFP4_F32_SYM;
+}
+
+/// Does this variant run the E2M1 microkernel (MXFP4 or NVFP4)?
+inline bool is_e2m1_variant(KernelVariant v) noexcept {
+    return is_mxfp4_variant(v) || is_nvfp4_variant(v);
+}
+
+/// Is this variant in the W4A8 family?  Its members (s4, MXFP4 and NVFP4
+/// weights, each with a bf16 or f32 dst, all with compute s8) share the
+/// nibble slab and the shape gates; each has its own `W4Format`.
 inline bool is_w4a8_variant(KernelVariant v) noexcept {
     return v == KernelVariant::kS8_S4_BF16_SYM
-            || v == KernelVariant::kS8_S4_F32_SYM || is_mxfp4_variant(v);
+            || v == KernelVariant::kS8_S4_F32_SYM || is_e2m1_variant(v);
 }
 
 /// The pack and microkernel format of a four-bit variant.  Meaningless
 /// for the other families, which never read it.
 inline W4Format w4_format_for_variant(KernelVariant v) noexcept {
-    return is_mxfp4_variant(v) ? kW4FormatMxfp4 : kW4FormatS4;
+    return is_mxfp4_variant(v)    ? kW4FormatMxfp4
+            : is_nvfp4_variant(v) ? kW4FormatNvfp4
+                                  : kW4FormatS4;
 }
 
 /// Predicate: is this variant in the INT8 family?
@@ -307,6 +325,8 @@ inline OutputType dst_dt_for_variant(KernelVariant v) noexcept {
         case KernelVariant::kS8_S4_F32_SYM: return OutputType::kF32;
         case KernelVariant::kS8_MXFP4_BF16_SYM: return OutputType::kBf16;
         case KernelVariant::kS8_MXFP4_F32_SYM: return OutputType::kF32;
+        case KernelVariant::kS8_NVFP4_BF16_SYM: return OutputType::kBf16;
+        case KernelVariant::kS8_NVFP4_F32_SYM: return OutputType::kF32;
         default: return OutputType::kBf16; // unreachable on the success path
     }
 }
@@ -364,22 +384,24 @@ inline size_t dst_elem_bytes(KernelVariant v) noexcept {
 ///   * Four-bit weights, `s8*` as above:
 ///     `(s8*, s4     , bf16, _, s8)`        → `kS8_S4_BF16_SYM`
 ///     `(s8*, s4     , f32 , _, s8)`        → `kS8_S4_F32_SYM`
-///     `(s8*, f4_e2m1, bf16, _, s8)`        → `kS8_MXFP4_BF16_SYM`
-///     `(s8*, f4_e2m1, f32 , _, s8)`        → `kS8_MXFP4_F32_SYM`
+///     `(s8*, f4_e2m1, bf16, _, s8, f8_e8m0)` → `kS8_MXFP4_BF16_SYM`
+///     `(s8*, f4_e2m1, f32 , _, s8, f8_e8m0)` → `kS8_MXFP4_F32_SYM`
+///     `(s8*, f4_e2m1, bf16, _, s8, f8_e4m3)` → `kS8_NVFP4_BF16_SYM`
+///     `(s8*, f4_e2m1, f32 , _, s8, f8_e4m3)` → `kS8_NVFP4_F32_SYM`
 ///     with `s8*` here also an f32 source under dynamic quant; an f32 dst
 ///     takes act = none only.
-///     The weight type alone picks the format.  The scale type is checked
-///     outside this switch: `mxfp4_scale_view` requires f8_e8m0 for
-///     f4_e2m1 on every entry, and `mx_types_in_role` keeps f8_e8m0 off
-///     every other weight.  For s4, only `matmul_direct` checks it
-///     (`validate_w4a8_inputs`, diagnostics on).
+///     The (weight, scale) pair picks the format (`w4_format_entry`); an
+///     f4_e2m1 weight with any other scale type, `none` included, is
+///     unsupported.  s4 takes any scale type here; only `matmul_direct`
+///     checks it (`validate_w4a8_inputs`, diagnostics on).
 ///
 ///   * any other tuple                        → `kUnsupported`
 ///
 /// `noexcept` because it's a pure switch over POD enums — no
 /// allocation, no I/O.
 KernelVariant resolve_variant(data_type_t src, data_type_t wei, data_type_t dst,
-        bool dynamic_quant, data_type_t compute_dtype) noexcept;
+        bool dynamic_quant, data_type_t compute_dtype,
+        data_type_t wei_scale_dtype = data_type_t::none) noexcept;
 
 /// BF16-only legacy overload — kept for callers that have not been
 /// updated to thread the `dynamic_quant` / `compute_dtype`
@@ -561,6 +583,9 @@ struct CallContext {
     /// tile uses it.
     std::array<std::shared_ptr<void>, kMaxExperts>
             aocl_custom_kernel_weight_leases {};
+    /// Each expert's f32 weight global (`wei_global_scale`), which only the
+    /// E4M3-scale kernel reads.
+    std::array<float, kMaxExperts> wei_globals {};
     std::array<const bfloat16_t *, kMaxExperts> packed_ptrs {};
     /// DQ-INT8 packed-weight pointers (signed `int8_t *`).  Populated
     /// when the variant is `kS8_S8_BF16_SYM` / `kU8_S8_BF16_ASYM`;
@@ -829,8 +854,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         // group_size, which selects the CK Q8/S4 execution layout.
         int aocl_unreorder_group_size = 0,
         // Per-expert weight scales and their row strides, read only for a
-        // format that stores them in its pack (`W4ScaleStore::kE8M0InPack`:
-        // f8_e8m0 `{G, N}` bytes, each expert with its own N).
+        // format that stores them in its pack (MXFP4's f8_e8m0 or NVFP4's
+        // f8_e4m3 `{G, N}` bytes, each expert with its own N).
         const std::vector<const void *> &pack_scales = {},
         const std::vector<int> &pack_scale_ld = {},
         // Per-expert native-BRGEMM-packed provenance. These buffers are
@@ -838,7 +863,11 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         const std::vector<bool> &weights_native_prepacked = {},
         // Concrete width carried by caller-prepacked CK tags. Zero keeps the
         // ordinary planner/env selection used for raw/AOCL/native weights.
-        int caller_prepacked_pack_nr = 0);
+        int caller_prepacked_pack_nr = 0,
+        // Tells MXFP4 from NVFP4 (`resolve_variant`).
+        data_type_t wei_scale_dtype = data_type_t::none,
+        // Per-expert f32 weight globals, which NVFP4 requires.
+        const std::vector<float> &wei_globals = {});
 
 // (`PackProbeStats` and `warm_pack_all_custom_kernel_experts` moved
 // to `group_matmul/prepack/prepack_custom_kernel.{hpp,cpp}` so the

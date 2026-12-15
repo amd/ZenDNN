@@ -56,7 +56,7 @@ constexpr uint8_t native_grain_bit(native_grain_t g) {
 constexpr uint32_t native_type_bit(data_type_t dt) {
     return 1u << static_cast<unsigned>(dt);
 }
-static_assert(static_cast<unsigned>(data_type_t::f8_e8m0) < 32,
+static_assert(static_cast<unsigned>(data_type_t::f8_e4m3) < 32,
         "every data type has a bit of a native_type_bit mask");
 
 /// The foreign prepack a weight may come in, which the weight cache

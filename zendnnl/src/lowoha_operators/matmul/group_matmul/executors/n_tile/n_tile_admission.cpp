@@ -158,7 +158,7 @@ bool n_tile_supported(const std::vector<int> &M, const std::vector<int> &N,
             // scale; the kernel reads one source scale per row, or per row
             // and block.
             if (params[i].dtypes.wei == data_type_t::f4_e2m1) {
-                if (!is_mxfp4_config(params[i]) || params[i].mem_format_b != 'n'
+                if (!is_e2m1_config(params[i]) || params[i].mem_format_b != 'n'
                         || !(quant_param_is_per_token(qp.src_scale, M[i])
                                 || is_per_group_src(qp.src_scale, M[i]))) {
                     return false;

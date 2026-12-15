@@ -42,7 +42,8 @@ void warn_single_expert_knob_value(
 
 single_expert_ck_t grp_matmul_single_expert_ck(data_type_t src, data_type_t wei,
         data_type_t dst, bool dynamic_quant, data_type_t compute,
-        bool static_u8s8, bool aocl_prepacked, int K, int N, int num_threads) {
+        bool static_u8s8, bool aocl_prepacked, int K, int N, int num_threads,
+        data_type_t wei_scale) {
     const unsigned force_dt = get_grp_matmul_single_expert_force_ck_dtypes();
     const unsigned prompt_dt
             = get_grp_matmul_single_expert_prompt_tile_dtypes();
@@ -53,8 +54,9 @@ single_expert_ck_t grp_matmul_single_expert_ck(data_type_t src, data_type_t wei,
     // Strategy 0 plans a lone expert as Sequential AOCL.
     if (get_grp_n_tile_strategy() == 0) return {};
     using custom_kernel::KernelVariant;
-    const KernelVariant v = grp_matmul_ck_weight_variant(src, wei, dst,
-            dynamic_quant, compute, static_u8s8, aocl_prepacked, K, N);
+    const KernelVariant v
+            = grp_matmul_ck_weight_variant(src, wei, dst, dynamic_quant,
+                    compute, static_u8s8, aocl_prepacked, K, N, wei_scale);
     if (v == KernelVariant::kUnsupported) return {};
     prompt_tile::kernel_type_t fam;
     unsigned dt = 0;
@@ -106,7 +108,8 @@ single_expert_ck_t grp_matmul_single_expert_ck(
     }
     return grp_matmul_single_expert_ck(p.dtypes.src, p.dtypes.wei, p.dtypes.dst,
             p.dynamic_quant, p.dtypes.compute, is_static_u8s8_quant_config(p),
-            is_aocl_prepacked_weight(p), K, N, num_threads);
+            is_aocl_prepacked_weight(p), K, N, num_threads,
+            p.quant_params.wei_scale.dt);
 }
 
 single_expert_ck_t grp_matmul_single_expert_call_ck(const std::vector<int> &M,
@@ -176,12 +179,12 @@ single_expert_rule_pick grp_matmul_single_expert_auto_rule(
 
 bool grp_matmul_single_expert_prepack_layer(data_type_t src, data_type_t wei,
         data_type_t dst, bool dynamic_quant, data_type_t compute, int K, int N,
-        int num_threads) {
+        int num_threads, data_type_t wei_scale) {
     const bool static_u8s8 = !dynamic_quant && src == data_type_t::u8
             && wei == data_type_t::s8
             && (compute == data_type_t::none || compute == data_type_t::u8);
     return grp_matmul_single_expert_ck(src, wei, dst, dynamic_quant, compute,
-            static_u8s8, /*aocl_prepacked=*/false, K, N, num_threads)
+            static_u8s8, /*aocl_prepacked=*/false, K, N, num_threads, wei_scale)
             .both();
 }
 

@@ -570,7 +570,8 @@ ZENDNNL_ALWAYS_INLINE inline status_t prepare_direct_call(const int M,
     if (!mx_types_in_role(params)) {
         log_error(
                 "matmul_direct: f4_e2m1 is accepted only as the weight type "
-                "and f8_e8m0 only as the weight scale of an f4_e2m1 weight");
+                "and f8_e8m0 and f8_e4m3 only as the weight scale of an "
+                "f4_e2m1 weight; only NVFP4 takes a wei_global_scale");
         return status_t::failure;
     }
 

@@ -57,7 +57,8 @@ enum class data_type_t : uint8_t {
     u8, /*!< unsigned integer 8 bit */
     u4, /*!< unsigned integer 4 bit */
     f4_e2m1, /*!< float 4bit, OCP MX E2M1, packed two per byte like s4 */
-    f8_e8m0 /*!< power-of-two scale 8bit, OCP MX E8M0 (scale use only) */
+    f8_e8m0, /*!< power-of-two scale 8bit, OCP MX E8M0 (scale use only) */
+    f8_e4m3 /*!< float 8bit, OCP E4M3 (NVFP4 block scale use only) */
 };
 
 /** @brief conversion from data_type_t to corresponding C++ type */
@@ -154,6 +155,12 @@ struct prec_traits<data_type_t::f8_e8m0> {
     typedef uint8_t type;
 };
 
+/** @brief f8_e4m3 to uint8_t */
+template <>
+struct prec_traits<data_type_t::f8_e4m3> {
+    typedef uint8_t type;
+};
+
 /** @brief Conversion from C++ types to data_type_t */
 template <typename>
 struct data_traits {};
@@ -245,11 +252,13 @@ inline constexpr bool is_4bit(data_type_t data_type) {
             || data_type == data_type_t::f4_e2m1;
 }
 
-/** @brief True for the OCP MX types, f4_e2m1 codes and their f8_e8m0 block
- *  scales.  Only the custom kernel's MXFP4 matmul reads them. */
+/** @brief True for the microscaling types: f4_e2m1 codes and their f8_e8m0
+ *  (MXFP4) or f8_e4m3 (NVFP4) block scales.  Only the custom kernel's
+ *  four-bit float matmul reads them. */
 inline constexpr bool is_mx_type(data_type_t data_type) {
     return data_type == data_type_t::f4_e2m1
-            || data_type == data_type_t::f8_e8m0;
+            || data_type == data_type_t::f8_e8m0
+            || data_type == data_type_t::f8_e4m3;
 }
 
 /** @brief f4_e2m1 code to twice its value.
@@ -264,6 +273,15 @@ alignas(16) inline constexpr int8_t kE2M1ToInt8x2[16]
 
 /** @brief The f8_e8m0 byte that encodes NaN; every other byte e is 2^(e-127). */
 inline constexpr uint8_t kE8M0NaN = 0xFF;
+
+/** @brief f8_e4m3 NaN: exponent and mantissa all ones, so 0x7F or 0xFF.
+ *
+ *  OCP E4M3 spends those codes on NaN instead of infinity, so every other
+ *  byte is finite: 2^(e-7)·(1 + m/8) normal, m·2^-9 subnormal.
+ */
+inline constexpr bool is_e4m3_nan(uint8_t byte) {
+    return (byte & 0x7F) == 0x7F;
+}
 
 } // namespace common
 

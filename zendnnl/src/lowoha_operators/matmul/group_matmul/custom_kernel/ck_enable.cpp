@@ -19,6 +19,8 @@
 
 #include "ck_enable.hpp"
 
+#include <limits>
+
 #include "pack.hpp"
 #include "ukernel/f16_microkernel.hpp"
 #include "ukernel/int8_microkernel.hpp"
@@ -30,11 +32,11 @@ namespace matmul {
 custom_kernel::KernelVariant grp_matmul_ck_weight_variant(data_type_t src,
         data_type_t wei, data_type_t dst, bool dynamic_quant,
         data_type_t compute, bool static_u8s8, bool aocl_prepacked, int K,
-        int N) {
+        int N, data_type_t wei_scale) {
     using custom_kernel::KernelVariant;
     constexpr KernelVariant kNone = KernelVariant::kUnsupported;
     const KernelVariant v = custom_kernel::resolve_variant(
-            src, wei, dst, dynamic_quant, compute);
+            src, wei, dst, dynamic_quant, compute, wei_scale);
     const bool bf16 = v == KernelVariant::kBF16_BF16_BF16
             || v == KernelVariant::kBF16_BF16_F32;
     const bool int8 = custom_kernel::is_int8_variant(v);
@@ -81,20 +83,44 @@ void grp_matmul_ck_pack_scales(const std::vector<matmul_params> &params,
     scales.clear();
     scale_ld.clear();
     if (rep >= params.size()) return;
-    const custom_kernel::W4FormatEntry *w4
-            = custom_kernel::w4_format_entry(params[rep].dtypes.wei);
+    const custom_kernel::W4FormatEntry *w4 = custom_kernel::w4_format_entry(
+            params[rep].dtypes.wei, params[rep].quant_params.wei_scale.dt);
     if (w4 == nullptr || !custom_kernel::w4_scales_in_pack(w4->fmt)) return;
     scales.assign(count, nullptr);
     scale_ld.assign(count, 0);
     for (size_t i = 0;
             i < count && i < params.size() && i < K.size() && i < N.size();
             ++i) {
+        // Admission checks only the active experts, so an idle entry of the
+        // other format would be read with `w4`'s block width past its end.
+        const custom_kernel::W4FormatEntry *own
+                = custom_kernel::w4_format_entry(params[i].dtypes.wei,
+                        params[i].quant_params.wei_scale.dt);
+        if (own == nullptr || own->fmt != w4->fmt) continue;
         const uint8_t *s = nullptr;
         int ld = 0;
-        if (w4->fmt == custom_kernel::kW4FormatMxfp4
-                && mxfp4_scale_view(params[i], K[i], N[i], s, ld)) {
+        if (w4_block_scale_view(params[i], K[i], N[i], s, ld)) {
             scales[i] = s;
             scale_ld[i] = ld;
+        }
+    }
+}
+
+void grp_matmul_ck_wei_globals(const std::vector<matmul_params> &params,
+        const std::vector<int> &M, size_t rep, size_t count,
+        std::vector<float> &globals) {
+    globals.clear();
+    if (rep >= params.size()
+            || !custom_kernel::w4_takes_global_scale(params[rep].dtypes.wei,
+                    params[rep].quant_params.wei_scale.dt)) {
+        return;
+    }
+    globals.assign(count, std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < count && i < params.size() && i < M.size(); ++i) {
+        if (M[i] <= 0) continue;
+        const auto &g = params[i].quant_params.wei_global_scale;
+        if (is_wei_global_scale_valid(g)) {
+            globals[i] = *static_cast<const float *>(g.buff);
         }
     }
 }

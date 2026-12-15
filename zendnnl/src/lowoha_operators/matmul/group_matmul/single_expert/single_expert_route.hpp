@@ -234,9 +234,10 @@ inline bool single_matmul_group_routable(char layout, int M, int N, int K,
     if (!matmul_custom_kernel_bias_supported(bias, params.dtypes.bias))
         return false;
 
-    const custom_kernel::KernelVariant variant = custom_kernel::resolve_variant(
-            params.dtypes.src, params.dtypes.wei, params.dtypes.dst,
-            params.dynamic_quant, params.dtypes.compute);
+    const custom_kernel::KernelVariant variant
+            = custom_kernel::resolve_variant(params.dtypes.src,
+                    params.dtypes.wei, params.dtypes.dst, params.dynamic_quant,
+                    params.dtypes.compute, params.quant_params.wei_scale.dt);
     const bool bf16_variant
             = variant == custom_kernel::KernelVariant::kBF16_BF16_BF16;
     const bool int_variant = custom_kernel::is_int8_variant(variant);

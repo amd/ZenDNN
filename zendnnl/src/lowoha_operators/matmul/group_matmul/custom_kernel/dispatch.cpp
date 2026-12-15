@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -179,6 +180,7 @@ void CallContext::reset() {
     packed_ptrs_w4.fill(nullptr);
     for (auto &lease : aocl_custom_kernel_weight_leases)
         lease.reset();
+    wei_globals.fill(1.0f);
     subtile_cols_per_expert.fill(0);
 }
 
@@ -195,7 +197,8 @@ void CallContext::reset() {
 // DLP.  See the full truth table on `resolve_variant` in dispatch.hpp.
 // ────────────────────────────────────────────────────────────────────
 KernelVariant resolve_variant(data_type_t src, data_type_t wei, data_type_t dst,
-        bool dynamic_quant, data_type_t compute_dtype) noexcept {
+        bool dynamic_quant, data_type_t compute_dtype,
+        data_type_t wei_scale_dtype) noexcept {
     // BF16 family — `dynamic_quant` MUST be false (any
     // dynamic_quant=true call must go through the DQ-INT8 branch
     // below; we keep these mutually exclusive to avoid silent
@@ -270,9 +273,10 @@ KernelVariant resolve_variant(data_type_t src, data_type_t wei, data_type_t dst,
         if (dst == data_type_t::f16) return KernelVariant::kF16_F16_F16;
         if (dst == data_type_t::f32) return KernelVariant::kF16_F16_F32;
     }
-    // Four-bit weights — the weight type picks the format (s4 → W4A8,
-    // f4_e2m1 → MXFP4).  W4A8 also has an f32 output, valid for act=none;
-    // the kernel-table gate below rejects f32 gated activation stores.
+    // Four-bit weights — the weight type picks the format (s4 → W4A8),
+    // and for f4_e2m1 the scale type (e8m0 → MXFP4, e4m3 → NVFP4).  Each
+    // also has an f32 output, valid for act=none; the kernel-table gate
+    // below rejects f32 gated activation stores.
     // Matching here does not engage the kernel; `prepare_for_call` still
     // applies the shape gates.
     const bool w4_src
@@ -285,9 +289,14 @@ KernelVariant resolve_variant(data_type_t src, data_type_t wei, data_type_t dst,
         if (wei == data_type_t::s4)
             return f32_dst ? KernelVariant::kS8_S4_F32_SYM
                            : KernelVariant::kS8_S4_BF16_SYM;
-        if (wei == data_type_t::f4_e2m1)
+        if (wei == data_type_t::f4_e2m1
+                && wei_scale_dtype == data_type_t::f8_e8m0)
             return f32_dst ? KernelVariant::kS8_MXFP4_F32_SYM
                            : KernelVariant::kS8_MXFP4_BF16_SYM;
+        if (wei == data_type_t::f4_e2m1
+                && wei_scale_dtype == data_type_t::f8_e4m3)
+            return f32_dst ? KernelVariant::kS8_NVFP4_F32_SYM
+                           : KernelVariant::kS8_NVFP4_BF16_SYM;
     }
     return KernelVariant::kUnsupported;
 }
@@ -488,17 +497,17 @@ status_t fill_kernel_table_s4(int NV, ActivationKind act_kind,
     return status_t::success;
 }
 
-// The MXFP4 variants' table, from their own kernel family.  As for s4, an
-// f32 dst takes act = none only.
+// The MXFP4 and NVFP4 variants' table, from the E2M1 kernel family.  As for
+// s4, an f32 dst takes act = none only.
 status_t fill_kernel_table_mxfp4(int NV, ActivationKind act_kind,
-        int src_scale_groups, OutputType dst_dt,
+        int src_scale_groups, OutputType dst_dt, W4ScaleStore scales,
         mxfp4_ukernel_fn_t (&kernel_table)[kMaxMR + 1]) {
     if (dst_dt == OutputType::kF32 && act_kind != ActivationKind::none)
         return status_t::failure;
     const int max_mr = max_mr_for_nv_mxfp4(NV);
     for (int mr = 1; mr <= max_mr; ++mr) {
-        kernel_table[mr] = select_mxfp4_ukernel(
-                mr, NV, act_kind, /*per_block_src_scale=*/src_scale_groups > 1);
+        kernel_table[mr] = select_mxfp4_ukernel(mr, NV, act_kind,
+                /*per_block_src_scale=*/src_scale_groups > 1, scales);
         if (kernel_table[mr] == nullptr) return status_t::failure;
     }
     return status_t::success;
@@ -529,7 +538,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
         const std::vector<const void *> &pack_scales,
         const std::vector<int> &pack_scale_ld,
         const std::vector<bool> &weights_native_prepacked,
-        int caller_prepacked_pack_nr) {
+        int caller_prepacked_pack_nr, data_type_t wei_scale_dtype,
+        const std::vector<float> &wei_globals) {
 
     // Reset the full CallContext to defaults on entry.  Callers may
     // reuse a single context across calls (e.g. an OMP region that
@@ -604,8 +614,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
     // refusal is a performance footnote, here it silently removes the
     // whole feature.
     static const bool s_w4a8_log = apilog_info_enabled();
-    // Only four-bit calls reach `refuse_w4a8`, so the entry is set there.
-    const W4FormatEntry *w4_entry = w4_format_entry(wei_dtype);
+    // Set once the variant is resolved; every `refuse_w4a8` follows that.
+    const W4FormatEntry *w4_entry = nullptr;
     auto refuse_w4a8
             = [&](const char *reason_tag, const char *detail) -> status_t {
         if (s_w4a8_log && w4_entry != nullptr) {
@@ -737,8 +747,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
     // is an independent feature flag.  Refuse cleanly with a specific
     // tag so the user can distinguish "no AVX-512 VNNI" from "wrong
     // dtype" in apilog.
-    const KernelVariant variant = resolve_variant(
-            src_dtype, wei_dtype, dst_dtype, dynamic_quant, compute_dtype);
+    const KernelVariant variant = resolve_variant(src_dtype, wei_dtype,
+            dst_dtype, dynamic_quant, compute_dtype, wei_scale_dtype);
     if (variant == KernelVariant::kUnsupported) {
         if (s_refuse_log) {
             apilog_verbose(
@@ -752,6 +762,9 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                     " for the supported table)");
         }
         return status_t::failure;
+    }
+    if (is_w4a8_variant(variant)) {
+        w4_entry = w4_format_entry(w4_format_for_variant(variant));
     }
     // Per-variant ISA gate (the early run-once check above only confirms
     // at least ONE family's ISA exists).  bf16 variants require AVX-512
@@ -996,6 +1009,15 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                     "W4A8 custom kernel requires activation and weight "
                     "scales to use the same K-group count");
         }
+        if (is_nvfp4_variant(variant)) {
+            if (static_cast<size_t>(i) >= wei_globals.size()
+                    || !std::isfinite(wei_globals[i])) {
+                return refuse_w4a8("nvfp4_missing_wei_global",
+                        "NVFP4 requires a finite f32 wei_global_scale on "
+                        "every active expert");
+            }
+            out.wei_globals[i] = wei_globals[i];
+        }
         if (alpha[i] != 1.0f || beta[i] != 0.0f)
             return refuse("alpha_beta_not_supported",
                     "custom kernel requires alpha=1, beta=0 per expert");
@@ -1036,8 +1058,8 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
     out.NV = pack_nr / 16;
     // W4A8 caps MR lower: its per-group f32 accumulator lives alongside
     // the s32 one.  The general bound would index null table slots.
-    out.max_mr = is_mxfp4_variant(variant) ? max_mr_for_nv_mxfp4(out.NV)
-            : is_w4a8_variant(variant)     ? max_mr_for_nv_s4(out.NV)
+    out.max_mr = is_e2m1_variant(variant) ? max_mr_for_nv_mxfp4(out.NV)
+            : is_w4a8_variant(variant)    ? max_mr_for_nv_s4(out.NV)
             : is_int8_variant(variant)
             ? max_mr_for_nv_int8(out.NV, out.compute_int)
             : max_mr_for_nv(out.NV);
@@ -1098,12 +1120,14 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                     "act_kind, dst_dt) tuple — note gated act + FP32-dst "
                     "is intentionally rejected (BF16 dst only)");
         }
-    } else if (is_mxfp4_variant(out.variant)) {
+    } else if (is_e2m1_variant(out.variant)) {
         if (fill_kernel_table_mxfp4(out.NV, out.act_kind, out.src_scale_groups,
-                    dst_dt_for_variant(out.variant), out.kernel_table_mxfp4)
+                    dst_dt_for_variant(out.variant),
+                    w4_format_for_variant(out.variant).scales,
+                    out.kernel_table_mxfp4)
                 != status_t::success) {
             return refuse_w4a8("kernel_table_mxfp4_fill_failed",
-                    "no MXFP4 microkernel for this (NV, act_kind, dst_dt) "
+                    "no E2M1 microkernel for this (NV, act_kind, dst_dt) "
                     "tuple; a gated act stores bf16 only");
         }
     } else if (is_w4a8_variant(out.variant)) {
@@ -1444,9 +1468,9 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                         : nullptr;
                 scale_ld_i = e < pack_scale_ld.size() ? pack_scale_ld[e] : 0;
                 if (scale_i == nullptr || scale_ld_i <= 0) {
-                    return refuse_w4a8("mxfp4_scales_missing",
-                            "MXFP4 packs its scales and needs each expert's "
-                            "f8_e8m0 {G, N} wei_scale");
+                    return refuse_w4a8("w4_pack_scales_missing",
+                            "this format packs its scales and needs each "
+                            "expert's one-byte {G, N} wei_scale");
                 }
             }
             // Caller's weight is the nibble-packed four-bit buffer, the
@@ -1561,6 +1585,10 @@ status_t prepare_for_call(grp_matmul_gated_act_t act, data_type_t src_dtype,
                 ? "s8_mxfp4_bf16_sym"
                 : (out.variant == KernelVariant::kS8_MXFP4_F32_SYM)
                 ? "s8_mxfp4_f32_sym"
+                : (out.variant == KernelVariant::kS8_NVFP4_BF16_SYM)
+                ? "s8_nvfp4_bf16_sym"
+                : (out.variant == KernelVariant::kS8_NVFP4_F32_SYM)
+                ? "s8_nvfp4_f32_sym"
                 : "unsupported";
         apilog_verbose("[GRP_MATMUL.CK ENGAGED] variant=", variant_name,
                 " group_size=", out.group_size, // 0 for non-W4A8 families
@@ -2118,7 +2146,7 @@ inline void dispatch_tile_w4(const CallContext &ctx, int expert_idx, int M,
     // from the N-tile hoist for the whole call; without them, each row chunk
     // computes its own, once per sub-tile.
     const bool needs_sums = w4_needs_src_group_sums(fmt);
-    const bool mxfp4_kernel = is_mxfp4_variant(ctx.variant);
+    const bool mxfp4_kernel = is_e2m1_variant(ctx.variant);
     const OutputType dst_dt = dst_dt_for_variant(ctx.variant);
     const int G = (ctx.group_size > 0) ? K / ctx.group_size : 0;
     thread_local std::vector<int32_t> chunk_sums;
@@ -2275,13 +2303,14 @@ inline void dispatch_tile_w4(const CallContext &ctx, int expert_idx, int M,
                                 ctx.scale_kind, bias_blk, ctx.bias_kind,
                                 /*Cout=*/nullptr, dst_dt,
                                 /*ldc=*/0, Row, tight_ldc, K, ctx.group_size,
-                                sums_chunk);
+                                sums_chunk, ctx.wei_globals[expert_idx]);
                     } else {
                         mxfp4_kfn(A_chunk, lda, Bpacked_blk, src_scale_chunk,
                                 ctx.scale_kind, bias_blk, ctx.bias_kind, Row,
                                 dst_dt, tight_ldc,
                                 /*Cout_tight=*/nullptr, /*ldc_tight=*/0, K,
-                                ctx.group_size, sums_chunk);
+                                ctx.group_size, sums_chunk,
+                                ctx.wei_globals[expert_idx]);
                     }
                 } else if (is_gated_act) {
                     kfn(A_chunk, lda, Bpacked_blk, src_scale_chunk,

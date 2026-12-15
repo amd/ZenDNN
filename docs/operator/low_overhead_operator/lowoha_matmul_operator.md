@@ -183,6 +183,7 @@ struct matmul_data_types {
 | BF16 | S4/U4 | F32/BF16 | F32/BF16 | Weight-only (`dynamic_quant=false`). Source stays BF16. S4 is symmetric (no zero-point). U4 is asymmetric (weight zero-point required, S8 or BF16). |
 | BF16/F32/S8 | S4 | F32/BF16 | F32/BF16 | W4A8 (`compute=s8`, no zero-points). A BF16 or F32 source requires `dynamic_quant=true`. S8 source requires `dynamic_quant=false`; an omitted source scale is read as 1. An F32 source writes an F32 destination. See [W4A8](#w4a8-symmetric-w4--a8). |
 | BF16/F32/S8 | F4_E2M1 | F32/BF16/F16 | F32/BF16 | MXFP4 (`compute=s8`, no zero-points), group-matmul custom kernel only. Weight scale is `f8_e8m0` with dims `{K/32, N}`. A BF16 or F32 source requires `dynamic_quant=true`. S8 source requires `dynamic_quant=false` and its source scale. The source scale is per token `{M, 1}` or per block `{M, K/32}`. Destination is BF16 or F32. See [MXFP4](#mxfp4-f4_e2m1-weights-f8_e8m0-scales). |
+| BF16/F32/S8 | F4_E2M1 | F32/BF16/F16 | F32/BF16 | NVFP4: MXFP4's contract with `f8_e4m3` weight scales of dims `{K/16, N}` and one F32 `wei_global_scale`. A per-block source scale is `{M, K/16}`. See [NVFP4](#nvfp4-f4_e2m1-weights-f8_e4m3-scales-f32-global). |
 | S8 | S4 | F32/BF16 | F32 | GGML Q4_0. Packed symmetric S4 with an S8 source. Source scale is per-token or per-group. No zero-point. |
 | U8/S8 | S8 | F32/BF16/S8/U8/S32 | F32/BF16/S8/U8/S32/F16 | INT8. U8 source scale is per-tensor only. An S8 per-token or per-group source scale writes F32 or BF16 only. S32, S8, U8, and F16 outputs need a per-tensor source scale. |
 | BF16/F32 | S8 | F32/BF16/S8/U8 | F32/BF16/S8/U8 | INT8. No S32 or F16 output. A per-token source scale writes F32 or BF16 only. |
@@ -301,6 +302,7 @@ struct matmul_quantization_params_t {
   matmul_quant_t src_zp;        // Source tensor zero-point (for INT8 asymmetric quantization)
   matmul_quant_t wei_zp;        // Weight tensor zero-point (for WOQ asymmetric or INT8)
   matmul_quant_t dst_zp;        // Destination tensor zero-point (for INT8)
+  matmul_quant_t wei_global_scale; // F32 multiplier on top of wei_scale (NVFP4 only)
 };
 ```
 
@@ -406,7 +408,7 @@ OCP MX FP4 weights: 4-bit E2M1 codes with one power-of-two E8M0 scale per 32 ele
 
 Not part of the contract: zero points, destination quantization, post-ops, batching, caller-reordered (`mem_format_b='r'`) or GGML-packed weights, non-constant weights. `validate_mxfp4_inputs` checks the whole contract for every `f4_e2m1` call, and `group_matmul_direct` applies it to every active expert, refusing a call that mixes MXFP4 with other weight types.
 
-The two types have one role each: `f4_e2m1` is a weight type and `f8_e8m0` the weight scale of an `f4_e2m1` weight. Both entries refuse any other use, such as `f8_e8m0` scales on `s8` or `s4` weights, an `f8_e8m0` weight, or either type as a source, destination, bias, zero point or post-op buffer. Neither type has a kernel in the legacy `matmul_operator_t` or reorder operator, which refuse it too.
+The types have one role each: `f4_e2m1` is a weight type, and `f8_e8m0` and `f8_e4m3` (NVFP4) are the weight scales of an `f4_e2m1` weight. Both entries refuse any other use, such as `f8_e8m0` scales on `s8` or `s4` weights, an `f8_e8m0` weight, or any of the types as a source, destination, bias, zero point or post-op buffer, and refuse a `wei_global_scale` on any call but NVFP4. None of the types has a kernel in the legacy `matmul_operator_t` or reorder operator, which refuse it too.
 
 **Backend: the group-matmul custom kernel only.** Grouped calls run ALGO 3; `matmul_direct` sends every MXFP4 call through its one-op grouped route, so dense layers reach the same kernel (a prompt reaches its prompt-tile executor). No other backend reads `f4_e2m1`, and a call the custom kernel cannot serve fails instead of falling back:
 
@@ -422,6 +424,25 @@ These refusals, the role rule above and the whole MXFP4 contract run outside the
 > - **Decode:** the kernel maps each code through a lookup table to twice its value plus 12, an exact u8 in [0, 24] for VPDPBUSD's unsigned side, and removes the 12 with each source row's per-group sum. A call with at least 256 KiB of source (M x K summed over its experts) computes the sums once, before the tiles run; a smaller call computes them in each tile. It folds each E8M0 scale's halving into the pack (`byte - 1`), so the hot loop reads one scale byte per group. Scales of 2^-126 and below flush to zero.
 > - **Range:** when an o-block's largest halved scale exceeds 2^100, the pack lowers that o-block's scales by the excess and the kernel restores it after the source scale, so the f32 sums stay finite for any E8M0 scale. Scales that fall below 2^-126 in that o-block flush to zero. Real checkpoints sit far below 2^100 and pack unchanged.
 > - **Packing:** the custom kernel packs the weight and its scales together, out of place, and caches the pack by weight address and scale-buffer address and stride: the weight and its scales must stay constant while the weights are in use.
+
+### NVFP4 (`f4_e2m1` weights, `f8_e4m3` scales, f32 global)
+
+NVFP4 weights use MXFP4's E2M1 codes with one E4M3 scale per 16 elements along K and one f32 global per weight, so each weight is `code * block_scale * global`. The scale type selects the format, and the contract is MXFP4's apart from these fields:
+
+| Field | Value |
+|-------|-------|
+| `quant_params.wei_scale` | `dt = f8_e4m3`, `dims = {K/16, N}`, the raw OCP E4M3 bytes, subnormals included. The NaN bytes `0x7F` and `0xFF` fail the call |
+| `quant_params.wei_global_scale` | `dt = f32`, `dims = {}` or `{1}`, non-null. A multiplier, as ModelOpt's `weight_scale_2`; compressed-tensors stores the inverse as `weight_global_scale`, so pass `1 / weight_global_scale` for its checkpoints |
+| `quant_params.src_scale` | as MXFP4, with a per-block scale of `{M, K/16}` |
+
+Each expert of a grouped call carries its own global. `routed_fused_moe_direct` takes the experts' globals stacked as `{E, 1}` and slices one per expert; `{}` or `{1}` applies one global to every expert, and a bare `{E}` is refused. A fused MoE takes the down projection's globals in `fused_moe.down_global_scale`. A call missing a global, or with one of another type or shape, is refused before any work, and every format other than NVFP4 refuses a global.
+
+**Backend: the group-matmul custom kernel only**, with every MXFP4 refusal above. A call cannot mix NVFP4 and MXFP4 experts.
+
+> **Notes:**
+> - **Decode:** the codes decode as MXFP4's. The pack keeps the E4M3 bytes as they are, one per block, and the kernel converts them to f32 in the hot loop. It folds the code decode's halving into the global, since an E4M3 byte cannot always be halved exactly, and forms each row's final factor (source scale times `0.5 * global`) in f64. The factor is applied as one f32 multiply when it is zero or a normal f32, and in f64 otherwise.
+> - **Per-block source scales:** when a row's largest block scale lies outside [2^-64, 2^64], the row's scales are divided by a power of two that brings it near 1, and a block whose scale is more than f32's range below the largest then underflows to zero and drops out of the dot product, even when the exact result is representable.
+> - **Packing:** the global stays out of the pack and is read on every call. The NVFP4 and MXFP4 packs of one weight are cached under separate keys.
 
 **Supported Data Types for Scales and Zero Points by Backend:**
 
@@ -441,12 +462,14 @@ These refusals, the role rule above and the whole MXFP4 contract run outside the
 | W4A8      | Weights | Scale      | F32, BF16 (F16 on the native BRGEMM) | ✗ *(W4A8 never runs on oneDNN)*    |
 | MXFP4     | Source  | Scale      | ✗ *(custom kernel: F32, BF16)*     | ✗ *(custom kernel only)*            |
 | MXFP4     | Weights | Scale      | ✗ *(custom kernel: F8_E8M0)*       | ✗ *(custom kernel only)*            |
+| NVFP4     | Source  | Scale      | ✗ *(custom kernel: F32, BF16)*     | ✗ *(custom kernel only)*            |
+| NVFP4     | Weights | Scale      | ✗ *(custom kernel: F8_E4M3, plus an F32 global)* | ✗ *(custom kernel only)* |
 
 > **Notes:**
 > - **WOQ Routing:** WOQ is supported by the AOCL-DLP backend only. With `packed_format::any`, BF16×S4/U4 is packed directly as AOCL-DLP and executes on AOCL-DLP. A caller-owned prepack explicitly tagged `native_brgemm` uses the existing native-to-AOCL adapter.
 > - **WOQ metadata:** A weight scale is required, with F32 or BF16 storage and per-tensor, per-channel (`{N}` / `{1,N}`), or per-group (`{G,N}`) shape. A partial-K group must divide K and have even size. Native-packed S4 is symmetric and rejects a weight zero point. U4 requires an S8 or BF16 zero point with the same shape choices; a per-group zero point must use the scale's group count.
 > - **W4A8 Routing:** Eligible raw or native-prepacked DA8W4 defaults to native BRGEMM when AVX512-VNNI is available. An explicit non-native algorithm retains its route. A selected dense GGML Q4_0/Q4_K call enters the same native S4 path; Q4_K keeps its F32 `{K/32, N}` affine offset.
-> - **MXFP4 Routing:** MXFP4 is supported by the group-matmul custom kernel only; see [MXFP4](#mxfp4-f4_e2m1-weights-f8_e8m0-scales).
+> - **MXFP4 and NVFP4 Routing:** both are supported by the group-matmul custom kernel only; see [MXFP4](#mxfp4-f4_e2m1-weights-f8_e8m0-scales) and [NVFP4](#nvfp4-f4_e2m1-weights-f8_e4m3-scales-f32-global).
 > - **S4 vs U4:** S4 weights use symmetric quantization (no zero-point). U4 weights use asymmetric quantization with zero-point.
 > - **U4 Zero-Point Domain:** The dequantization formula for U4 depends on the zero-point data type. See the dequantization formulas in the WOQ key points section below for details.
 

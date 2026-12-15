@@ -17,12 +17,14 @@
 #ifndef LOWOHA_MATMUL_UTILS_HPP
 #define LOWOHA_MATMUL_UTILS_HPP
 
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <mutex>
 #include <numeric>
 #include <omp.h>
 #include <utility>
+#include "lowoha_operators/matmul/group_matmul/custom_kernel/w4_format.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
 #include "lowoha_operators/matmul/lowoha_quant_layout.hpp"
@@ -511,7 +513,8 @@ inline bool is_w4a8_config(const matmul_params &params) {
 }
 
 /// OCP MX block size: one f8_e8m0 scale per 32 consecutive K elements.
-inline constexpr int kMxfp4BlockSize = 32;
+inline constexpr int kMxfp4BlockSize = custom_kernel::w4_scale_block(
+        data_type_t::f4_e2m1, data_type_t::f8_e8m0);
 
 /// The bias dtypes MXFP4's custom-kernel epilogue adds.
 inline bool mxfp4_bias_dtype_supported(data_type_t dt) noexcept {
@@ -519,18 +522,34 @@ inline bool mxfp4_bias_dtype_supported(data_type_t dt) noexcept {
             || dt == data_type_t::bf16 || dt == data_type_t::f16;
 }
 
+/// A `wei_global_scale` a format can read: one f32 in a non-null buffer.
+inline bool is_wei_global_scale_valid(
+        const matmul_quantization_params_t::matmul_quant_t &g) noexcept {
+    return g.buff != nullptr && g.dt == data_type_t::f32
+            && (g.dims.empty() || (g.dims.size() == 1 && g.dims[0] == 1));
+}
+
+/// As above, and finite.  Reads the value, so only for an operation that
+/// runs: an idle one may carry a stale descriptor.
+inline bool is_wei_global_scale_finite(
+        const matmul_quantization_params_t::matmul_quant_t &g) noexcept {
+    return is_wei_global_scale_valid(g)
+            && std::isfinite(*static_cast<const float *>(g.buff));
+}
+
 /**
- * @brief MXFP4: f4_e2m1 weights with f8_e8m0 `{K/32, N}` scales, bf16 or f32
- *        output, s8 compute, symmetric, no destination quantization.  Same
- *        two entries as W4A8: bf16 or f32 src with dynamic_quant, or
- *        pre-quantized s8 src with its scale buffer; the source scale is f32
- *        or bf16.
+ * @brief MXFP4 or NVFP4: f4_e2m1 weights with the format's one-byte
+ *        `{K/block, N}` scales (f8_e8m0 per 32, or f8_e4m3 per 16 plus an f32
+ *        `wei_global_scale`), bf16 or f32 output, s8 compute, symmetric, no
+ *        destination quantization.  Same two entries as W4A8: bf16 or f32 src
+ *        with dynamic_quant, or pre-quantized s8 src with its scale buffer;
+ *        the source scale is f32 or bf16.
  *
- * Only the custom kernel serves MXFP4.  Route on `dtypes.wei == f4_e2m1`
- * rather than on this predicate, so a malformed MXFP4 call fails instead of
+ * Only the custom kernel serves f4_e2m1.  Route on `dtypes.wei == f4_e2m1`
+ * rather than on this predicate, so a malformed call fails instead of
  * reaching a backend that would read the codes as something else.
  */
-inline bool is_mxfp4_config(const matmul_params &params) {
+inline bool is_e2m1_config(const matmul_params &params) {
     const auto &qp = params.quant_params;
     if (params.dtypes.wei != data_type_t::f4_e2m1
             || (params.dtypes.dst != data_type_t::bf16
@@ -544,8 +563,15 @@ inline bool is_mxfp4_config(const matmul_params &params) {
         return false;
     }
     if (!has_quant_scale_metadata(qp.wei_scale)
-            || qp.wei_scale.dt != data_type_t::f8_e8m0
+            || custom_kernel::w4_format_entry(
+                       data_type_t::f4_e2m1, qp.wei_scale.dt)
+                    == nullptr
             || !quant_scale_dtype_supported(qp.src_scale.dt)) {
+        return false;
+    }
+    if (custom_kernel::w4_takes_global_scale(
+                data_type_t::f4_e2m1, qp.wei_scale.dt)
+            && !is_wei_global_scale_valid(qp.wei_global_scale)) {
         return false;
     }
     if (params.dtypes.src == data_type_t::s8) {
@@ -558,20 +584,20 @@ inline bool is_mxfp4_config(const matmul_params &params) {
 }
 
 /**
- * @brief The f8_e8m0 scales of an f4_e2m1 weight, with their row stride, when
- *        the descriptor is exactly `{K/32, N}`.
+ * @brief The one-byte block scales of a four-bit weight whose format fixes
+ *        its block width, with their row stride, when the descriptor is
+ *        exactly `{K/block, N}`.
  *
- * The one definition of a valid MXFP4 scale descriptor.  The validator, the
+ * The one definition of a valid block-scale descriptor.  The validator, the
  * grouped admission, the runtime pack and the prepack warm all read scales
  * through it, so none of them packs from a buffer the others would refuse.
  */
-inline bool mxfp4_scale_view(const matmul_params &params, int K, int N,
+inline bool w4_block_scale_view(const matmul_params &params, int K, int N,
         const uint8_t *&buf, int &ld) noexcept {
     const auto &ws = params.quant_params.wei_scale;
-    if (params.dtypes.wei != data_type_t::f4_e2m1 || ws.buff == nullptr
-            || ws.dt != data_type_t::f8_e8m0 || K <= 0 || N <= 0
-            || K % kMxfp4BlockSize != 0 || ws.dims.size() != 2
-            || ws.dims[0] != K / kMxfp4BlockSize
+    const int block = custom_kernel::w4_scale_block(params.dtypes.wei, ws.dt);
+    if (block <= 0 || ws.buff == nullptr || K <= 0 || N <= 0 || K % block != 0
+            || ws.dims.size() != 2 || ws.dims[0] != K / block
             || ws.dims[1] != static_cast<int64_t>(N)) {
         return false;
     }
@@ -583,17 +609,20 @@ inline bool mxfp4_scale_view(const matmul_params &params, int K, int N,
 /**
  * @brief False when `params` uses an MX type outside its role.
  *
- * f4_e2m1 is only ever `dtypes.wei`, and f8_e8m0 only the `wei_scale` of an
- * f4_e2m1 weight.  The custom kernel is their one reader and no other backend
- * has a kernel for them, so both LOWOHA entries check this outside the
- * diagnostic gate.
+ * f4_e2m1 is only ever `dtypes.wei`, and f8_e8m0 and f8_e4m3 only the
+ * `wei_scale` of an f4_e2m1 weight.  The custom kernel is their one reader
+ * and no other backend has a kernel for them, so both LOWOHA entries check
+ * this outside the diagnostic gate.  `wei_global_scale` is refused on every
+ * format that does not read it (`w4_takes_global_scale`), rather than
+ * silently dropped.
  */
 inline bool mx_types_in_role(const matmul_params &params) noexcept {
     using zendnnl::common::is_mx_type;
     const auto &d = params.dtypes;
     const auto &q = params.quant_params;
     if (is_mx_type(d.src) || is_mx_type(d.dst) || is_mx_type(d.bias)
-            || is_mx_type(d.compute) || d.wei == data_type_t::f8_e8m0) {
+            || is_mx_type(d.compute)
+            || (is_mx_type(d.wei) && d.wei != data_type_t::f4_e2m1)) {
         return false;
     }
     if (is_mx_type(q.src_scale.dt) || is_mx_type(q.src_zp.dt)
@@ -602,8 +631,12 @@ inline bool mx_types_in_role(const matmul_params &params) noexcept {
             || q.wei_scale.dt == data_type_t::f4_e2m1) {
         return false;
     }
-    if (q.wei_scale.dt == data_type_t::f8_e8m0
-            && d.wei != data_type_t::f4_e2m1) {
+    if (is_mx_type(q.wei_scale.dt) && d.wei != data_type_t::f4_e2m1) {
+        return false;
+    }
+    if ((q.wei_global_scale.buff != nullptr
+                || q.wei_global_scale.dt != data_type_t::none)
+            && !custom_kernel::w4_takes_global_scale(d.wei, q.wei_scale.dt)) {
         return false;
     }
     for (const auto &po : params.postop_) {
@@ -613,14 +646,15 @@ inline bool mx_types_in_role(const matmul_params &params) noexcept {
 }
 
 /**
- * @brief W4A8 or MXFP4: four-bit weights, s8 compute, per-group weight scales.
+ * @brief W4A8, MXFP4 or NVFP4: four-bit weights, s8 compute, per-group
+ *        weight scales.
  *
- * For what the two share and no backend owns: dynamic source quantization,
+ * For what they share and no backend owns: dynamic source quantization,
  * nibble-packed weight slicing, the custom kernel's W4 family.  Backend
- * choice must test `is_w4a8_config` or `is_mxfp4_config` itself.
+ * choice must test `is_w4a8_config` or `is_e2m1_config` itself.
  */
 inline bool is_w4_int8_config(const matmul_params &params) {
-    return is_w4a8_config(params) || is_mxfp4_config(params);
+    return is_w4a8_config(params) || is_e2m1_config(params);
 }
 
 inline int effective_postop_leading_dim(
