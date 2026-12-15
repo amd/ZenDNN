@@ -105,7 +105,7 @@
     {"name": "bf16_traversal", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "bf16", "int8_schemes": [], "families": ["bf16"], "bits": "same", "kind": "param"},
     {"name": "bf16_superblock", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "bf16", "int8_schemes": [], "families": ["bf16"], "bits": "same", "kind": "param"},
     {"name": "sb_kib", "type": "int", "default": 16384, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16"], "bits": "same", "kind": "param"},
-    {"name": "f16_wide_min_m", "type": "int", "default": 192, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["f16", "f16_ph"], "bits": "same", "kind": "param"},
+    {"name": "f16_wide_min_m", "type": "int", "default": 0, "min": 0, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "blocks", "type": "int", "default": 1, "min": 0, "max": 1, "applies": "both", "int8_schemes": ["per_channel", "per_group"], "families": ["bf16", "int8", "f32", "int4", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "bf16_blocks_min_m", "type": "int", "default": 1024, "min": 1, "max": 1073741824, "applies": "bf16", "int8_schemes": [], "families": ["bf16", "f32", "f16", "f16_ph"], "bits": "same", "kind": "param"},
     {"name": "int8_blocks_min_m", "type": "int", "default": "slab_l1", "auto": -1, "min": -1, "max": 1073741824, "applies": "int8", "int8_schemes": ["per_channel", "per_group"], "families": ["int8", "int4"], "bits": "same", "kind": "param"},

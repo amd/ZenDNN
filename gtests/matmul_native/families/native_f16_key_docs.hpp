@@ -33,7 +33,7 @@ inline constexpr key_doc_t kNativeF16KeyDocs[] = {
         {"f16_wide_min_m",
                 family_bit(native_kernel_kind_t::f16)
                         | family_bit(native_kernel_kind_t::f16_ph),
-                true, false, "192",
+                true, false, "0",
                 &part_value<&hp_t::f16, &native_f16_params_t::wide_min_m>},
 };
 

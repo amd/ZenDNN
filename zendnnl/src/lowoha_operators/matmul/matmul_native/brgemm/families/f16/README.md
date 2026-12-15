@@ -19,7 +19,7 @@ F16_PH with alias rows. The hooks (`f16_plan.hpp`, `f16_plan.cpp`,
 
 | Hook | Row | Step |
 |---|---|---|
-| `native_f16_ph_tile_cols` | f16_ph | the widest tile: 32 columns, or from `f16_wide_min_m` rows the slab of two 32-column blocks, which shares each source broadcast, where N is whole slabs |
+| `native_f16_ph_tile_cols` | f16_ph | the widest tile: 32 columns, or 64 where N is whole slabs and the row rule allows it; a 64-column tile shares each source broadcast across two packed blocks |
 | `native_f16_ph_gemv_kernels` | f16_ph | whether the build has the F16_PH M = 1 kernels |
 | `native_f16_plan_line_pass` | both | the plan-line fields `kc=` and `kernels=` (`f16` or `f16_ph`) |
 
@@ -29,7 +29,16 @@ accumulation, a step of the core (the family's `k_block`).
 ## Keys
 
 `f16_keys.hpp` (`native_f16_params_t`, `heuristic_params_t::f16`):
-`f16_wide_min_m`, read by the F16_PH plans only.
+`f16_wide_min_m`, read by the F16_PH plans only. The default `0` allows a
+64-column tile when at least 8 rows fit in one kernel call (up to 12 with
+default call rows), at exactly 32 rows, and from 192 rows. In the first two
+cases the call's original N must be a multiple of 64, there must be at least
+two such tiles per requested thread, and the busiest worker retained by
+`min_tiles_per_thread` must get at most 125% of the average number of tiles.
+The tiles counted are the plan's row blocks times its column tiles (one row
+block at the default settings, where a decode or 32-row call is one block).
+A positive value is a single lower bound for all row counts. The planner can
+still narrow tiles for the team.
 
 ## Cost terms and plan fields
 

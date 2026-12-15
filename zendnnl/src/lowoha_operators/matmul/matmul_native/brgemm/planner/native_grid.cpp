@@ -169,11 +169,9 @@ native_grid_t native_makespan_grid(const native_plan_ctx_t &c,
             // the column tiles, and but for row groups of any team dividing
             // both.
             if (hp.col_groups > 0) {
-                const int64_t team = std::max<int64_t>(1,
-                        std::min<int64_t>(workers,
-                                static_cast<int64_t>(g.m_blocks) * g.n_tiles
-                                        / std::max(
-                                                1, hp.min_tiles_per_thread)));
+                const int64_t team = native_retained_threads(
+                        static_cast<int64_t>(g.m_blocks) * g.n_tiles, workers,
+                        hp.min_tiles_per_thread);
                 if (native_row_groups_any_shape(c.rd.family)
                                 ? hp.col_groups
                                         > std::min<int64_t>(team, g.n_tiles)

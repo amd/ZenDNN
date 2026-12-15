@@ -897,37 +897,56 @@ TEST(NativeBrgemmF16Plan, F16PhPassesAreWholeBlocks) {
     }
 }
 
-// From f16_wide_min_m rows the F16_PH kernels' plans take tiles of two
-// blocks (64 columns, whose kernel feeds both from one broadcast of each
-// source element) where N is whole tiles of 64, narrowed to 32 and 16
-// columns where tiles of 64 would be fewer than the threads, as tiles of
-// 32.  Below f16_wide_min_m rows, and for a weight of N not whole tiles of
-// 64, they take 32, and a plan of 64 is illegal for the latter.  The F16
-// kernels take 64 only as two 32-column slabs, and the plans of other types
-// do not read the key.
+// The auto rule takes two packed blocks for single-call decode, M=32 and
+// prefill. A positive threshold overrides the row rule, but not the alignment
+// and team-size checks. The widening F16 kernels and other dtypes ignore it.
 TEST(NativeBrgemmF16Plan, F16PhPlansTakeTilesOfTwoBlocks) {
     SKIP_WITHOUT_NATIVE_ISA();
     const nat::UarchParams &u = nat::native_plan_uarch();
-    const int min_m = nat::heuristic_params_t {}.f16.wide_min_m;
-    ASSERT_GT(min_m, 1);
-    ASSERT_LE(min_m, 1024);
     const nat::native_problem_t wide = problem(1024, 4096, 4096, 32, kF16);
-    const nat::native_problem_t below
-            = problem(min_m - 1, 4096, 4096, 32, kF16);
+    const int wide_nr = f16_ph_calls() ? 64 : 32;
+    for (const auto &[m, nr] : {std::pair {7, 32}, {8, wide_nr}, {12, wide_nr},
+                 {13, 32}, {31, 32}, {32, wide_nr}, {33, 32}, {64, 32},
+                 {128, 32}, {191, 32}, {192, wide_nr}}) {
+        const nat::native_problem_t p = problem(m, 4096, 4096, 32, kF16);
+        const nat::native_plan_t q = nat::heuristic_plan(p, u, {});
+        EXPECT_EQ(q.nr, nr) << "M=" << m;
+        EXPECT_EQ(nat::validate_native_plan(q, p), nullptr) << "M=" << m;
+    }
+    const nat::native_problem_t decode = problem(8, 4096, 4096, 32, kF16);
+    const nat::native_problem_t intermediate
+            = problem(64, 4096, 4096, 32, kF16);
+    const nat::native_problem_t b12 = problem(12, 4096, 4096, 32, kF16);
+    EXPECT_EQ(
+            nat::heuristic_plan(decode, u, heuristic_of("f16_wide_min_m=0")).nr,
+            wide_nr);
+    EXPECT_EQ(nat::heuristic_plan(decode, u, heuristic_of("f16_wide_min_m=192"))
+                      .nr,
+            32);
+    EXPECT_EQ(nat::heuristic_plan(
+                      intermediate, u, heuristic_of("f16_wide_min_m=8"))
+                      .nr,
+            wide_nr);
+    EXPECT_EQ(nat::heuristic_plan(b12, u, heuristic_of("mr=8")).nr, 32);
+    const nat::native_problem_t b8 = problem(8, 4096, 4096, 32, kF16);
+    EXPECT_EQ(nat::heuristic_plan(b8, u, heuristic_of("tall_rows=8")).nr,
+            wide_nr);
+    EXPECT_EQ(nat::heuristic_plan(b12, u, heuristic_of("tall_rows=8")).nr, 32);
+    const nat::native_problem_t narrow = problem(8, 1024, 4096, 32, kF16);
     const nat::native_problem_t odd = problem(1024, 4128, 4096, 32, kF16);
     const nat::native_problem_t few = problem(1, 256, 4096, 32, kF16);
     const nat::native_plan_t w = nat::heuristic_plan(wide, u, {});
-    const nat::native_plan_t b = nat::heuristic_plan(below, u, {});
+    const nat::native_plan_t s = nat::heuristic_plan(narrow, u, {});
     const nat::native_plan_t o = nat::heuristic_plan(odd, u, {});
     const nat::native_plan_t n = nat::heuristic_plan(few, u, {});
     EXPECT_EQ(nat::validate_native_plan(w, wide), nullptr);
-    EXPECT_EQ(nat::validate_native_plan(b, below), nullptr);
+    EXPECT_EQ(nat::validate_native_plan(s, narrow), nullptr);
     EXPECT_EQ(nat::validate_native_plan(o, odd), nullptr);
     EXPECT_EQ(nat::validate_native_plan(n, few), nullptr);
-    EXPECT_LE(b.nr, 32);
+    EXPECT_LE(s.nr, 32);
     EXPECT_LE(o.nr, 32);
     EXPECT_LE(n.nr, 32);
-    EXPECT_EQ(w.nr, f16_ph_calls() ? 64 : 32);
+    EXPECT_EQ(w.nr, wide_nr);
     const nat::native_plan_t later
             = nat::heuristic_plan(wide, u, heuristic_of("f16_wide_min_m=1025"));
     const nat::native_plan_t from_m
@@ -954,6 +973,114 @@ TEST(NativeBrgemmF16Plan, F16PhPlansTakeTilesOfTwoBlocks) {
         EXPECT_EQ(std::make_tuple(k.nr, k.mr, k.mb, k.kc, k.threads),
                 std::make_tuple(q.nr, q.mr, q.mb, q.kc, q.threads))
                 << p.M;
+    }
+}
+
+TEST(NativeBrgemmF16Plan, WideRowsNeedEnoughBalancedTiles) {
+    SKIP_WITHOUT_NATIVE_ISA();
+    const nat::UarchParams &u = nat::native_plan_uarch();
+    const int wide_nr = f16_ph_calls() ? 64 : 32;
+    for (int m : {12, 32}) {
+        for (const auto &[n, threads, nr] :
+                {std::tuple {2048, 32, 32}, {4032, 32, 32}, {4096, 32, wide_nr},
+                        {4160, 32, 32}, {4864, 32, 32}, {4928, 32, wide_nr},
+                        {5120, 32, wide_nr}, {2048, 16, wide_nr}}) {
+            const nat::native_problem_t p = problem(m, n, 4096, threads, kF16);
+            const nat::native_plan_t q = nat::heuristic_plan(p, u, {});
+            EXPECT_EQ(q.nr, nr)
+                    << "M=" << m << ", N=" << n << ", threads=" << threads;
+            EXPECT_EQ(nat::validate_native_plan(q, p), nullptr);
+        }
+    }
+    for (int n : {2048, 4160}) {
+        const nat::native_problem_t p = problem(12, n, 4096, 32, kF16);
+        const nat::native_plan_t pinned
+                = nat::heuristic_plan(p, u, heuristic_of("f16_wide_min_m=8"));
+        EXPECT_EQ(pinned.nr, wide_nr) << "N=" << n;
+    }
+}
+
+TEST(NativeBrgemmF16Plan, AutomaticWideRowsUseCallWidthAndPlannedWorkers) {
+    SKIP_WITHOUT_NATIVE_ISA();
+    const nat::UarchParams &u = nat::native_plan_uarch();
+    const int wide_nr = f16_ph_calls() ? 64 : 32;
+    for (int m : {8, 32}) {
+        nat::native_problem_t padded = problem(m, 4096, 4096, 32, kF16);
+        padded.valid_n = 4095;
+        EXPECT_EQ(nat::heuristic_plan(padded, u, {}).nr, 32) << "M=" << m;
+        EXPECT_EQ(
+                nat::heuristic_plan(padded, u, heuristic_of("f16_wide_min_m=1"))
+                        .nr,
+                wide_nr)
+                << "M=" << m;
+
+        const nat::native_problem_t unbalanced
+                = problem(m, 4928, 4096, 32, kF16);
+        const nat::native_plan_t q = nat::heuristic_plan(unbalanced, u,
+                heuristic_of("schedule=slice,min_tiles_per_thread=3"));
+        EXPECT_EQ(q.nr, 32) << "M=" << m;
+        EXPECT_EQ(q.threads, 32) << "M=" << m;
+        EXPECT_EQ(nat::validate_native_plan(q, unbalanced), nullptr);
+
+        // The balance check counts the row blocks of the plan: an mb pin of
+        // 4 rows splits the call into several blocks, so more tiles share
+        // the team and the same N is balanced.
+        const nat::native_plan_t blocked = nat::heuristic_plan(unbalanced, u,
+                heuristic_of("schedule=slice,min_tiles_per_thread=3,mb=4,"
+                             "makespan=0"));
+        EXPECT_EQ(blocked.nr, wide_nr) << "M=" << m;
+        EXPECT_EQ(nat::validate_native_plan(blocked, unbalanced), nullptr);
+    }
+    nat::native_problem_t prefill = problem(192, 4096, 4096, 32, kF16);
+    prefill.valid_n = 4095;
+    EXPECT_EQ(nat::heuristic_plan(prefill, u, {}).nr, wide_nr);
+}
+
+// The automatic rule decides before the makespan rule, the schedule and the
+// pins shape the grid, so the plan that results must still hold the wide
+// tiles: its busiest worker within 125% of the average, and a legal plan
+// under the call's pins; otherwise the call is planned again narrow.  The
+// plans of the default configuration stay wide.
+TEST(NativeBrgemmF16Plan, AutomaticWideTilesHoldOnTheFinalPlan) {
+    SKIP_WITHOUT_NATIVE_ISA();
+    const nat::UarchParams &u = nat::native_plan_uarch();
+    const int wide_nr = f16_ph_calls() ? 64 : 32;
+    // The makespan rule re-blocks the rows after the rule accepted two row
+    // blocks of 33 tiles: three blocks of 33 tiles on the 32 threads of a
+    // team of 22 would give the busiest worker 129% of the average.
+    const nat::native_problem_t reblocked = problem(32, 2112, 4096, 32, kF16);
+    const nat::native_plan_t makespan = nat::heuristic_plan(reblocked, u,
+            heuristic_of("block_rows=20,min_tiles_per_thread=3,decode_m=0,"
+                         "schedule=slice,cost_model=0"));
+    EXPECT_EQ(makespan.nr, 32);
+    EXPECT_EQ(nat::validate_native_plan(makespan, reblocked), nullptr);
+
+    // Row groups of one 12-row unit leave all but one worker of each group
+    // idle, however even the tiles are.
+    const nat::native_problem_t groups = problem(8, 4096, 4096, 32, kF16);
+    const nat::native_plan_t grouped = nat::heuristic_plan(groups, u,
+            heuristic_of("schedule=row_groups,col_groups=16,makespan=0,"
+                         "cost_model=0"));
+    EXPECT_EQ(grouped.nr, 32);
+    EXPECT_EQ(nat::validate_native_plan(grouped, groups), nullptr);
+
+    // The row groups of F16_PH take any column count: 80 wide tiles under
+    // 32 column groups are legal, and the pin is kept.
+    const nat::native_problem_t pinned = problem(8, 5120, 4096, 32, kF16);
+    const nat::native_plan_t divided = nat::heuristic_plan(
+            pinned, u, heuristic_of("col_groups=32,makespan=0,cost_model=0"));
+    EXPECT_EQ(divided.nr, wide_nr);
+    EXPECT_EQ(divided.col_groups, 32);
+    EXPECT_EQ(nat::validate_native_plan(divided, pinned), nullptr);
+
+    // The same shapes keep the wide tiles where the final plan holds them.
+    for (const int m : {8, 32}) {
+        for (const int n : {4096, 5120, 10240}) {
+            const nat::native_problem_t p = problem(m, n, 4096, 32, kF16);
+            const nat::native_plan_t q = nat::heuristic_plan(p, u, {});
+            EXPECT_EQ(q.nr, wide_nr) << "M=" << m << " N=" << n;
+            EXPECT_EQ(nat::validate_native_plan(q, p), nullptr);
+        }
     }
 }
 
@@ -1474,6 +1601,41 @@ TEST(NativeBrgemmF16, WideTilesGiveTheModelsBits) {
             return bad + (::testing::Test::HasFailure() ? 1 : 0);
         }, pin.pin);
     }
+}
+
+// The automatic rule's wide plans of single-call decode and of M=32 give the
+// model's bits over K passes of several accumulation blocks: no pin, so the
+// planner's own plan runs, and it is the wide one where the CPU has the
+// F16_PH kernels.
+TEST(NativeBrgemmF16, AutomaticWideTilesGiveTheModelsBits) {
+    SKIP_WITHOUT_NATIVE_ISA();
+    nt::expect_in_child({{"ZENDNNL_MATMUL_NATIVE_CONFIG", nullptr},
+                                {"ZENDNNL_MATMUL_NATIVE_TUNING_FILE", nullptr}},
+            [&] {
+        int bad = 0, wide = 0;
+        uint32_t seed = 3700;
+        for (const int M : {8, 12, 32}) {
+            f16_call_t c;
+            c.M = M;
+            c.N = 1024;
+            c.K = 3 * nat::kNativeF16AccumBlockK + 132;
+            c.threads = 4;
+            c.transB = M == 12;
+            const f16_operands_t o = operands_of(c, seed += 5);
+            const ::testing::AssertionResult r
+                    = same_bits(c, run_native(c, o), model_output(c, o));
+            const nat::native_plan_t p = nat::native_planner().plan(
+                    problem(c.M, c.N, c.K, c.threads, kF16, c.dst_dt));
+            if (!r || (f16_ph_calls() && p.nr != 64)) {
+                std::fprintf(stderr, "%s: plan nr %d, %s\n", str(c).c_str(),
+                        p.nr, r.message());
+                ++bad;
+            }
+            wide += p.nr == 64;
+        }
+        if (f16_ph_calls() && wide != 3) ++bad;
+        return bad + (::testing::Test::HasFailure() ? 1 : 0);
+    }, "automatic wide");
 }
 
 // The native BRGEMM turns an F16 call with a dst other than f16 / f32 away

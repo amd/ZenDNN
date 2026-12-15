@@ -28,10 +28,12 @@ namespace native {
 
 /// The parameters of the F16 and F16_PH rules (heuristic_params_t::f16).
 struct native_f16_params_t {
-    /// f16_wide_min_m: F16_PH tiles of 64 columns, two pack blocks of 32
-    /// under one source broadcast, from these rows where N is whole tiles of
-    /// 64; tiles of 32 below.  Narrowing for the threads applies to both.
-    int wide_min_m = 192;
+    /// f16_wide_min_m: 0 uses two-block F16_PH tiles for single-call decode
+    /// batches from eight rows and M == 32 when there are at least two tiles
+    /// per thread and at most 125% of the average tiles on the busiest thread;
+    /// it also uses them for prefill from 192 rows. A positive value sets one
+    /// lower bound for all M. N must be whole tiles of 64.
+    int wide_min_m = 0;
 };
 
 /// What a source sets of native_f16_params_t (native_config_t::f16).
@@ -42,7 +44,7 @@ struct native_f16_config_t {
 /// The keys of the F16 and F16_PH rules.
 inline constexpr native_key_entry_t kNativeF16Keys[] = {
         {47,
-                {"f16_wide_min_m", native_key_type_t::int32, 1, kNativeKeyBig30,
+                {"f16_wide_min_m", native_key_type_t::int32, 0, kNativeKeyBig30,
                         1, false}},
 };
 

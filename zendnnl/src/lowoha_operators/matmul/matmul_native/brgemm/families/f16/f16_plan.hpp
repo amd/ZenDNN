@@ -27,11 +27,16 @@ namespace lowoha {
 namespace matmul {
 namespace native {
 
-/// The widest tile of an F16_PH plan without a pinned nr: kNativeMaxCallCols
-/// columns, or from f16_wide_min_m rows the slab of two blocks of
-/// kNativeMaxCallCols, which shares each source broadcast, where N is whole
-/// slabs.
+/// The widest tile of an F16_PH plan without a pinned nr: one packed block,
+/// or two where N is whole slabs and the auto rule or f16_wide_min_m allows.
+/// The two-block tile shares each source broadcast.
 int native_f16_ph_tile_cols(const native_plan_ctx_t &c);
+
+/// Takes back the wide tiles of the automatic rule from a plan whose grid
+/// the makespan rule, the schedule or a pin left unbalanced or illegal:
+/// the call is planned again with narrow tiles (f16_wide_min_m above any M).
+bool native_f16_ph_narrow_tiles(const native_plan_ctx_t &c,
+        const native_plan_t &q, heuristic_params_t &narrow);
 
 /// The plan-line fields of the K pass of an F16 or F16_PH plan: kc and the
 /// kernels, the widening F16 ones or F16_PH.
@@ -62,6 +67,7 @@ constexpr native_family_plan_t native_f16_ph_family_plan() {
                             "kc is below K and not a whole number of F16_PH "
                             "blocks"});
     f.tile_cols = &native_f16_ph_tile_cols;
+    f.narrow_tiles = &native_f16_ph_narrow_tiles;
     f.gemv_kernels = &native_f16_ph_gemv_kernels;
     f.plan_line_pass = &native_f16_plan_line_pass;
     return f;

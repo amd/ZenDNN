@@ -471,9 +471,8 @@ shaped_plan_t shaped_plan(
             && K % (kAliasBytes / esz) == 0 && M > hp.decode_m && q.nr >= 32
             && q.mb > hp.bf16_alias_mr)
         q.mr = std::min(q.mr, hp.bf16_alias_mr);
-    q.threads = std::max(1,
-            std::min(
-                    threads, q.tiles() / std::max(1, hp.min_tiles_per_thread)));
+    q.threads = static_cast<int>(native_retained_threads(
+            q.tiles(), threads, hp.min_tiles_per_thread));
 
     const int dt = c.dt;
     // Row tiles of a block stream the same B slab; a slab over the
@@ -659,9 +658,9 @@ bool any_team_groups_hold(const native_plan_ctx_t &c, const native_plan_t &q,
             && a.reads * 100 <= b.reads * (100 + kNativeUnpricedGroupsPct);
 }
 
-} // namespace
-
-native_plan_t native_rules_plan(const native_problem_t &p,
+/// The rules' plan for p with the parameters hp, before a family takes back
+/// the tiles of its automatic rule (native_rules_plan).
+native_plan_t native_rules_plan_of(const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &hp) {
     const native_plan_ctx_t c = native_plan_ctx(p, uarch, hp);
     const native_plan_t q = rules_plan(c);
@@ -672,6 +671,19 @@ native_plan_t native_rules_plan(const native_problem_t &p,
     d.any_team = false;
     const native_plan_t r = rules_plan(d);
     return any_team_groups_hold(c, q, r) ? q : r;
+}
+
+} // namespace
+
+native_plan_t native_rules_plan(const native_problem_t &p,
+        const UarchParams &uarch, const heuristic_params_t &hp) {
+    const native_plan_t q = native_rules_plan_of(p, uarch, hp);
+    if (native_family_plan(p, q.kind).narrow_tiles == nullptr) return q;
+    const native_plan_ctx_t c = native_plan_ctx(p, uarch, hp);
+    heuristic_params_t narrow;
+    return c.fam.narrow_tiles != nullptr && c.fam.narrow_tiles(c, q, narrow)
+            ? native_rules_plan_of(p, uarch, narrow)
+            : q;
 }
 
 bool native_row_groups_split(

@@ -202,12 +202,12 @@ class TestEntries(unittest.TestCase):
             self.assertEqual((full.get("nb"), full.get("unit_tiles"), full["kc"]), (nb, units, 4096), keys)
 
     def test_full_config_keeps_the_unit_key_the_winner_sets(self):
-        # F16 calls take the F16_PH tiles of 64 columns at M 256 and 512, of 32 at M 129 to 191
-        # (f16_wide_min_m).  With nb and unit_tiles searched and nr not, an nb pin of 128 beside a
-        # winning unit_tiles=2 would take 4 tiles at M 129: the entry keeps the winner's unit key
+        # F16_PH takes tiles of 64 columns at M 8 and 12, of 32 at M 7 and 13.
+        # With nb and unit_tiles searched and nr not, an nb pin of 128 beside a
+        # winning unit_tiles=2 would take 4 tiles at M 7: the entry keeps the winner's unit key
         # alone, and its unit is the winner's at every M of the class.
-        probs = [Problem("f16", m, 4096, 4096) for m in (256, 512)]
-        classes = parse_m_classes("129-512:256/512")
+        probs = [Problem("f16", m, 4096, 4096) for m in (8, 12)]
+        classes = parse_m_classes("7-13:8/12")
         keys = ["schedule", "nb", "unit_tiles", "kc"]
         for text, nb, units in (("schedule=blocks,unit_tiles=2", None, 2), ("nb=128,schedule=blocks", 128, None)):
             fx = Fixture(probs, texts=(text,), ratio=lambda p, c: 0.9 if c.text else 1.0)

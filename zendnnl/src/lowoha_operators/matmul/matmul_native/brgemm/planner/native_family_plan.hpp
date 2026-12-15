@@ -154,6 +154,14 @@ struct native_family_plan_t {
     /// The widest tile of a plan without a pinned nr; null: the pack width,
     /// at most kNativeMaxCallCols.
     int (*tile_cols)(const native_plan_ctx_t &c);
+    /// Whether the rules' plan q, whose tiles the family's tile_cols chose
+    /// by its automatic rule, gives them up: true, with narrow the
+    /// parameters of the call that plan it again without them; null or
+    /// false: q stands.  The rule decides before the makespan rule, the
+    /// schedule and the pins shape the grid, so this sees the plan that runs
+    /// (native_rules_plan).
+    bool (*narrow_tiles)(const native_plan_ctx_t &c, const native_plan_t &q,
+            heuristic_params_t &narrow);
     /// The K passes of a plan of rows calls without a pinned kc, from kc K;
     /// null: native_rows_k_passes at every M.
     void (*k_passes)(const native_plan_ctx_t &c, native_plan_t &q);
@@ -251,7 +259,10 @@ inline constexpr int kNativeUnpricedGroupsPct = 2;
 /// schedule, or, neither of the blocks schedule, of busiest workers
 /// (native_partition_load: the output elements, and the bytes of the source
 /// rows and weight columns read) at most kNativeUnpricedGroupsPct percent
-/// lighter; else the plan takes those groups.
+/// lighter; else the plan takes those groups.  A family whose tile_cols
+/// decides by an automatic rule may take that rule back for the plan that
+/// results (narrow_tiles): the call is then planned again with the
+/// parameters it gives.
 native_plan_t native_rules_plan(const native_problem_t &p,
         const UarchParams &uarch, const heuristic_params_t &hp);
 

@@ -180,8 +180,10 @@ The checks that hold the families apart:
    decode: half of L1 where the weight fits the L2 of the plan's threads,
    one L2 a physical core, and the source rows of its row block fit one L2,
    else 125 percent of it, F16_PH tiles of two blocks from `f16_wide_min_m`
-   rows, the quantization of a source quantized per token or per group in the tile region
-   from 2 to 256 rows, see The quantization of the source), then the cost model's choice (`cost_model`, its margin
+   rows or, at its default of zero, for balanced single-call decode, M=32,
+   and prefill from 192 rows, the quantization of a source quantized per token
+   or per group in the tile region from 2 to 256 rows, see The quantization
+   of the source), then the cost model's choice (`cost_model`, its margin
    `cm_gain_pct` and its inputs `cm_*`, the hardware ones derived from the L3
    domain unless set), and under the same switch a rule the model does not
    price: 8 rows per call for a BF16 plan of fewer column tiles than threads

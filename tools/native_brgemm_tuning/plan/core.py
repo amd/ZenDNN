@@ -361,6 +361,7 @@ class FamilyPlan(NamedTuple):
     alias_rows: bool
     domain_groups_by_rules: bool = False
     tile_cols: Optional[Callable[..., int]] = None
+    narrow_tiles: Optional[Callable[..., Optional[Dict[str, Any]]]] = None
     k_passes: Optional[Callable[..., None]] = None
     schedule_terms: Optional[Callable[..., ScheduleTerms]] = None
     schedule: Optional[Callable[..., bool]] = None
@@ -436,6 +437,12 @@ def call_rows(hp: Dict[str, Any], nr: int, tall_cols: int) -> int:
     if hp["mr"] > 0:
         return hp["mr"]
     return hp["tall_rows"] if tall_cols > 0 and nr >= tall_cols else hp["tile_rows"]
+
+
+def retained_threads(tiles: int, threads: int, min_tiles_per_thread: int) -> int:
+    """native_retained_threads: the threads of a team of at most threads that a plan of tiles tiles keeps: every
+    kept thread has at least min_tiles_per_thread tiles, and one thread stays."""
+    return max(1, min(threads, tiles // max(1, min_tiles_per_thread)))
 
 
 def slab_tile_width(kind: str, nr: int, pack_nr: int) -> bool:
@@ -579,7 +586,7 @@ def makespan_grid(c: PlanCtx, threads: int, base: Grid, order: str = "m_inner") 
             # A pinned col_groups must still be legal: at most the team and the column tiles, and outside
             # the row groups of any team (BF16's, in a build with them) dividing both.
             if hp["col_groups"] > 0:
-                team = max(1, min(workers, g.m_blocks * g.n_tiles // max(1, hp["min_tiles_per_thread"])))
+                team = retained_threads(g.m_blocks * g.n_tiles, workers, hp["min_tiles_per_thread"])
                 if (hp["col_groups"] > min(team, g.n_tiles) if c.any_team
                         else g.n_tiles % hp["col_groups"] or team % hp["col_groups"]):
                     continue
@@ -987,9 +994,21 @@ def rules_plan(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
     schedule automatic, the rules' row groups of any team stand only against the plan of the groups that divide
     the team, the column tiles and the domain of the same schedule, or, neither of the blocks schedule, of a
     busiest workers (partition_load: the output elements, and the bytes of the source rows and weight columns
-    read) at most UNPRICED_GROUPS_PCT percent lighter; else the plan takes those groups."""
+    read) at most UNPRICED_GROUPS_PCT percent lighter; else the plan takes those groups.  A family whose
+    tile_cols decides by an automatic rule may take it back for the plan that results (narrow_tiles: the
+    parameters to plan the call again with, or None): the call is then planned again with them."""
     if uarch.plan_domain is None:
         raise ValueError("the L3 domain is unknown: pass it (e.g. --uarch family_l3_cores=8)")
+    q = _rules_plan_with_teams(p, uarch, hp, schema)
+    fam = problem_family_plan(p, q.kind)
+    if fam.narrow_tiles is None:
+        return q
+    narrow = fam.narrow_tiles(plan_ctx(p, uarch, hp, schema), q)
+    return q if narrow is None else _rules_plan_with_teams(p, uarch, narrow, schema)
+
+
+def _rules_plan_with_teams(p: Problem, uarch: Any, hp: Dict[str, Any], schema: Any) -> Plan:
+    """native_rules_plan_of: the rules' plan before a family takes back the tiles of its automatic rule."""
     c = plan_ctx(p, uarch, hp, schema)
     q = _rules_plan_of(c)
     if c.route.priced or not c.any_team or hp["col_groups"] >= 0 or hp["schedule"] != "auto":
@@ -1148,7 +1167,7 @@ def _shaped_plan(c: PlanCtx, order: str) -> Tuple[Plan, bool]:
     if (fam.alias_rows and on.alias and hp["mr"] == 0 and k % (ALIAS_BYTES // esz) == 0
             and m > hp["decode_m"] and q.nr >= 32 and q.mb > hp["bf16_alias_mr"]):
         q.mr = min(q.mr, hp["bf16_alias_mr"])
-    q.threads = max(1, min(threads, q.tiles // max(1, hp["min_tiles_per_thread"])))
+    q.threads = retained_threads(q.tiles, threads, hp["min_tiles_per_thread"])
 
     dt = c.dt
     q.kc = k

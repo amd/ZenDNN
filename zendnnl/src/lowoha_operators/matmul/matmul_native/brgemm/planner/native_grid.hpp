@@ -51,6 +51,17 @@ bool native_slab_tile_width(native_kernel_kind_t kind, int nr, int pack_nr);
 /// tall_cols columns, else tile_rows; tall_cols 0: tile_rows at every width.
 int native_call_rows(const heuristic_params_t &hp, int nr, int tall_cols);
 
+/// The threads of a team of at most threads that a plan of tiles tiles keeps:
+/// every kept thread has at least min_tiles_per_thread tiles, and one thread
+/// stays. The plan's team, the pinned col_groups check and the F16_PH wide
+/// tile balance check all take it from here.
+inline int64_t native_retained_threads(
+        int64_t tiles, int64_t threads, int min_tiles_per_thread) {
+    return std::max<int64_t>(1,
+            std::min<int64_t>(
+                    threads, tiles / std::max(1, min_tiles_per_thread)));
+}
+
 /// A tile grid of the makespan rule.
 struct native_grid_t {
     int nr = 0;
