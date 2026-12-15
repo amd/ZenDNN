@@ -31,8 +31,8 @@ endif()
 set(AOCLDLP_ROOT_DIR "${ZENDNNL_DEPS_DIR}/aocldlp"
   CACHE PATH "AOCL DLP root dir")
 set(AOCLDLP_GIT_REPO "https://github.com/amd/aocl-dlp.git")
-# aocl-dlp tag AOCL-202611W02
-set(AOCLDLP_GIT_TAG "29c90c0c1512e43d62224c5e2d18e127bcbc9d04"
+# aocl-dlp tag AOCL-202612W02
+set(AOCLDLP_GIT_TAG "18254105c1ac350064d892ab16de0673c8984a2f"
   CACHE STRING "AOCL-DLP git tag or ref")
 option(AOCLDLP_GIT_PROGRESS ON)
 
