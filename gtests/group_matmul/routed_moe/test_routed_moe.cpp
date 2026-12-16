@@ -41,6 +41,8 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -57,13 +59,23 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/prepack/prepack.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe_internal.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe_kernels.hpp"
+#include "lowoha_operators/reorder/lowoha_reorder.hpp"
+#include "matmul_native/native_brgemm_test_utils.hpp"
 
 // gtest_utils.cpp.  Declared here rather than by including gtest_utils.hpp,
 // whose namespace-scope using-directives would make this file's aliases
 // ambiguous.
 void reset_grp_matmul_caches();
+void repack_weights_q8_0(const int8_t *weight_buffer, const float *scale_buffer,
+        int64_t M, int64_t K, void *out_blocks);
+void repack_weights_q4_0(const int8_t *weight_buffer, const float *scale_buffer,
+        int64_t M, int64_t K, void *out_blocks);
+void repack_weights_q4_0_superblock(const int8_t *weight_buffer,
+        const float *scale_buffer, int64_t M, int64_t K, void *out_blocks);
 
 // The CRT has no POSIX setenv/unsetenv. _putenv_s(name, "") removes the
 // variable, matching unsetenv. Linux keeps the real functions.
@@ -324,6 +336,114 @@ std::vector<uint16_t> reference_moe(const moe_problem &pb,
         for (int64_t k = 0; k < K; ++k) {
             out[m * K + k] = f32_to_bf16(acc[k]);
         }
+    }
+    return out;
+}
+
+/// The reference for every shape the MoE API takes: W13 under the problem's
+/// gated activation (`2N` columns) or none (its first `N` columns and
+/// scales, `N * K` weights an expert), then W2 or not, each token's slot
+/// rows weighted and summed (`[M, D]`) or each slot's row as it is
+/// (`[M * topk, D]`, zeros for a slot the map masks out).  D is W2's width
+/// `n2` (at most K; 0 for K) with W2, its first `n2` rows and scales,
+/// `n2 * N` weights an expert, else N.  `b13` (`[E, W13's N]`) and `b2`
+/// (`[E, n2]`), when given, are the projections' biases.  With `round16`,
+/// W13's activated rows and W2's rows are rounded to bf16, as a call of a
+/// bf16 output keeps them; f32 sums.
+std::vector<float> reference_moe_values(const moe_problem &pb, const bool gated,
+        const bool down, const bool reduced, const int32_t *expert_map,
+        const int64_t n2, const float *b13, const float *b2,
+        const bool round16) {
+    const int64_t M = pb.M, K = pb.K, N = pb.N, topk = pb.topk;
+    const int64_t N13 = gated ? 2 * N : N, N2 = n2 > 0 ? n2 : K;
+    const int64_t D = down ? N2 : N;
+    std::vector<float> acc(static_cast<size_t>((reduced ? M : M * topk) * D));
+    std::vector<int32_t> qa(static_cast<size_t>(K));
+    std::vector<float> inter(static_cast<size_t>(N));
+    std::vector<int32_t> qi(static_cast<size_t>(N));
+
+    // The s8 row of `x` and its scale.
+    const auto quantize
+            = [](const auto &x, int64_t n, std::vector<int32_t> &q) {
+        float amax = 0.f;
+        for (int64_t i = 0; i < n; ++i) {
+            amax = std::max(amax, std::fabs(x(i)));
+        }
+        amax = std::max(amax, 1e-7f);
+        for (int64_t i = 0; i < n; ++i) {
+            q[i] = static_cast<int32_t>(std::nearbyintf(x(i) * (127.f / amax)));
+        }
+        return amax / 127.f;
+    };
+    for (int64_t m = 0; m < M; ++m) {
+        const float sa = quantize([&](int64_t k) {
+            return bf16_to_f32(pb.src[m * K + k]);
+        }, K, qa);
+        for (int64_t t = 0; t < topk; ++t) {
+            const int32_t raw = pb.ids[m * topk + t];
+            const int64_t e = expert_map != nullptr ? expert_map[raw] : raw;
+            if (e < 0) { continue; }
+            float *const o = acc.data() + (reduced ? m : m * topk + t) * D;
+            const float rw = pb.weights[m * topk + t];
+            const int8_t *w13e = pb.w13.data() + e * N13 * K;
+            const float *s13e = pb.s13.data() + e * N13;
+            for (int64_t j = 0; j < N; ++j) {
+                int32_t g = 0, u = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    g += qa[k] * w13e[j * K + k];
+                    if (gated) u += qa[k] * w13e[(N + j) * K + k];
+                }
+                const float *const b13e
+                        = b13 != nullptr ? b13 + e * N13 : nullptr;
+                const float gf = (static_cast<float>(g) * sa) * s13e[j]
+                        + (b13e != nullptr ? b13e[j] : 0.f);
+                float y = gf;
+                if (gated) {
+                    const float uf = (static_cast<float>(u) * sa) * s13e[N + j]
+                            + (b13e != nullptr ? b13e[N + j] : 0.f);
+                    y = (pb.act == routed_moe_activation_t::gelu_and_mul
+                                        ? gelu_ref(gf)
+                                        : gf / (1.f + std::exp(-gf)))
+                            * uf;
+                }
+                inter[j] = round16 ? bf16_to_f32(f32_to_bf16(y)) : y;
+            }
+            if (!down) {
+                for (int64_t j = 0; j < N; ++j) {
+                    o[j] += reduced ? inter[j] * rw : inter[j];
+                }
+                continue;
+            }
+            const float sa2
+                    = quantize([&](int64_t j) { return inter[j]; }, N, qi);
+            const int8_t *w2e = pb.w2.data() + e * N2 * N;
+            const float *s2e = pb.s2.data() + e * N2;
+            for (int64_t k = 0; k < N2; ++k) {
+                int32_t d = 0;
+                for (int64_t j = 0; j < N; ++j) {
+                    d += qi[j] * w2e[k * N + j];
+                }
+                const float x = (static_cast<float>(d) * sa2) * s2e[k]
+                        + (b2 != nullptr ? b2[e * N2 + k] : 0.f);
+                const float df = round16 ? bf16_to_f32(f32_to_bf16(x)) : x;
+                o[k] += reduced ? df * rw : df;
+            }
+        }
+    }
+    return acc;
+}
+
+/// `reference_moe_values` of a bf16 output: rows rounded as such a call
+/// keeps them, and the sums too.
+std::vector<uint16_t> reference_moe_shape(const moe_problem &pb,
+        const bool gated, const bool down, const bool reduced,
+        const int32_t *expert_map = nullptr, const int64_t n2 = 0,
+        const float *b13 = nullptr, const float *b2 = nullptr) {
+    const std::vector<float> acc = reference_moe_values(
+            pb, gated, down, reduced, expert_map, n2, b13, b2, true);
+    std::vector<uint16_t> out(acc.size());
+    for (size_t i = 0; i < acc.size(); ++i) {
+        out[i] = f32_to_bf16(acc[i]);
     }
     return out;
 }
@@ -3413,6 +3533,19 @@ struct grouped_scales {
         return src_groups ? K / group : 1;
     }
 
+    /// The down projection's source scales per (token, group) or per token,
+    /// as the gate/up projection's unless split_down_source chose.
+    int down_src_groups = -1;
+    bool down_per_group() const {
+        return down_src_groups < 0 ? src_groups : down_src_groups != 0;
+    }
+    void split_down_source(const moe_problem &pb, const bool per_group) {
+        down_src_groups = per_group ? 1 : 0;
+        src2.assign(
+                static_cast<size_t>(pb.M * (per_group ? pb.N / down_group : 1)),
+                0.f);
+    }
+
     void apply(const moe_problem &pb, da8w8_call &call) {
         auto &q1 = call.primary.params.quant_params;
         auto &q2 = call.secondary.params.quant_params;
@@ -3423,7 +3556,7 @@ struct grouped_scales {
         q1.src_scale.buff = src13.data();
         q1.src_scale.dims = {pb.M, source_groups(pb.K, gate_group)};
         q2.src_scale.buff = src2.data();
-        q2.src_scale.dims = {pb.M, source_groups(pb.N, down_group)};
+        q2.src_scale.dims = {pb.M, down_per_group() ? pb.N / down_group : 1};
     }
 };
 
@@ -3442,21 +3575,25 @@ void quantize_runs(const float *x, const int64_t n, const int64_t run,
     }
 }
 
-/// `reference_moe` with `gs`'s per-group weight scales and source scales.
-std::vector<uint16_t> reference_moe_grouped(
-        const moe_problem &pb, const grouped_scales &gs) {
+/// `reference_moe` with `gs`'s per-group weight scales and source scales, of
+/// the f32 token rows `tokens` when not null, else of `pb`'s bf16 ones.
+std::vector<uint16_t> reference_moe_grouped(const moe_problem &pb,
+        const grouped_scales &gs, const float *tokens = nullptr) {
     const int64_t M = pb.M, K = pb.K, N = pb.N, topk = pb.topk;
     const int64_t gg = gs.gate_group, dg = gs.down_group;
     const int64_t G1 = K / gg, G2 = N / dg;
-    const int64_t run1 = gs.src_groups ? gg : K, run2 = gs.src_groups ? dg : N;
+    const int64_t run1 = gs.src_groups ? gg : K,
+                  run2 = gs.down_per_group() ? dg : N;
     std::vector<uint16_t> out(static_cast<size_t>(M * K), 0);
     std::vector<float> x(static_cast<size_t>(K)), sa(static_cast<size_t>(G1));
     std::vector<float> inter(static_cast<size_t>(N)),
             sa2(static_cast<size_t>(G2)), acc(static_cast<size_t>(K));
     std::vector<int32_t> qa(static_cast<size_t>(K)), qi(static_cast<size_t>(N));
     for (int64_t m = 0; m < M; ++m) {
-        for (int64_t k = 0; k < K; ++k)
-            x[k] = bf16_to_f32(pb.src[m * K + k]);
+        for (int64_t k = 0; k < K; ++k) {
+            x[k] = tokens != nullptr ? tokens[m * K + k]
+                                     : bf16_to_f32(pb.src[m * K + k]);
+        }
         quantize_runs(x.data(), K, run1, qa.data(), sa.data());
         std::fill(acc.begin(), acc.end(), 0.f);
         for (int64_t t = 0; t < topk; ++t) {
@@ -3547,6 +3684,775 @@ TEST_F(RoutedMoENTileFlatParallel, PerGroupScalesMatchTheReference) {
                     rel_mae(pb.dst, reference_moe_grouped(pb, other)), 2 * err);
         }
     }
+}
+
+/// `count` s8 values of [-8, 7] as s4, two to a byte, the low nibble first.
+std::vector<uint8_t> pack_s4(const int8_t *v, const int64_t count) {
+    std::vector<uint8_t> out(static_cast<size_t>((count + 1) / 2), 0);
+    for (int64_t i = 0; i < count; ++i) {
+        const uint8_t nibble = static_cast<uint8_t>(v[i] & 0xF);
+        out[i / 2] |= i % 2 == 0 ? nibble : static_cast<uint8_t>(nibble << 4);
+    }
+    return out;
+}
+
+/// The GGML packs of `E` experts' `[rows, cols]` s8 weights `w` with
+/// `{cols / 32, rows}` scales `s` each, one after another: Q8_0 for `wei`
+/// s8, Q4_0 for s4 (values of [-8, 7]), in 8-row superblocks with
+/// `superblock`.
+std::vector<uint8_t> ggml_stack(const int8_t *w, const float *s,
+        const int64_t E, const int64_t rows, const int64_t cols,
+        const data_type_t wei, const bool superblock) {
+    const size_t expert = static_cast<size_t>(rows * (cols / 32))
+            * (wei == data_type_t::s8 ? 34 : 18);
+    std::vector<uint8_t> out(static_cast<size_t>(E) * expert);
+    for (int64_t e = 0; e < E; ++e) {
+        const int8_t *we = w + e * rows * cols;
+        const float *se = s + e * (cols / 32) * rows;
+        void *const at = out.data() + static_cast<size_t>(e) * expert;
+        if (wei == data_type_t::s8) {
+            repack_weights_q8_0(we, se, rows, cols, at);
+        } else if (superblock) {
+            repack_weights_q4_0_superblock(we, se, rows, cols, at);
+        } else {
+            repack_weights_q4_0(we, se, rows, cols, at);
+        }
+    }
+    return out;
+}
+
+// GGML packs of a layer's experts, Q8_0 and Q4_0 (plain and in superblocks),
+// sliced from their base pointers, in decode and prompt calls with source
+// scales per token and per (token, group): N-tile flat parallel writes what it
+// writes for the unpack's raw weights and scales, and again from the packs it
+// kept.  It fails Q4_K packs before writing anything.
+TEST_F(RoutedMoENTileFlatParallel, ReadsGgmlPacksAsTheirUnpack) {
+    namespace mm = zendnnl::lowoha::matmul;
+    struct form_t {
+        data_type_t wei;
+        bool superblock;
+        const char *name;
+    };
+    uint32_t seed = 0x6611u;
+    for (const form_t f : {form_t {data_type_t::s8, false, "Q8_0"},
+                 form_t {data_type_t::s4, false, "Q4_0"},
+                 form_t {data_type_t::s4, true, "Q4_0 superblocks"}}) {
+        for (const bool src_groups : {false, true}) {
+            for (const int64_t tokens : {8, 300}) {
+                SCOPED_TRACE(::testing::Message()
+                        << f.name << " tokens=" << tokens
+                        << " src_groups=" << src_groups);
+                group_matmul_routed_moe_flush_weight_cache();
+                reset_grp_matmul_caches();
+                moe_problem pb;
+                pb.build(tokens, 256, 96, 8, 2, seed++);
+                const bool s4 = f.wei == data_type_t::s4;
+                if (s4) {
+                    for (std::vector<int8_t> *w : {&pb.w13, &pb.w2}) {
+                        for (int8_t &v : *w)
+                            v = static_cast<int8_t>(v % 8);
+                    }
+                }
+                grouped_scales gs;
+                gs.build(pb, 32, 32, src_groups, seed++);
+                for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+                    for (float &v : *s)
+                        v = bf16_to_f32(f32_to_bf16(s4 ? 4.f * v : v));
+                }
+                const std::vector<uint8_t> raw13 = s4
+                        ? pack_s4(pb.w13.data(),
+                                  static_cast<int64_t>(pb.w13.size()))
+                        : std::vector<uint8_t> {};
+                const std::vector<uint8_t> raw2 = s4
+                        ? pack_s4(pb.w2.data(),
+                                  static_cast<int64_t>(pb.w2.size()))
+                        : std::vector<uint8_t> {};
+                da8w8_call raw(pb);
+                gs.apply(pb, raw);
+                if (s4) {
+                    raw.primary.weight = raw13.data();
+                    raw.secondary.weight = raw2.data();
+                    raw.primary.params.dtypes.wei = data_type_t::s4;
+                    raw.secondary.params.dtypes.wei = data_type_t::s4;
+                }
+                const std::vector<uint8_t> g13
+                        = ggml_stack(pb.w13.data(), gs.s13.data(), pb.E,
+                                2 * pb.N, pb.K, f.wei, f.superblock);
+                const std::vector<uint8_t> g2 = ggml_stack(pb.w2.data(),
+                        gs.s2.data(), pb.E, pb.K, pb.N, f.wei, f.superblock);
+                da8w8_call ggml(pb);
+                gs.apply(pb, ggml);
+                for (auto *proj : {&ggml.primary, &ggml.secondary}) {
+                    proj->weight
+                            = proj == &ggml.primary ? g13.data() : g2.data();
+                    proj->params.dtypes.wei = f.wei;
+                    proj->params.packing.pack_format_b = 1;
+                    proj->params.packing.is_superblock = f.superblock;
+                    proj->params.quant_params.wei_scale.buff = nullptr;
+                    proj->params.quant_params.wei_scale.dims.clear();
+                }
+                ntile_flat_parallel_decode_guard guard;
+                selector_pin prompt(
+                        mm::test_api::s_grp_matmul_auto_prompt_algo_override,
+                        4);
+                std::vector<uint16_t> want(pb.dst.size()), got(pb.dst.size());
+                ASSERT_EQ(raw.run(pb, want.data()), status_t::success);
+                group_matmul_routed_moe_flush_weight_cache();
+                for (int call = 0; call < 2; ++call) {
+                    poison(got);
+                    ASSERT_EQ(ggml.run(pb, got.data()), status_t::success);
+                    EXPECT_EQ(got, want);
+                }
+                EXPECT_EQ(guard.calls(), 3u);
+                if (s4 && !f.superblock && !src_groups && tokens == 8) {
+                    // A descriptor of both a reordered weight and a GGML
+                    // pack, which would slice the experts by one layout and
+                    // read them by the other, fails.
+                    da8w8_call both = ggml;
+                    both.primary.params.mem_format_b = 'r';
+                    poison(got);
+                    EXPECT_EQ(both.run(pb, got.data()), status_t::failure);
+                    da8w8_call q4k = ggml;
+                    q4k.primary.params.packing.ggml_type = 1;
+                    q4k.secondary.params.packing.ggml_type = 1;
+                    poison(got);
+                    EXPECT_EQ(q4k.run(pb, got.data()), status_t::unimplemented);
+                    EXPECT_EQ(std::count(got.begin(), got.end(), kOutputPoison),
+                            static_cast<std::ptrdiff_t>(got.size()))
+                            << "the refused call wrote its output";
+                }
+            }
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// F32 token rows, as llama.cpp gives them, of DA8W8 layers with scales per
+// channel and per group, of a W4A8 layer and of GGML Q8_0 and Q4_0 layers, in
+// decode and prompt calls into bf16 and f32 outputs: the call quantizes them
+// per token, or per (token, group).  Rows holding the bf16 tokens' values
+// write what those write, bit for bit; rows of values bf16 cannot hold match
+// the reference that quantizes them unrounded, and write other bytes than
+// their bf16 rounding.
+TEST_F(RoutedMoENTileFlatParallel, QuantizesF32TokenRows) {
+    namespace mm = zendnnl::lowoha::matmul;
+    enum class form_t { da8w8, da8w8_groups, w4a8, q8_0, q4_0 };
+    struct layer_t {
+        form_t form;
+        const char *name;
+    };
+    uint32_t seed = 0x6c01u;
+    for (const layer_t l : {layer_t {form_t::da8w8, "DA8W8"},
+                 layer_t {form_t::da8w8_groups, "DA8W8 per group"},
+                 layer_t {form_t::w4a8, "W4A8"}, layer_t {form_t::q8_0, "Q8_0"},
+                 layer_t {form_t::q4_0, "Q4_0"}}) {
+        for (const int64_t tokens : {8, 300}) {
+            for (const bool f32_out : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                        << l.name << " tokens=" << tokens
+                        << (f32_out ? " f32" : " bf16"));
+                group_matmul_routed_moe_flush_weight_cache();
+                reset_grp_matmul_caches();
+                moe_problem pb;
+                pb.build(tokens, 256, 96, 8, 2, seed++);
+                const bool s4
+                        = l.form == form_t::w4a8 || l.form == form_t::q4_0;
+                const bool ggml
+                        = l.form == form_t::q8_0 || l.form == form_t::q4_0;
+                const bool groups = l.form != form_t::da8w8;
+                if (s4) {
+                    for (std::vector<int8_t> *w : {&pb.w13, &pb.w2}) {
+                        for (int8_t &v : *w)
+                            v = static_cast<int8_t>(v % 8);
+                    }
+                }
+                grouped_scales gs;
+                gs.build(pb, groups ? 32 : pb.K, groups ? 32 : pb.N, groups,
+                        seed++);
+                // Scales a GGML block's f16 scale holds exactly.
+                for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+                    for (float &v : *s)
+                        v = bf16_to_f32(f32_to_bf16(s4 ? 4.f * v : v));
+                }
+                da8w8_call call(pb);
+                gs.apply(pb, call);
+                std::vector<uint8_t> w13, w2;
+                if (ggml) {
+                    const data_type_t wei
+                            = s4 ? data_type_t::s4 : data_type_t::s8;
+                    w13 = ggml_stack(pb.w13.data(), gs.s13.data(), pb.E,
+                            2 * pb.N, pb.K, wei, false);
+                    w2 = ggml_stack(pb.w2.data(), gs.s2.data(), pb.E, pb.K,
+                            pb.N, wei, false);
+                } else if (s4) {
+                    w13 = pack_s4(
+                            pb.w13.data(), static_cast<int64_t>(pb.w13.size()));
+                    w2 = pack_s4(
+                            pb.w2.data(), static_cast<int64_t>(pb.w2.size()));
+                }
+                for (auto *proj : {&call.primary, &call.secondary}) {
+                    if (s4) proj->params.dtypes.wei = data_type_t::s4;
+                    if (!w13.empty()) {
+                        proj->weight = proj == &call.primary ? w13.data()
+                                                             : w2.data();
+                    }
+                    if (!ggml) continue;
+                    proj->params.packing.pack_format_b = 1;
+                    proj->params.quant_params.wei_scale.buff = nullptr;
+                    proj->params.quant_params.wei_scale.dims.clear();
+                }
+                if (f32_out) {
+                    call.primary.params.dtypes.dst = data_type_t::f32;
+                    call.secondary.params.dtypes.src = data_type_t::f32;
+                    call.secondary.params.dtypes.dst = data_type_t::f32;
+                }
+                const size_t halves = f32_out ? 2 : 1;
+                const auto run
+                        = [&](const void *src, std::vector<uint16_t> &out,
+                                  const int src_ld = 0) {
+                    out.assign(pb.dst.size() * halves, 0);
+                    poison(out);
+                    return routed_fused_moe_direct('r', false, src,
+                            src_ld > 0 ? src_ld : static_cast<int>(pb.K),
+                            static_cast<int>(pb.M), static_cast<int>(pb.E),
+                            static_cast<int>(pb.topk), out.data(),
+                            static_cast<int>(pb.K), call.primary, call.routing,
+                            &call.secondary, &call.act);
+                };
+                ntile_flat_parallel_decode_guard guard;
+                selector_pin prompt(
+                        mm::test_api::s_grp_matmul_auto_prompt_algo_override,
+                        4);
+                std::vector<uint16_t> want, got, unrounded;
+                ASSERT_EQ(run(pb.src.data(), want), status_t::success);
+                std::vector<float> wide(pb.src.size());
+                for (size_t i = 0; i < wide.size(); ++i)
+                    wide[i] = bf16_to_f32(pb.src[i]);
+                call.primary.params.dtypes.src = data_type_t::f32;
+                ASSERT_EQ(run(wide.data(), got), status_t::success);
+                EXPECT_EQ(got, want);
+                // The same rows K + 8 apart, the gaps NaN.
+                const int ld = static_cast<int>(pb.K) + 8;
+                std::vector<float> padded(static_cast<size_t>(pb.M) * ld,
+                        std::numeric_limits<float>::quiet_NaN());
+                for (int64_t m = 0; m < pb.M; ++m) {
+                    std::copy_n(&wide[static_cast<size_t>(m * pb.K)], pb.K,
+                            &padded[static_cast<size_t>(m) * ld]);
+                }
+                std::vector<uint16_t> strided;
+                ASSERT_EQ(run(padded.data(), strided, ld), status_t::success);
+                EXPECT_EQ(strided, want);
+                // Within half a bf16 step of the bf16 tokens' values.
+                std::mt19937 rng(seed++);
+                std::uniform_real_distribution<float> nudge(
+                        -1.f / 512, 1.f / 512);
+                std::vector<float> fine(wide.size());
+                for (size_t i = 0; i < fine.size(); ++i)
+                    fine[i] = wide[i] * (1.f + nudge(rng));
+                ASSERT_EQ(run(fine.data(), unrounded), status_t::success);
+                EXPECT_EQ(guard.calls(), 4u);
+                EXPECT_NE(unrounded, want);
+                if (!f32_out) {
+                    EXPECT_LT(
+                            rel_mae(unrounded,
+                                    reference_moe_grouped(pb, gs, fine.data())),
+                            3e-3);
+                }
+            }
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// Destination scales on a layer's gate/up projection, its down projection or
+// both, with and without zero points and biases: DA8W8 layers with weight
+// scales per channel and per group (source scales per (token, group)) and a
+// W4A8 layer, in decode and prompt calls on one kept layer; and into an f32
+// output, from f32 token rows K + 8 apart, slot by slot
+// (`reduce_output = false`) and with an expert another rank holds, with
+// either DA8W8 source kernel.  W13's outputs take theirs before the
+// activation, as the grouped route's on ALGO 1 do, which N-tile flat
+// parallel matches; W2's take theirs before the reduce: the call's output is
+// the same call's without them times W2's scale, plus W2's zero point times
+// each token's router weights of resident experts (each slot's row: plus the
+// zero point; an absent expert's slots stay zeros).  The default route's
+// custom kernels leave destination scales on float outputs unapplied, and
+// the grouped route's fused call leaves W2's.
+TEST_F(RoutedMoENTileFlatParallel, AppliesEachProjectionsDestinationScale) {
+    namespace mm = zendnnl::lowoha::matmul;
+    // ALGO 1 leaves the weights the kept layer packed from raw.
+    weight_cache_mode_pin cache_mode(1);
+    enum class form_t { da8w8, da8w8_groups, w4a8 };
+    enum class variant_t { plain, f32_out, f32_tokens, unreduced, absent };
+    struct layer_t {
+        form_t form;
+        const char *name;
+    };
+    struct variant_desc {
+        variant_t v;
+        const char *name;
+    };
+    uint32_t seed = 0x6d01u;
+    for (const layer_t l : {layer_t {form_t::da8w8, "DA8W8"},
+                 layer_t {form_t::da8w8_groups, "DA8W8 per group"},
+                 layer_t {form_t::w4a8, "W4A8"}}) {
+        for (const variant_desc vd : {variant_desc {variant_t::plain, ""},
+                     variant_desc {variant_t::f32_out, " f32 output"},
+                     variant_desc {variant_t::f32_tokens, " f32 tokens"},
+                     variant_desc {variant_t::unreduced, " slot by slot"},
+                     variant_desc {
+                             variant_t::absent, " a non-resident expert"}}) {
+            for (const int64_t tokens : {8, 300}) {
+                // Prompt calls of the plain variant only.
+                if (tokens == 300 && vd.v != variant_t::plain) continue;
+                for (const int zp : {0, 3}) {
+                    for (const bool bias : {false, true}) {
+                        SCOPED_TRACE(::testing::Message()
+                                << l.name << vd.name << " tokens=" << tokens
+                                << " zp=" << zp << " bias=" << bias);
+                        group_matmul_routed_moe_flush_weight_cache();
+                        reset_grp_matmul_caches();
+                        const bool s4 = l.form == form_t::w4a8;
+                        const bool groups = l.form != form_t::da8w8;
+                        const bool f32_out = vd.v == variant_t::f32_out;
+                        const bool f32_tokens = vd.v == variant_t::f32_tokens;
+                        const bool reduced = vd.v != variant_t::unreduced;
+                        // The u8-source kernels with a zero point, else the s8 ones.
+                        selector_pin kernels(
+                                mm::test_api::
+                                        s_ntile_flat_parallel_u8_src_override,
+                                zp != 0 ? 1 : 0);
+                        moe_problem pb;
+                        pb.build(tokens, 256, 96, 8, 2, seed++);
+                        pb.unit_gate();
+                        if (s4) {
+                            for (std::vector<int8_t> *w : {&pb.w13, &pb.w2}) {
+                                for (int8_t &v : *w)
+                                    v = static_cast<int8_t>(v % 8);
+                            }
+                        }
+                        grouped_scales gs;
+                        gs.build(pb, groups ? 32 : pb.K, groups ? 32 : pb.N,
+                                groups, seed++);
+                        if (s4) {
+                            for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+                                for (float &v : *s)
+                                    v *= 4.0f;
+                            }
+                        }
+                        da8w8_call call(pb);
+                        gs.apply(pb, call);
+                        std::vector<uint8_t> w13_s4, w2_s4;
+                        if (s4) {
+                            w13_s4 = pack_s4(pb.w13.data(),
+                                    static_cast<int64_t>(pb.w13.size()));
+                            w2_s4 = pack_s4(pb.w2.data(),
+                                    static_cast<int64_t>(pb.w2.size()));
+                            call.primary.weight = w13_s4.data();
+                            call.secondary.weight = w2_s4.data();
+                            call.primary.params.dtypes.wei = data_type_t::s4;
+                            call.secondary.params.dtypes.wei = data_type_t::s4;
+                        }
+                        if (f32_out) {
+                            call.primary.params.dtypes.dst = data_type_t::f32;
+                            call.secondary.params.dtypes.src = data_type_t::f32;
+                            call.secondary.params.dtypes.dst = data_type_t::f32;
+                        }
+                        call.routing.reduce_output = reduced;
+                        // Expert 3 is another rank's: its slots add zeros.
+                        std::vector<int32_t> map(static_cast<size_t>(pb.E));
+                        std::iota(map.begin(), map.end(), 0);
+                        if (vd.v == variant_t::absent) {
+                            map[3] = -1;
+                            call.routing.expert_map = map.data();
+                            call.routing.expert_map_size
+                                    = static_cast<int>(pb.E);
+                        }
+                        const auto resident = [&](const int64_t slot) {
+                            return map[static_cast<size_t>(pb.ids[slot])] >= 0;
+                        };
+                        const int ld
+                                = static_cast<int>(pb.K) + (f32_tokens ? 8 : 0);
+                        std::vector<float> f32_rows;
+                        if (f32_tokens) {
+                            call.primary.params.dtypes.src = data_type_t::f32;
+                            std::mt19937 rng(seed++);
+                            std::uniform_real_distribution<float> nudge(
+                                    -1.f / 512, 1.f / 512);
+                            f32_rows.assign(static_cast<size_t>(pb.M) * ld,
+                                    std::numeric_limits<float>::quiet_NaN());
+                            for (int64_t m = 0; m < pb.M; ++m) {
+                                for (int64_t k = 0; k < pb.K; ++k) {
+                                    f32_rows[static_cast<size_t>(m) * ld + k]
+                                            = bf16_to_f32(pb.src[m * pb.K + k])
+                                            * (1.f + nudge(rng));
+                                }
+                            }
+                        }
+                        const void *const src = f32_tokens
+                                ? static_cast<const void *>(f32_rows.data())
+                                : pb.src.data();
+                        const int64_t rows = reduced ? pb.M : pb.M * pb.topk;
+                        const size_t count = static_cast<size_t>(rows * pb.K);
+                        // One call's output as f32 values.
+                        const auto call_once = [&](std::vector<float> &values) {
+                            std::vector<uint16_t> out(
+                                    count * (f32_out ? 2 : 1));
+                            poison(out);
+                            EXPECT_EQ(
+                                    routed_fused_moe_direct('r', false, src, ld,
+                                            static_cast<int>(pb.M),
+                                            static_cast<int>(pb.E),
+                                            static_cast<int>(pb.topk),
+                                            out.data(), static_cast<int>(pb.K),
+                                            call.primary, call.routing,
+                                            &call.secondary, &call.act),
+                                    status_t::success);
+                            values.resize(count);
+                            for (size_t i = 0; i < count; ++i) {
+                                if (f32_out) {
+                                    std::memcpy(
+                                            &values[i], out.data() + 2 * i, 4);
+                                } else {
+                                    values[i] = bf16_to_f32(out[i]);
+                                }
+                                ASSERT_FALSE(std::isnan(values[i]))
+                                        << "value " << i;
+                            }
+                        };
+                        // Relative mean absolute error of `got` against `want`.
+                        const auto rel_err
+                                = [](const std::vector<float> &got,
+                                          const std::vector<float> &want) {
+                            double num = 0.0, den = 0.0;
+                            for (size_t i = 0; i < want.size(); ++i) {
+                                num += std::fabs(
+                                        static_cast<double>(got[i]) - want[i]);
+                                den += std::fabs(static_cast<double>(want[i]));
+                            }
+                            return den > 0.0 ? num / den : num;
+                        };
+                        std::vector<uint16_t> b13, b2;
+                        if (bias) {
+                            std::mt19937 rng(seed++);
+                            std::uniform_real_distribution<float> unit(
+                                    -0.5f, 0.5f);
+                            b13.resize(static_cast<size_t>(pb.E * 2 * pb.N));
+                            b2.resize(static_cast<size_t>(pb.E * pb.K));
+                            for (std::vector<uint16_t> *b : {&b13, &b2}) {
+                                for (uint16_t &v : *b)
+                                    v = f32_to_bf16(unit(rng));
+                            }
+                            call.primary.bias = b13.data();
+                            call.primary.params.dtypes.bias = data_type_t::bf16;
+                            call.secondary.bias = b2.data();
+                            call.secondary.params.dtypes.bias
+                                    = data_type_t::bf16;
+                        }
+                        float s13 = 0.75f, s2 = 0.5f;
+                        int32_t z13 = zp, z2 = zp != 0 ? zp + 1 : 0;
+                        // Gives `p` the destination scale `s` and zero point `z`, or
+                        // takes them away when `s` is null.
+                        const auto set_dst
+                                = [](group_matmul_projection_params &p,
+                                          float *s, int32_t *z) {
+                            auto &q = p.params.quant_params;
+                            q.dst_scale.buff = s;
+                            q.dst_scale.dt = s != nullptr ? data_type_t::f32
+                                                          : data_type_t::none;
+                            q.dst_scale.dims.assign(s != nullptr ? 1 : 0, 1);
+                            const bool with_zp = s != nullptr && *z != 0;
+                            q.dst_zp.buff = with_zp ? z : nullptr;
+                            q.dst_zp.dt = with_zp ? data_type_t::s32
+                                                  : data_type_t::none;
+                            q.dst_zp.dims.assign(with_zp ? 1 : 0, 1);
+                        };
+                        const auto requested = [&](std::vector<float> &values) {
+                            ntile_flat_parallel_decode_guard guard;
+                            selector_pin prompt(
+                                    mm::test_api::
+                                            s_grp_matmul_auto_prompt_algo_override,
+                                    4);
+                            call_once(values);
+                            EXPECT_EQ(guard.calls(), 1u);
+                        };
+                        // The call's output under W2's scale and zero point, of
+                        // its output `from` without them: a resident slot's row
+                        // takes the zero point, an absent slot's stays zeros.
+                        const auto w2_scaled
+                                = [&](const std::vector<float> &from) {
+                            std::vector<float> out(from.size());
+                            for (int64_t r = 0; r < rows; ++r) {
+                                float added = static_cast<float>(z2);
+                                if (reduced) {
+                                    float routed = 0.0f;
+                                    for (int64_t t = 0; t < pb.topk; ++t) {
+                                        if (resident(r * pb.topk + t))
+                                            routed += pb.weights[r * pb.topk
+                                                    + t];
+                                    }
+                                    added *= routed;
+                                } else if (!resident(r)) {
+                                    added = 0.0f;
+                                }
+                                for (int64_t k = 0; k < pb.K; ++k) {
+                                    const size_t i
+                                            = static_cast<size_t>(r * pb.K + k);
+                                    out[i] = s2 * from[i] + added;
+                                }
+                            }
+                            return out;
+                        };
+                        const double tol = f32_out ? 1e-4 : 5e-3;
+                        std::vector<float> unscaled, w13, w2, both, want;
+                        requested(unscaled);
+                        set_dst(call.primary, &s13, &z13);
+                        requested(w13);
+                        {
+                            disable_routed_guard grouped;
+                            selector_pin global(
+                                    mm::test_api_algo_override(), 1);
+                            selector_pin prompt(
+                                    mm::test_api::
+                                            s_grp_matmul_auto_prompt_algo_override,
+                                    1);
+                            selector_pin decode(
+                                    mm::test_api::
+                                            s_grp_matmul_auto_decode_algo_override,
+                                    1);
+                            call_once(want);
+                        }
+                        EXPECT_LT(rel_err(w13, want), 1e-2)
+                                << "W13's, against ALGO 1";
+                        EXPECT_GT(rel_err(w13, unscaled), 5e-2)
+                                << "W13's, unapplied";
+                        set_dst(call.secondary, &s2, &z2);
+                        requested(both);
+                        EXPECT_LT(rel_err(both, w2_scaled(w13)), tol) << "both";
+                        set_dst(call.primary, nullptr, nullptr);
+                        requested(w2);
+                        EXPECT_LT(rel_err(w2, w2_scaled(unscaled)), tol)
+                                << "W2's";
+                    }
+                }
+            }
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// A layer of Q4_0 packs whose gate/up and down weights have the two block
+// layouts, plain and in 8-row superblocks: the generic route, whose fused
+// call would read both by the gate/up flag, and N-tile flat parallel read
+// each by its own.
+TEST_F(RoutedMoENTileFlatParallel, ReadsQ4_0ProjectionsOfTwoBlockLayouts) {
+    namespace mm = zendnnl::lowoha::matmul;
+    uint32_t seed = 0x6a21u;
+    for (const bool superblock13 : {true, false}) {
+        SCOPED_TRACE(
+                ::testing::Message() << "gate/up superblocks=" << superblock13);
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        moe_problem pb;
+        pb.build(8, 256, 96, 8, 2, seed++);
+        for (std::vector<int8_t> *w : {&pb.w13, &pb.w2}) {
+            for (int8_t &v : *w)
+                v = static_cast<int8_t>(v % 8);
+        }
+        // Source scales per (token, group): the generic route takes GGML
+        // packs only with a source scale of more than one value.
+        grouped_scales gs;
+        gs.build(pb, 32, 32, true, seed++);
+        for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+            for (float &v : *s)
+                v = bf16_to_f32(f32_to_bf16(4.f * v));
+        }
+        const std::vector<uint8_t> g13
+                = ggml_stack(pb.w13.data(), gs.s13.data(), pb.E, 2 * pb.N, pb.K,
+                        data_type_t::s4, superblock13);
+        const std::vector<uint8_t> g2 = ggml_stack(pb.w2.data(), gs.s2.data(),
+                pb.E, pb.K, pb.N, data_type_t::s4, !superblock13);
+        da8w8_call call(pb);
+        gs.apply(pb, call);
+        for (auto *proj : {&call.primary, &call.secondary}) {
+            const bool primary = proj == &call.primary;
+            proj->weight = primary ? g13.data() : g2.data();
+            proj->params.dtypes.wei = data_type_t::s4;
+            proj->params.packing.pack_format_b = 1;
+            proj->params.packing.is_superblock = primary == superblock13;
+            proj->params.quant_params.wei_scale.buff = nullptr;
+            proj->params.quant_params.wei_scale.dims.clear();
+        }
+        const std::vector<uint16_t> want = reference_moe_grouped(pb, gs);
+        std::vector<uint16_t> got(pb.dst.size());
+        {
+            selector_pin global(mm::test_api_algo_override(), 0);
+            selector_pin prompt(
+                    mm::test_api::s_grp_matmul_auto_prompt_algo_override, 7);
+            selector_pin decode(
+                    mm::test_api::s_grp_matmul_auto_decode_algo_override, 7);
+            poison(got);
+            ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+            EXPECT_LT(rel_mae(got, want), 2e-2) << "the generic route";
+        }
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        {
+            ntile_flat_parallel_decode_guard guard;
+            poison(got);
+            ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+            EXPECT_EQ(guard.calls(), 1u);
+            EXPECT_LT(rel_mae(got, want), 3e-3) << "N-tile flat parallel";
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// A DA8W8 layer whose gate/up and down projections ask for their sources to
+// be quantized per token and per (token, group), either way round: the
+// generic route, whose fused call quantizes the down projection's source as
+// the gate/up projection asks (GGML layers too), runs the projections one at
+// a time, so the down projection's form changes what the call writes.
+TEST_F(RoutedMoENTileFlatParallel, KeepsEachProjectionsSourceScaleForm) {
+    namespace mm = zendnnl::lowoha::matmul;
+    selector_pin global(mm::test_api_algo_override(), 0);
+    selector_pin prompt(
+            mm::test_api::s_grp_matmul_auto_prompt_algo_override, 7);
+    selector_pin decode(
+            mm::test_api::s_grp_matmul_auto_decode_algo_override, 7);
+    for (const bool gate_groups : {false, true}) {
+        SCOPED_TRACE(gate_groups ? "gate/up per (token, group)"
+                                 : "gate/up per token");
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        moe_problem pb;
+        pb.build(8, 256, 96, 8, 2, gate_groups ? 0x6d52u : 0x6d51u);
+        grouped_scales gs;
+        gs.build(pb, 32, 32, gate_groups, gate_groups ? 0x6d62u : 0x6d61u);
+        const auto run
+                = [&](grouped_scales &scales, std::vector<uint16_t> &out) {
+            da8w8_call call(pb);
+            scales.apply(pb, call);
+            return call.run(pb, out.data());
+        };
+        std::vector<uint16_t> one_form(pb.dst.size()), split(pb.dst.size());
+        ASSERT_EQ(run(gs, one_form), status_t::success);
+        grouped_scales mixed = gs;
+        mixed.split_down_source(pb, !gate_groups);
+        ASSERT_EQ(run(mixed, split), status_t::success);
+        EXPECT_NE(split, one_form) << "the down projection's source took the "
+                                      "gate/up projection's scale form";
+        EXPECT_LT(rel_mae(split, reference_moe_grouped(pb, mixed)), 2e-2);
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// A layer of constant gate/up weights and down weights that may change: the
+// generic route, whose fused call takes the gate/up weights' constness for
+// both, runs the projections one at a time, so raw down weights rewritten at
+// their address are read anew, and GGML down weights, which the generic route
+// takes only constant, are refused rather than read as they were.
+TEST_F(RoutedMoENTileFlatParallel, ReadsADownWeightThatMayChangeAnew) {
+    namespace mm = zendnnl::lowoha::matmul;
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+    moe_problem pb;
+    pb.build(8, 256, 96, 8, 2, 0x6c41u);
+    grouped_scales gs;
+    gs.build(pb, 32, 32, true, 0x6c42u);
+    for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+        for (float &v : *s)
+            v = bf16_to_f32(f32_to_bf16(v));
+    }
+    selector_pin global(mm::test_api_algo_override(), 0);
+    selector_pin prompt(
+            mm::test_api::s_grp_matmul_auto_prompt_algo_override, 7);
+    selector_pin decode(
+            mm::test_api::s_grp_matmul_auto_decode_algo_override, 7);
+    std::vector<uint16_t> got(pb.dst.size());
+    {
+        da8w8_call call(pb);
+        gs.apply(pb, call);
+        call.secondary.weight_is_const = false;
+        ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+        EXPECT_LT(rel_mae(got, reference_moe_grouped(pb, gs)), 2e-2);
+        // The down weights rewritten in place, negated.
+        for (int8_t &v : pb.w2)
+            v = static_cast<int8_t>(-std::max<int>(v, -127));
+        poison(got);
+        ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+        EXPECT_LT(rel_mae(got, reference_moe_grouped(pb, gs)), 2e-2)
+                << "the call read the down weights as they were";
+    }
+    const std::vector<uint8_t> g13 = ggml_stack(pb.w13.data(), gs.s13.data(),
+            pb.E, 2 * pb.N, pb.K, data_type_t::s8, false);
+    const std::vector<uint8_t> g2 = ggml_stack(pb.w2.data(), gs.s2.data(), pb.E,
+            pb.K, pb.N, data_type_t::s8, false);
+    da8w8_call ggml(pb);
+    gs.apply(pb, ggml);
+    for (auto *proj : {&ggml.primary, &ggml.secondary}) {
+        proj->weight = proj == &ggml.primary ? g13.data() : g2.data();
+        proj->params.packing.pack_format_b = 1;
+        proj->params.quant_params.wei_scale.buff = nullptr;
+        proj->params.quant_params.wei_scale.dims.clear();
+    }
+    ggml.secondary.weight_is_const = false;
+    EXPECT_NE(ggml.run(pb, got.data()), status_t::success);
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// A GGML layer's projections' own weight cache mode caps N-tile flat
+// parallel as other weights' does: at 0 a call keeps no pack, at 1 it keeps
+// its packs.
+TEST_F(RoutedMoENTileFlatParallel, AGgmlLayersOwnCacheModeCapsIt) {
+    namespace mm = zendnnl::lowoha::matmul;
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+    moe_problem pb;
+    pb.build(8, 256, 96, 8, 2, 0x6b37u);
+    grouped_scales gs;
+    gs.build(pb, 32, 32, false, 0x6b38u);
+    for (std::vector<float> *s : {&gs.s13, &gs.s2}) {
+        for (float &v : *s)
+            v = bf16_to_f32(f32_to_bf16(v));
+    }
+    const std::vector<uint8_t> g13 = ggml_stack(pb.w13.data(), gs.s13.data(),
+            pb.E, 2 * pb.N, pb.K, data_type_t::s8, false);
+    const std::vector<uint8_t> g2 = ggml_stack(pb.w2.data(), gs.s2.data(), pb.E,
+            pb.K, pb.N, data_type_t::s8, false);
+    for (const int32_t own : {0, 1}) {
+        SCOPED_TRACE("weight_cache_type " + std::to_string(own));
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        da8w8_call call(pb);
+        gs.apply(pb, call);
+        for (auto *proj : {&call.primary, &call.secondary}) {
+            proj->weight = proj == &call.primary ? g13.data() : g2.data();
+            proj->params.packing.pack_format_b = 1;
+            proj->params.quant_params.wei_scale.buff = nullptr;
+            proj->params.quant_params.wei_scale.dims.clear();
+            proj->params.weight_cache_type = own;
+        }
+        ntile_flat_parallel_decode_guard guard;
+        std::vector<uint16_t> got(pb.dst.size());
+        poison(got);
+        ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+        EXPECT_EQ(guard.calls(), 1u);
+        if (own == 0) {
+            EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(), 0u);
+        } else {
+            EXPECT_GT(mm::test_api::ntile_flat_parallel_packs(), 0u);
+        }
+        EXPECT_LT(rel_mae(got, reference_moe_grouped(pb, gs)), 3e-3);
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
 }
 
 // A layer's prompt and decode calls share one layer entry and its packs.
@@ -4261,35 +5167,524 @@ TEST_F(RoutedMoENTileFlatParallel, ASecondActivationReusesTheLayersPacks) {
 // anything, rather than running elsewhere; the control row shows the setup is
 // one N-tile flat parallel serves.  Weights a caller may change between calls
 // without a flush are among them.
+// The layer's weights as the caller's native BRGEMM prepacks, one pack per
+// expert (each made by the native reorder, as for the matmul) at the native
+// layout's size apart, write what its raw weights write in decode and prompt
+// calls: N-tile flat parallel reads the packs in place, bit for bit; AUTO
+// runs them on the generic route, one projection at a time, within that
+// route's tolerance of the reference.
+TEST_F(RoutedMoENTileFlatParallel, ReadsNativePrepacksInPlace) {
+    namespace reorder = zendnnl::lowoha::reorder;
+    using zendnnl::lowoha::packed_format;
+    for (const bool algo4 : {true, false})
+        for (const int64_t M : {int64_t {5}, int64_t {130}}) {
+            SCOPED_TRACE(std::string(algo4 ? "ALGO 4" : "AUTO")
+                    + " M=" + std::to_string(M));
+            selector_pin prompt {zendnnl::lowoha::matmul::test_api::
+                                         s_grp_matmul_auto_prompt_algo_override,
+                    algo4 ? 4 : 7};
+            selector_pin decode {zendnnl::lowoha::matmul::test_api::
+                                         s_grp_matmul_auto_decode_algo_override,
+                    algo4 ? 4 : 7};
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            moe_problem pb;
+            pb.build(M, 256, 96, 8, 2, 0x5c00u + static_cast<uint32_t>(M));
+            da8w8_call call(pb);
+            std::vector<uint16_t> raw_out(pb.dst.size(), 0);
+            ASSERT_EQ(call.run(pb, raw_out.data()), status_t::success);
+            // Each expert's [out, in] weight packed by the native reorder, the
+            // packs one after the other.
+            const auto prepack
+                    = [&](const int8_t *w, const int out, const int in,
+                              std::vector<uint8_t> &packs) {
+                reorder::reorder_params_t rp;
+                rp.is_prepack = true;
+                rp.prepack.format_tag.format = packed_format::native_brgemm;
+                rp.prepack.wei_dtype = data_type_t::s8;
+                rp.prepack.src_dtype = data_type_t::s8;
+                rp.prepack.K = in;
+                rp.prepack.N = out;
+                rp.prepack.ldb = in;
+                rp.prepack.transposed = true;
+                const size_t bytes = reorder::weight_prepack_size(rp);
+                packs.assign(bytes * static_cast<size_t>(pb.E), 0);
+                for (int64_t e = 0; e < pb.E; ++e) {
+                    ASSERT_EQ(reorder::reorder_direct(
+                                      w + static_cast<size_t>(e) * out * in,
+                                      packs.data()
+                                              + static_cast<size_t>(e) * bytes,
+                                      rp),
+                            status_t::success);
+                }
+            };
+            std::vector<uint8_t> p13, p2;
+            prepack(pb.w13.data(), static_cast<int>(2 * pb.N),
+                    static_cast<int>(pb.K), p13);
+            prepack(pb.w2.data(), static_cast<int>(pb.K),
+                    static_cast<int>(pb.N), p2);
+            for (auto *proj : {&call.primary, &call.secondary}) {
+                proj->params.mem_format_b = 'r';
+                proj->params.reorder_format.format
+                        = packed_format::native_brgemm;
+            }
+            call.primary.weight = p13.data();
+            call.secondary.weight = p2.data();
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            poison(pb.dst);
+            ASSERT_EQ(call.run(pb, pb.dst.data()), status_t::success);
+            if (algo4) {
+                EXPECT_EQ(pb.dst, raw_out);
+            } else {
+                expect_output_written(pb.dst);
+                EXPECT_LT(rel_mae(pb.dst, reference_moe(pb)), 2e-2);
+            }
+        }
+}
+
+// A layer is keyed by its weights' layout too: raw weights, and then native
+// prepacks of other weights at the same addresses, with the same shapes,
+// strides and scales, are two layers, so the second call reads its prepacks
+// and not the first call's packs.
+TEST_F(RoutedMoENTileFlatParallel, ALayoutChangeAtTheSameAddressesIsANewLayer) {
+    using zendnnl::lowoha::packed_format;
+    namespace reorder = zendnnl::lowoha::reorder;
+    moe_problem pb, other;
+    pb.build(5, 256, 96, 8, 2, 0x5d00u);
+    other.build(5, 256, 96, 8, 2, 0x5d01u);
+    const auto native_rp = [](const int out, const int in) {
+        reorder::reorder_params_t rp;
+        rp.is_prepack = true;
+        rp.prepack.format_tag.format = packed_format::native_brgemm;
+        rp.prepack.wei_dtype = data_type_t::s8;
+        rp.prepack.src_dtype = data_type_t::s8;
+        rp.prepack.K = in;
+        rp.prepack.N = out;
+        rp.prepack.ldb = in;
+        rp.prepack.transposed = true;
+        return rp;
+    };
+    const int N13 = static_cast<int>(2 * pb.N), K = static_cast<int>(pb.K),
+              N = static_cast<int>(pb.N);
+    reorder::reorder_params_t rp13 = native_rp(N13, K), rp2 = native_rp(K, N);
+    // One buffer per projection, an expert's native pack apart, which holds
+    // its raw weight first.
+    const size_t stride13 = reorder::weight_prepack_size(rp13);
+    const size_t stride2 = reorder::weight_prepack_size(rp2);
+    std::vector<uint8_t> buf13(stride13 * pb.E), buf2(stride2 * pb.E);
+    for (int64_t e = 0; e < pb.E; ++e) {
+        std::memcpy(buf13.data() + e * stride13, pb.w13.data() + e * N13 * K,
+                static_cast<size_t>(N13) * K);
+        std::memcpy(buf2.data() + e * stride2, pb.w2.data() + e * K * N,
+                static_cast<size_t>(K) * N);
+    }
+    da8w8_call call(pb);
+    call.primary.weight = buf13.data();
+    call.secondary.weight = buf2.data();
+    call.primary.wei_buffer_capacity_bytes = stride13;
+    call.secondary.wei_buffer_capacity_bytes = stride2;
+    ntile_flat_parallel_decode_guard guard;
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+    std::vector<uint16_t> raw_out(pb.dst.size());
+    ASSERT_EQ(call.run(pb, raw_out.data()), status_t::success);
+
+    // Native prepacks of the other weights over the same bytes, no flush.
+    for (int64_t e = 0; e < pb.E; ++e) {
+        ASSERT_EQ(reorder::reorder_direct(other.w13.data() + e * N13 * K,
+                          buf13.data() + e * stride13, rp13),
+                status_t::success);
+        ASSERT_EQ(reorder::reorder_direct(other.w2.data() + e * K * N,
+                          buf2.data() + e * stride2, rp2),
+                status_t::success);
+    }
+    for (auto *proj : {&call.primary, &call.secondary}) {
+        proj->params.mem_format_b = 'r';
+        proj->params.reorder_format.format = packed_format::native_brgemm;
+    }
+    std::vector<uint16_t> packed_out(pb.dst.size());
+    ASSERT_EQ(call.run(pb, packed_out.data()), status_t::success);
+
+    // The other weights raw, with the first call's scales.
+    da8w8_call reference(pb);
+    reference.primary.weight = other.w13.data();
+    reference.secondary.weight = other.w2.data();
+    std::vector<uint16_t> want(pb.dst.size());
+    ASSERT_EQ(reference.run(pb, want.data()), status_t::success);
+    EXPECT_EQ(guard.calls(), 3u);
+    EXPECT_EQ(packed_out, want);
+    EXPECT_NE(packed_out, raw_out);
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// Every shape the MoE API takes, in decode and prompt calls, into bf16 or f32
+// outputs: W13 with or without a gated activation, with or without W2, each
+// token's slot rows reduced or each slot's row as it is, every expert
+// resident or one not.  N-tile flat parallel serves each, matches the
+// reference (rows unrounded for an f32 output) and writes zeros for a masked
+// slot's row.
+TEST_F(RoutedMoENTileFlatParallel, ServesEveryMoEShape) {
+    namespace mm = zendnnl::lowoha::matmul;
+    for (int shape = 0; shape < 64; ++shape) {
+        const bool gated = (shape & 1) != 0, down = (shape & 2) != 0;
+        const bool reduced = (shape & 4) != 0, resident = (shape & 8) != 0;
+        const int64_t M = (shape & 16) != 0 ? 300 : 5;
+        const bool f32 = (shape & 32) != 0;
+        SCOPED_TRACE(::testing::Message()
+                << (gated ? "gated" : "plain") << (down ? ", W2" : ", no W2")
+                << (reduced ? ", reduced" : ", per slot")
+                << (resident ? "" : ", an expert not resident") << ", M=" << M
+                << (f32 ? ", f32" : ", bf16"));
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        moe_problem pb;
+        pb.build(M, 256, 96, 8, 2, 0x5b0au + static_cast<uint32_t>(shape));
+        pb.unit_gate();
+        if (M > 5) { ASSERT_GT(max_expert_rows(pb), mm::kDecodeMaxM); }
+        da8w8_call call(pb);
+        if (!gated) {
+            call.primary.output_size = static_cast<int>(pb.N);
+            call.primary.params.quant_params.wei_scale.dims = {pb.E, pb.N};
+        }
+        std::vector<int32_t> map(static_cast<size_t>(pb.E));
+        std::iota(map.begin(), map.end(), 0);
+        if (!resident) {
+            map[pb.ids[0]] = -1;
+            call.routing.expert_map = map.data();
+            call.routing.expert_map_size = static_cast<int>(pb.E);
+        }
+        call.routing.reduce_output = reduced;
+        if (f32) {
+            call.primary.params.dtypes.dst = data_type_t::f32;
+            call.secondary.params.dtypes.src = data_type_t::f32;
+            call.secondary.params.dtypes.dst = data_type_t::f32;
+        }
+        const int64_t D = down ? pb.K : pb.N;
+        const size_t count
+                = static_cast<size_t>((reduced ? M : M * pb.topk) * D);
+        std::vector<uint16_t> out(f32 ? 0 : count);
+        std::vector<float> out_f32(
+                f32 ? count : 0, std::numeric_limits<float>::quiet_NaN());
+        ntile_flat_parallel_decode_guard guard;
+        selector_pin prompt(
+                mm::test_api::s_grp_matmul_auto_prompt_algo_override, 4);
+        poison(out);
+        ASSERT_EQ(
+                routed_fused_moe_direct('r', false, pb.src.data(),
+                        static_cast<int>(pb.K), static_cast<int>(M),
+                        static_cast<int>(pb.E), static_cast<int>(pb.topk),
+                        f32 ? static_cast<void *>(out_f32.data()) : out.data(),
+                        static_cast<int>(D), call.primary, call.routing,
+                        down ? &call.secondary : nullptr,
+                        gated ? &call.act : nullptr),
+                status_t::success);
+        EXPECT_EQ(guard.calls(), 1u);
+        const int32_t *const masked = resident ? nullptr : map.data();
+        if (f32) {
+            const std::vector<float> want = reference_moe_values(pb, gated,
+                    down, reduced, masked, 0, nullptr, nullptr, false);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < want.size(); ++i) {
+                ASSERT_FALSE(std::isnan(out_f32[i])) << "output " << i;
+                num += std::fabs(static_cast<double>(out_f32[i]) - want[i]);
+                den += std::fabs(static_cast<double>(want[i]));
+            }
+            EXPECT_LT(num / den, 3e-3);
+        } else {
+            expect_output_written(out);
+            EXPECT_LT(rel_mae(out,
+                              reference_moe_shape(
+                                      pb, gated, down, reduced, masked)),
+                    3e-3);
+        }
+        if (!resident && !reduced) {
+            // Token 0's first slot is the masked expert's: +0.0 throughout.
+            for (int64_t d = 0; d < D; ++d) {
+                uint32_t bits = 0;
+                if (f32) {
+                    std::memcpy(&bits, &out_f32[d], sizeof(bits));
+                } else {
+                    bits = out[d];
+                }
+                ASSERT_EQ(bits, 0u) << "column " << d;
+            }
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// At weight cache mode 0, or on weights that may change between calls, a call
+// packs its experts with rows for itself, in decode and prompt calls, on raw
+// weights and on native prepacks.  After a call that keeps its packs, and
+// other weights at the same addresses without a flush, it writes what a fresh
+// call on the other weights writes, and keeps nothing more.
+TEST_F(RoutedMoENTileFlatParallel, TransientCallsKeepNothing) {
+    namespace mm = zendnnl::lowoha::matmul;
+    namespace reorder = zendnnl::lowoha::reorder;
+    using zendnnl::lowoha::packed_format;
+    for (const bool prepacked : {false, true}) {
+        for (const int64_t M : {int64_t {5}, int64_t {300}}) {
+            moe_problem pb, other;
+            pb.build(M, 256, 96, 8, 2, 0x5b2cu + static_cast<uint32_t>(M));
+            other.build(M, 256, 96, 8, 2, 0x5b3cu + static_cast<uint32_t>(M));
+            pb.unit_gate();
+            const std::vector<int8_t> w13 = pb.w13, w2 = pb.w2;
+            da8w8_call call(pb);
+            std::vector<uint8_t> p13, p2;
+            const auto prepack
+                    = [&](const int8_t *w, const int out, const int in,
+                              std::vector<uint8_t> &packs) {
+                reorder::reorder_params_t rp;
+                rp.is_prepack = true;
+                rp.prepack.format_tag.format = packed_format::native_brgemm;
+                rp.prepack.wei_dtype = data_type_t::s8;
+                rp.prepack.src_dtype = data_type_t::s8;
+                rp.prepack.K = in;
+                rp.prepack.N = out;
+                rp.prepack.ldb = in;
+                rp.prepack.transposed = true;
+                const size_t bytes = reorder::weight_prepack_size(rp);
+                packs.resize(bytes * static_cast<size_t>(pb.E));
+                for (int64_t e = 0; e < pb.E; ++e) {
+                    ASSERT_EQ(reorder::reorder_direct(
+                                      w + static_cast<size_t>(e) * out * in,
+                                      packs.data()
+                                              + static_cast<size_t>(e) * bytes,
+                                      rp),
+                            status_t::success);
+                }
+            };
+            // The weights `from13` and `from2` in the buffers the calls read.
+            const auto load = [&](const std::vector<int8_t> &from13,
+                                      const std::vector<int8_t> &from2) {
+                std::copy(from13.begin(), from13.end(), pb.w13.begin());
+                std::copy(from2.begin(), from2.end(), pb.w2.begin());
+                if (!prepacked) return;
+                prepack(from13.data(), static_cast<int>(2 * pb.N),
+                        static_cast<int>(pb.K), p13);
+                prepack(from2.data(), static_cast<int>(pb.K),
+                        static_cast<int>(pb.N), p2);
+            };
+            ASSERT_NO_FATAL_FAILURE(load(w13, w2));
+            if (prepacked) {
+                for (auto *proj : {&call.primary, &call.secondary}) {
+                    proj->params.mem_format_b = 'r';
+                    proj->params.reorder_format.format
+                            = packed_format::native_brgemm;
+                }
+                call.primary.weight = p13.data();
+                call.secondary.weight = p2.data();
+            }
+            ntile_flat_parallel_decode_guard guard;
+            selector_pin prompt(
+                    mm::test_api::s_grp_matmul_auto_prompt_algo_override, 4);
+            for (const bool constant : {true, false}) {
+                SCOPED_TRACE(::testing::Message()
+                        << (prepacked ? "native prepacks" : "raw weights")
+                        << ", M=" << M
+                        << (constant ? ", weight cache mode 0"
+                                     : ", non-constant weights"));
+                ASSERT_NO_FATAL_FAILURE(load(w13, w2));
+                group_matmul_routed_moe_flush_weight_cache();
+                reset_grp_matmul_caches();
+                std::vector<uint16_t> kept(pb.dst.size());
+                ASSERT_EQ(call.run(pb, kept.data()), status_t::success);
+                const size_t packs = mm::test_api::ntile_flat_parallel_packs();
+                const int live
+                        = mm::test_api::s_ntile_flat_parallel_live_packs.load();
+                ASSERT_GT(packs, 0u);
+                ASSERT_NO_FATAL_FAILURE(load(other.w13, other.w2));
+                std::vector<uint16_t> got(pb.dst.size());
+                {
+                    weight_cache_mode_pin mode(constant ? 0 : 1);
+                    call.primary.weight_is_const = constant;
+                    call.secondary.weight_is_const = constant;
+                    const uint64_t served = guard.calls();
+                    poison(got);
+                    ASSERT_EQ(call.run(pb, got.data()), status_t::success);
+                    EXPECT_EQ(guard.calls(), served + 1);
+                    call.primary.weight_is_const = true;
+                    call.secondary.weight_is_const = true;
+                }
+                EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(), packs);
+                EXPECT_EQ(mm::test_api::s_ntile_flat_parallel_live_packs.load(),
+                        live);
+                group_matmul_routed_moe_flush_weight_cache();
+                reset_grp_matmul_caches();
+                std::vector<uint16_t> want(pb.dst.size());
+                ASSERT_EQ(call.run(pb, want.data()), status_t::success);
+                EXPECT_EQ(got, want);
+                EXPECT_NE(got, kept);
+            }
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// A down projection whose width is not the hidden size, a whole number of
+// pack blocks or not: N-tile flat parallel serves it, reduced or each slot's
+// row, and matches the reference.
+TEST_F(RoutedMoENTileFlatParallel, ServesADownProjectionOfAnyWidth) {
+    for (const int n2 : {160, 100}) {
+        for (const bool reduced : {true, false}) {
+            SCOPED_TRACE(::testing::Message()
+                    << "W2 width " << n2
+                    << (reduced ? ", reduced" : ", per slot"));
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            moe_problem pb;
+            pb.build(5, 256, 96, 8, 2, 0x5b2bu);
+            pb.unit_gate();
+            da8w8_call call(pb);
+            call.secondary.output_size = n2;
+            call.secondary.params.quant_params.wei_scale.dims = {pb.E, n2};
+            call.routing.reduce_output = reduced;
+            std::vector<uint16_t> out(static_cast<size_t>(
+                    (reduced ? pb.M : pb.M * pb.topk) * n2));
+            ntile_flat_parallel_decode_guard guard;
+            poison(out);
+            ASSERT_EQ(routed_fused_moe_direct('r', false, pb.src.data(),
+                              static_cast<int>(pb.K), static_cast<int>(pb.M),
+                              static_cast<int>(pb.E), static_cast<int>(pb.topk),
+                              out.data(), n2, call.primary, call.routing,
+                              &call.secondary, &call.act),
+                    status_t::success);
+            EXPECT_EQ(guard.calls(), 1u);
+            expect_output_written(out);
+            EXPECT_LT(rel_mae(out,
+                              reference_moe_shape(
+                                      pb, true, true, reduced, nullptr, n2)),
+                    3e-3);
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// A call none of whose slots names a resident expert, as an expert-parallel
+// rank sees: N-tile flat parallel serves it and writes zeros, reduced or each
+// slot's row, with or without W2.
+// Biases on W13 and W2 of every layer shape: W13 gated or plain, with a W2
+// of the hidden size, a narrower W2 or none.  Each expert's bias rows are
+// its own, so a wrong row stride shows on every expert past the first.
+TEST_F(RoutedMoENTileFlatParallel, BiasesFollowEveryLayerShape) {
+    for (int shape = 0; shape < 8; ++shape) {
+        const bool gated = (shape & 1) != 0, down = (shape & 2) != 0;
+        const bool narrow = (shape & 4) != 0;
+        if (narrow && !down) continue;
+        SCOPED_TRACE(::testing::Message()
+                << (gated ? "gated" : "plain")
+                << (down ? (narrow ? ", narrow W2" : ", W2") : ", no W2"));
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        moe_problem pb;
+        pb.build(6, 256, 96, 8, 2, 0x5b2du + static_cast<uint32_t>(shape));
+        pb.unit_gate();
+        da8w8_call call(pb);
+        const int64_t N13 = gated ? 2 * pb.N : pb.N;
+        const int n2 = narrow ? 160 : static_cast<int>(pb.K);
+        if (!gated) {
+            call.primary.output_size = static_cast<int>(pb.N);
+            call.primary.params.quant_params.wei_scale.dims = {pb.E, pb.N};
+        }
+        if (narrow) {
+            call.secondary.output_size = n2;
+            call.secondary.params.quant_params.wei_scale.dims = {pb.E, n2};
+        }
+        std::mt19937 rng(0x5b2eu + static_cast<uint32_t>(shape));
+        std::uniform_real_distribution<float> unit(-0.5f, 0.5f);
+        std::vector<float> b13(static_cast<size_t>(pb.E * N13));
+        std::vector<float> b2(static_cast<size_t>(pb.E * n2));
+        for (auto *b : {&b13, &b2}) {
+            for (float &v : *b) {
+                v = unit(rng);
+            }
+        }
+        call.primary.bias = b13.data();
+        call.primary.params.dtypes.bias = data_type_t::f32;
+        call.secondary.bias = b2.data();
+        call.secondary.params.dtypes.bias = data_type_t::f32;
+        const int64_t D = down ? n2 : pb.N;
+        std::vector<uint16_t> out(static_cast<size_t>(pb.M * D));
+        ntile_flat_parallel_decode_guard guard;
+        poison(out);
+        ASSERT_EQ(routed_fused_moe_direct('r', false, pb.src.data(),
+                          static_cast<int>(pb.K), static_cast<int>(pb.M),
+                          static_cast<int>(pb.E), static_cast<int>(pb.topk),
+                          out.data(), static_cast<int>(D), call.primary,
+                          call.routing, down ? &call.secondary : nullptr,
+                          gated ? &call.act : nullptr),
+                status_t::success);
+        EXPECT_EQ(guard.calls(), 1u);
+        expect_output_written(out);
+        EXPECT_LT(rel_mae(out,
+                          reference_moe_shape(pb, gated, down, true, nullptr,
+                                  n2, b13.data(), down ? b2.data() : nullptr)),
+                3e-3);
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+TEST_F(RoutedMoENTileFlatParallel, ACallWithNoResidentExpertWritesZeros) {
+    for (const bool down : {true, false}) {
+        for (const bool reduced : {true, false}) {
+            SCOPED_TRACE(std::string(down ? "W2" : "no W2")
+                    + (reduced ? ", reduced" : ", per slot"));
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            moe_problem pb;
+            pb.build(5, 256, 96, 8, 2, 0x5b2au);
+            // Experts 0-3 are this rank's; every slot names one of 4-7.
+            for (int32_t &id : pb.ids) {
+                id = 4 + id % 4;
+            }
+            da8w8_call call(pb);
+            std::vector<int32_t> map(8, -1);
+            std::iota(map.begin(), map.begin() + 4, 0);
+            call.routing.expert_map = map.data();
+            call.routing.expert_map_size = 8;
+            call.routing.reduce_output = reduced;
+            const int64_t D = down ? pb.K : pb.N;
+            std::vector<uint16_t> out(
+                    static_cast<size_t>((reduced ? pb.M : pb.M * pb.topk) * D));
+            ntile_flat_parallel_decode_guard guard;
+            poison(out);
+            ASSERT_EQ(routed_fused_moe_direct('r', false, pb.src.data(),
+                              static_cast<int>(pb.K), static_cast<int>(pb.M),
+                              static_cast<int>(pb.E), static_cast<int>(pb.topk),
+                              out.data(), static_cast<int>(D), call.primary,
+                              call.routing, down ? &call.secondary : nullptr,
+                              &call.act),
+                    status_t::success);
+            EXPECT_EQ(guard.calls(), 1u);
+            EXPECT_EQ(out, std::vector<uint16_t>(out.size(), 0));
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
 TEST_F(RoutedMoENTileFlatParallel, CallsItCannotServeFail) {
     const auto unchanged = [](da8w8_call &) {};
-    const auto non_constant = [](da8w8_call &c) {
-        c.primary.weight_is_const = false;
-        c.secondary.weight_is_const = false;
-    };
     const auto scale_dims = [](const std::vector<int64_t> &dims) {
         return [dims](da8w8_call &c) {
             c.primary.params.quant_params.wei_scale.dims = dims;
             c.secondary.params.quant_params.wei_scale.dims = dims;
         };
     };
-    float output_scale = 2.0f;
-    const auto destination_scale = [&output_scale](da8w8_call &c) {
+    std::vector<float> output_scales(128, 2.0f);
+    const auto channel_scales = [&output_scales](da8w8_call &c) {
         auto &s = c.secondary.params.quant_params.dst_scale;
-        s.buff = &output_scale;
+        s.buff = output_scales.data();
         s.dt = data_type_t::f32;
-        s.dims = {1};
-    };
-    std::vector<int32_t> map(8);
-    const auto non_resident = [&map](da8w8_call &c) {
-        for (int e = 0; e < 8; ++e) {
-            map[e] = e;
-        }
-        map[c.routing.topk_ids[0]] = -1;
-        c.routing.expert_map = map.data();
-        c.routing.expert_map_size = 8;
+        s.dims = {static_cast<int64_t>(output_scales.size())};
     };
     int32_t zero_point = 1;
+    const auto destination_zero_point = [&zero_point](da8w8_call &c) {
+        auto &zp = c.secondary.params.quant_params.dst_zp;
+        zp.buff = &zero_point;
+        zp.dt = data_type_t::s32;
+        zp.dims = {1};
+    };
     const auto weight_zero_point = [&zero_point](da8w8_call &c) {
         auto &zp = c.primary.params.quant_params.wei_zp;
         zp.buff = &zero_point;
@@ -4303,31 +5698,38 @@ TEST_F(RoutedMoENTileFlatParallel, CallsItCannotServeFail) {
     };
     struct unserved_case {
         const char *name;
-        int cache_mode;
         std::function<void(da8w8_call &)> edit;
         char layout = 'r';
         bool trans_src = false;
     };
     const unserved_case cases[] = {
-            {"control", 1, unchanged},
-            {"non-constant weights", 1, non_constant},
-            {"one weight scale per expert", 1, scale_dims({8, 1})},
-            {"one weight scale per tensor", 1, scale_dims({1})},
-            {"destination scale", 1, destination_scale},
-            {"weight cache mode 0", 0, unchanged},
-            {"non-resident expert", 1, non_resident},
-            {"unreduced output", 1,
-                    [](da8w8_call &c) { c.routing.reduce_output = false; }},
-            {"column-major source", 1, unchanged, 'c'},
-            {"transposed source", 1, unchanged, 'r', true},
-            {"alpha", 1, [](da8w8_call &c) { c.primary.alpha = 2.0f; }},
-            {"weight zero point", 1, weight_zero_point},
-            {"post-op", 1, post_op},
-            {"a compute type other than the kernels' s8", 1,
+            {"control", unchanged},
+            {"one weight scale per expert", scale_dims({8, 1})},
+            {"one weight scale per tensor", scale_dims({1})},
+            {"a destination scale per channel", channel_scales},
+            {"a destination zero point without a scale",
+                    destination_zero_point},
+            {"column-major source", unchanged, 'c'},
+            {"transposed source", unchanged, 'r', true},
+            {"alpha", [](da8w8_call &c) { c.primary.alpha = 2.0f; }},
+            {"weight zero point", weight_zero_point},
+            {"post-op", post_op},
+            {"a compute type other than the kernels' s8",
                     [](da8w8_call &c) {
         c.primary.params.dtypes.compute = data_type_t::bf16;
         c.secondary.params.dtypes.compute = data_type_t::bf16;
     }},
+            {"an f32 W13 output with a 16-bit W2 output",
+                    [](da8w8_call &c) {
+        c.primary.params.dtypes.dst = data_type_t::f32;
+        c.secondary.params.dtypes.src = data_type_t::f32;
+    }},
+            {"a 16-bit W13 output with an f32 W2 output",
+                    [](da8w8_call &c) {
+        c.secondary.params.dtypes.dst = data_type_t::f32;
+    }},
+            {"a reordered token source",
+                    [](da8w8_call &c) { c.primary.params.mem_format_a = 'r'; }},
     };
     for (const unserved_case &c : cases) {
         SCOPED_TRACE(c.name);
@@ -4336,12 +5738,14 @@ TEST_F(RoutedMoENTileFlatParallel, CallsItCannotServeFail) {
         reset_grp_matmul_caches();
         moe_problem pb;
         pb.build(8, 128, 64, 8, 2, 0x5b06u);
+        ASSERT_EQ(2 * pb.N, pb.K);
         da8w8_call call(pb);
         c.edit(call);
         ntile_flat_parallel_decode_guard guard;
-        weight_cache_mode_pin mode(c.cache_mode);
-        // Room for an unreduced output's row per routed slot.
-        std::vector<uint16_t> out(pb.dst.size() * pb.topk);
+        // Room for the output type the call declares.
+        const size_t halves
+                = call.secondary.params.dtypes.dst == data_type_t::f32 ? 2 : 1;
+        std::vector<uint16_t> out(pb.dst.size() * halves);
         poison(out);
         const std::vector<uint16_t> untouched = out;
         const status_t status = routed_fused_moe_direct(c.layout, c.trans_src,
@@ -4349,7 +5753,6 @@ TEST_F(RoutedMoENTileFlatParallel, CallsItCannotServeFail) {
                 static_cast<int>(pb.E), static_cast<int>(pb.topk), out.data(),
                 static_cast<int>(pb.K), call.primary, call.routing,
                 &call.secondary, &call.act);
-        out.resize(pb.dst.size() * (control ? 1 : pb.topk));
         EXPECT_EQ(guard.calls(), control ? 1u : 0u);
         if (control) {
             EXPECT_EQ(status, status_t::success);
@@ -4359,26 +5762,36 @@ TEST_F(RoutedMoENTileFlatParallel, CallsItCannotServeFail) {
             EXPECT_EQ(out, untouched);
         }
     }
+    group_matmul_routed_moe_flush_weight_cache();
+}
 
-    // W13 without an activation: its output is W2's input.
-    SCOPED_TRACE("no gated activation");
+// The MoE API resolves an `any`-tagged prepack under the configured MatMul
+// algorithm: under AOCL-DLP (ZENDNNL_MATMUL_ALGO=1) the tag names an AOCL pack,
+// which the API does not slice, so the call fails before any route runs.
+TEST(RoutedMoEApi, AnAnyPrepackUnderAoclDlpIsRefused) {
+    struct algo_pin {
+        zendnnl::common::matmul_config_t &config
+                = zendnnl::common::matmul_config_t::instance();
+        const int32_t previous = config.get_algo();
+        algo_pin() { config.set_algo(1); }
+        ~algo_pin() { config.set_algo(previous); }
+    } pin;
     moe_problem pb;
-    pb.build(8, 128, 64, 8, 2, 0x5b06u);
+    pb.build(8, 128, 64, 8, 2, 0x5b32u);
     da8w8_call call(pb);
-    call.primary.output_size /= 2;
-    ntile_flat_parallel_decode_guard guard;
+    // Room for the weights read as native packs, should the tag resolve so.
+    std::vector<int8_t> w13(4 * pb.w13.size(), 0), w2(4 * pb.w2.size(), 0);
+    call.primary.weight = w13.data();
+    call.secondary.weight = w2.data();
+    for (auto *p : {&call.primary, &call.secondary}) {
+        p->params.mem_format_b = 'r';
+        p->params.reorder_format.format = zendnnl::lowoha::packed_format::any;
+    }
     std::vector<uint16_t> out(pb.dst.size());
     poison(out);
     const std::vector<uint16_t> untouched = out;
-    EXPECT_EQ(routed_fused_moe_direct('r', false, pb.src.data(),
-                      static_cast<int>(pb.K), static_cast<int>(pb.M),
-                      static_cast<int>(pb.E), static_cast<int>(pb.topk),
-                      out.data(), static_cast<int>(pb.K), call.primary,
-                      call.routing, &call.secondary, nullptr),
-            status_t::unimplemented);
-    EXPECT_EQ(guard.calls(), 0u);
+    EXPECT_EQ(call.run(pb, out.data()), status_t::unimplemented);
     EXPECT_EQ(out, untouched);
-    group_matmul_routed_moe_flush_weight_cache();
 }
 
 // Packing a layer warms no other weight layout: no AOCL-DLP or custom-kernel
@@ -4532,6 +5945,10 @@ struct half_moe_problem {
     std::vector<float> weights;
     /// The problem whose `w13` and `w2` the calls read, when not this one.
     half_moe_problem *weights_owner = nullptr;
+    /// Edits the gate/up and down projections before each call, when set.
+    std::function<void(
+            group_matmul_projection_params &, group_matmul_projection_params &)>
+            edit;
     /// `[E, 2N]` and `[E, K]` biases in the problem's type; none when empty.
     std::vector<uint16_t> b13, b2;
 
@@ -4629,6 +6046,7 @@ struct half_moe_problem {
             p->bias = b->data();
             p->params.dtypes.bias = dt;
         }
+        if (edit) edit(primary, secondary);
         group_matmul_routing_params routing;
         routing.topk_ids = ids.data();
         routing.topk_weights = weights.data();
@@ -4649,6 +6067,37 @@ struct half_moe_problem {
         return routed_fused_moe_direct('r', false,
                 padded.empty() ? src.data() : padded.data(), src_ld, M, E, topk,
                 out.data(), out_ld, primary, routing, &secondary, &gated);
+    }
+
+    /// `run` into an f32 output: W13 writes f32 rows, which W2 reads.
+    status_t run_f32(std::vector<float> &out, int num_threads = 8) {
+        using zendnnl::lowoha::matmul::grp_matmul_gated_act_params;
+        const auto projection = [&](std::vector<uint16_t> &w, int n, int k,
+                                        data_type_t src_dt) {
+            group_matmul_projection_params p;
+            p.output_size = n;
+            p.input_size = k;
+            p.weight = w.data();
+            p.ldb = k;
+            p.params.dtypes.src = src_dt;
+            p.params.dtypes.wei = dt;
+            p.params.dtypes.dst = data_type_t::f32;
+            p.params.num_threads = num_threads;
+            return p;
+        };
+        half_moe_problem &owner
+                = weights_owner != nullptr ? *weights_owner : *this;
+        auto primary = projection(owner.w13, 2 * N, K, dt);
+        auto secondary = projection(owner.w2, K, N, data_type_t::f32);
+        group_matmul_routing_params routing;
+        routing.topk_ids = ids.data();
+        routing.topk_weights = weights.data();
+        grp_matmul_gated_act_params gated;
+        gated.act = act;
+        out.assign(static_cast<size_t>(M) * K,
+                std::numeric_limits<float>::quiet_NaN());
+        return routed_fused_moe_direct('r', false, src.data(), K, M, E, topk,
+                out.data(), K, primary, routing, &secondary, &gated);
     }
 
     /// Relative mean absolute error of `got` against `want`.
@@ -4924,6 +6373,298 @@ TEST_F(RoutedMoENTileFlatParallel, Bf16AndFp16PromptCallsMatchTheReference) {
 // At weight cache mode 2 a 16-bit prompt would pack the layer in place; while
 // N-tile flat parallel owns the decode, the prompt leaves the weights raw for
 // it to pack.  Whichever phase runs first, both stay correct.
+// An f32 output of DA8W8, BF16 and FP16 layers, in decode and prompt calls:
+// W13 writes f32 rows, which W2 reads quantized or converted to its own type,
+// and the reduce sums f32 rows.  N-tile flat parallel's f32 output matches the
+// f32 reference (DA8W8), and its 16-bit output of the same call to the
+// latter's rounding.
+TEST_F(RoutedMoENTileFlatParallel, ServesAnF32Output) {
+    namespace mm = zendnnl::lowoha::matmul;
+    const auto rel_mae_f32
+            = [](const std::vector<float> &got,
+                      const std::vector<uint16_t> &want, const auto &to_f32) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            const double w = to_f32(want[i]);
+            num += std::fabs(static_cast<double>(got[i]) - w);
+            den += std::fabs(w);
+        }
+        return den > 0.0 ? num / den : num;
+    };
+    for (const int64_t M : {int64_t {5}, int64_t {300}}) {
+        SCOPED_TRACE(::testing::Message() << "M=" << M);
+        ntile_flat_parallel_decode_guard guard;
+        selector_pin prompt(
+                mm::test_api::s_grp_matmul_auto_prompt_algo_override, 4);
+        {
+            SCOPED_TRACE("DA8W8");
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            moe_problem pb;
+            pb.build(M, 256, 96, 8, 2, 0x5b2fu);
+            pb.unit_gate();
+            da8w8_call call(pb);
+            std::vector<uint16_t> want(pb.dst.size());
+            ASSERT_EQ(call.run(pb, want.data()), status_t::success);
+            call.primary.params.dtypes.dst = data_type_t::f32;
+            call.secondary.params.dtypes.src = data_type_t::f32;
+            call.secondary.params.dtypes.dst = data_type_t::f32;
+            std::vector<float> got(
+                    pb.dst.size(), std::numeric_limits<float>::quiet_NaN());
+            const uint64_t served = guard.calls();
+            ASSERT_EQ(routed_fused_moe_direct('r', false, pb.src.data(),
+                              static_cast<int>(pb.K), static_cast<int>(pb.M),
+                              static_cast<int>(pb.E), static_cast<int>(pb.topk),
+                              got.data(), static_cast<int>(pb.K), call.primary,
+                              call.routing, &call.secondary, &call.act),
+                    status_t::success);
+            EXPECT_EQ(guard.calls(), served + 1);
+            const std::vector<float> ref = reference_moe_values(
+                    pb, true, true, true, nullptr, 0, nullptr, nullptr, false);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                num += std::fabs(static_cast<double>(got[i]) - ref[i]);
+                den += std::fabs(static_cast<double>(ref[i]));
+            }
+            EXPECT_LT(num / den, 3e-3);
+            // The 16-bit output keeps W13's rows in bf16, which W2's
+            // quantization then reads: some s8 inputs move by one step.
+            EXPECT_LT(rel_mae_f32(got, want, bf16_to_f32), 1e-2);
+        }
+        for (const data_type_t dt : served_half_types()) {
+            SCOPED_TRACE(half_name(dt));
+            group_matmul_routed_moe_flush_weight_cache();
+            reset_grp_matmul_caches();
+            half_moe_problem pb;
+            pb.build(dt, M, 256, 128, 4, 2, 0x5b30u);
+            std::vector<uint16_t> want;
+            ASSERT_EQ(pb.run(want), status_t::success);
+            std::vector<float> got;
+            const uint64_t served = guard.calls();
+            ASSERT_EQ(pb.run_f32(got), status_t::success);
+            EXPECT_EQ(guard.calls(), served + 1);
+            EXPECT_LT(rel_mae_f32(got, want,
+                              [&pb](const uint16_t v) { return pb.to_f32(v); }),
+                    5e-3);
+        }
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// F32 token rows of a BF16 or FP16 layer, whose kernels read the rows as they
+// are, and a destination scale of one, which only quantized layers take: N-tile
+// flat parallel fails the call before writing anything.
+TEST_F(RoutedMoENTileFlatParallel, Bf16AndFp16RefuseF32TokensAndDstScales) {
+    SKIP_WITHOUT_HALF_CUSTOM_KERNEL();
+    weight_cache_mode_pin cache_mode(1);
+    float output_scale = 0.5f;
+    using edit_t = std::function<void(group_matmul_projection_params &,
+            group_matmul_projection_params &)>;
+    const std::pair<const char *, edit_t> edits[]
+            = {{"f32 token rows",
+                       [](group_matmul_projection_params &w13,
+                               group_matmul_projection_params &) {
+        w13.params.dtypes.src = data_type_t::f32;
+    }},
+                    {"a destination scale",
+                            [&output_scale](group_matmul_projection_params &,
+                                    group_matmul_projection_params &w2) {
+        auto &s = w2.params.quant_params.dst_scale;
+        s.buff = &output_scale;
+        s.dt = data_type_t::f32;
+        s.dims = {1};
+    }}};
+    for (const data_type_t dt : served_half_types()) {
+        for (const auto &edit : edits) {
+            SCOPED_TRACE(std::string(half_name(dt)) + " " + edit.first);
+            reset_grp_matmul_caches();
+            half_moe_problem pb;
+            pb.build(dt, 8, 256, 128, 4, 2, 0x6c20u);
+            // Room for the rows read as f32.
+            pb.src.resize(pb.src.size() * 2);
+            pb.edit = edit.second;
+            ntile_flat_parallel_decode_guard guard;
+            std::vector<uint16_t> out;
+            EXPECT_EQ(pb.run(out), status_t::unimplemented);
+            EXPECT_EQ(guard.calls(), 0u);
+            EXPECT_EQ(std::count(out.begin(), out.end(), kOutputPoison),
+                    static_cast<std::ptrdiff_t>(out.size()))
+                    << "the refused call wrote its output";
+            group_matmul_routed_moe_flush_weight_cache();
+        }
+    }
+}
+
+// At weight cache mode 2, while N-tile flat parallel owns both phases, under
+// the process-wide blocked native BRGEMM, a routed call writes the native
+// images of a BF16 layer's weights into their buffers and reads them there:
+// each expert's buffer holds the native packer's image of its weight, and
+// the call writes what a call at mode 1 writes, as does a call after the
+// routed flush.  Under another matmul algorithm, or while N-tile flat
+// parallel owns the decode alone, the weights stay raw.
+TEST_F(RoutedMoENTileFlatParallel, WritesNativeImagesInPlaceAtCacheMode2) {
+    namespace mm = zendnnl::lowoha::matmul;
+    namespace nv = zendnnl::lowoha::matmul::native;
+    // An expert's weight `[Nout, Kin]`, Kin apart, as the native packer
+    // writes its image.
+    const auto image_of = [](const uint16_t *w, const int Kin, const int Nout) {
+        std::vector<uint16_t> image(
+                nv::native_packed_bytes(data_type_t::bf16, Kin, Nout, 32) / 2);
+        EXPECT_EQ(nv::native_pack_weight(data_type_t::bf16, w, Kin, Nout, Kin,
+                          32, true, image.data(), 1),
+                status_t::success);
+        return image;
+    };
+    struct setting_t {
+        const char *name;
+        bool both, blocked;
+    };
+    for (const setting_t st :
+            {setting_t {"both phases, blocked native BRGEMM", true, true},
+                    setting_t {"both phases", true, false},
+                    setting_t {"the decode alone", false, true}}) {
+        SCOPED_TRACE(st.name);
+        group_matmul_routed_moe_flush_weight_cache();
+        reset_grp_matmul_caches();
+        ntile_flat_parallel_decode_guard guard;
+        selector_pin prompt(
+                mm::test_api::s_grp_matmul_auto_prompt_algo_override,
+                st.both ? 4 : 7);
+        // The blocked native BRGEMM, or another matmul algorithm whatever the
+        // environment sets.
+        const native_brgemm_test::algo_pin_t backend(st.blocked
+                        ? zendnnl::common::matmul_algo_t::native_brgemm_blocked
+                        : zendnnl::common::matmul_algo_t::aocl_dlp_blocked);
+        half_moe_problem pb;
+        pb.build(data_type_t::bf16, 8, 256, 128, 4, 2, 0x5b33u);
+        const std::vector<uint16_t> raw13 = pb.w13, raw2 = pb.w2;
+        std::vector<uint16_t> want, got;
+        ASSERT_EQ(pb.run(want), status_t::success);
+        group_matmul_routed_moe_flush_weight_cache();
+        weight_cache_mode_pin mode2(2);
+        ASSERT_EQ(pb.run(got), status_t::success);
+        EXPECT_EQ(got, want);
+        EXPECT_EQ(guard.calls(), 2u);
+        if (!(st.both && st.blocked)) {
+            EXPECT_TRUE(pb.w13 == raw13 && pb.w2 == raw2)
+                    << "a call wrote the weights in place";
+            continue;
+        }
+        const size_t n13 = static_cast<size_t>(2 * pb.N) * pb.K;
+        const size_t n2 = static_cast<size_t>(pb.K) * pb.N;
+        for (int e = 0; e < pb.E; ++e) {
+            SCOPED_TRACE("expert " + std::to_string(e));
+            EXPECT_TRUE(std::equal(pb.w13.begin() + e * n13,
+                    pb.w13.begin() + (e + 1) * n13,
+                    image_of(raw13.data() + e * n13, pb.K, 2 * pb.N).begin()));
+            EXPECT_TRUE(std::equal(pb.w2.begin() + e * n2,
+                    pb.w2.begin() + (e + 1) * n2,
+                    image_of(raw2.data() + e * n2, pb.N, pb.K).begin()));
+        }
+        group_matmul_routed_moe_flush_weight_cache();
+        ASSERT_EQ(pb.run(got), status_t::success);
+        EXPECT_EQ(got, want);
+    }
+    group_matmul_routed_moe_flush_weight_cache();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a
+// routed layer of raw gate/up weights and native-prepacked down weights
+// writes no image into the raw weights, whose buffers the overlap check does
+// not compare with the prepacks': it packs them out of place and writes what
+// the call on raw weights writes.
+TEST_F(RoutedMoENTileFlatParallel,
+        ALayerOfRawAndNativeProjectionsWritesNoImage) {
+    namespace mm = zendnnl::lowoha::matmul;
+    namespace reorder = zendnnl::lowoha::reorder;
+    using zendnnl::lowoha::packed_format;
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+    ntile_flat_parallel_decode_guard guard;
+    selector_pin prompt(
+            mm::test_api::s_grp_matmul_auto_prompt_algo_override, 4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    half_moe_problem pb;
+    pb.build(data_type_t::bf16, 8, 256, 128, 4, 2, 0x7c51u);
+    std::vector<uint16_t> want, got;
+    ASSERT_EQ(pb.run(want), status_t::success);
+    // Each expert's `[K, N]` down weight packed by the native reorder.
+    reorder::reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.prepack.format_tag.format = packed_format::native_brgemm;
+    rp.prepack.wei_dtype = data_type_t::bf16;
+    rp.prepack.src_dtype = data_type_t::bf16;
+    rp.prepack.K = pb.N;
+    rp.prepack.N = pb.K;
+    rp.prepack.ldb = pb.N;
+    rp.prepack.transposed = true;
+    const size_t bytes = reorder::weight_prepack_size(rp);
+    std::vector<uint8_t> p2(bytes * static_cast<size_t>(pb.E));
+    for (int e = 0; e < pb.E; ++e) {
+        ASSERT_EQ(reorder::reorder_direct(
+                          pb.w2.data() + static_cast<size_t>(e) * pb.K * pb.N,
+                          p2.data() + static_cast<size_t>(e) * bytes, rp),
+                status_t::success);
+    }
+    pb.edit = [&p2](group_matmul_projection_params &,
+                      group_matmul_projection_params &down) {
+        down.weight = p2.data();
+        down.params.mem_format_b = 'r';
+        down.params.reorder_format.format = packed_format::native_brgemm;
+    };
+    const std::vector<uint16_t> w13 = pb.w13;
+    group_matmul_routed_moe_flush_weight_cache();
+    weight_cache_mode_pin mode2(2);
+    ASSERT_EQ(pb.run(got), status_t::success);
+    EXPECT_EQ(got, want);
+    EXPECT_EQ(guard.calls(), 2u);
+    EXPECT_TRUE(pb.w13 == w13) << "a call wrote the raw gate/up weights";
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a
+// routed call that finds the last expert's down weight rewritten into
+// another layout is refused before it writes any weight or output: every
+// gate/up weight and every other down weight keeps its raw bytes.
+TEST_F(RoutedMoENTileFlatParallel, ARefusedCallWritesNoWeight) {
+    namespace mm = zendnnl::lowoha::matmul;
+    namespace nv = zendnnl::lowoha::matmul::native;
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+    ntile_flat_parallel_decode_guard guard;
+    selector_pin prompt(
+            mm::test_api::s_grp_matmul_auto_prompt_algo_override, 4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    weight_cache_mode_pin mode2(2);
+    half_moe_problem pb;
+    pb.build(data_type_t::bf16, 8, 256, 128, 4, 2, 0x6b41u);
+    // The last expert's `[K, N]` down weight rewritten as the native image of
+    // `[N, K]` rows.
+    const size_t n2 = static_cast<size_t>(pb.K) * pb.N;
+    nv::native_raw_weight_t r;
+    r.wei_dt = data_type_t::bf16;
+    r.weight = pb.w2.data() + (pb.E - 1) * n2;
+    r.K = pb.N;
+    r.N = pb.K;
+    r.ldb = pb.K;
+    r.transB = false;
+    r.pack_nr = 32;
+    nv::native_layout_t layout;
+    ASSERT_EQ(nv::get_native_layout(r, 2, 0, 4, layout), status_t::success);
+    ASSERT_EQ(layout.data, r.weight);
+    const std::vector<uint16_t> w13 = pb.w13, w2 = pb.w2;
+    std::vector<uint16_t> got;
+    EXPECT_EQ(pb.run(got), status_t::unimplemented);
+    EXPECT_EQ(guard.calls(), 0u);
+    EXPECT_TRUE(pb.w13 == w13) << "the refused call wrote a gate/up weight";
+    EXPECT_TRUE(pb.w2 == w2) << "the refused call wrote a down weight";
+    group_matmul_routed_moe_flush_weight_cache();
+    reset_grp_matmul_caches();
+}
+
 TEST_F(RoutedMoENTileFlatParallel, Bf16AndFp16PhasesShareAWeightCache2Layer) {
     SKIP_WITHOUT_HALF_CUSTOM_KERNEL();
     // A global pin of 3 holds the prompt on ALGO 3 while decode requests 4.

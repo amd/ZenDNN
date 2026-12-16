@@ -16,8 +16,9 @@
 
 /// Source rows as the kernels read them.  `source_spec` says what one
 /// projection's kernels read: the caller's rows, or Op1's, as they are (a
-/// 16-bit format), or s8 rows the call makes, from bf16 rows or the caller's
-/// s8 rows, with their scales, XOR-ed with 0x80 for the u8-source kernels.
+/// 16-bit format), or s8 rows the call makes, from bf16 or f32 rows or the
+/// caller's s8 rows, with their scales (which may carry a destination scale),
+/// XOR-ed with 0x80 for the u8-source kernels.
 /// `source_rows` holds the rows a call makes in the scratch, and the
 /// functions below make and move them, so the API fronts and the engine never
 /// handle a row's parts themselves.  A format whose kernels read more about
@@ -28,6 +29,7 @@
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_SOURCE_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_ENGINE_SOURCE_HPP
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +47,11 @@ namespace detail {
 struct source_spec {
     /// s8 rows the call makes in the scratch, else the rows as they are.
     bool s8 = false;
+    /// 16-bit rows the call makes in the scratch from f32 ones (W2's, from
+    /// Op1's rows of an f32 output).
+    bool convert = false;
+    /// The 16-bit rows are f16, not bf16.
+    bool f16 = false;
     /// Scales per s8 row: one, or one per weight scale group.
     int groups = 1;
     /// The s8 rows are XOR-ed with 0x80, as the u8-source kernels read them.
@@ -53,6 +60,8 @@ struct source_spec {
     int elem = 2;
 
     size_t elem_bytes() const { return static_cast<size_t>(elem); }
+    /// The call makes the rows in the scratch.
+    bool made() const { return s8 || convert; }
 };
 
 /// The source of a projection over `layout` planned as `plan`.
@@ -128,6 +137,39 @@ inline void flip_to_u8(uint8_t *bytes, const int n) {
 /// single row on the calling thread, but may fork a team for several.
 void quantize_row(const source_spec &spec, const uint16_t *in, int len,
         source_rows &out, int r);
+
+/// `quantize_row` from the f32 row `in`.
+void quantize_row(const source_spec &spec, const float *in, int len,
+        source_rows &out, int r);
+
+/// 16-bit row `r` of `out` (bf16, or f16 with `spec.f16`) from the f32 row
+/// `in` of `len` values.
+void convert_row(const source_spec &spec, const float *in, int len,
+        source_rows &out, int r);
+
+/// Row `r` of `out`, which the call makes (`spec.made()`), from Op1's row
+/// `in` of `len` values, f32 with `in_f32`, else bf16.
+inline void make_row(const source_spec &spec, const void *in, const bool in_f32,
+        const int len, source_rows &out, const int r) {
+    if (!spec.s8) {
+        // A 16-bit source is made only from f32 rows (`convert`).
+        assert(in_f32);
+        convert_row(spec, static_cast<const float *>(in), len, out, r);
+    } else if (in_f32) {
+        quantize_row(spec, static_cast<const float *>(in), len, out, r);
+    } else {
+        quantize_row(spec, static_cast<const uint16_t *>(in), len, out, r);
+    }
+}
+
+/// Multiplies s8 row `r`'s scales by `by`: a destination scale, which the
+/// kernels then apply with them.
+inline void scale_row(const source_spec &spec, source_rows &rows, const int r,
+        const float by) {
+    float *const scales = rows.row_scales(spec, r);
+    for (int i = 0; i < spec.groups; ++i)
+        scales[i] *= by;
+}
 
 /// s8 row `r` of `out` from the caller's s8 row `in` of `len` values, whose
 /// scales the caller gives, XOR-ed with 0x80 when `spec.u8`.

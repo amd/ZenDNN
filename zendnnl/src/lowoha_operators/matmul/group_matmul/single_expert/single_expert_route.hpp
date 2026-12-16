@@ -172,6 +172,23 @@ inline bool custom_kernel_cross_phase_weight_candidate(
     return bf16_route || int8_route || f16_route;
 }
 
+/// group_matmul_direct for the one-operation group matmul_direct forwards
+/// (an MXFP4 call, a gated activation, a wide-N projection): a dense matmul,
+/// which N-tile flat parallel neither takes nor caps, whatever its request.
+/// Not in the installed header: another caller would skip N-tile flat
+/// parallel's routing and weight cache cap.
+status_t group_matmul_direct_from_matmul(const std::vector<char> &layout,
+        const std::vector<bool> &transA, const std::vector<bool> &transB,
+        const std::vector<int> &M, const std::vector<int> &N,
+        const std::vector<int> &K, const std::vector<float> &alpha,
+        const std::vector<const void *> &src, const std::vector<int> &lda,
+        const std::vector<const void *> &weight, const std::vector<int> &ldb,
+        const std::vector<const void *> &bias, const std::vector<float> &beta,
+        const std::vector<void *> &dst, const std::vector<int> &ldc,
+        const std::vector<bool> &is_weights_const,
+        const std::vector<matmul_params> &params,
+        const grp_matmul_gated_act_params *gated_act);
+
 /// Return true when a single MatMul can be reproduced by one-op grouped AUTO.
 ///
 /// The grouped dispatcher owns prompt/decode selection and cache-mode-2

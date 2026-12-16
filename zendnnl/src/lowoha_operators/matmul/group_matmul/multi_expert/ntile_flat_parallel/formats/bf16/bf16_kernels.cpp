@@ -38,7 +38,8 @@ namespace {
 
 using namespace kernel;
 
-/// What the kernels store: their row's output type.
+/// Their row's output type, which the kernels store unless `f32_out` asks
+/// for f32.
 constexpr data_type_t kDst = bf16::kFormat.dst;
 
 /// bf16 elements from one block row to the next.
@@ -203,12 +204,11 @@ static void bf16_kernel(const ukernel_args &p) {
         }
     }
 
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     [[maybe_unused]] const act_mode_t mode
             = gated(Ep) ? act_mode() : act_mode_t {};
 #pragma GCC unroll 16
     for (int m = 0; m < MR; ++m) {
-        store_step<Ep, kDst>(C + static_cast<size_t>(m) * p.ldc, acc[0][m][0],
+        store_row<Ep, kDst>(p, static_cast<size_t>(m) * p.ldc, acc[0][m][0],
                 acc[0][m][1], cols, mode);
     }
 }
@@ -326,11 +326,10 @@ static void bf16_wide_kernel(const ukernel_args &p) {
                 acc[0][m][v] = _mm512_add_ps(acc[0][m][v], acc[1][m][v]);
     }
 
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     const act_mode_t mode = act_mode();
 #pragma GCC unroll 6
     for (int m = 0; m < MR; ++m) {
-        store_wide_step<Ep, kDst>(C + static_cast<size_t>(m) * p.ldc,
+        store_wide_row<Ep, kDst>(p, static_cast<size_t>(m) * p.ldc,
                 acc[0][m][0], acc[0][m][1], acc[0][m][2], acc[0][m][3], cols,
                 mode);
     }

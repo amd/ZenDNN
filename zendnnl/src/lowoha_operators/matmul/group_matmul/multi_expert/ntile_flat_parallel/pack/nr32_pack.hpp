@@ -21,14 +21,18 @@
 /// (the activation, a bias or the batch) enters it, so the same pack serves
 /// every call of its format, and a pack can be made before any call does.
 ///
-/// Each expert's weight is stored as blocks of `kNr` output columns, in the
-/// weight's own column order.  A block holds its columns' weights for every
-/// K group of the type's dot-product width, one word of its format
-/// (formats/<format>/) per column and group:
+/// Each expert's blocks are the native BRGEMM layout of its weight
+/// (matmul_native/common/native_pack.hpp), which the native packer writes
+/// from a raw weight, or the caller's own native prepack (`prepacked`),
+/// read in place: one format for the matmul and group matmul.  It stores
+/// blocks of `kNr` output columns in the weight's own column order, each
+/// holding its columns' weights for every K group of the type's dot-product
+/// width, one word per column and group:
 ///
 ///   bf16: [ceil(K/2)][32][2]    the VDPBF16PS pair order
 ///   f16:  [K][32]               one K element per lane
-///   s8:   [ceil(K/4)][32][4]    the VPDPBUSD quad order
+///   s8:   [ceil(K/4)][32][4]    the VPDPBUSD quad order, then the block's
+///                               32 int32 column sums, which the kernels skip
 ///   s4:   [K/8][32][4]          K octets; byte q of a column holds
 ///                               k = 8o + q in its low nibble and k = 8o + 4 + q
 ///                               in its high one, each XOR-ed with 8
@@ -37,13 +41,13 @@
 /// f16), so its two 16-column halves are one 64-byte line each.  A scaled
 /// pack also keeps, per expert and in the weight's column order, the f32
 /// weight scales of its G scale groups along K and, for a format with `sums`,
-/// the sums its kernels' source recentering subtracts:
+/// the sums its kernels' source recentering subtracts, read from the blocks:
 ///
 ///   s8: comp[G][N_pad] = sum over the group of w,          scale[G][N_pad]
 ///   s4: comp[G][N_pad] = -128 * sum over the group of w,   scale[G][N_pad]
 ///
 /// G is 1 for a per-channel s8 weight.  `N_pad` is `N` rounded up to whole
-/// blocks.  Padded columns hold zero weights, zero sums and zero scales.
+/// blocks.  Padded columns hold zero weights and zero scales.
 
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_PACK_NR32_PACK_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_PACK_NR32_PACK_HPP
@@ -72,15 +76,17 @@ int padded_cols(int N);
 size_t block_bytes(const weight_desc &desc);
 
 /// Whether `desc` is a weight N-tile flat parallel packs: a format's type, a
-/// positive shape, a leading dimension that holds a row, and scale groups that
-/// hold whole words and divide K, which a format that always groups its scales
-/// needs and another scaled one may have: a group size that is a multiple
-/// of 8 for s4 and, when an s8 weight has one, of 4.
+/// shape the native layout holds, a leading dimension that holds a row (but
+/// for a prepacked weight), and scale groups that hold whole words and
+/// divide K, which a format that always groups its scales needs and another
+/// scaled one may have: a group size that is a multiple of 8 for s4 and,
+/// when an s8 weight has one, of 4.
 bool packable(const weight_desc &desc);
 
 /// One expert's pack.
 struct packed_expert {
-    /// `padded_cols(N) / kNr` blocks, 64-byte aligned.
+    /// `padded_cols(N) / kNr` blocks: 64-byte aligned where the pack made
+    /// them, else the caller's prepacked ones, which it does not own.
     std::shared_ptr<uint8_t> blocks;
     /// Formats with `sums` only, in the weight's column order (see the file
     /// comment).  A weight's packs share its sums.
@@ -113,12 +119,14 @@ struct packed_weights : pack_layout {
     std::vector<packed_expert> experts;
 
     const uint8_t *blocks(int e) const { return experts[e].blocks.get(); }
-    /// Bytes the packs hold.
+    /// Bytes the packs hold of their own: a caller's prepacked blocks are
+    /// not.
     size_t bytes() const;
 };
 
 /// Packs every expert of a weight on `num_threads` threads.  `weights[e]` is
-/// expert e's weight in `desc`'s layout.  For s8 and s4, `scales[e]` is its
+/// expert e's weight in `desc`'s layout, or with `desc.prepacked` its native
+/// BRGEMM pack, which its pack reads in place.  For s8 and s4, `scales[e]` is its
 /// `{G, N}` row-major weight scales, G = K / group_size with a group size and
 /// 1 without, in `scale_dt` (f32 or bf16); with `scales` empty, each pack
 /// holds its blocks and sums only, for `with_scales` to complete.  bf16 and

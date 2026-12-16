@@ -17,9 +17,10 @@
 /// The weight formats N-tile flat parallel packs, one row each
 /// (formats/format.hpp), how a call finds its row, and the checks that each
 /// row holds together.  A new format is a directory beside the others with
-/// its row, its packer and its kernels, its header included here, one entry
-/// in `kFormats`, and its two sources in group_matmul's CMakeLists.txt; the
-/// README lists what else a format may need.
+/// its row and its kernels over its type's native BRGEMM layout, its header
+/// included here, one entry in `kFormats`, and its kernels' source in
+/// group_matmul's CMakeLists.txt; the README lists what else a format may
+/// need.
 
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_FORMATS_FORMATS_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_FORMATS_FORMATS_HPP
@@ -135,8 +136,7 @@ constexpr bool format_holds(const format_desc &f) {
             && (f.scaled()
                     || (f.src == f.wei && f.dst == f.wei
                             && f.elem_bits == 8 * f.src_bytes()))
-            && f.pack != nullptr && f.narrow != nullptr
-            && (f.wide != nullptr) == (f.max_mr_wide > 0)
+            && f.narrow != nullptr && (f.wide != nullptr) == (f.max_mr_wide > 0)
             && (!needs(f.isa, isa_need::fp16) || f.built != nullptr);
 }
 

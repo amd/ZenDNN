@@ -1360,12 +1360,16 @@ protected:
 };
 
 TEST_F(NativeBrgemmLayoutS4, RawWeightBytes) {
-    // Elements (rows - 1) * ldb + cols, two to a byte.
-    EXPECT_EQ(nv::native_raw_weight_bytes(data_type_t::s4, 8, 4, 8, true), 16u);
-    EXPECT_EQ(nv::native_raw_weight_bytes(data_type_t::s4, 8, 4, 9, true), 18u);
-    EXPECT_EQ(nv::native_raw_weight_bytes(data_type_t::s4, 3, 5, 5, false), 8u);
-    EXPECT_EQ(nv::native_raw_weight_bytes(data_type_t::s4, 4096, 1, 4096, true),
-            2048u);
+    // Elements (rows - 1) * ldb + cols, two to a byte, for the u4 and f4_e2m1
+    // weights no native format reads as for s4.
+    for (const data_type_t dt :
+            {data_type_t::s4, data_type_t::u4, data_type_t::f4_e2m1}) {
+        EXPECT_EQ(nv::native_raw_weight_bytes(dt, 8, 4, 8, true), 16u);
+        EXPECT_EQ(nv::native_raw_weight_bytes(dt, 8, 4, 9, true), 18u);
+        EXPECT_EQ(nv::native_raw_weight_bytes(dt, 3, 5, 5, false), 8u);
+        EXPECT_EQ(nv::native_raw_weight_bytes(dt, 4096, 1, 4096, true), 2048u);
+    }
+    EXPECT_EQ(nv::native_raw_weight_bytes(data_type_t::u8, 8, 4, 8, true), 32u);
 }
 
 TEST_F(NativeBrgemmLayoutS4, BlocksHoldTheRawWeightBytes) {

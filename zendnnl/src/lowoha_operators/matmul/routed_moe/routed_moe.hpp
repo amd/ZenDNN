@@ -70,8 +70,13 @@ struct group_matmul_projection_params {
     /// out-of-place packed cache.  Whatever this value is, it packs out of
     /// place while N-tile flat parallel is requested for either phase
     /// (`ZENDNNL_GRP_MATMUL_ALGO` or a phase's `AUTO_*_ALGO` knob set to 4),
-    /// since N-tile flat parallel packs from the caller's weights.  In every
-    /// case this value is the source stride between experts.
+    /// since N-tile flat parallel packs from the caller's weights.  N-tile
+    /// flat parallel itself, requested for both phases at weight cache mode
+    /// 2 under `ZENDNNL_MATMUL_ALGO=3`, writes the native image of each BF16,
+    /// FP16 or S4 expert into its slice where the image fits this value (0:
+    /// the slice's weight bytes), so a read-only weight passes
+    /// `params.weight_cache_type = 1`.  In every case this value is the
+    /// source stride between experts.
     size_t wei_buffer_capacity_bytes = 0;
     int ldb = 0;
     const void *bias = nullptr;
@@ -432,7 +437,11 @@ ZENDNNL_API status_t group_matmul_routed_moe_validate(
  * grouped caches are left as they are: a weight a grouped call packed in
  * place at weight cache mode 2, as the generic route may for BF16 and FP16
  * experts, also needs @ref clear_grp_matmul_weight_caches before its buffer
- * is reloaded.
+ * is reloaded.  Native images N-tile flat parallel wrote into BF16, FP16 or
+ * S4 weights (at mode 2 under ZENDNNL_MATMUL_ALGO=3) stay in their buffers,
+ * as the native weight cache's do: N-tile flat parallel and the native
+ * BRGEMM read them after the flush, and the matmul operator doc says how to
+ * give a buffer its raw weight again.
  *
  * Safe to call when nothing is cached.  This is a model-lifecycle operation:
  * callers must not invoke it concurrently with ANY routed-MoE execution, not

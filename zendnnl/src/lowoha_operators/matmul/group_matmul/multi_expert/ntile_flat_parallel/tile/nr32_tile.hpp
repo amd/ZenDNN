@@ -114,12 +114,12 @@ struct tile_source {
 /// One tile: `M` rows of `src` against plan columns [col, col + width), both
 /// multiples of `plan.step`, of expert pack `px` of `layout`.  The expert's
 /// bias row (or null) is in `bias_t`.  Output column j of row r goes to
-/// element `r * ldc + j` of `dst`, in the format's output type.
-/// `kRowReadSlack` bytes past the last s8 row must be readable.
+/// element `r * ldc + j` of `dst`, in the format's output type, or f32 with
+/// `f32_out`.  `kRowReadSlack` bytes past the last s8 row must be readable.
 void run_tile(const tile_plan &plan, const pack_layout &layout,
         const packed_expert &px, int M, const tile_source &src,
         const void *bias, bias_kind bias_t, void *dst, int ldc, int col,
-        int width);
+        int width, bool f32_out = false);
 
 } // namespace nr32
 } // namespace ntile_flat_parallel

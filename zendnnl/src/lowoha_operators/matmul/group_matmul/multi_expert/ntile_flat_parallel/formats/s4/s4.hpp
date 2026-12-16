@@ -32,7 +32,6 @@ namespace ntile_flat_parallel {
 namespace nr32 {
 namespace s4 {
 
-void pack(const void *weight, const weight_desc &d, const pack_out &out);
 ukernel_fn narrow(
         int mr, epilogue ep, bool src_u8, bool unaligned, scale_groups groups);
 ukernel_fn wide(
@@ -44,7 +43,7 @@ inline constexpr format_desc kFormat = {data_type_t::s4, "s4",
         /*sums=*/true,
         /*src=*/data_type_t::s8, /*dst=*/data_type_t::bf16, /*s8_rows=*/false,
         isa_need::vnni, /*max_mr=*/6, /*max_mr_wide=*/3, /*wide_rows=*/3,
-        /*two_chain_rows=*/0, /*u8_src=*/false, &pack, &narrow, &wide,
+        /*two_chain_rows=*/0, /*u8_src=*/false, &narrow, &wide,
         /*built=*/nullptr};
 
 } // namespace s4

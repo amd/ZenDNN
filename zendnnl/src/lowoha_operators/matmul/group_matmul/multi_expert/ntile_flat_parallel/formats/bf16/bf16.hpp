@@ -29,7 +29,6 @@ namespace ntile_flat_parallel {
 namespace nr32 {
 namespace bf16 {
 
-void pack(const void *weight, const weight_desc &d, const pack_out &out);
 ukernel_fn narrow(
         int mr, epilogue ep, bool src_u8, bool unaligned, scale_groups groups);
 ukernel_fn wide(
@@ -40,8 +39,8 @@ inline constexpr format_desc kFormat = {data_type_t::bf16, "bf16",
         scale_enc::none, /*always_grouped=*/false, /*sums=*/false,
         /*src=*/data_type_t::bf16, /*dst=*/data_type_t::bf16,
         /*s8_rows=*/false, isa_need::bf16, /*max_mr=*/8, /*max_mr_wide=*/6,
-        /*wide_rows=*/0, /*two_chain_rows=*/3, /*u8_src=*/false, &pack, &narrow,
-        &wide, /*built=*/nullptr};
+        /*wide_rows=*/0, /*two_chain_rows=*/3, /*u8_src=*/false, &narrow, &wide,
+        /*built=*/nullptr};
 
 } // namespace bf16
 } // namespace nr32

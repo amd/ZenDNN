@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <utility>
+#include <vector>
 
 #include "common/error_status.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
@@ -35,7 +36,7 @@ using zendnnl::error_handling::status_t;
 
 /// Bytes from the first element of a raw [K, N] weight (or [N, K] when
 /// transB), rows ldb elements apart, to past its last one (to past the byte
-/// that holds it, for an s4 weight of two elements per byte).
+/// that holds it, for an s4, u4 or f4_e2m1 weight of two elements per byte).
 size_t native_raw_weight_bytes(
         data_type_t wei_dt, int K, int N, int ldb, bool transB);
 
@@ -368,6 +369,16 @@ private:
 /// the image once the rewrite wrote it (the rewriting call is served), so
 /// the calls after it fail rather than read the image as a raw weight.
 void clear_native_weight_caches();
+
+/// Forgets what the cache keeps of the library's own buffers, each its start
+/// and bytes, which the library frees next: the layouts cached for a weight
+/// in one of them, and the in-place records, images or tombstones, that start
+/// in one.  No buffer allocated there later is served a layout or taken for
+/// an image the freed one had.  A caller's buffer, whose freeing the library
+/// cannot see, keeps its entries (clear_native_weight_caches).  Same
+/// quiescence contract as clear_native_weight_caches.
+void native_forget_library_buffers(
+        std::vector<std::pair<const void *, size_t>> buffers);
 
 /// The layouts cached for the weight pointer weight, plus one when the
 /// buffer at weight holds an image an in-place pack wrote: what a call on

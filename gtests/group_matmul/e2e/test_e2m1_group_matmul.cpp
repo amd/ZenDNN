@@ -27,15 +27,19 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+#include <condition_variable>
 
 #include "common/float16.hpp"
 #include "group_matmul_test_helpers.hpp"
@@ -775,6 +779,98 @@ struct U8SourceOverride {
 
 } // namespace
 
+namespace {
+
+// A forwarded call paused where its run begins, until the test releases it.
+std::mutex g_forwarded_mutex;
+std::condition_variable g_forwarded_cv;
+int g_forwarded_stage = 0; // 1: paused, 2: released
+
+void pause_forwarded_call() {
+    std::unique_lock<std::mutex> lock(g_forwarded_mutex);
+    g_forwarded_stage = 1;
+    g_forwarded_cv.notify_all();
+    g_forwarded_cv.wait_for(lock, std::chrono::seconds(60),
+            [] { return g_forwarded_stage == 2; });
+}
+
+} // namespace
+
+// Under the process-wide blocked native BRGEMM, which never serves MXFP4, a
+// matmul_direct MXFP4 call holds its weight while the custom kernel runs, as
+// the calls the native BRGEMM hands back do: a native call at weight cache
+// mode 2 on another thread, over the same bytes, writes no image into them
+// before the MXFP4 call returns, and the MXFP4 call writes what it writes
+// without the native algorithm.
+TEST(GroupMatmulMxfp4, DirectCallUnderTheNativeAlgoHoldsItsWeight) {
+    namespace mm = zendnnl::lowoha::matmul;
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    if (!zendnnl::common::zendnnl_platform_info().get_avx512_bf16_status()) {
+        GTEST_SKIP() << "the native BF16 BRGEMM needs AVX-512 BF16";
+    }
+    moe_test_utils::AlgoEnvGuard auto_algo(0);
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    reset_grp_matmul_caches();
+    Mxfp4Call call({4}, /*K=*/256, /*N=*/128, 0x7d11u, Mxfp4Variant {});
+    ASSERT_EQ(call.run_direct(), status_t::success);
+    call.expect_matches_reference("default matmul algorithm");
+    auto &config = zendnnl::common::matmul_config_t::instance();
+    const int32_t process_algo = config.get_algo();
+    config.set_algo(static_cast<int32_t>(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked));
+    struct restore_t {
+        zendnnl::common::matmul_config_t &config;
+        int32_t algo;
+        ~restore_t() {
+            mm::test_api::s_from_matmul_run_hook.store(nullptr);
+            config.set_algo(algo);
+        }
+    } restore {config, process_algo};
+    WeightCacheGuard wc(2);
+    std::vector<uint8_t> &codes = call.weights[0].codes;
+    const std::vector<uint8_t> original = codes;
+    g_forwarded_stage = 0;
+    mm::test_api::s_from_matmul_run_hook.store(&pause_forwarded_call);
+    call.fill_canary();
+    status_t direct = status_t::failure;
+    std::thread forwarded([&] { direct = call.run_direct(); });
+    bool paused = false;
+    {
+        std::unique_lock<std::mutex> lock(g_forwarded_mutex);
+        paused = g_forwarded_cv.wait_for(lock, std::chrono::seconds(60),
+                [] { return g_forwarded_stage == 1; });
+    }
+    mm::test_api::s_from_matmul_run_hook.store(nullptr);
+    // A [64, 128] BF16 weight over the MXFP4 call's 16 KiB of codes.
+    constexpr int M = 8, K = 64, N = 128;
+    std::vector<uint16_t> src(M * K, 0x3c00), dst(M * N);
+    status_t native = status_t::failure;
+    std::thread rewrite([&] {
+        matmul_batch_params_t bp;
+        bp.Batch_A = 1;
+        bp.Batch_B = 1;
+        matmul_params p;
+        p.dtypes.src = p.dtypes.wei = p.dtypes.dst = data_type_t::bf16;
+        native = matmul_direct('r', false, false, M, N, K, 1.0f, src.data(), K,
+                codes.data(), N, nullptr, 0.0f, dst.data(), N, true, bp, p);
+    });
+    if (paused) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_TRUE(paused) << "the forwarded call never reached its run";
+    EXPECT_TRUE(codes == original)
+            << "a native call rewrote the weight the MXFP4 call was reading";
+    {
+        std::lock_guard<std::mutex> lock(g_forwarded_mutex);
+        g_forwarded_stage = 2;
+    }
+    g_forwarded_cv.notify_all();
+    forwarded.join();
+    rewrite.join();
+    ASSERT_EQ(direct, status_t::success);
+    EXPECT_EQ(native, status_t::success);
+    call.expect_matches_reference("native_brgemm_blocked");
+    reset_grp_matmul_caches();
+}
+
 TEST(GroupMatmulMxfp4, DecodeMatchesDequantReference) {
     if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
     expect_custom_kernel_serves({1, 3, 0, 2}, /*K=*/256, /*N=*/128, "decode");
@@ -1333,6 +1429,36 @@ TEST(GroupMatmulMxfp4, NTileFlatParallelFailsTheCall) {
     reset_grp_matmul_caches();
     Mxfp4Call call({1, 3, 0, 2}, /*K=*/256, /*N=*/128, 41);
     EXPECT_EQ(call.run(), status_t::unimplemented);
+}
+
+// matmul_direct forwards its MXFP4 calls, plain or with a gated activation,
+// to group_matmul_direct as one-operation groups; they are dense matmuls,
+// which keep their route under an N-tile flat parallel request.
+TEST(GroupMatmulMxfp4, MatmulDirectKeepsItsRouteUnderNTileFlatParallel) {
+    if (!ck::avx512vnni_available()) GTEST_SKIP() << "no AVX-512 VNNI";
+    moe_test_utils::CustomKernelOverride ck_on(true);
+    moe_test_utils::AlgoEnvGuard pin(4);
+    // 7 leaves both phases unset, whatever the environment sets.
+    moe_test_utils::AutoDecodeAlgoOverride decode_unset(7);
+    moe_test_utils::AutoPromptAlgoOverride prompt_unset(7);
+    constexpr auto act = grp_matmul_gated_act_t::silu_and_mul;
+    uint32_t seed = 701;
+    for (const int M : {4, 128}) {
+        const std::string label = "M=" + std::to_string(M);
+        reset_grp_matmul_caches();
+        Mxfp4Call plain({M}, /*K=*/256, /*N=*/128, ++seed);
+        {
+            moe_test_utils::ExecutionPathCaptureGuard capture;
+            ASSERT_EQ(plain.run_direct(), status_t::success) << label;
+            expect_custom_kernel_path(label);
+        }
+        plain.expect_matches_reference(label);
+        reset_grp_matmul_caches();
+        Mxfp4Call gated({M}, /*K=*/256, /*N=*/128, ++seed);
+        ASSERT_EQ(run_gated_direct(gated, act, 64), status_t::success)
+                << label << ", gated";
+        expect_gated_rows(gated, act, 64, label + ", gated", 1);
+    }
 }
 
 namespace {

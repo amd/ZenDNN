@@ -21,6 +21,7 @@
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_API_API_COMMON_HPP
 
 #include <cstdint>
+#include <vector>
 
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel_config.hpp"
@@ -63,6 +64,64 @@ inline nr32::bias_kind bias_kind_of(const data_type_t dt) {
         default: return nr32::bias_kind::none;
     }
 }
+
+/// Null when `p`'s weight is one N-tile flat parallel reads, raw or the
+/// caller's native BRGEMM pack (`prepacked`); else why not: another
+/// library's pack (the custom kernel's, AOCL-DLP's, GGML's).
+const char *weight_layout(const matmul_params &p, bool &prepacked);
+
+/// Weights per scale of a GGML pack's unpack, along K, and the scales' type.
+inline constexpr int kGgmlGroup = 32;
+inline constexpr data_type_t kGgmlScaleType = data_type_t::bf16;
+
+/// Whether `p` names GGML packs (`pack_format_b` 1), which N-tile flat
+/// parallel reads as their unpack holds them (`nr32::weight_desc::ggml`).
+inline bool ggml_packs(const matmul_params &p) {
+    return p.packing.pack_format_b == 1;
+}
+
+/// The dims of the scales of a GGML pack of K x N weights: `{K / 32, N}`,
+/// in the calling thread's vector, which the next call overwrites.
+inline const std::vector<int64_t> &ggml_scale_dims(const int K, const int N) {
+    thread_local std::vector<int64_t> dims(2);
+    dims[0] = K / kGgmlGroup;
+    dims[1] = N;
+    return dims;
+}
+
+/// Null when N-tile flat parallel reads `p`'s GGML packs of K x N weights
+/// with `trans` and `ldb`: Q8_0 of s8 weights or Q4_0 of s4 ones, the s4
+/// plain or in superblocks of 8 rows (N a multiple of 8), `[N, K]` rows K
+/// apart, K a multiple of 32; else why not (Q4_K: `ggml_q4_k_weights`; a
+/// descriptor of a reordered weight too: `mixed_weight_layouts`).
+const char *ggml_layout(
+        const matmul_params &p, int K, int N, bool trans, int ldb);
+
+/// Whether `p` names GGML packs of the block format of `desc`'s, GGML packs
+/// of `p`'s weight type, and no reordered weight.
+bool same_ggml(const matmul_params &p, const nr32::weight_desc &desc);
+
+/// Whether N-tile flat parallel takes the destination scale `scale` and zero
+/// point `zp` of a projection: none, or one f32, bf16 or f16 scale with no
+/// zero point or one s32 zero point (not a zero point alone); `out` then
+/// holds their values.
+bool dst_affine_of(const matmul_quantization_params_t::matmul_quant_t &scale,
+        const matmul_quantization_params_t::matmul_quant_t &zp,
+        dst_affine &out);
+
+/// Row `e` of `n` values of `bias` (`[E, n]` of bf16, f16 or f32 `dt`, or
+/// none) under destination scale and zero point `d`, into `out`: as f32,
+/// `bias * d.scale + d.zp`, which the kernels add to rows whose source
+/// scales carry `d.scale`.
+void affine_bias_row(const void *bias, data_type_t dt, int e, int n,
+        const dst_affine &d, float *out);
+
+/// Whether every matmul API call checks a weight for a native image before
+/// it reads the weight raw: under the process-wide blocked native BRGEMM
+/// (ZENDNNL_MATMUL_ALGO=3), the only mode in which the native weight cache
+/// writes images in place itself.  N-tile flat parallel writes them only
+/// then.
+bool native_images_guarded();
 
 status_t decline(const char *reason);
 

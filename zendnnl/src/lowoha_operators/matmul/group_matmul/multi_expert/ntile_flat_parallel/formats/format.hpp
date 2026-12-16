@@ -106,33 +106,20 @@ struct weight_desc {
     /// Weights per scale group along K: s4 always, s8 with per-group scales.
     /// Zero for an s8 weight with one scale per column, and for bf16 and f16.
     int group_size = 0;
+    /// The weights are the caller's native BRGEMM packs of this shape (the
+    /// native reorder's output), which the packs read in place; `trans` and
+    /// `ldb` then describe the weight they were made from.
+    bool prepacked = false;
+    /// The weights are the caller's GGML packs (`pack_format_b` 1) of this
+    /// shape: Q8_0 for an s8 format, Q4_0 for an s4 one, in 8-row
+    /// superblocks with `ggml_superblock`.  The packs read the raw weight and
+    /// the bf16 scales, one per 32 along K, that their unpack makes
+    /// (`unpack_ggml_weights_and_cache`); `trans` and `ldb` describe that
+    /// weight, `[N, K]` rows K apart.
+    bool ggml = false;
+    bool ggml_superblock = false;
 };
 
-/// Element (k, col) of a weight of `d` whole-byte elements, as its raw bit
-/// pattern (for the packers).
-template <typename T>
-T weight_at(const T *w, const weight_desc &d, int k, int col) {
-    const size_t ld = static_cast<size_t>(d.ldb);
-    return d.trans ? w[static_cast<size_t>(col) * ld + k]
-                   : w[static_cast<size_t>(k) * ld + col];
-}
-
-/// Where a packer writes one expert's pack.  Formats whose packers write
-/// more, such as scales they derive from the weight or a scale per tensor,
-/// add it here; the other packers leave it alone.
-struct pack_out {
-    /// `n_pad / kNr` blocks of `block_bytes` each.
-    uint8_t *blocks = nullptr;
-    size_t block_bytes = 0;
-    int n_pad = 0;
-    /// For a format with `sums`: `[groups][n_pad]`, zeroed, to which the
-    /// packer adds each column's sums; else null.
-    int32_t *sums = nullptr;
-};
-
-/// Writes expert weight `weight`'s pack for `d` into `out`.
-using pack_fn = void (*)(
-        const void *weight, const weight_desc &d, const pack_out &out);
 /// The narrow kernel for `mr` rows with epilogue `ep`, or nullptr; `src_u8`,
 /// `unaligned` and `groups` as `select` takes them, each read only by a
 /// format that has such variants.
@@ -148,7 +135,7 @@ struct format_desc {
     /// The format's name, as the config's dtype filter takes it: unique.
     const char *name;
 
-    // How its packs store it (pack/nr32_pack.hpp).
+    // How its packs, the native BRGEMM layout, store it (pack/nr32_pack.hpp).
     /// Bits of one weight element.
     int elem_bits;
     /// Bytes a column takes in one block row, and the K values they hold.
@@ -192,9 +179,8 @@ struct format_desc {
     /// Kernels that read source bytes already XOR-ed with 0x80.
     bool u8_src;
 
-    // Its functions, in formats/<format>/.
-    /// Writes one expert's pack.
-    pack_fn pack;
+    // Its kernels' pickers, in formats/<format>/: the packs are the native
+    // BRGEMM's, which its packer writes (pack/nr32_pack.hpp).
     /// Picks its narrow kernels.
     narrow_fn narrow;
     /// Picks its wide split kernels; null for a format without them.

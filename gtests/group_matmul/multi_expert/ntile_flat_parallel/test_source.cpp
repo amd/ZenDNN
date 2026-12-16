@@ -19,25 +19,39 @@
  * @brief Tests for N-tile flat parallel's source rows.
  *
  * The rows a call makes for its kernels are checked against the quantizer
- * they come from, run on each scale group, with and without the u8 flip; the
- * copies and views of a row against the row; and the scratch's sizing
- * against the rows and the bytes the kernels read past them.
+ * they come from, run on each scale group of a bf16 or an f32 row, with and
+ * without the u8 flip, and against the rounding of the f32 rows they are
+ * converted from; the copies and views of a row against the row; and the
+ * scratch's sizing against the rows and the bytes the kernels read past them.
  */
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <vector>
 
+#include "common/float16.hpp"
+#include "common/zendnnl_global.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
+#include "lowoha_operators/reorder/reorder_data_type/dynamic_quant_impl/dynamic_kernels.hpp"
 
 namespace {
 
 namespace nfp = zendnnl::lowoha::matmul::ntile_flat_parallel;
 namespace detail = nfp::detail;
+namespace reorder = zendnnl::lowoha::reorder;
+using zendnnl::common::float16_t;
+
+/// The f32 rows' quantizer and conversions run on AVX-512.
+bool avx512_host() {
+    const auto &isa = zendnnl::common::zendnnl_platform_info();
+    return isa.get_avx512f_status() && isa.get_avx512_bw_vl_status();
+}
 
 detail::source_spec s8_spec(const int groups, const bool u8) {
     detail::source_spec s;
@@ -70,6 +84,17 @@ std::vector<uint16_t> bf16_values(const int n, const unsigned seed) {
     return v;
 }
 
+/// Values of magnitude 0.01 to 3, each of either sign: normal in f16 as well.
+std::vector<float> f32_values(const int n, const unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> magnitude(0.01f, 3.0f);
+    std::bernoulli_distribution negative(0.5);
+    std::vector<float> v(static_cast<size_t>(n));
+    for (float &f : v)
+        f = negative(rng) ? -magnitude(rng) : magnitude(rng);
+    return v;
+}
+
 std::vector<int8_t> s8_values(const int n, const unsigned seed) {
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> code(-128, 127);
@@ -86,42 +111,106 @@ bool all_zero(const uint8_t *bytes, const size_t n) {
     return true;
 }
 
-// Each scale group of a quantized row is the quantizer's row for that group,
-// XOR-ed with 0x80 for the u8-source kernels, and no other row changes.
+// Each scale group of a row quantized from a bf16 or an f32 row (Op1's rows
+// of an f32 output) is the quantizer's row for that group, XOR-ed with 0x80
+// for the u8-source kernels, and no other row changes.
 TEST(Nr32Source, AQuantizedRowIsTheQuantizersRowPerGroup) {
     constexpr int kLen = 96;
     const std::vector<uint16_t> in = bf16_values(kLen, 7);
-    for (const int groups : {1, 3, 4}) {
-        for (const bool u8 : {false, true}) {
-            SCOPED_TRACE(::testing::Message()
-                    << "groups " << groups << ", u8 " << u8);
-            const detail::source_spec spec = s8_spec(groups, u8);
-            detail::source_rows out;
-            out.grow(spec, 3, kLen);
-            detail::quantize_row(spec, in.data(), kLen, out, 1);
+    const std::vector<float> in_f32 = f32_values(kLen, 7);
+    for (const bool f32 : {false, true}) {
+        if (f32 && !avx512_host()) continue;
+        for (const int groups : {1, 3, 4}) {
+            for (const bool u8 : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                        << (f32 ? "f32" : "bf16") << " rows, groups " << groups
+                        << ", u8 " << u8);
+                const detail::source_spec spec = s8_spec(groups, u8);
+                detail::source_rows out;
+                out.grow(spec, 3, kLen);
+                detail::make_row(spec,
+                        f32 ? static_cast<const void *>(in_f32.data())
+                            : in.data(),
+                        f32, kLen, out, 1);
 
-            const int run = kLen / groups;
-            std::vector<int8_t> want(kLen);
-            std::vector<float> want_scales(groups);
-            for (int g = 0; g < groups; ++g) {
-                zendnnl::lowoha::reorder::
-                        dynamic_per_token_quant_bf16_s8_native(
+                const int run = kLen / groups;
+                std::vector<int8_t> want(kLen);
+                std::vector<float> want_scales(groups);
+                for (int g = 0; g < groups; ++g) {
+                    if (f32) {
+                        reorder::dynamic_per_token_quant_f32_s8_native(
+                                in_f32.data() + g * run, want.data() + g * run,
+                                want_scales.data() + g, 1, run);
+                    } else {
+                        reorder::dynamic_per_token_quant_bf16_s8_native(
                                 in.data() + g * run, want.data() + g * run,
                                 want_scales.data() + g, 1, run);
+                    }
+                }
+                const uint8_t *const row = out.row(spec, 1, kLen);
+                for (int c = 0; c < kLen; ++c) {
+                    const uint8_t code = static_cast<uint8_t>(want[c]);
+                    ASSERT_EQ(row[c],
+                            u8 ? static_cast<uint8_t>(code ^ 0x80u) : code)
+                            << "column " << c;
+                }
+                const float *const scales = out.row_scales(spec, 1);
+                for (int g = 0; g < groups; ++g)
+                    EXPECT_EQ(scales[g], want_scales[g]) << "group " << g;
+                EXPECT_TRUE(all_zero(out.row(spec, 0, kLen), kLen));
+                EXPECT_TRUE(all_zero(out.row(spec, 2, kLen), kLen));
             }
-            const uint8_t *const row = out.row(spec, 1, kLen);
-            for (int c = 0; c < kLen; ++c) {
-                const uint8_t code = static_cast<uint8_t>(want[c]);
-                ASSERT_EQ(
-                        row[c], u8 ? static_cast<uint8_t>(code ^ 0x80u) : code)
-                        << "column " << c;
-            }
-            const float *const scales = out.row_scales(spec, 1);
-            for (int g = 0; g < groups; ++g)
-                EXPECT_EQ(scales[g], want_scales[g]) << "group " << g;
-            EXPECT_TRUE(all_zero(out.row(spec, 0, kLen), kLen));
-            EXPECT_TRUE(all_zero(out.row(spec, 2, kLen), kLen));
         }
+    }
+}
+
+// A row converted from an f32 row (Op1's, for W2's 16-bit kernels) is that
+// row rounded to bf16, or to f16, through its last partial vector, a NaN of
+// any payload staying a NaN, and no other byte of the scratch changes.
+TEST(Nr32Source, AConvertedRowIsTheF32RowRounded) {
+    if (!avx512_host()) GTEST_SKIP() << "the conversion runs on AVX-512";
+    constexpr int kLen = 37;
+    std::vector<float> in = f32_values(kLen, 19);
+    // NaNs whose payloads the rounding add would carry into the sign or the
+    // exponent, in a whole vector and in the partial one.
+    const int nan_at[] = {3, 17, 36};
+    const uint32_t nan_bits[] = {0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800001u};
+    for (int i = 0; i < 3; ++i)
+        std::memcpy(&in[nan_at[i]], &nan_bits[i], sizeof(float));
+    const auto is_nan_at = [&](const int c) {
+        return std::find(std::begin(nan_at), std::end(nan_at), c)
+                != std::end(nan_at);
+    };
+    for (const bool f16 : {false, true}) {
+        SCOPED_TRACE(f16 ? "f16" : "bf16");
+        detail::source_spec spec = bf16_spec();
+        spec.convert = true;
+        spec.f16 = f16;
+        detail::source_rows out;
+        out.grow(spec, 3, kLen);
+        std::fill(out.rows.begin(), out.rows.end(), uint8_t {0xA5});
+        detail::make_row(spec, in.data(), true, kLen, out, 1);
+        const uint8_t *const row = out.row(spec, 1, kLen);
+        for (int c = 0; c < kLen; ++c) {
+            uint16_t got;
+            std::memcpy(&got, row + 2 * c, sizeof(got));
+            if (is_nan_at(c)) {
+                const uint16_t exp = f16 ? 0x7C00u : 0x7F80u;
+                const uint16_t mant = f16 ? 0x03FFu : 0x007Fu;
+                EXPECT_TRUE((got & exp) == exp && (got & mant) != 0)
+                        << "column " << c << " holds " << got;
+                continue;
+            }
+            ASSERT_EQ(got,
+                    f16 ? float16_t::f32_to_f16_val(in[c]) : to_bf16(in[c]))
+                    << "column " << c;
+        }
+        const size_t first = static_cast<size_t>(row - out.rows.data());
+        for (size_t i = 0; i < out.rows.size(); ++i) {
+            if (i >= first && i < first + 2 * kLen) continue;
+            ASSERT_EQ(out.rows[i], 0xA5u) << "byte " << i;
+        }
+        EXPECT_TRUE(out.scales.empty());
     }
 }
 

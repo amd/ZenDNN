@@ -46,7 +46,8 @@ namespace {
 
 using namespace kernel;
 
-/// What the kernels store: their row's output type.
+/// Their row's output type, which the kernels store unless `f32_out` asks
+/// for f32.
 constexpr data_type_t kDst = s8::kFormat.dst;
 
 /// Bytes from one block row to the next.
@@ -99,17 +100,17 @@ static void s8_kernel(const ukernel_args &p) {
     for (int kq = 0; kq < K_quad; ++kq) {
         const int8_t *bp = B + static_cast<size_t>(kq) * kRow;
         const __m512i b0
-                = _mm512_load_si512(reinterpret_cast<const __m512i *>(bp));
+                = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(bp));
         __m512i b1;
         if constexpr (kUnaligned) {
             b1 = _mm512_permutex2var_epi32(
-                    _mm512_load_si512(
+                    _mm512_loadu_si512(
                             reinterpret_cast<const __m512i *>(bp + next)),
                     shift_idx,
-                    _mm512_load_si512(reinterpret_cast<const __m512i *>(
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i *>(
                             B_hi + static_cast<size_t>(kq) * kRow)));
         } else {
-            b1 = _mm512_load_si512(
+            b1 = _mm512_loadu_si512(
                     reinterpret_cast<const __m512i *>(bp + next));
         }
 #define NR32_S8_ROW(r) \
@@ -152,7 +153,6 @@ static void s8_kernel(const ukernel_args &p) {
     const __m512 bias1 = has_bias
             ? load_bias16(p.bias, p.bias_t, p.col_next, lanes16<Ep>(cols, 1))
             : _mm512_setzero_ps();
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     const int ldc = p.ldc;
     [[maybe_unused]] const act_mode_t mode
             = gated(Ep) ? act_mode() : act_mode_t {};
@@ -164,8 +164,8 @@ static void s8_kernel(const ukernel_args &p) {
                 c##r##0, comp0, _mm512_mul_ps(ss, ws0), bias0, has_bias); \
         const __m512 hi = dequant( \
                 c##r##1, comp1, _mm512_mul_ps(ss, ws1), bias1, has_bias); \
-        store_step<Ep, kDst>( \
-                C + static_cast<size_t>(r) * ldc, lo, hi, cols, mode); \
+        store_row<Ep, kDst>( \
+                p, static_cast<size_t>(r) * ldc, lo, hi, cols, mode); \
     }
     NR32_S8_STORE(0)
     NR32_S8_STORE(1)
@@ -207,12 +207,12 @@ static void s8_wide_kernel(const ukernel_args &p) {
     for (int kq = 0; kq < K_quad; ++kq) {
         const int8_t *bp = B + static_cast<size_t>(kq) * kRow;
         const __m512i b0
-                = _mm512_load_si512(reinterpret_cast<const __m512i *>(bp));
-        const __m512i b1
-                = _mm512_load_si512(reinterpret_cast<const __m512i *>(bp + 64));
-        const __m512i b2 = _mm512_load_si512(
+                = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(bp));
+        const __m512i b1 = _mm512_loadu_si512(
+                reinterpret_cast<const __m512i *>(bp + 64));
+        const __m512i b2 = _mm512_loadu_si512(
                 reinterpret_cast<const __m512i *>(bp + next));
-        const __m512i b3 = _mm512_load_si512(
+        const __m512i b3 = _mm512_loadu_si512(
                 reinterpret_cast<const __m512i *>(bp + next + 64));
 #pragma GCC unroll 6
         for (int m = 0; m < MR; ++m) {
@@ -246,7 +246,6 @@ static void s8_wide_kernel(const ukernel_args &p) {
                 ? load_bias16(p.bias, p.bias_t, col_of[v], lanes_of[v])
                 : _mm512_setzero_ps();
     }
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     const act_mode_t mode = act_mode();
 #pragma GCC unroll 6
     for (int m = 0; m < MR; ++m) {
@@ -257,8 +256,8 @@ static void s8_wide_kernel(const ukernel_args &p) {
             f[v] = dequant(c[m][v], comp[v], _mm512_mul_ps(ss, ws[v]), bias[v],
                     has_bias);
         }
-        store_wide_step<Ep, kDst>(C + static_cast<size_t>(m) * p.ldc, f[0],
-                f[1], f[2], f[3], cols, mode);
+        store_wide_row<Ep, kDst>(p, static_cast<size_t>(m) * p.ldc, f[0], f[1],
+                f[2], f[3], cols, mode);
     }
 }
 
@@ -361,17 +360,17 @@ static void s8_group_kernel(const ukernel_args &p) {
             const int kq = g * quads_per_group + ql;
             const int8_t *bp = B + static_cast<size_t>(kq) * kRow;
             const __m512i b0
-                    = _mm512_load_si512(reinterpret_cast<const __m512i *>(bp));
+                    = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(bp));
             __m512i b1;
             if constexpr (kUnaligned) {
                 b1 = _mm512_permutex2var_epi32(
-                        _mm512_load_si512(
+                        _mm512_loadu_si512(
                                 reinterpret_cast<const __m512i *>(bp + next)),
                         shift_idx,
-                        _mm512_load_si512(reinterpret_cast<const __m512i *>(
+                        _mm512_loadu_si512(reinterpret_cast<const __m512i *>(
                                 B_hi + static_cast<size_t>(kq) * kRow)));
             } else {
-                b1 = _mm512_load_si512(
+                b1 = _mm512_loadu_si512(
                         reinterpret_cast<const __m512i *>(bp + next));
             }
 #pragma GCC unroll 12
@@ -398,7 +397,6 @@ static void s8_group_kernel(const ukernel_args &p) {
     const __m512 bias1 = has_bias
             ? load_bias16(p.bias, p.bias_t, p.col_next, lanes16<Ep>(cols, 1))
             : _mm512_setzero_ps();
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     [[maybe_unused]] const act_mode_t mode
             = gated(Ep) ? act_mode() : act_mode_t {};
 #pragma GCC unroll 12
@@ -407,8 +405,8 @@ static void s8_group_kernel(const ukernel_args &p) {
                 _mm512_load_ps(facc[m][0]), p, m, bias0, has_bias);
         const __m512 hi = group_out<kSrcGroups>(
                 _mm512_load_ps(facc[m][1]), p, m, bias1, has_bias);
-        store_step<Ep, kDst>(
-                C + static_cast<size_t>(m) * p.ldc, lo, hi, cols, mode);
+        store_row<Ep, kDst>(
+                p, static_cast<size_t>(m) * p.ldc, lo, hi, cols, mode);
     }
 }
 
@@ -454,7 +452,7 @@ static void s8_group_wide_kernel(const ukernel_args &p) {
             __m512i bv[NV];
 #pragma GCC unroll 4
             for (int v = 0; v < NV; ++v) {
-                bv[v] = _mm512_load_si512(
+                bv[v] = _mm512_loadu_si512(
                         reinterpret_cast<const __m512i *>(bp + v_off[v]));
             }
 #pragma GCC unroll 6
@@ -485,7 +483,6 @@ static void s8_group_wide_kernel(const ukernel_args &p) {
                 ? load_bias16(p.bias, p.bias_t, col_of[v], lanes_of[v])
                 : _mm512_setzero_ps();
     }
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     const act_mode_t mode = act_mode();
 #pragma GCC unroll 6
     for (int m = 0; m < MR; ++m) {
@@ -495,8 +492,8 @@ static void s8_group_wide_kernel(const ukernel_args &p) {
             f[v] = group_out<kSrcGroups>(
                     _mm512_load_ps(facc[m][v]), p, m, bias[v], has_bias);
         }
-        store_wide_step<Ep, kDst>(C + static_cast<size_t>(m) * p.ldc, f[0],
-                f[1], f[2], f[3], cols, mode);
+        store_wide_row<Ep, kDst>(p, static_cast<size_t>(m) * p.ldc, f[0], f[1],
+                f[2], f[3], cols, mode);
     }
 }
 

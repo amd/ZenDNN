@@ -54,10 +54,13 @@ struct layer_key_hash_t {
             mix(static_cast<size_t>(p->ldb));
             mix(p->expert_stride);
             mix(static_cast<size_t>(p->trans_weight));
+            mix(static_cast<size_t>(p->prepacked));
+            mix(static_cast<size_t>(p->ggml));
+            mix(static_cast<size_t>(p->ggml_superblock));
         }
-        for (const int v : {k.num_experts, k.H, k.I, static_cast<int>(k.act),
-                     nr32::format_index(*k.fmt), static_cast<int>(k.w13_bias),
-                     static_cast<int>(k.w2_bias),
+        for (const int v : {k.num_experts, k.H, k.I, k.N2,
+                     static_cast<int>(k.act), nr32::format_index(*k.fmt),
+                     static_cast<int>(k.w13_bias), static_cast<int>(k.w2_bias),
                      static_cast<int>(k.w13_src_groups),
                      static_cast<int>(k.w2_src_groups)}) {
             mix(static_cast<size_t>(v));
@@ -129,6 +132,11 @@ const char *plan_projection(projection_state_t &out, projection_plan_t &pp,
     desc.N = p.N;
     desc.trans = p.trans_weight;
     desc.ldb = p.ldb;
+    // GGML packs, whose scales their unpack holds and their weights name.
+    desc.ggml = ggml_packs(p.params[0]);
+    desc.ggml_superblock = desc.ggml && p.params[0].packing.is_superblock;
+    if (!desc.ggml && weight_layout(p.params[0], desc.prepacked) != nullptr)
+        return "unsupported_weight";
     if (f.always_grouped || (f.scaled() && groups > 1)) {
         if (groups <= 0 || p.K % groups != 0) return "unsupported_weight";
         desc.group_size = static_cast<int>(p.K / groups);
@@ -136,10 +144,13 @@ const char *plan_projection(projection_state_t &out, projection_plan_t &pp,
     if (!nr32::packable(desc)) return "unsupported_weight";
     pp.scales.assign(static_cast<size_t>(E), nullptr);
     if (f.scaled()) {
-        pp.form.dt = p.params[0].quant_params.wei_scale.dt;
+        pp.form.dt = desc.ggml ? kGgmlScaleType
+                               : p.params[0].quant_params.wei_scale.dt;
         pp.form.groups = std::max<int64_t>(groups, 1);
-        for (int e = 0; e < E; ++e)
-            pp.scales[e] = p.params[e].quant_params.wei_scale.buff;
+        for (int e = 0; e < E; ++e) {
+            pp.scales[e] = desc.ggml ? p.weight[e]
+                                     : p.params[e].quant_params.wei_scale.buff;
+        }
     }
     out.layout = nr32::layout_of(desc);
     if (!nr32::make_plan(out.layout, ep, src_u8, out.plan, src_groups,
@@ -149,35 +160,50 @@ const char *plan_projection(projection_state_t &out, projection_plan_t &pp,
     return nullptr;
 }
 
+/// What `p`'s experts' buffers let a call of `in_place` write.
+in_place_t rewrite_of(const projection &p, const bool in_place) {
+    in_place_t rewrite;
+    rewrite.allowed = in_place;
+    rewrite.capacity.assign(p.weight.size(), p.expert_bytes);
+    return rewrite;
+}
+
 /// `out`'s packs: `p`'s experts' packs from the pack store, packed now on
 /// `num_threads` threads where it lacks them, for a call that began at flush
-/// count `since`.  Null on success, else why not.
+/// count `since`; with `transient`, packed for the call alone; with
+/// `in_place`, from the native images the native weight cache writes into
+/// the weights' buffers where it rewrites them in place.  An expert without a
+/// weight gets no pack.  Null on success, else why not.
 const char *pack_projection(projection_state_t &out,
         const projection_plan_t &pp, const projection &p, const uint64_t since,
-        const int num_threads) {
+        const int num_threads, const bool transient, const bool in_place) {
     const char *unserved = find_packs(pp.desc, pp.form, p.weight, pp.scales,
-            since, num_threads, out.packs);
+            since, num_threads, out.packs, transient,
+            rewrite_of(p, in_place && !transient));
     if (unserved != nullptr) return unserved;
     out.raw.clear();
-    for (const expert_pack &pack : out.packs) {
-        if (pack == nullptr) return "weights_unavailable";
-        out.raw.push_back(pack.get());
+    for (size_t e = 0; e < out.packs.size(); ++e) {
+        if (out.packs[e] == nullptr && p.weight[e] != nullptr)
+            return "weights_unavailable";
+        out.raw.push_back(out.packs[e].get());
     }
     return nullptr;
 }
 
 /// The layer's packs and plans, made on its first call and again when its
-/// scales change.
+/// scales change; a transient call's, of its experts with rows, are its own.
 std::shared_ptr<const layer_state_t> layer_state(const layer_key &key,
         const layer_scales &scales, const describe_layer &describe,
-        const int num_threads) {
+        const moe_call &call) {
+    const int num_threads = call.num_threads;
     std::shared_ptr<layer_state_t> layer;
     uint64_t since = 0;
     {
         std::lock_guard<std::mutex> guard(layer_mutex());
         since = flushes().load(std::memory_order_relaxed);
-        if (since % 2 != 0) {
-            // A flush runs: the layer's state is the call's own.
+        if (call.transient || since % 2 != 0) {
+            // The call keeps nothing, or a flush runs: the layer's state is
+            // the call's own.
             layer = std::make_shared<layer_state_t>();
             layer->scales = scales;
         } else {
@@ -194,23 +220,51 @@ std::shared_ptr<const layer_state_t> layer_state(const layer_key &key,
         projection w13, w2;
         projection_plan_t pp13, pp2;
         layer->unserved = describe(w13, w2);
+        if (layer->unserved == nullptr && call.transient) {
+            for (int e = 0; e < key.num_experts; ++e) {
+                if (call.counts[e] > 0) continue;
+                w13.weight[e] = nullptr;
+                if (key.N2 > 0) w2.weight[e] = nullptr;
+            }
+        }
         if (layer->unserved == nullptr) {
             layer->unserved = plan_projection(layer->w13, pp13, w13,
                     key.num_experts, *key.fmt, scales.w13_groups,
                     epilogue_of(key.act), layer->u8_src, key.w13_src_groups);
         }
-        if (layer->unserved == nullptr) {
+        if (layer->unserved == nullptr && key.N2 > 0) {
             layer->unserved = plan_projection(layer->w2, pp2, w2,
                     key.num_experts, *key.fmt, scales.w2_groups,
                     nr32::epilogue::plain, layer->u8_src, key.w2_src_groups);
         }
-        if (layer->unserved == nullptr) {
-            layer->unserved = pack_projection(
-                    layer->w13, pp13, w13, since, num_threads);
+        // Both projections' buffers are checked before an image is written
+        // into either, so that a refused call writes no weight.
+        // A layer whose buffers overlap writes no image, nor one of raw and
+        // native projections, whose prepacks the overlap check does not see.
+        bool in_place = call.in_place && !call.transient
+                && (key.N2 == 0 || key.w13.prepacked == key.w2.prepacked);
+        if (layer->unserved == nullptr && in_place) {
+            layer->unserved = check_buffers(
+                    pp13.desc, w13.weight, rewrite_of(w13, true));
+            if (layer->unserved == nullptr && key.N2 > 0) {
+                layer->unserved = check_buffers(
+                        pp2.desc, w2.weight, rewrite_of(w2, true));
+            }
+            std::vector<buffer_span_t> spans;
+            add_buffer_spans(
+                    pp13.desc, w13.weight, rewrite_of(w13, true), spans);
+            if (key.N2 > 0)
+                add_buffer_spans(
+                        pp2.desc, w2.weight, rewrite_of(w2, true), spans);
+            in_place = !spans_overlap(std::move(spans));
         }
         if (layer->unserved == nullptr) {
-            layer->unserved
-                    = pack_projection(layer->w2, pp2, w2, since, num_threads);
+            layer->unserved = pack_projection(layer->w13, pp13, w13, since,
+                    num_threads, call.transient, in_place);
+        }
+        if (layer->unserved == nullptr && key.N2 > 0) {
+            layer->unserved = pack_projection(layer->w2, pp2, w2, since,
+                    num_threads, call.transient, in_place);
         }
         if (layer->unserved != nullptr) {
             layer->w13 = projection_state_t {};
@@ -228,8 +282,10 @@ std::shared_ptr<const layer_state_t> layer_state(const layer_key &key,
                     " served=", layer->unserved == nullptr ? 1 : 0);
         }
     });
-    if (layer->unserved == kOutOfMemory) {
-        // A shortage passes: the next call packs the layer again.
+    if (layer->unserved == kOutOfMemory || layer->unserved == kPackedInPlace
+            || layer->unserved == kGgmlUnpackFailed) {
+        // A shortage, a buffer another call was rewriting, or an unpack's
+        // failure may pass: the next call packs the layer again.
         std::lock_guard<std::mutex> guard(layer_mutex());
         const auto it = layer_states().find(key);
         if (it != layer_states().end() && it->second == layer)
@@ -249,8 +305,10 @@ std::shared_ptr<const layer_state_t> layer_state(const layer_key &key,
 struct routed_front {
     scratch_t &S;
     const moe_call &call;
-    int H, I;
+    int H, I, N2;
     source_spec src13, src2;
+    /// Bytes of an output element: of the call's output type.
+    size_t oes;
     /// Expert e's biases are row e of the caller's `[E, N]` tensors.
     const char *bias13;
     size_t bias13_row;
@@ -258,18 +316,43 @@ struct routed_front {
     const char *bias2;
     size_t bias2_row;
     nr32::bias_kind bias2_t;
+    /// The projections whose biases under their destination scales the
+    /// prologue writes, from the caller's of the layer key's types, for the
+    /// tiles to read in place of `bias13` and `bias2`: rows of `S.bias13` and
+    /// `S.bias2` by expert with rows, or one row for all of them (`shared`)
+    /// without a bias.
+    bool affine13, affine2, shared13, shared2;
+    int N13;
+    data_type_t w13_bias_t, w2_bias_t;
 
-    /// Quantizes the call's tokens; with `work_ns`, also the time this thread
-    /// spent on its share, before the team's barrier.
+    /// Quantizes the call's tokens, and writes the biases under the
+    /// destination scales; with `work_ns`, also the time this thread spent on
+    /// its share, before the team's barrier.
     void prologue(uint64_t *work_ns) const {
         if (!src13.s8) return;
+        const uint64_t t0 = work_ns != nullptr ? prof::now_ns() : 0;
+        if (affine13 || affine2) {
+            const int n = static_cast<int>(S.bias_experts.size());
+#pragma omp for schedule(static) nowait
+            for (int i = 0; i < n; ++i) {
+                const int e = S.bias_experts[i];
+                if (affine13 && (!shared13 || i == 0)) {
+                    affine_bias_row(call.w13_bias, w13_bias_t, e, N13,
+                            call.w13_dst,
+                            S.bias13.data() + static_cast<size_t>(i) * N13);
+                }
+                if (affine2 && (!shared2 || i == 0)) {
+                    affine_bias_row(call.w2_bias, w2_bias_t, e, N2, call.w2_dst,
+                            S.bias2.data() + static_cast<size_t>(i) * N2);
+                }
+            }
+        }
         if (work_ns == nullptr) {
 #pragma omp for schedule(static)
             for (int t = 0; t < call.num_tokens; ++t)
                 quantize_token(t);
             return;
         }
-        const uint64_t t0 = prof::now_ns();
 #pragma omp for schedule(static) nowait
         for (int t = 0; t < call.num_tokens; ++t)
             quantize_token(t);
@@ -278,8 +361,16 @@ struct routed_front {
     }
 
     void quantize_token(const int t) const {
-        quantize_row(src13, call.src + static_cast<size_t>(t) * call.src_ld, H,
-                S.tok, t);
+        const size_t at = static_cast<size_t>(t) * call.src_ld;
+        if (call.f32_src) {
+            quantize_row(src13, static_cast<const float *>(call.src) + at, H,
+                    S.tok, t);
+        } else {
+            quantize_row(src13, static_cast<const uint16_t *>(call.src) + at, H,
+                    S.tok, t);
+        }
+        if (call.w13_dst.scale != 1.0f)
+            scale_row(src13, S.tok, t, call.w13_dst.scale);
     }
 
     void before_w13(const int r) const {
@@ -299,8 +390,9 @@ struct routed_front {
                     copy_row(src13, S.tok, t, S.src13, row, H);
                 } else {
                     copy_in(src13,
-                            call.src + static_cast<size_t>(t) * call.src_ld, H,
-                            S.src13, row);
+                            static_cast<const uint16_t *>(call.src)
+                                    + static_cast<size_t>(t) * call.src_ld,
+                            H, S.src13, row);
                 }
             }
             S.gather_done[r].fetch_add(n, std::memory_order_release);
@@ -308,44 +400,62 @@ struct routed_front {
         wait_for(S.gather_done[r], count);
     }
 
+    /// Expert e's row of the biases the call writes, `cols` wide.
+    const float *affine_row(const std::vector<float> &rows, const bool shared,
+            const int e, const int cols) const {
+        const size_t i = shared ? 0 : static_cast<size_t>(S.bias_row[e]);
+        return rows.data() + i * static_cast<size_t>(cols);
+    }
+
     tile_io w13(const row_block_t &b) const {
         tile_io io;
         io.src = S.src13.view(src13, b.row, H);
-        io.bias = bias13 != nullptr ? bias13 + b.e * bias13_row : nullptr;
-        io.bias_t = bias13_t;
-        io.dst = S.inter.data() + static_cast<size_t>(b.row) * I;
+        if (affine13) {
+            io.bias = affine_row(S.bias13, shared13, b.e, N13);
+            io.bias_t = nr32::bias_kind::f32;
+        } else {
+            io.bias = bias13 != nullptr ? bias13 + b.e * bias13_row : nullptr;
+            io.bias_t = bias13_t;
+        }
+        io.dst = S.inter.data() + static_cast<size_t>(b.row) * I * oes;
         io.ldc = I;
         return io;
     }
 
     tile_io w2(const row_block_t &b) const {
         tile_io io;
-        if (src2.s8) {
+        if (src2.made()) {
             io.src = S.src2.view(src2, b.row, I);
         } else {
             io.src.rows = op1_row(b.e, b.row);
             io.src.lda = I;
         }
-        io.bias = bias2 != nullptr ? bias2 + b.e * bias2_row : nullptr;
-        io.bias_t = bias2_t;
-        io.dst = S.stage.data() + static_cast<size_t>(b.row) * H;
-        io.ldc = H;
+        if (affine2) {
+            io.bias = affine_row(S.bias2, shared2, b.e, N2);
+            io.bias_t = nr32::bias_kind::f32;
+        } else {
+            io.bias = bias2 != nullptr ? bias2 + b.e * bias2_row : nullptr;
+            io.bias_t = bias2_t;
+        }
+        io.dst = S.stage.data() + static_cast<size_t>(b.row) * N2 * oes;
+        io.ldc = N2;
         return io;
     }
 
-    const uint16_t *op1_row(int, const int row) const {
-        return S.inter.data() + static_cast<size_t>(row) * I;
+    const void *op1_row(int, const int row) const {
+        return S.inter.data() + static_cast<size_t>(row) * I * oes;
     }
 };
 
 status_t run_call(const layer_key &key, const layer_scales &scales,
         const describe_layer &describe, const moe_call &call) {
-    const int E = key.num_experts, H = key.H, I = key.I;
+    const int E = key.num_experts, H = key.H, I = key.I, N2 = key.N2;
+    const bool down = N2 > 0;
     const int num_tokens = call.num_tokens, topk = call.topk;
     const int num_threads = call.num_threads;
     const int num_pairs = num_tokens * topk;
     const std::shared_ptr<const layer_state_t> layer
-            = layer_state(key, scales, describe, num_threads);
+            = layer_state(key, scales, describe, call);
     if (layer->unserved != nullptr) { return refuse(layer->unserved); }
     const layer_state_t &L = *layer;
     const int *const counts = call.counts;
@@ -360,44 +470,93 @@ status_t run_call(const layer_key &key, const layer_scales &scales,
     S.fill.assign(S.offset.begin(), S.offset.end() - 1);
     grow(S.row_token, static_cast<size_t>(num_pairs));
     grow(S.row_of, static_cast<size_t>(num_pairs));
+    bool absent = false;
     for (int p = 0; p < num_pairs; ++p) {
-        const int r = S.fill[call.local_experts[p]]++;
+        const int e = call.local_experts[p];
+        // A slot whose expert is not resident has no row.
+        if (e < 0) {
+            S.row_of[p] = -1;
+            absent = true;
+            continue;
+        }
+        const int r = S.fill[e]++;
         S.row_token[r] = p / topk;
         S.row_of[p] = r;
     }
 
     // What the projections' kernels read: s8 rows of the source and of the
     // intermediate with their scales, or both as they are.
+    const size_t oes = call.f32_out ? 4 : 2;
     const source_spec src13 = source_of(L.w13.layout, L.w13.plan);
-    const source_spec src2 = source_of(L.w2.layout, L.w2.plan);
+    source_spec src2
+            = down ? source_of(L.w2.layout, L.w2.plan) : source_spec {};
+    // A 16-bit W2 reads Op1's f32 rows converted.
+    src2.convert = down && call.f32_out && !src2.s8;
     S.src13.grow(src13, static_cast<size_t>(num_pairs), H);
     if (src13.s8) S.tok.grow(src13, static_cast<size_t>(num_tokens), H);
-    if (src2.s8) S.src2.grow(src2, static_cast<size_t>(num_pairs), I);
-    grow(S.inter, static_cast<size_t>(num_pairs) * I);
-    grow(S.stage, static_cast<size_t>(num_pairs) * H);
+    if (src2.made()) S.src2.grow(src2, static_cast<size_t>(num_pairs), I);
+    grow(S.inter, static_cast<size_t>(num_pairs) * I * oes);
+    if (down) grow(S.stage, static_cast<size_t>(num_pairs) * N2 * oes);
+    // The rows of the call's slots: W2's, or W13's activated rows without
+    // W2; a slot whose expert is not resident reads zeros.
+    const int D = down ? N2 : I;
+    const uint8_t *const rows = down ? S.stage.data() : S.inter.data();
+    if (absent) S.zero_row.assign(static_cast<size_t>(D) * oes, 0);
     grow(S.row_ptrs, static_cast<size_t>(num_pairs));
     for (int p = 0; p < num_pairs; ++p) {
-        S.row_ptrs[p] = S.stage.data() + static_cast<size_t>(S.row_of[p]) * H;
+        S.row_ptrs[p] = S.row_of[p] < 0
+                ? S.zero_row.data()
+                : rows + static_cast<size_t>(S.row_of[p]) * D * oes;
     }
     group_matmul_moe_postop_params reduce;
-    reduce.num_tokens = num_tokens;
-    reduce.topk = topk;
     reduce.output = call.dst;
     reduce.ldc_output = call.dst_ld;
-    reduce.topk_weights = call.topk_weights;
-    reduce.skip_weighted = call.skip_weighted;
     reduce.row_ptrs = S.row_ptrs.data();
+    if (call.reduce_output) {
+        reduce.num_tokens = num_tokens;
+        reduce.topk = topk;
+        reduce.topk_weights = call.topk_weights;
+        reduce.skip_weighted = call.skip_weighted;
+    } else {
+        // Each slot's row as it is: a reduce of one unweighted slot a row.
+        reduce.num_tokens = num_pairs;
+        reduce.topk = 1;
+        reduce.skip_weighted = true;
+    }
 
+    const int N13 = key.act != grp_matmul_gated_act_t::none ? 2 * I : I;
+    // A projection's destination scale rides on its source rows' scales,
+    // and its bias and zero point on biases the call writes for its experts
+    // with rows: one row for all of them without a bias.
+    const bool affine13 = call.w13_dst.on()
+            && (call.w13_bias != nullptr || call.w13_dst.zp != 0.0f);
+    const bool affine2 = down && call.w2_dst.on()
+            && (call.w2_bias != nullptr || call.w2_dst.zp != 0.0f);
+    const bool shared13 = affine13 && call.w13_bias == nullptr;
+    const bool shared2 = affine2 && call.w2_bias == nullptr;
+    S.bias_experts.clear();
+    if (affine13 || affine2) {
+        grow(S.bias_row, static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) {
+            S.bias_row[e] = counts[e] > 0
+                    ? static_cast<int>(S.bias_experts.size())
+                    : -1;
+            if (counts[e] > 0) S.bias_experts.push_back(e);
+        }
+    }
+    const size_t biased = S.bias_experts.size();
+    if (affine13) grow(S.bias13, (shared13 ? 1 : biased) * N13);
+    if (affine2) grow(S.bias2, (shared2 ? 1 : biased) * N2);
     const char *const bias13 = static_cast<const char *>(call.w13_bias);
     const char *const bias2 = static_cast<const char *>(call.w2_bias);
-    const routed_front front {S, call, H, I, src13, src2, bias13,
-            bias13 != nullptr
-                    ? static_cast<size_t>(size_of(key.w13_bias)) * 2 * I
-                    : 0,
+    const routed_front front {S, call, H, I, N2, src13, src2, oes, bias13,
+            bias13 != nullptr ? static_cast<size_t>(size_of(key.w13_bias)) * N13
+                              : 0,
             bias_kind_of(key.w13_bias), bias2,
-            bias2 != nullptr ? static_cast<size_t>(size_of(key.w2_bias)) * H
+            bias2 != nullptr ? static_cast<size_t>(size_of(key.w2_bias)) * N2
                              : 0,
-            bias_kind_of(key.w2_bias)};
+            bias_kind_of(key.w2_bias), affine13, affine2, shared13, shared2,
+            N13, key.w13_bias, key.w2_bias};
     engine_t en;
     en.n = E;
     en.rows = counts;
@@ -405,21 +564,23 @@ status_t run_call(const layer_key &key, const layer_scales &scales,
     en.api = api_kind::routed;
     en.tokens = num_tokens;
     en.topk = topk;
-    en.fused = true;
+    en.fused = down;
     en.wei_bytes = key.fmt->elem_bits / 8.0f;
     en.K13 = H;
     en.K2 = I;
     en.src13 = src13;
     en.src2 = src2;
+    en.src2_scale = down ? call.w2_dst.scale : 1.0f;
     en.l13 = &L.w13.layout;
-    en.l2 = &L.w2.layout;
+    en.l2 = down ? &L.w2.layout : nullptr;
     en.p13 = &L.w13.plan;
-    en.p2 = &L.w2.plan;
+    en.p2 = down ? &L.w2.plan : nullptr;
     en.packs13 = L.w13.raw.data();
-    en.packs2 = L.w2.raw.data();
+    en.packs2 = down ? L.w2.raw.data() : nullptr;
     en.reduce = &reduce;
-    en.reduce_cols = H;
+    en.reduce_cols = D;
     en.reduce_f16 = key.fmt->dst == data_type_t::f16;
+    en.out_f32 = call.f32_out;
     en.num_threads = num_threads;
     const status_t status = run_engine(en, front);
     if (test_api::s_capture_ntile_flat_parallel.load(
@@ -459,16 +620,18 @@ status_t execute(const layer_key &key, const layer_scales &scales,
             std::this_thread::yield();
         }
     }
-    if (key.fmt == nullptr) return detail::decline("unsupported_types");
-    if (key.act == grp_matmul_gated_act_t::none || key.num_experts < 1
-            || call.num_tokens <= 0 || call.topk <= 0
+    if (key.fmt == nullptr || (call.f32_src && key.fmt->src != data_type_t::s8))
+        return detail::decline("unsupported_types");
+    if ((call.w13_dst.on() || call.w2_dst.on())
+            && key.fmt->src != data_type_t::s8) {
+        return detail::decline("destination_scale");
+    }
+    if (key.num_experts < 1 || call.num_tokens <= 0 || call.topk <= 0
             || call.num_threads <= 0) {
         return detail::decline("shape");
     }
     const int num_pairs = call.num_tokens * call.topk;
     for (int p = 0; p < num_pairs; ++p) {
-        if (call.local_experts[p] < 0)
-            return detail::decline("non_resident_expert");
         if (call.local_experts[p] >= key.num_experts)
             return detail::decline("shape");
     }

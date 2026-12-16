@@ -29,6 +29,7 @@
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel_config.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 
 namespace {
 
@@ -63,9 +64,15 @@ TEST(Nr32Format, EachRowSizesItsPacksAndPlans) {
         SCOPED_TRACE(f.name);
         const nr32::weight_desc d = desc_of(f, 96, 192);
         ASSERT_TRUE(nr32::packable(d));
+        // A row's blocks are the native layout's: its words, then for s8 the
+        // block's 32 int32 column sums.
+        EXPECT_EQ(nr32::block_bytes(d),
+                zendnnl::lowoha::matmul::native::native_block_bytes(
+                        f.wei, 96, nr32::kNr));
         EXPECT_EQ(nr32::block_bytes(d),
                 static_cast<size_t>((96 + f.k_per_word - 1) / f.k_per_word)
-                        * nr32::kNr * f.word_bytes);
+                                * nr32::kNr * f.word_bytes
+                        + (f.wei == data_type_t::s8 ? nr32::kNr * 4 : 0));
         if (!nr32::isa_supported(f)) continue;
         const nr32::pack_layout layout = nr32::layout_of(d);
         EXPECT_EQ(&layout.format(), &f);
@@ -232,7 +239,6 @@ TEST(Nr32Format, BrokenRowsDoNotHold) {
         EXPECT_TRUE(nr32::format_holds(f)) << f.name;
     const format_desc &s8 = nr32::s8::kFormat;
     const format_desc &bf16 = nr32::bf16::kFormat;
-    EXPECT_FALSE(holds(s8, [](format_desc &f) { f.pack = nullptr; }));
     EXPECT_FALSE(holds(s8, [](format_desc &f) { f.narrow = nullptr; }));
     // Kernels that need AVX-512 FP16 say whether the build has them.
     EXPECT_FALSE(holds(
@@ -318,6 +324,44 @@ TEST(Nr32Format, ALayerWithoutAFormatIsDeclined) {
     EXPECT_EQ(nfp::execute(key, {}, describe, call),
             zendnnl::error_handling::status_t::unimplemented);
     EXPECT_FALSE(described);
+}
+
+// F32 token rows of a 16-bit layer, whose kernels read the rows as they are,
+// and a destination scale of one, which only layers over s8 rows take, are
+// declined before the call reads its rows or packs the layer.
+TEST(Nr32Format, F32TokensAndDstScalesOfA16BitLayerAreDeclined) {
+    nfp::layer_key key;
+    key.act = mm::grp_matmul_gated_act_t::silu_and_mul;
+    key.num_experts = 1;
+    key.H = 64;
+    key.I = 32;
+    key.fmt = nr32::format_for(
+            data_type_t::bf16, data_type_t::bf16, nr32::scale_enc::none);
+    ASSERT_NE(key.fmt, nullptr);
+    const int expert = 0, count = 1;
+    for (const int form : {0, 1, 2}) {
+        SCOPED_TRACE(form == 0      ? "f32 token rows"
+                        : form == 1 ? "W13's destination scale"
+                                    : "W2's destination zero point");
+        nfp::moe_call call;
+        call.f32_src = form == 0;
+        if (form == 1) call.w13_dst.scale = 0.5f;
+        if (form == 2) call.w2_dst.zp = 3.0f;
+        call.num_tokens = 1;
+        call.topk = 1;
+        call.local_experts = &expert;
+        call.counts = &count;
+        call.num_threads = 1;
+        bool described = false;
+        const nfp::describe_layer describe
+                = [&](nfp::projection &, nfp::projection &) -> const char * {
+            described = true;
+            return nullptr;
+        };
+        EXPECT_EQ(nfp::execute(key, {}, describe, call),
+                zendnnl::error_handling::status_t::unimplemented);
+        EXPECT_FALSE(described);
+    }
 }
 
 // The config's dtype filter takes every row's name.

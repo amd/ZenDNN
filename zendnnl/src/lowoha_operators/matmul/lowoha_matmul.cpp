@@ -1165,6 +1165,17 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         exec_params.weight_cache_type
                 = std::min<int32_t>(exec_params.weight_cache_type, 1);
     }
+    // An MXFP4 call the native BRGEMM is selected for but never serves runs
+    // on the custom kernel through the grouped dispatcher, holding its weight
+    // until it returns as a call handed back does.
+    if (mxfp4 && native_selected && matmul_config_t::is_native_brgemm_algo()) {
+        const status_t held = native::native_hold_handed_back_weight(
+                handed_back_weight, layout, weight, K, N, ldb, transB,
+                exec_params, &exec_batch_params);
+        if (held != status_t::success) return held;
+        exec_params.weight_cache_type
+                = std::min<int32_t>(exec_params.weight_cache_type, 1);
+    }
     // A batched call on native prepacks runs its tiles on the native BRGEMM
     // over them in a process that names a native algorithm for its single or
     // its batched calls (native_bmm_prepacks_selected), whatever the other
@@ -1426,12 +1437,11 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
         const std::vector<bool> grp_weights_const {is_weights_const};
         const std::vector<matmul_params> grp_params {grp_param};
 
-        const status_t grp_status = group_matmul_direct(grp_layout, grp_trans_a,
-                grp_trans_b, grp_m, grp_n, grp_k, grp_alpha, grp_src, grp_lda,
-                grp_weight, grp_ldb, grp_bias, grp_beta, grp_dst, grp_ldc,
-                grp_weights_const, grp_params,
-                /*moe_postop=*/nullptr, group_gated_act_ptr,
-                /*fused_moe=*/nullptr);
+        const status_t grp_status = group_matmul_direct_from_matmul(grp_layout,
+                grp_trans_a, grp_trans_b, grp_m, grp_n, grp_k, grp_alpha,
+                grp_src, grp_lda, grp_weight, grp_ldb, grp_bias, grp_beta,
+                grp_dst, grp_ldc, grp_weights_const, grp_params,
+                group_gated_act_ptr);
         if (grp_status == status_t::success) {
             if (scalar_mutation_conflict()) {
                 if (is_profile) { profiler.tbp_stop(); }
@@ -1765,6 +1775,9 @@ status_t matmul_direct(const char layout, const bool transA, const bool transB,
 namespace {
 
 void clear_native_weight_caches_only() {
+    // N-tile flat parallel's packs read native images in place and GGML
+    // unpacks, which the clears below forget and free.
+    ntile_flat_parallel::flush();
     zendnnl::lowoha::matmul::clear_native_aocl_weight_cache();
     zendnnl::lowoha::matmul::native::clear_all_weight_caches();
 }

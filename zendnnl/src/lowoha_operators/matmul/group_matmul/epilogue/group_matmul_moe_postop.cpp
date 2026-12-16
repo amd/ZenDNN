@@ -152,15 +152,61 @@ void moe_weighted_reduce_scalar(const group_matmul_moe_postop_params *postop,
 
 // ── AVX-512 vectorized implementation ───────────────────────────────────
 
+// One (token, column-range) item of `moe_weighted_reduce_avx512_f32`.
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,fma")
+void moe_weighted_reduce_f32_item(const group_matmul_moe_postop_params *postop,
+        const int t, const int d0, const int n) {
+    auto *out_base = static_cast<float *>(postop->output);
+    const size_t out_stride = static_cast<size_t>(postop->ldc_output);
+    const int topk = postop->topk;
+    const int n16 = n & ~15;
+    float *out_row = out_base + static_cast<size_t>(t) * out_stride + d0;
+
+    // k=0: initialize output with w0 * src0 (no load of output needed).
+    {
+        const int64_t slot = static_cast<int64_t>(t) * topk;
+        const auto *src_row = static_cast<const float *>(
+                postop->row_ptrs[static_cast<size_t>(slot)]);
+        src_row += d0;
+        const float w = postop->skip_weighted
+                ? 1.f
+                : postop->topk_weights[static_cast<size_t>(slot)];
+        const __m512 vw = _mm512_set1_ps(w);
+        int d = 0;
+        for (; d < n16; d += 16) {
+            __m512 vsrc = _mm512_loadu_ps(src_row + d);
+            _mm512_storeu_ps(out_row + d, _mm512_mul_ps(vw, vsrc));
+        }
+        for (; d < n; ++d) {
+            out_row[d] = w * src_row[d];
+        }
+    }
+
+    // k=1..topk-1: accumulate with FMA.
+    for (int k = 1; k < topk; ++k) {
+        const int64_t slot = static_cast<int64_t>(t) * topk + k;
+        const auto *src_row = static_cast<const float *>(
+                postop->row_ptrs[static_cast<size_t>(slot)]);
+        src_row += d0;
+        const float w = postop->skip_weighted
+                ? 1.f
+                : postop->topk_weights[static_cast<size_t>(slot)];
+        const __m512 vw = _mm512_set1_ps(w);
+        int d = 0;
+        for (; d < n16; d += 16) {
+            __m512 vacc = _mm512_loadu_ps(out_row + d);
+            __m512 vsrc = _mm512_loadu_ps(src_row + d);
+            _mm512_storeu_ps(out_row + d, _mm512_fmadd_ps(vw, vsrc, vacc));
+        }
+        for (; d < n; ++d) {
+            out_row[d] += w * src_row[d];
+        }
+    }
+}
+
 void moe_weighted_reduce_avx512_f32(
         const group_matmul_moe_postop_params *postop, const int D,
         const int num_threads) {
-
-    auto *out_base = static_cast<float *>(postop->output);
-    const size_t out_stride = static_cast<size_t>(postop->ldc_output);
-
-    const int topk = postop->topk;
     const reduce_split_t split
             = make_reduce_split(postop->num_tokens, D, num_threads);
 
@@ -169,50 +215,8 @@ void moe_weighted_reduce_avx512_f32(
         const int t = static_cast<int>(it / split.chunks);
         const int d0 = static_cast<int>(it % split.chunks) * split.span;
         if (d0 >= D) continue;
-        const int n = std::min(D, d0 + split.span) - d0;
-        const int n16 = n & ~15;
-        float *out_row = out_base + static_cast<size_t>(t) * out_stride + d0;
-
-        // k=0: initialize output with w0 * src0 (no load of output needed).
-        {
-            const int64_t slot = static_cast<int64_t>(t) * topk;
-            const auto *src_row = static_cast<const float *>(
-                    postop->row_ptrs[static_cast<size_t>(slot)]);
-            src_row += d0;
-            const float w = postop->skip_weighted
-                    ? 1.f
-                    : postop->topk_weights[static_cast<size_t>(slot)];
-            const __m512 vw = _mm512_set1_ps(w);
-            int d = 0;
-            for (; d < n16; d += 16) {
-                __m512 vsrc = _mm512_loadu_ps(src_row + d);
-                _mm512_storeu_ps(out_row + d, _mm512_mul_ps(vw, vsrc));
-            }
-            for (; d < n; ++d) {
-                out_row[d] = w * src_row[d];
-            }
-        }
-
-        // k=1..topk-1: accumulate with FMA.
-        for (int k = 1; k < topk; ++k) {
-            const int64_t slot = static_cast<int64_t>(t) * topk + k;
-            const auto *src_row = static_cast<const float *>(
-                    postop->row_ptrs[static_cast<size_t>(slot)]);
-            src_row += d0;
-            const float w = postop->skip_weighted
-                    ? 1.f
-                    : postop->topk_weights[static_cast<size_t>(slot)];
-            const __m512 vw = _mm512_set1_ps(w);
-            int d = 0;
-            for (; d < n16; d += 16) {
-                __m512 vacc = _mm512_loadu_ps(out_row + d);
-                __m512 vsrc = _mm512_loadu_ps(src_row + d);
-                _mm512_storeu_ps(out_row + d, _mm512_fmadd_ps(vw, vsrc, vacc));
-            }
-            for (; d < n; ++d) {
-                out_row[d] += w * src_row[d];
-            }
-        }
+        moe_weighted_reduce_f32_item(
+                postop, t, d0, std::min(D, d0 + split.span) - d0);
     }
 }
 
@@ -614,6 +618,12 @@ void group_matmul_moe_postop_f16_cols(
         moe_weighted_reduce_f16_item(
                 postop, t, d0 + c, std::min(kReduceColsChunk, n - c), acc);
     }
+}
+
+void group_matmul_moe_postop_f32_cols(
+        const group_matmul_moe_postop_params *postop, const int t, const int d0,
+        const int n) {
+    moe_weighted_reduce_f32_item(postop, t, d0, n);
 }
 
 } // namespace matmul

@@ -277,16 +277,16 @@ and the entire prepack section.
 
 ### 4.5 Group MatMul selector identities
 Selector 4 is the N-tile flat-parallel MoE executor that runs
-`routed_fused_moe_direct` calls and `group_matmul_direct` calls of two or more
-operations of the phases that request it; the generic multilevel scheduler
-that older revisions exposed as 4 moved to selector 6.
+`routed_fused_moe_direct` calls and grouped `group_matmul_direct` calls, of
+one operation or more, of the phases that request it; the generic multilevel
+scheduler that older revisions exposed as 4 moved to selector 6.
 Compatibility tests and deployments that pin multilevel must therefore use 6.
-Grouped calls of one operation run AUTO under a 4.
+Sequential chains run AUTO under a 4.
 
 - 1 `sequential_execute`            — covered by `[7]` and `[8]` in `test_algos.cpp`
 - 2 `m_tile_execute`                   — covered by `[7]` and `[8]`
 - 3 `n_tile_execute`                   — covered by `[7]`, `[8]`, `[18]`-`[28]` (the prepack module's hot path is ALGO 3)
-- 4 `ntile_flat_parallel::execute` and `execute_grouped` — covered by `RoutedMoENTileFlatParallel` and `RoutedMoES4Execute.NTileFlatParallel*` in `routed_moe/`, by `Nr32Pack`, `Nr32Tile` and `NTileFlatParallelGrouped` in `multi_expert/ntile_flat_parallel/`, and by `TestGroupMatmulAutoPhaseEnv` (request precedence, and grouped calls of two or more operations running N-tile flat parallel in the requested phase)
+- 4 `ntile_flat_parallel::execute` and `execute_grouped` — covered by `RoutedMoENTileFlatParallel` and `RoutedMoES4Execute.NTileFlatParallel*` in `routed_moe/`, by `Nr32Pack`, `Nr32Tile` and `NTileFlatParallelGrouped` in `multi_expert/ntile_flat_parallel/`, and by `TestGroupMatmulAutoPhaseEnv` (request precedence, and grouped calls running N-tile flat parallel in the requested phase)
 - 5 `expert_parallel_execute`           — covered by `[7]` and `[8]`
 - 6 `hierarchical_execute`           — covered by `[7]` and `[8]`
 
@@ -399,9 +399,9 @@ the first read for the process lifetime.
 
 | Env var | Default | Cached? | What it gates |
 |---|---|---|---|
-| `ZENDNNL_GRP_MATMUL_ALGO` | auto | yes (test override available) | Select generic ALGO `{1,2,3,5,6}`, or N-tile flat parallel for routed MoE calls and grouped calls of two or more operations, when the active phase knob is unset |
-| `ZENDNNL_GRP_MATMUL_AUTO_DECODE_ALGO` | 3 | yes (test override available) | AUTO decode setting. Unset, an ALGO-3 MoE layer (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves; see `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` in `docs/runtime_env.md`) runs ALGO 3. Value 4 requests N-tile flat parallel for routed MoE decode calls and grouped decode calls of two or more operations; grouped calls of one operation inherit the complete decode default policy. |
-| `ZENDNNL_GRP_MATMUL_AUTO_PROMPT_ALGO` | unset (ALGO 1 for shape-rule prompts) | yes (test override available) | AUTO prompt setting. Unset, an ALGO-3 MoE layer (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves; see `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` in `docs/runtime_env.md`) runs ALGO 3; every other multi-expert prompt uses ALGO 1. Value 4 requests N-tile flat parallel for routed MoE prompt calls and grouped prompt calls of two or more operations; grouped calls of one operation run the unpinned prompt policy. |
+| `ZENDNNL_GRP_MATMUL_ALGO` | auto | yes (test override available) | Select generic ALGO `{1,2,3,5,6}`, or N-tile flat parallel for routed MoE calls and grouped calls, when the active phase knob is unset |
+| `ZENDNNL_GRP_MATMUL_AUTO_DECODE_ALGO` | 3 | yes (test override available) | AUTO decode setting. Unset, an ALGO-3 MoE layer (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves; see `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` in `docs/runtime_env.md`) runs ALGO 3. Value 4 requests N-tile flat parallel for routed MoE decode calls and grouped decode calls. |
+| `ZENDNNL_GRP_MATMUL_AUTO_PROMPT_ALGO` | unset (ALGO 1 for shape-rule prompts) | yes (test override available) | AUTO prompt setting. Unset, an ALGO-3 MoE layer (BF16, FP16, symmetric DQ-INT8 or W4A8 experts the custom kernel serves; see `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` in `docs/runtime_env.md`) runs ALGO 3; every other multi-expert prompt uses ALGO 1. Value 4 requests N-tile flat parallel for routed MoE prompt calls and grouped prompt calls. |
 | `ZENDNNL_GRP_MATMUL_MULTI_EXPERT_ALGO3` | all (`bf16,f16` under an explicit ALGO 0) | yes (`test_api::s_grp_matmul_multi_expert_algo3_override`) | Dtype set of the MoE layers AUTO keeps on ALGO 3 in both phases (see `docs/runtime_env.md`). |
 | `ZENDNNL_GRP_MATMUL_PREPACK` | ON | yes | Master prepack switch (PR-443) |
 | `ZENDNNL_GRP_MATMUL_CROSS_WARM` | ON | yes | Opportunistic CK-aware cross-regime warm in `prepack/prepack.cpp::cross_warm` (eliminates decode-first-call spike when prompt-only warmup runs) |
@@ -420,7 +420,7 @@ the first read for the process lifetime.
 | `ZENDNNL_GRP_MATMUL_CUSTOM_KERNEL_N_TILE` | 0 (off) | yes | Override outer N-tile minimum |
 | `ZENDNNL_GRP_MATMUL_PROMPT_TILE` | 15 (every family) | yes (test override `prompt_tile::test_api::ScopedOverride` / `PromptTileOverride`) | Family bitmask (1 BF16, 2 INT8, 4 W4A8, 8 FP16; 0 off): ALGO 3 CK prompt calls of a set family with two or more active experts use the prompt tile executor instead of the round executor (bitwise identical output) |
 | `ZENDNNL_GRP_MATMUL_PROMPT_TILE_<KNOB>`, `ZENDNNL_GRP_MATMUL_PROMPT_TILE_PROFILE` | see `executors/n_tile/prompt_tile/prompt_tile_tunables.hpp` | yes (`ScopedOverride`) | Prompt tile sizes, cost model, tile order, team layout and stealing; the profile sets knobs per shape |
-| `ZENDNNL_MATMUL_WEIGHT_CACHE` | 2 | runtime-mutable via `set_weight_cache(...)` | AOCL DLP/custom pack policy; under grouped AUTO, BF16 and FP16 layers of several experts share one ALGO 3 pack across phases and keep AOCL layouts out-of-place. Eligible BF16/FP16 packs may use the caller's buffer. Other calls may use the AOCL prompt reorder in place. Mode 0 short-circuits prepack warming and makes N-tile flat parallel fail its calls without packing. |
+| `ZENDNNL_MATMUL_WEIGHT_CACHE` | 2 | runtime-mutable via `set_weight_cache(...)` | AOCL DLP/custom pack policy; under grouped AUTO, BF16 and FP16 layers of several experts share one ALGO 3 pack across phases and keep AOCL layouts out-of-place. Eligible BF16/FP16 packs may use the caller's buffer. Other calls may use the AOCL prompt reorder in place. Mode 0 short-circuits prepack warming; N-tile flat parallel then packs each call's weights for that call alone. At mode 2, N-tile flat parallel requested for both phases under `ZENDNNL_MATMUL_ALGO=3` writes the native images of BF16, FP16 and S4 weights into their buffers. |
 | `ZENDNNL_LRU_CACHE_CAPACITY` | UINT32_MAX | yes (matmul_config) | Capacity for the AOCL DLP reorder LRU. Caps its populated entries; no effect on the custom-kernel pack arena (intentionally eviction-immune) or on N-tile flat parallel's layer state. |
 | `ZENDNNL_DIAGNOSTICS_ENABLE` | ON (set `=0` to disable) | yes | Wraps `validate_group_matmul_direct_inputs` (Phase B-G + log_error).  Default-enabled so contract violations are surfaced; the `[15]` subprocess test re-asserts the knob explicitly via `setenv(..., "1")` to exercise the diagnostic-mode reject paths for `am > M.size()` / `tm < am`. |
 

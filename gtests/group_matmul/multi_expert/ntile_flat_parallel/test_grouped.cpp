@@ -30,19 +30,25 @@
 #include <fstream>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/float16.hpp"
 #include "common/zendnnl_global.hpp"
+#include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/group_matmul/common/group_matmul_parallel_common.hpp"
+#include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel_config.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
+#include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "matmul_native/native_brgemm_test_utils.hpp"
 #include "moe_test_utils.hpp"
 
@@ -85,6 +91,9 @@ struct grouped_case {
     /// Quantized weights with bf16 rows: quantize them per token (else the
     /// call is weight-only).
     bool dynamic_quant = true;
+    /// f32 rows, as llama.cpp gives them, in place of bf16 ones: the bf16
+    /// rows' values before their rounding.
+    bool f32_src = false;
     act_t act = act_t::silu_and_mul;
     bool trans = false;
     bool bias = false;
@@ -116,7 +125,26 @@ struct grouped_case {
     float magnitude = 1.0f;
     /// The call's team size; 0 for the default.
     int threads = 0;
+    /// The call's outputs (Op1's, Op2's and the reduce's) are f32.
+    bool f32_out = false;
+    /// Operation i's destination scale, `dst_scale * (1 + i / 4)` (none at
+    /// 0), and zero point, `dst_zp + i` (none at 0), which its Op1 takes;
+    /// operation `dst_skip` has neither.  The scales are bf16 with
+    /// `dst_bf16` (they hold the values exactly).
+    float dst_scale = 0.0f;
+    int dst_zp = 0;
+    int dst_skip = -1;
+    bool dst_bf16 = false;
 };
+
+/// Operation i's destination scale (0 for none) and zero point in `c`.
+float dst_scale_of(const grouped_case &c, const int i) {
+    if (i == c.dst_skip) return 0.0f;
+    return c.dst_scale * (1.0f + 0.25f * static_cast<float>(i));
+}
+int32_t dst_zp_of(const grouped_case &c, const int i) {
+    return c.dst_zp != 0 && i != c.dst_skip ? c.dst_zp + i : 0;
+}
 
 bool gated(const act_t act) {
     return act != act_t::none;
@@ -132,8 +160,14 @@ int source_groups(const grouped_case &c) {
     return c.src_groups ? c.K / c.group : 1;
 }
 
-data_type_t out_type(const grouped_case &c) {
+/// The type of the call's 16-bit source rows and biases.
+data_type_t row_type(const grouped_case &c) {
     return c.wei == data_type_t::f16 ? data_type_t::f16 : data_type_t::bf16;
+}
+
+/// The call's output type.
+data_type_t out_type(const grouped_case &c) {
+    return c.f32_out ? data_type_t::f32 : row_type(c);
 }
 
 bool quantized(const grouped_case &c) {
@@ -235,7 +269,7 @@ grouped_inputs make_inputs(const grouped_case &c, const unsigned seed = 7) {
         }
     }
     in.lda = std::max(c.K, c.op2_internal ? c.N_down : 0) + 8;
-    const data_type_t dt = out_type(c);
+    const data_type_t dt = row_type(c);
     std::uniform_real_distribution<float> real(-c.magnitude, c.magnitude);
     std::uniform_int_distribution<int> q(-127, 127);
     std::uniform_real_distribution<float> row_scale(0.005f, 0.02f);
@@ -250,6 +284,11 @@ grouped_inputs make_inputs(const grouped_case &c, const unsigned seed = 7) {
                 v = static_cast<uint8_t>(q(rng));
             for (float &s : in.src_scale.back())
                 s = row_scale(rng);
+        } else if (c.f32_src) {
+            in.src.emplace_back(elems * 4);
+            auto *p = reinterpret_cast<float *>(in.src.back().data());
+            for (size_t i = 0; i < elems; ++i)
+                p[i] = real(rng);
         } else {
             in.src.emplace_back(elems * 2);
             auto *p = reinterpret_cast<uint16_t *>(in.src.back().data());
@@ -325,6 +364,7 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
     const int all = static_cast<int>(order.size());
     const int n = active < 0 ? all : active;
     const data_type_t dt = out_type(c);
+    const size_t oes = c.f32_out ? 4 : 2;
     const int out13 = gated(c.act) ? c.N / 2 : c.N;
     const int ldc = c.ldc > 0 ? c.ldc : c.N;
     const int D = c.fused ? c.N_down : out13;
@@ -343,6 +383,9 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
             bias(all, nullptr);
     std::vector<void *> dstv;
     std::vector<mm::matmul_params> params(all);
+    std::vector<float> dst_scales(all);
+    std::vector<uint16_t> dst_scales_bf16(all);
+    std::vector<int32_t> dst_zps(all);
     for (int i = 0; i < all; ++i) {
         const int e = order[i];
         if (i < n) {
@@ -357,9 +400,10 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
         p.dtypes.wei = c.wei;
         p.dtypes.dst = dt;
         p.dtypes.src = c.src_s8 ? data_type_t::s8
+                : c.f32_src     ? data_type_t::f32
                 : quantized(c)  ? data_type_t::bf16
                                 : c.wei;
-        p.dtypes.bias = c.bias ? dt : data_type_t::none;
+        p.dtypes.bias = c.bias ? row_type(c) : data_type_t::none;
         p.weight_cache_type = c.weight_cache;
         p.num_threads = c.threads;
         p.postop_ = c.post_ops;
@@ -379,6 +423,22 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
                         = {std::max(in.M[e], 1), source_groups(c)};
             }
         }
+        if (dst_scale_of(c, i) != 0.0f && i < n) {
+            dst_scales[i] = dst_scale_of(c, i);
+            dst_scales_bf16[i] = to_bf16(dst_scales[i]);
+            p.quant_params.dst_scale.buff = c.dst_bf16
+                    ? static_cast<const void *>(&dst_scales_bf16[i])
+                    : &dst_scales[i];
+            p.quant_params.dst_scale.dt
+                    = c.dst_bf16 ? data_type_t::bf16 : data_type_t::f32;
+            p.quant_params.dst_scale.dims = {1};
+            if (c.dst_zp != 0) {
+                dst_zps[i] = dst_zp_of(c, i);
+                p.quant_params.dst_zp.buff = &dst_zps[i];
+                p.quant_params.dst_zp.dt = data_type_t::s32;
+                p.quant_params.dst_zp.dims = {1};
+            }
+        }
     }
     if (n < all) {
         params[0].active_matmul = static_cast<uint32_t>(n);
@@ -390,7 +450,7 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
         // A row even without rows: callers pass every operation a buffer.
         for (int i = 0; i < n; ++i) {
             dst[i].assign(
-                    static_cast<size_t>(std::max(Mv[i], 1)) * ldc * 2, 0xFF);
+                    static_cast<size_t>(std::max(Mv[i], 1)) * ldc * oes, 0xFF);
             dstv.push_back(dst[i].data());
         }
     }
@@ -415,11 +475,11 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
                 fused.down_scale.push_back(s);
             }
         }
-        fused.bias_dt_down = c.bias ? dt : data_type_t::none;
+        fused.bias_dt_down = c.bias ? row_type(c) : data_type_t::none;
         if (!c.op2_internal) {
             for (int i = 0; i < n; ++i) {
-                dst_down[i].assign(
-                        static_cast<size_t>(std::max(Mv[i], 1)) * c.N_down * 2,
+                dst_down[i].assign(static_cast<size_t>(std::max(Mv[i], 1))
+                                * c.N_down * oes,
                         0xFF);
                 fused.dst_down.push_back(dst_down[i].data());
                 fused.ldc_down.push_back(c.N_down);
@@ -428,17 +488,14 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
     }
 
     // Row j of operation i's final output.
-    const auto final_row = [&](const int i, const int j) -> uint16_t * {
+    const auto final_row = [&](const int i, const int j) -> uint8_t * {
         if (!c.fused) {
-            return reinterpret_cast<uint16_t *>(dst[i].data())
-                    + static_cast<size_t>(j) * ldc;
+            return dst[i].data() + static_cast<size_t>(j) * ldc * oes;
         }
         if (c.op2_internal) {
-            return reinterpret_cast<uint16_t *>(src[i].data())
-                    + static_cast<size_t>(j) * in.lda;
+            return src[i].data() + static_cast<size_t>(j) * in.lda * oes;
         }
-        return reinterpret_cast<uint16_t *>(dst_down[i].data())
-                + static_cast<size_t>(j) * c.N_down;
+        return dst_down[i].data() + static_cast<size_t>(j) * c.N_down * oes;
     };
     mm::group_matmul_moe_postop_params reduce;
     std::vector<const void *> row_ptrs;
@@ -446,7 +503,7 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
     if (c.tokens > 0) {
         for (const auto &slot : in.slots)
             row_ptrs.push_back(final_row(slot.first, slot.second));
-        reduced.assign(static_cast<size_t>(c.tokens) * D * 2, 0xFF);
+        reduced.assign(static_cast<size_t>(c.tokens) * D * oes, 0xFF);
         reduce.num_tokens = c.tokens;
         reduce.topk = c.topk;
         reduce.output = reduced.data();
@@ -503,29 +560,36 @@ grouped_result run(const grouped_case &c, const grouped_inputs &in,
                             + static_cast<size_t>(Mv[i]) * source_groups(c));
         }
     }
-    const auto value = [&](const uint16_t v) {
+    // Element d of an output row.
+    const auto value = [&](const uint8_t *row, const size_t d) {
+        if (dt == data_type_t::f32) {
+            float v;
+            std::memcpy(&v, row + d * 4, sizeof(v));
+            return v;
+        }
+        uint16_t v;
+        std::memcpy(&v, row + d * 2, sizeof(v));
         return dt == data_type_t::f16 ? float16_t::f16_to_f32_val(v)
                                       : from_bf16(v);
     };
     for (int i = 0; c.fused && !c.op1_internal && i < n; ++i) {
         for (int j = 0; j < Mv[i]; ++j) {
-            const auto *row = reinterpret_cast<const uint16_t *>(dst[i].data())
-                    + static_cast<size_t>(j) * ldc;
+            const uint8_t *row
+                    = dst[i].data() + static_cast<size_t>(j) * ldc * oes;
             for (int d = 0; d < out13; ++d)
-                r.op1.push_back(value(row[d]));
+                r.op1.push_back(value(row, d));
         }
     }
     for (int i = 0; i < n; ++i) {
         if (c.op1_internal && !c.fused) break;
         for (int j = 0; j < Mv[i]; ++j) {
-            const uint16_t *row = final_row(i, j);
+            const uint8_t *row = final_row(i, j);
             for (int d = 0; d < D; ++d)
-                r.values.push_back(value(row[d]));
+                r.values.push_back(value(row, d));
         }
     }
-    const auto *out = reinterpret_cast<const uint16_t *>(reduced.data());
-    for (size_t i = 0; i < reduced.size() / 2; ++i)
-        r.values.push_back(value(out[i]));
+    for (size_t i = 0; i < reduced.size() / oes; ++i)
+        r.values.push_back(value(reduced.data(), i));
     return r;
 }
 
@@ -559,9 +623,10 @@ std::string activation_label(const act_t act) {
     }
 }
 
-/// Runs `c` under N-tile flat parallel and under AUTO and compares them.  FP16
-/// needs AVX-512-FP16, without which the case passes untested.
-void check_against_auto(const grouped_case &c) {
+/// Runs `c` under N-tile flat parallel and under AUTO, or the ALGO `reference`
+/// names, and compares them.  FP16 needs AVX-512-FP16, without which the case
+/// passes untested.
+void check_against_auto(const grouped_case &c, const int reference = 0) {
     if (c.wei == data_type_t::f16 && !fp16_host()) return;
     const grouped_inputs in = make_inputs(c);
     reset_grp_matmul_caches();
@@ -575,7 +640,7 @@ void check_against_auto(const grouped_case &c) {
     reset_grp_matmul_caches();
     grouped_result automatic;
     {
-        AlgoEnvGuard pin(0);
+        AlgoEnvGuard pin(reference);
         automatic = run(c, in);
     }
     ASSERT_EQ(automatic.status, status_t::success);
@@ -654,6 +719,81 @@ TEST_F(NTileFlatParallelGrouped, MatchesAutoForEachTypeAndActivation) {
     }
 }
 
+// An f32 output, Op1's alone, Op1's and the fused Op2's (Op1's rows the
+// caller's or the library's), or the weighted reduce's of Op1's or Op2's
+// rows, in decode and prompt calls of every type: N-tile flat parallel stores
+// its kernels' f32 results, and requantizes or converts Op1's f32 rows for
+// Op2, and matches AUTO.  AUTO leaves a fused BF16 call's f32 Op2 output
+// unwritten, so there N-tile flat parallel's f32 output is checked against
+// its BF16 output, from the same Op2 source rows: they differ by the BF16
+// rounding of the result.  AUTO keeps Op1's rows itself only where they are
+// the source's type (or the source is s8 rows), so a call that leaves them to
+// the library writes what the call into the caller's rows writes.
+TEST_F(NTileFlatParallelGrouped, MatchesAutoWithAnF32Output) {
+    struct form_t {
+        const char *name;
+        bool fused, op1_internal, reduced;
+    };
+    const form_t forms[]
+            = {{"plain", false, false, false}, {"fused", true, false, false},
+                    {"fused, Op1 in the library's rows", true, true, false},
+                    {"reduced", false, false, true},
+                    {"fused and reduced", true, false, true}};
+    const auto requested = [](const grouped_case &c, const grouped_inputs &in) {
+        AlgoEnvGuard pin(4);
+        reset_grp_matmul_caches();
+        const grouped_result r = run(c, in);
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        return r;
+    };
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        for (const act_t act : {act_t::none, act_t::silu_and_mul}) {
+            for (const bool prompt : {false, true}) {
+                for (const form_t &form : forms) {
+                    SCOPED_TRACE(std::string(t.name) + " "
+                            + activation_label(act) + " " + form.name
+                            + (prompt ? " prompt" : " decode"));
+                    grouped_case c = case_of(t);
+                    c.act = act;
+                    c.f32_out = true;
+                    c.bias = true;
+                    if (prompt) c.M = {40, 70, 0, 33};
+                    c.fused = form.fused;
+                    c.op1_internal = form.op1_internal;
+                    if (form.reduced) {
+                        // Each operation gets tokens * topk / 4 rows.
+                        c.tokens = prompt ? 150 : 4;
+                        c.topk = 2;
+                    }
+                    const grouped_inputs in = make_inputs(c);
+                    ASSERT_EQ(mm::classify_grp_matmul_phase(*std::max_element(
+                                      in.M.begin(), in.M.end()))
+                                    == mm::grp_matmul_phase::prompt,
+                            prompt);
+                    if (c.op1_internal) {
+                        grouped_case into_callers = c;
+                        into_callers.op1_internal = false;
+                        const grouped_result got = requested(c, in);
+                        const grouped_result want = requested(into_callers, in);
+                        ASSERT_FALSE(want.values.empty());
+                        EXPECT_EQ(got.values, want.values);
+                        continue;
+                    }
+                    if (!(c.fused && t.wei == data_type_t::bf16)) {
+                        ASSERT_NO_FATAL_FAILURE(check_against_auto(c));
+                        continue;
+                    }
+                    grouped_case bf16 = c;
+                    bf16.f32_out = false;
+                    expect_close(requested(c, in), requested(bf16, in), 0.01);
+                }
+            }
+        }
+    }
+}
+
 TEST_F(NTileFlatParallelGrouped, MatchesAutoWithBiasAndPromptRows) {
     for (const type_case &t : kTypes) {
         SCOPED_TRACE(t.name);
@@ -704,25 +844,301 @@ TEST_F(NTileFlatParallelGrouped, WeightedReduceMatchesAuto) {
 }
 
 // Per-group weight scales on s8 and s4, against one source scale per row and
-// one per (row, weight group), plain and fused.
+// one per (row, weight group), plain and fused, with 16-bit and f32 outputs.
+// W13 has 6 groups and W2 4, in which a fused call quantizes Op1's bf16 or
+// f32 rows.
 TEST_F(NTileFlatParallelGrouped, MatchesAutoWithScaleGroups) {
     for (const type_case &t : kTypes) {
         if (t.wei != data_type_t::s8 && t.wei != data_type_t::s4) continue;
         for (const bool src_groups : {false, true}) {
             for (const bool fused : {false, true}) {
-                SCOPED_TRACE(std::string(t.name)
-                        + (src_groups ? " source groups" : " source rows")
-                        + (fused ? " fused" : ""));
-                grouped_case c = case_of(t);
-                c.s8_groups = true;
-                c.src_groups = src_groups;
-                c.group = 32;
-                c.fused = fused;
-                c.bias = true;
-                ASSERT_NO_FATAL_FAILURE(check_against_auto(c));
+                for (const bool f32_out : {false, true}) {
+                    SCOPED_TRACE(std::string(t.name)
+                            + (src_groups ? " source groups" : " source rows")
+                            + (fused ? " fused" : "")
+                            + (f32_out ? " f32" : ""));
+                    grouped_case c = case_of(t);
+                    c.s8_groups = true;
+                    c.src_groups = src_groups;
+                    c.group = 32;
+                    c.fused = fused;
+                    c.bias = true;
+                    c.f32_out = f32_out;
+                    ASSERT_NO_FATAL_FAILURE(check_against_auto(c));
+                }
             }
         }
     }
+}
+
+/// The source scales of `in`'s f32 rows of `K` values, quantized in runs of
+/// `run`: each run's largest magnitude over 127, in the order a call writes
+/// them.
+std::vector<float> f32_row_scales(
+        const grouped_inputs &in, const int K, const int run) {
+    std::vector<float> scales;
+    for (size_t e = 0; e < in.M.size(); ++e) {
+        const auto *rows = reinterpret_cast<const float *>(in.src[e].data());
+        for (int j = 0; j < in.M[e]; ++j) {
+            const float *row = rows + static_cast<size_t>(j) * in.lda;
+            for (int r0 = 0; r0 < K; r0 += run) {
+                float amax = 0.0f;
+                for (int k = r0; k < r0 + run; ++k)
+                    amax = std::max(amax, std::fabs(row[k]));
+                scales.push_back(std::max(amax, 1e-10f) / 127.0f);
+            }
+        }
+    }
+    return scales;
+}
+
+/// `in` with its bf16 rows as f32 rows of their values.
+grouped_inputs widened(grouped_inputs in) {
+    for (std::vector<uint8_t> &rows : in.src) {
+        std::vector<uint8_t> wide(rows.size() * 2);
+        const auto *from = reinterpret_cast<const uint16_t *>(rows.data());
+        auto *to = reinterpret_cast<float *>(wide.data());
+        for (size_t i = 0; i < rows.size() / 2; ++i)
+            to[i] = from_bf16(from[i]);
+        rows = std::move(wide);
+    }
+    return in;
+}
+
+// f32 rows, as llama.cpp gives them, of DA8W8 calls with scales per column
+// and per group, with either source kernel, and of W4A8 calls: plain, fused
+// (Op1 into the caller's rows or the library's, Op2 into the caller's rows
+// or, into an f32 output, the source rows) and reduced, into bf16 and f32
+// outputs, in decode and prompt calls.
+// N-tile flat parallel quantizes their values unrounded, per row or per (row,
+// group), to the source scales AUTO writes, and matches AUTO; and f32 rows
+// holding bf16 rows' values write what those rows write, bit for bit.
+TEST_F(NTileFlatParallelGrouped, QuantizesF32Rows) {
+    struct form_t {
+        const char *name;
+        bool fused, op1_internal, op2_internal, reduced;
+    };
+    const form_t forms[] = {{"plain", false, false, false, false},
+            {"fused", true, false, false, false},
+            {"fused, Op1 in the library's rows", true, true, false, false},
+            {"fused, Op2 into the source rows", true, true, true, false},
+            {"reduced", false, false, false, true},
+            {"fused and reduced", true, false, false, true}};
+    struct quant_t {
+        data_type_t wei;
+        bool groups;
+        const char *name;
+    };
+    const quant_t quants[] = {{data_type_t::s8, false, "da8w8"},
+            {data_type_t::s8, true, "da8w8 per group"},
+            {data_type_t::s4, false, "w4a8"}};
+    const auto requested = [](const grouped_case &c, const grouped_inputs &in) {
+        AlgoEnvGuard pin(4);
+        reset_grp_matmul_caches();
+        const grouped_result r = run(c, in);
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        return r;
+    };
+    for (const quant_t &q : quants) {
+        for (const int u8 : {0, 1}) {
+            // W4A8 keeps the s8-source kernels.
+            if (u8 && q.wei != data_type_t::s8) continue;
+            hook_pin kernels(
+                    mm::test_api::s_ntile_flat_parallel_u8_src_override, u8);
+            for (const bool f32_out : {false, true}) {
+                for (const bool prompt : {false, true}) {
+                    for (const form_t &form : forms) {
+                        // Op2 writes into the source rows in their type.
+                        if (form.op2_internal && !f32_out) continue;
+                        SCOPED_TRACE(std::string(q.name)
+                                + (u8 ? " u8 kernels " : " ") + form.name
+                                + (f32_out ? " f32" : " bf16")
+                                + (prompt ? " prompt" : " decode"));
+                        grouped_case c;
+                        c.wei = q.wei;
+                        c.s8_groups = q.groups;
+                        c.src_groups = q.groups;
+                        if (q.groups) c.group = 32;
+                        c.f32_out = f32_out;
+                        c.bias = true;
+                        if (prompt) c.M = {40, 70, 0, 33};
+                        c.fused = form.fused;
+                        c.op1_internal = form.op1_internal;
+                        c.op2_internal = form.op2_internal;
+                        if (form.reduced) {
+                            c.tokens = prompt ? 150 : 4;
+                            c.topk = 2;
+                        }
+                        c.f32_src = true;
+                        // AUTO keeps Op1's rows itself only where they are the
+                        // source's type.
+                        if (!c.op1_internal) {
+                            ASSERT_NO_FATAL_FAILURE(check_against_auto(c));
+                        }
+                        grouped_case bf16 = c;
+                        bf16.f32_src = false;
+                        const grouped_inputs in = make_inputs(bf16);
+                        // bf16 rows take Op2's f32 rows in the caller's.
+                        bf16.op2_internal = false;
+                        const grouped_result want = requested(bf16, in);
+                        const grouped_result got = requested(c, widened(in));
+                        ASSERT_FALSE(want.values.empty());
+                        EXPECT_EQ(got.values, want.values);
+                        EXPECT_EQ(got.op1, want.op1);
+                        EXPECT_EQ(got.src_scales, want.src_scales);
+                    }
+                }
+            }
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// A destination scale per operation, with and without a zero point and
+// biases, of DA8W8 calls with scales per column and per group, on bf16 rows
+// and on the caller's s8 rows, with either source kernel, and of W4A8 calls,
+// plain, fused and reduced, into bf16 and f32 outputs, in decode and prompt
+// calls: Op1's outputs take it before the activation and Op2's take none, as
+// ALGO 1's (AOCL-DLP) do, which N-tile flat parallel matches, writing the
+// rows' own source scales; and an ungated operation's outputs are the
+// unscaled call's times its scale plus its zero point, with f32 or bf16
+// scales and an operation that has none.  AUTO's custom kernel leaves a
+// destination scale on float outputs unapplied.
+TEST_F(NTileFlatParallelGrouped, AppliesADestinationScaleToOp1) {
+    struct form_t {
+        const char *name;
+        bool fused, op1_internal, reduced;
+    };
+    const form_t forms[]
+            = {{"plain", false, false, false}, {"fused", true, false, false},
+                    {"fused, Op1 in the library's rows", true, true, false},
+                    {"reduced", false, false, true}};
+    struct quant_t {
+        data_type_t wei;
+        bool groups, s8_rows;
+        const char *name;
+    };
+    const quant_t quants[] = {{data_type_t::s8, false, false, "da8w8"},
+            {data_type_t::s8, true, false, "da8w8 per group"},
+            {data_type_t::s8, false, true, "da8w8 s8 rows"},
+            {data_type_t::s4, false, false, "w4a8"}};
+    const auto requested = [](const grouped_case &c, const grouped_inputs &in) {
+        AlgoEnvGuard pin(4);
+        reset_grp_matmul_caches();
+        const grouped_result r = run(c, in);
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        return r;
+    };
+    const auto case_for = [](const quant_t &q, const bool f32_out) {
+        grouped_case c;
+        c.wei = q.wei;
+        c.src_s8 = q.s8_rows;
+        c.s8_groups = q.groups;
+        c.src_groups = q.groups;
+        if (q.groups) c.group = 32;
+        c.f32_out = f32_out;
+        return c;
+    };
+    for (const quant_t &q : quants) {
+        for (const int u8 : {0, 1}) {
+            // W4A8 keeps the s8-source kernels.
+            if (u8 && q.wei != data_type_t::s8) continue;
+            hook_pin kernels(
+                    mm::test_api::s_ntile_flat_parallel_u8_src_override, u8);
+            for (const form_t &form : forms) {
+                for (const bool f32_out : {false, true}) {
+                    for (const bool prompt : {false, true}) {
+                        for (const int zp : {0, 3}) {
+                            for (const bool bias : {false, true}) {
+                                SCOPED_TRACE(std::string(q.name)
+                                        + (u8 ? " u8 kernels " : " ")
+                                        + form.name
+                                        + (f32_out ? " f32" : " bf16")
+                                        + (prompt ? " prompt" : " decode")
+                                        + (zp != 0 ? " zero point" : "")
+                                        + (bias ? " biases" : ""));
+                                grouped_case c = case_for(q, f32_out);
+                                c.bias = bias;
+                                if (prompt) c.M = {40, 70, 0, 33};
+                                c.fused = form.fused;
+                                c.op1_internal = form.op1_internal;
+                                if (form.reduced) {
+                                    c.tokens = prompt ? 150 : 4;
+                                    c.topk = 2;
+                                }
+                                c.dst_scale = 0.5f;
+                                c.dst_zp = zp;
+                                if (!c.op1_internal) {
+                                    ASSERT_NO_FATAL_FAILURE(
+                                            check_against_auto(c, 1));
+                                    continue;
+                                }
+                                // The generic route keeps Op1's rows itself only
+                                // where they are the source's type.
+                                grouped_case into_callers = c;
+                                into_callers.op1_internal = false;
+                                const grouped_inputs in = make_inputs(c);
+                                const grouped_result got = requested(c, in);
+                                const grouped_result want
+                                        = requested(into_callers, in);
+                                ASSERT_FALSE(want.values.empty());
+                                EXPECT_EQ(got.values, want.values);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    struct scales_t {
+        const char *name;
+        bool bf16;
+        int skip;
+    };
+    const scales_t forms_of_scales[] = {{"f32 scales", false, -1},
+            {"bf16 scales", true, -1}, {"operation 1 unscaled", false, 1}};
+    for (const quant_t &q : quants) {
+        for (const scales_t &sc : forms_of_scales) {
+            for (const bool f32_out : {false, true}) {
+                for (const int zp : {0, 3}) {
+                    SCOPED_TRACE(std::string(q.name) + " ungated, " + sc.name
+                            + (f32_out ? " f32" : " bf16")
+                            + (zp != 0 ? " zero point" : ""));
+                    grouped_case c = case_for(q, f32_out);
+                    c.act = act_t::none;
+                    c.bias = true;
+                    const grouped_inputs in = make_inputs(c);
+                    const grouped_result unscaled = requested(c, in);
+                    c.dst_scale = 0.5f;
+                    c.dst_zp = zp;
+                    c.dst_bf16 = sc.bf16;
+                    c.dst_skip = sc.skip;
+                    const grouped_result scaled = requested(c, in);
+                    ASSERT_EQ(scaled.values.size(), unscaled.values.size());
+                    double peak = 0.0, worst = 0.0;
+                    size_t at = 0;
+                    for (int i = 0; i < static_cast<int>(c.M.size()); ++i) {
+                        const double s = dst_scale_of(c, i) != 0.0f
+                                ? dst_scale_of(c, i)
+                                : 1.0;
+                        const double z = dst_zp_of(c, i);
+                        for (int v = 0; v < c.M[i] * c.N; ++v, ++at) {
+                            const double want = unscaled.values[at] * s + z;
+                            peak = std::max(peak, std::fabs(want));
+                            worst = std::max(
+                                    worst, std::fabs(scaled.values[at] - want));
+                        }
+                    }
+                    ASSERT_EQ(at, scaled.values.size());
+                    EXPECT_LE(worst, (f32_out ? 1e-5 : 1e-2) * peak);
+                    EXPECT_EQ(scaled.src_scales, unscaled.src_scales);
+                }
+            }
+        }
+    }
+    reset_grp_matmul_caches();
 }
 
 // Gate and up values past SwiGLU-OAI's clamp limit.
@@ -782,8 +1198,8 @@ TEST_F(NTileFlatParallelGrouped, TightOutputMatchesWide) {
     reset_grp_matmul_caches();
 }
 
-// Each phase request sends that phase's calls to N-tile flat parallel and
-// leaves the other phase's, and calls of one operation, on AUTO.
+// Each phase request sends that phase's calls, of one operation or more, to
+// N-tile flat parallel and leaves the other phase's on AUTO.
 TEST_F(NTileFlatParallelGrouped, RunsOnlyTheRequestedPhase) {
     grouped_case decode;
     decode.wei = data_type_t::s8;
@@ -792,31 +1208,61 @@ TEST_F(NTileFlatParallelGrouped, RunsOnlyTheRequestedPhase) {
     prompt.M = {40, 70, 0, 33};
     grouped_case single = decode;
     single.M = {3};
+    grouped_case single_prompt = decode;
+    single_prompt.M = {90};
     const grouped_inputs din = make_inputs(decode), pin = make_inputs(prompt),
-                         sin = make_inputs(single);
+                         sin = make_inputs(single),
+                         spin = make_inputs(single_prompt);
     AlgoEnvGuard global(0);
     reset_grp_matmul_caches();
+    const auto served_only_by_request
+            = [](const grouped_case &c, const grouped_inputs &in,
+                      const bool requested) {
+        const grouped_result r = run(c, in);
+        EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path == "ntile_flat_parallel", requested) << r.path;
+    };
     {
         AutoDecodeAlgoOverride phase(4);
-        EXPECT_EQ(run(decode, din).path, "ntile_flat_parallel");
-        const grouped_result r = run(prompt, pin);
-        EXPECT_EQ(r.status, status_t::success);
-        EXPECT_NE(r.path, "ntile_flat_parallel");
+        served_only_by_request(decode, din, true);
+        served_only_by_request(single, sin, true);
+        served_only_by_request(prompt, pin, false);
+        served_only_by_request(single_prompt, spin, false);
     }
     {
         AutoPromptAlgoOverride phase(4);
-        const grouped_result r = run(decode, din);
-        EXPECT_EQ(r.status, status_t::success);
-        EXPECT_NE(r.path, "ntile_flat_parallel");
-        EXPECT_EQ(run(prompt, pin).path, "ntile_flat_parallel");
-    }
-    {
-        AlgoEnvGuard pin4(4);
-        const grouped_result r = run(single, sin);
-        EXPECT_EQ(r.status, status_t::success);
-        EXPECT_NE(r.path, "ntile_flat_parallel");
+        served_only_by_request(decode, din, false);
+        served_only_by_request(single, sin, false);
+        served_only_by_request(prompt, pin, true);
+        served_only_by_request(single_prompt, spin, true);
     }
     reset_grp_matmul_caches();
+}
+
+// A grouped call of one operation, its Op1 rows alone, with a fused down
+// projection or with a weighted reduce, in either phase, runs on N-tile flat
+// parallel and matches AUTO.
+TEST_F(NTileFlatParallelGrouped, CallsOfOneOperationMatchAuto) {
+    for (const type_case &t : kTypes) {
+        for (const act_t act : {act_t::none, act_t::silu_and_mul}) {
+            for (const int rows : {5, 150}) {
+                for (const char *form : {"plain", "fused", "reduced"}) {
+                    SCOPED_TRACE(std::string(t.name) + " "
+                            + activation_label(act) + " " + form
+                            + " rows=" + std::to_string(rows));
+                    grouped_case c = case_of(t);
+                    c.act = act;
+                    c.M = {rows};
+                    c.fused = form == std::string("fused");
+                    if (form == std::string("reduced")) {
+                        c.tokens = rows;
+                        c.topk = 1;
+                    }
+                    ASSERT_NO_FATAL_FAILURE(check_against_auto(c));
+                }
+            }
+        }
+    }
 }
 
 // Calls N-tile flat parallel cannot serve fail under it and leave their outputs
@@ -828,6 +1274,7 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
     relu.po_type = zendnnl::common::post_op_type_t::relu;
     int32_t zero_point = 1;
     float output_scale = 2.0f;
+    std::vector<float> output_scales(256, 2.0f);
     using edit_t = std::function<void(call_args &)>;
     const auto second = [](void (*edit)(call_args &, int)) {
         return edit_t([edit](call_args &a) { edit(a, 1); });
@@ -843,8 +1290,6 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
     weight_only.dynamic_quant = false;
     grouped_case s4_rows = weight_only;
     s4_rows.src_s8 = true;
-    grouped_case uncached = s8;
-    uncached.weight_cache = 0;
     grouped_case biased = s8;
     biased.bias = true;
     grouped_case in_source = s8;
@@ -860,6 +1305,23 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
     // Upstream checks refuse a gated call with a column-major source first.
     grouped_case plain = s8;
     plain.act = act_t::none;
+    grouped_case one_operation = s8;
+    one_operation.M = {3};
+    grouped_case w4a8 = bf16;
+    w4a8.wei = data_type_t::s4;
+    w4a8.trans = true;
+    grouped_case s8_rows_of_n = s8;
+    s8_rows_of_n.trans = true;
+    // Every operation's weights as GGML packs (the bytes are never read).
+    const auto ggml = [](void (*edit)(call_args &, int)) {
+        return edit_t([edit](call_args &a) {
+            for (int i = 0; i < static_cast<int>(a.params.size()); ++i) {
+                a.params[i].packing.pack_format_b = 1;
+                a.params[i].quant_params.wei_scale.buff = nullptr;
+                if (edit != nullptr) edit(a, i);
+            }
+        });
+    };
     struct unserved {
         const char *name;
         grouped_case c;
@@ -867,10 +1329,14 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
     };
     const unserved cases[] = {
             {"control", s8, {}},
+            {"reordered source", s8, second([](call_args &a, int i) {
+        a.params[i].mem_format_a = 'r';
+    })},
+            {"reordered source of one operation", one_operation,
+                    [](call_args &a) { a.params[0].mem_format_a = 'r'; }},
             {"post-op", post_op, {}},
             {"weight-only s4", weight_only, {}},
             {"s4 weights with the caller's s8 rows", s4_rows, {}},
-            {"weight cache mode 0", uncached, {}},
             {"alpha", s8,
                     second([](call_args &a, int i) { a.alpha[i] = 2.0f; })},
             {"beta", s8, second([](call_args &a, int i) { a.beta[i] = 1.0f; })},
@@ -878,8 +1344,6 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
                     second([](call_args &a, int i) { a.transA[i] = true; })},
             {"column-major", plain,
                     second([](call_args &a, int i) { a.layout[i] = 'c'; })},
-            {"non-constant weights", s8,
-                    second([](call_args &a, int i) { a.wconst[i] = false; })},
             {"weight zero point", s8,
                     [&zero_point](call_args &a) {
         auto &zp = a.params[1].quant_params.wei_zp;
@@ -887,20 +1351,70 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
         zp.dt = data_type_t::s32;
         zp.dims = {1};
     }},
-            {"destination scale", s8,
+            {"destination scale per column", s8,
+                    [&output_scales](call_args &a) {
+        auto &scale = a.params[1].quant_params.dst_scale;
+        scale.buff = output_scales.data();
+        scale.dt = data_type_t::f32;
+        scale.dims = {1, a.N[1]};
+    }},
+            {"destination scale of bf16 weights", bf16,
                     [&output_scale](call_args &a) {
         auto &scale = a.params[1].quant_params.dst_scale;
         scale.buff = &output_scale;
         scale.dt = data_type_t::f32;
         scale.dims = {1};
     }},
+            {"destination zero point without a scale", s8,
+                    [&zero_point](call_args &a) {
+        auto &zp = a.params[1].quant_params.dst_zp;
+        zp.buff = &zero_point;
+        zp.dt = data_type_t::s32;
+        zp.dims = {1};
+    }},
+            {"f32 destination zero point", s8,
+                    [&output_scale](call_args &a) {
+        auto &q = a.params[1].quant_params;
+        q.dst_scale.buff = &output_scale;
+        q.dst_scale.dt = data_type_t::f32;
+        q.dst_scale.dims = {1};
+        q.dst_zp.buff = &output_scale;
+        q.dst_zp.dt = data_type_t::f32;
+        q.dst_zp.dims = {1};
+    }},
             {"prepacked weights", s8, second([](call_args &a, int i) {
         a.params[i].mem_format_b = 'r';
         a.params[i].reorder_format.format
                 = zendnnl::lowoha::packed_format::aocl_dlp;
     })},
+            {"custom-kernel prepacked weights", s8,
+                    second([](call_args &a, int i) {
+        a.params[i].mem_format_b = 'r';
+        a.params[i].reorder_format.format
+                = zendnnl::lowoha::packed_format::moe_custom_kernel;
+    })},
+            {"raw weights and native prepacks in one call", s8,
+                    second([](call_args &a, int i) {
+        a.params[i].mem_format_b = 'r';
+        a.params[i].reorder_format.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+    })},
             {"GGML weights", s8, second([](call_args &a, int i) {
         a.params[i].packing.pack_format_b = 1;
+    })},
+            {"GGML Q4_K weights", w4a8, ggml([](call_args &a, int i) {
+        a.params[i].packing.ggml_type = 1;
+    })},
+            {"GGML weights of K x N rows", s8, ggml(nullptr)},
+            {"GGML weights a call may change", s8_rows_of_n,
+                    ggml([](call_args &a, int i) { a.wconst[i] = false; })},
+            {"GGML Q8_0 weights in superblocks", s8_rows_of_n,
+                    ggml([](call_args &a, int i) {
+        a.params[i].packing.is_superblock = true;
+    })},
+            {"a Q4_K selector on S8 GGML weights", s8_rows_of_n,
+                    ggml([](call_args &a, int i) {
+        a.params[i].packing.ggml_type = 1;
     })},
             {"operations differ in K", s8,
                     second([](call_args &a, int i) { a.K[i] -= 8; })},
@@ -912,11 +1426,6 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
                     second([](call_args &a, int i) {
         a.params[i].dtypes.wei = data_type_t::s4;
     })},
-            {"f32 output", bf16,
-                    [](call_args &a) {
-        for (mm::matmul_params &p : a.params)
-            p.dtypes.dst = data_type_t::f32;
-    }},
             {"s8 bias", biased,
                     [](call_args &a) {
         for (mm::matmul_params &p : a.params)
@@ -984,6 +1493,1030 @@ TEST_F(NTileFlatParallelGrouped, RefusesWhatItCannotServeWithoutWriting) {
         })) << "the refused call wrote Op1's rows";
         for (const float v : r.src_scales) {
             EXPECT_EQ(v, 0.0f) << "the refused call wrote its source scales";
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// f32 rows of weights a call does not quantize them for (bf16 weights, and
+// weight-only s4), and of a fused call whose Op2 would write its bf16 output
+// into them (which the public API refuses first, so its executor is called
+// itself): N-tile flat parallel refuses them without writing anything.
+TEST_F(NTileFlatParallelGrouped, RefusesF32RowsItDoesNotQuantize) {
+    AlgoEnvGuard pin(4);
+    reset_grp_matmul_caches();
+    grouped_case bf16;
+    bf16.M = {2, 3};
+    bf16.f32_src = true;
+    grouped_case weight_only = bf16;
+    weight_only.wei = data_type_t::s4;
+    weight_only.dynamic_quant = false;
+    grouped_case in_source = bf16;
+    in_source.wei = data_type_t::s8;
+    in_source.fused = true;
+    in_source.op1_internal = true;
+    in_source.op2_internal = true;
+    struct unserved {
+        const char *name;
+        grouped_case c;
+        bool direct;
+    };
+    for (const unserved &u : {unserved {"bf16 weights", bf16, false},
+                 unserved {"weight-only s4", weight_only, false},
+                 unserved {"Op2's bf16 output into the source rows", in_source,
+                         true}}) {
+        SCOPED_TRACE(u.name);
+        const grouped_inputs in = make_inputs(u.c);
+        const grouped_result r = run(u.c, in, {}, -1, false,
+                [&u](call_args &a) { a.direct = u.direct; });
+        ASSERT_FALSE(r.values.empty());
+        EXPECT_EQ(r.status, status_t::unimplemented) << r.path;
+        for (const float v : r.src_scales) {
+            EXPECT_EQ(v, 0.0f) << "the refused call wrote its source scales";
+        }
+        if (!u.c.op2_internal) {
+            EXPECT_TRUE(std::all_of(
+                    r.values.begin(), r.values.end(), [](const float v) {
+                return std::isnan(v);
+            })) << "the refused call wrote its output";
+            continue;
+        }
+        // The rows read back as Op2's bf16 output hold the source's bytes.
+        std::vector<float> source;
+        for (size_t i = 0; i < u.c.M.size(); ++i) {
+            for (int j = 0; j < u.c.M[i]; ++j) {
+                const auto *row
+                        = reinterpret_cast<const uint16_t *>(in.src[i].data())
+                        + static_cast<size_t>(j) * in.lda;
+                for (int d = 0; d < u.c.N_down; ++d)
+                    source.push_back(from_bf16(row[d]));
+            }
+        }
+        ASSERT_EQ(r.values.size(), source.size());
+        EXPECT_EQ(std::memcmp(r.values.data(), source.data(),
+                          source.size() * sizeof(float)),
+                0)
+                << "the refused call wrote the source rows";
+    }
+    reset_grp_matmul_caches();
+}
+
+/// The values of `w`, a `[N, K]` weight of `wei` (s8, or s4 two to a byte,
+/// the low nibble first), one int8 each.
+std::vector<int8_t> int8_values(
+        const weight_t &w, const data_type_t wei, const int K, const int N) {
+    const size_t count = static_cast<size_t>(K) * N;
+    std::vector<int8_t> v(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (wei == data_type_t::s8) {
+            v[i] = static_cast<int8_t>(w.data[i]);
+            continue;
+        }
+        const int nibble = (w.data[i / 2] >> (i % 2 == 0 ? 0 : 4)) & 0xF;
+        v[i] = static_cast<int8_t>(nibble >= 8 ? nibble - 16 : nibble);
+    }
+    return v;
+}
+
+/// Rounds `in`'s weight scales to bf16, which a GGML pack's f16 block scales
+/// and its unpack's bf16 scales hold exactly.
+void round_scales_to_bf16(grouped_inputs &in) {
+    for (std::vector<weight_t> *weights : {&in.w13, &in.w2}) {
+        for (weight_t &w : *weights) {
+            for (float &s : w.scale)
+                s = from_bf16(to_bf16(s));
+        }
+    }
+}
+
+/// GGML packs of a case's expert weights: Q8_0 of s8 weights, Q4_0 of s4
+/// ones, in 8-row superblocks with `superblock`.
+struct ggml_weights_t {
+    bool superblock = false;
+    std::vector<std::vector<uint8_t>> w13, w2;
+};
+
+/// The GGML pack of `w`, a `[N, K]` weight of `wei` with `{K / 32, N}` scales.
+std::vector<uint8_t> ggml_pack(const weight_t &w, const data_type_t wei,
+        const int K, const int N, const bool superblock) {
+    const std::vector<int8_t> v = int8_values(w, wei, K, N);
+    const size_t blocks = static_cast<size_t>(N) * (K / 32);
+    std::vector<uint8_t> out(blocks * (wei == data_type_t::s8 ? 34 : 18));
+    if (wei == data_type_t::s8) {
+        repack_weights_q8_0(v.data(), w.scale.data(), N, K, out.data());
+    } else if (superblock) {
+        repack_weights_q4_0_superblock(
+                v.data(), w.scale.data(), N, K, out.data());
+    } else {
+        repack_weights_q4_0(v.data(), w.scale.data(), N, K, out.data());
+    }
+    return out;
+}
+
+ggml_weights_t ggml_weights_of(const grouped_case &c, const grouped_inputs &in,
+        const bool superblock) {
+    ggml_weights_t g;
+    g.superblock = superblock;
+    const int K2 = gated(c.act) ? c.N / 2 : c.N;
+    for (size_t e = 0; e < in.w13.size(); ++e) {
+        g.w13.push_back(ggml_pack(in.w13[e], c.wei, c.K, c.N, superblock));
+        if (c.fused) {
+            g.w2.push_back(
+                    ggml_pack(in.w2[e], c.wei, K2, c.N_down, superblock));
+        }
+    }
+    return g;
+}
+
+/// `run`'s edit that gives a call (operation i expert i) the GGML packs `g`
+/// for its raw weights and their scales; with `library_scales`, the call's
+/// bf16 source scales are left to the library, as llama.cpp leaves them.
+std::function<void(call_args &)> with_ggml(
+        const ggml_weights_t &g, const bool library_scales = false) {
+    return [&g, library_scales](call_args &a) {
+        for (size_t i = 0; i < a.weight.size(); ++i) {
+            a.weight[i] = g.w13[i].data();
+            if (!g.w2.empty()) a.fused.down_weight[i] = g.w2[i].data();
+        }
+        for (mm::matmul_params &p : a.params) {
+            p.packing.pack_format_b = 1;
+            p.packing.is_superblock = g.superblock;
+            p.quant_params.wei_scale.buff = nullptr;
+            p.quant_params.wei_scale.dims.clear();
+            if (library_scales) {
+                p.quant_params.src_scale.buff = nullptr;
+                p.quant_params.src_scale.dt = data_type_t::bf16;
+            }
+        }
+        a.fused.down_scale.clear();
+    };
+}
+
+/// A GGML case of block format `name`: Q8_0 of s8 weights, Q4_0 of s4 ones,
+/// in 8-row superblocks with `superblock`.
+struct ggml_form_t {
+    data_type_t wei;
+    bool superblock;
+    const char *name;
+};
+
+const ggml_form_t kGgmlForms[]
+        = {{data_type_t::s8, false, "Q8_0"}, {data_type_t::s4, false, "Q4_0"},
+                {data_type_t::s4, true, "Q4_0 superblocks"}};
+
+grouped_case ggml_case(const ggml_form_t &f) {
+    grouped_case c;
+    c.wei = f.wei;
+    c.trans = true;
+    c.group = 32;
+    c.s8_groups = true;
+    return c;
+}
+
+// GGML packs of every block format, plain and fused, in decode and prompt
+// calls with source scales per row and per (row, group): N-tile flat parallel
+// reads them as their unpack holds them, and writes what it writes for the
+// unpack's raw weights and scales; so does a call that reads the packs the
+// first kept.
+TEST_F(NTileFlatParallelGrouped, ReadsGgmlPacksAsTheirUnpack) {
+    AlgoEnvGuard pin(4);
+    for (const ggml_form_t &f : kGgmlForms) {
+        for (const bool fused : {false, true}) {
+            for (const bool src_groups : {false, true}) {
+                for (const bool prompt : {false, true}) {
+                    SCOPED_TRACE(std::string(f.name) + (fused ? " fused" : "")
+                            + (src_groups ? " source groups" : " source rows")
+                            + (prompt ? " prompt" : " decode"));
+                    grouped_case c = ggml_case(f);
+                    c.fused = fused;
+                    c.src_groups = src_groups;
+                    c.N_down = 192;
+                    if (prompt) c.M = {40, 70, 0, 33};
+                    grouped_inputs in = make_inputs(c);
+                    round_scales_to_bf16(in);
+                    const ggml_weights_t g
+                            = ggml_weights_of(c, in, f.superblock);
+                    reset_grp_matmul_caches();
+                    const grouped_result want = run(c, in);
+                    ASSERT_EQ(want.status, status_t::success);
+                    reset_grp_matmul_caches();
+                    for (int call = 0; call < 2; ++call) {
+                        const grouped_result got
+                                = run(c, in, {}, -1, false, with_ggml(g));
+                        ASSERT_EQ(got.status, status_t::success);
+                        EXPECT_EQ(got.path, "ntile_flat_parallel");
+                        EXPECT_EQ(got.values, want.values);
+                        EXPECT_EQ(got.src_scales, want.src_scales);
+                    }
+                }
+            }
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// GGML packs, plain and fused, with bf16 source scales left to the library:
+// N-tile flat parallel matches the generic route, which unpacks them too.
+TEST_F(NTileFlatParallelGrouped, MatchesTheGenericRouteOnGgmlPacks) {
+    for (const ggml_form_t &f : kGgmlForms) {
+        for (const bool fused : {false, true}) {
+            SCOPED_TRACE(std::string(f.name) + (fused ? " fused" : ""));
+            grouped_case c = ggml_case(f);
+            c.fused = fused;
+            c.src_groups = true;
+            c.N_down = 192;
+            grouped_inputs in = make_inputs(c);
+            round_scales_to_bf16(in);
+            const ggml_weights_t g = ggml_weights_of(c, in, f.superblock);
+            reset_grp_matmul_caches();
+            grouped_result requested;
+            {
+                AlgoEnvGuard pin(4);
+                requested = run(c, in, {}, -1, false, with_ggml(g, true));
+            }
+            ASSERT_EQ(requested.status, status_t::success);
+            EXPECT_EQ(requested.path, "ntile_flat_parallel");
+            reset_grp_matmul_caches();
+            grouped_result generic;
+            {
+                AlgoEnvGuard pin(0);
+                generic = run(c, in, {}, -1, false, with_ggml(g, true));
+            }
+            ASSERT_EQ(generic.status, status_t::success);
+            EXPECT_NE(generic.path, "ntile_flat_parallel");
+            expect_close(requested, generic, fused ? 0.03 : 0.02);
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// GGML packs of every block format, plain and fused, with f32 rows, as
+// llama.cpp gives them: with bf16 source scales per (row, group) left to the
+// library, N-tile flat parallel matches the generic route, which unpacks them
+// too; it writes the caller's source scales of the rows' values unrounded;
+// and with the caller's source scales per row or per (row, group), f32 rows
+// holding bf16 rows' values write what those rows write, and the scales.
+TEST_F(NTileFlatParallelGrouped, QuantizesF32RowsOverGgmlPacks) {
+    for (const ggml_form_t &f : kGgmlForms) {
+        for (const bool fused : {false, true}) {
+            SCOPED_TRACE(std::string(f.name) + (fused ? " fused" : ""));
+            grouped_case c = ggml_case(f);
+            c.fused = fused;
+            c.src_groups = true;
+            c.N_down = 192;
+            c.f32_src = true;
+            grouped_inputs in = make_inputs(c);
+            round_scales_to_bf16(in);
+            const ggml_weights_t g = ggml_weights_of(c, in, f.superblock);
+            reset_grp_matmul_caches();
+            grouped_result requested;
+            {
+                AlgoEnvGuard pin(4);
+                requested = run(c, in, {}, -1, false, with_ggml(g, true));
+            }
+            ASSERT_EQ(requested.status, status_t::success);
+            EXPECT_EQ(requested.path, "ntile_flat_parallel");
+            reset_grp_matmul_caches();
+            grouped_result generic;
+            {
+                AlgoEnvGuard pin(0);
+                generic = run(c, in, {}, -1, false, with_ggml(g, true));
+            }
+            ASSERT_EQ(generic.status, status_t::success);
+            EXPECT_NE(generic.path, "ntile_flat_parallel");
+            expect_close(requested, generic, fused ? 0.03 : 0.02);
+
+            AlgoEnvGuard pin(4);
+            reset_grp_matmul_caches();
+            const grouped_result own = run(c, in, {}, -1, false, with_ggml(g));
+            ASSERT_EQ(own.status, status_t::success);
+            EXPECT_EQ(own.src_scales, f32_row_scales(in, c.K, c.group));
+            for (const bool src_groups : {false, true}) {
+                SCOPED_TRACE(src_groups ? "source groups" : "source rows");
+                grouped_case bf16 = c;
+                bf16.f32_src = false;
+                bf16.src_groups = src_groups;
+                grouped_case wide = c;
+                wide.src_groups = src_groups;
+                // The same weights: the rows draw as many values either way.
+                grouped_inputs narrow = make_inputs(bf16);
+                round_scales_to_bf16(narrow);
+                reset_grp_matmul_caches();
+                const grouped_result want
+                        = run(bf16, narrow, {}, -1, false, with_ggml(g));
+                ASSERT_EQ(want.status, status_t::success);
+                reset_grp_matmul_caches();
+                const grouped_result got = run(
+                        wide, widened(narrow), {}, -1, false, with_ggml(g));
+                ASSERT_EQ(got.status, status_t::success);
+                EXPECT_EQ(got.path, "ntile_flat_parallel");
+                EXPECT_EQ(got.values, want.values);
+                EXPECT_EQ(got.src_scales, want.src_scales);
+            }
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// GGML packs of every block format, plain and fused, with a destination
+// scale and zero point per operation and biases: N-tile flat parallel writes
+// what it writes for the unpack's raw weights and scales under the same
+// destination scales, which `AppliesADestinationScaleToOp1` checks against
+// ALGO 1.
+TEST_F(NTileFlatParallelGrouped, AppliesADestinationScaleOverGgmlPacks) {
+    AlgoEnvGuard pin(4);
+    for (const ggml_form_t &f : kGgmlForms) {
+        for (const bool fused : {false, true}) {
+            SCOPED_TRACE(std::string(f.name) + (fused ? " fused" : ""));
+            grouped_case c = ggml_case(f);
+            c.fused = fused;
+            c.src_groups = true;
+            c.N_down = 192;
+            c.bias = true;
+            c.dst_scale = 0.5f;
+            c.dst_zp = 3;
+            grouped_inputs in = make_inputs(c);
+            round_scales_to_bf16(in);
+            const ggml_weights_t g = ggml_weights_of(c, in, f.superblock);
+            reset_grp_matmul_caches();
+            const grouped_result want = run(c, in);
+            ASSERT_EQ(want.status, status_t::success);
+            reset_grp_matmul_caches();
+            const grouped_result got = run(c, in, {}, -1, false, with_ggml(g));
+            ASSERT_EQ(got.status, status_t::success);
+            EXPECT_EQ(got.path, "ntile_flat_parallel");
+            ASSERT_FALSE(want.values.empty());
+            EXPECT_EQ(got.values, want.values);
+            EXPECT_EQ(got.src_scales, want.src_scales);
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel owns both phases, under
+// the process-wide blocked native BRGEMM, a call on GGML packs has the native
+// weight cache write the native image of each unpacked weight, s8 ones too,
+// into the unpack's buffer, the library's: the buffer holds the image, and
+// the call writes what a call at mode 1 writes.
+TEST_F(NTileFlatParallelGrouped, WritesGgmlUnpacksInPlaceAtCacheMode2) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    for (const ggml_form_t &f : kGgmlForms) {
+        SCOPED_TRACE(f.name);
+        grouped_case c = ggml_case(f);
+        c.fused = true;
+        c.src_groups = true;
+        c.N_down = 192;
+        grouped_inputs in = make_inputs(c);
+        round_scales_to_bf16(in);
+        const ggml_weights_t g = ggml_weights_of(c, in, f.superblock);
+        reset_grp_matmul_caches();
+        const grouped_result want = run(c, in, {}, -1, false, with_ggml(g));
+        ASSERT_EQ(want.status, status_t::success);
+        reset_grp_matmul_caches();
+        config_.set_weight_cache(2);
+        c.weight_cache = 2;
+        const grouped_result got = run(c, in, {}, -1, false, with_ggml(g));
+        config_.set_weight_cache(1);
+        c.weight_cache = 1;
+        ASSERT_EQ(got.status, status_t::success);
+        EXPECT_EQ(got.values, want.values);
+        const int K2 = c.N / 2;
+        for (size_t e = 0; e < g.w13.size(); ++e) {
+            for (const bool down : {false, true}) {
+                SCOPED_TRACE("expert " + std::to_string(e)
+                        + (down ? " W2" : " W13"));
+                mm::matmul_params p;
+                p.dtypes.wei = c.wei;
+                p.packing.pack_format_b = 1;
+                p.packing.is_superblock = f.superblock;
+                const int K = down ? K2 : c.K, N = down ? c.N_down : c.N;
+                const void *buffer = down ? g.w2[e].data() : g.w13[e].data();
+                ASSERT_EQ(mm::unpack_ggml_weights_and_cache(
+                                  buffer, N, K, K, 't', p),
+                        status_t::success);
+                EXPECT_TRUE(mm::native::native_weight_packed_in_place(
+                        buffer, p.wei_buffer_capacity_bytes));
+            }
+        }
+        // The generic route, which reads an unpack as the raw weight, fails
+        // the call on those buffers (with the bf16 source scales it takes).
+        AlgoEnvGuard generic(0);
+        EXPECT_EQ(run(c, in, {}, -1, false, with_ggml(g, true)).status,
+                status_t::failure);
+    }
+    reset_grp_matmul_caches();
+}
+
+// A GGML call's own weight cache mode caps N-tile flat parallel as any
+// call's does, under a process at mode 2: at 1 it writes no image into the
+// unpacks' buffers, and at 0 it keeps no pack.  The call writes what a call
+// at mode 1 writes.
+TEST_F(NTileFlatParallelGrouped, AGgmlCallsOwnCacheModeCapsIt) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    grouped_case c = ggml_case(kGgmlForms[1]);
+    c.src_groups = true;
+    grouped_inputs in = make_inputs(c);
+    round_scales_to_bf16(in);
+    reset_grp_matmul_caches();
+    const ggml_weights_t g = ggml_weights_of(c, in, false);
+    const grouped_result want = run(c, in, {}, -1, false, with_ggml(g));
+    ASSERT_EQ(want.status, status_t::success);
+    config_.set_weight_cache(2);
+    for (const int own : {1, 0}) {
+        SCOPED_TRACE("weight_cache_type " + std::to_string(own));
+        reset_grp_matmul_caches();
+        c.weight_cache = own;
+        const ggml_weights_t fresh = ggml_weights_of(c, in, false);
+        const grouped_result got = run(c, in, {}, -1, false, with_ggml(fresh));
+        ASSERT_EQ(got.status, status_t::success);
+        EXPECT_EQ(got.path, "ntile_flat_parallel");
+        EXPECT_EQ(got.values, want.values);
+        EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+                own == 0 ? size_t {0} : c.M.size());
+        for (size_t e = 0; e < fresh.w13.size(); ++e) {
+            mm::matmul_params p;
+            p.dtypes.wei = c.wei;
+            p.packing.pack_format_b = 1;
+            const void *buffer = fresh.w13[e].data();
+            ASSERT_EQ(mm::unpack_ggml_weights_and_cache(
+                              buffer, c.N, c.K, c.K, 't', p),
+                    status_t::success);
+            EXPECT_FALSE(mm::native::native_weight_packed_in_place(
+                    buffer, p.wei_buffer_capacity_bytes))
+                    << "expert " << e << "'s unpack holds an image";
+        }
+    }
+    config_.set_weight_cache(1);
+    reset_grp_matmul_caches();
+}
+
+// A GGML call leaves alone a prepack extra that comes without its params,
+// which the compact extras contract makes a raw weight: unpacking its bytes
+// as a GGML pack would read past them.
+TEST_F(NTileFlatParallelGrouped, AGgmlCallLeavesBareExtrasAlone) {
+    AlgoEnvGuard pin(4);
+    grouped_case c = ggml_case(kGgmlForms[0]);
+    c.M = {3, 2, 4, 1};
+    const grouped_inputs in = make_inputs(c);
+    const ggml_weights_t g = ggml_weights_of(c, in, false);
+    const int active = static_cast<int>(c.M.size()) - 1;
+    const auto ggml = with_ggml(g);
+    reset_grp_matmul_caches();
+    const grouped_result r = run(c, in, {}, active, true, [&](call_args &a) {
+        ggml(a);
+        a.weight[active] = in.w13[active].data.data();
+    });
+    ASSERT_EQ(r.status, status_t::success);
+    EXPECT_EQ(r.path, "ntile_flat_parallel");
+    EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+            static_cast<size_t>(active));
+    reset_grp_matmul_caches();
+}
+
+// A prepack extra whose own params ask for weight cache mode 0 is not packed
+// for later calls, as the generic route's warmers leave it.
+TEST_F(NTileFlatParallelGrouped, KeepsNoExtraThatAsksForMode0) {
+    AlgoEnvGuard pin(4);
+    grouped_case c;
+    c.M = {3, 2, 4, 1};
+    const grouped_inputs in = make_inputs(c);
+    const int active = static_cast<int>(c.M.size()) - 1;
+    for (const int own : {0, 1}) {
+        SCOPED_TRACE("extra's weight_cache_type " + std::to_string(own));
+        reset_grp_matmul_caches();
+        const grouped_result r
+                = run(c, in, {}, active, false, [&](call_args &a) {
+            a.params[active].weight_cache_type = own;
+        });
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+                static_cast<size_t>(active + own));
+    }
+    reset_grp_matmul_caches();
+}
+
+// A GGML call leaves alone a prepack extra whose params name both a reordered
+// weight and a GGML pack: decoding a native prepack as a GGML pack would read
+// past its bytes.
+TEST_F(NTileFlatParallelGrouped, AGgmlCallLeavesAnExtraOfTwoLayoutsAlone) {
+    AlgoEnvGuard pin(4);
+    grouped_case c = ggml_case(kGgmlForms[0]);
+    c.M = {3, 2, 4, 1};
+    const grouped_inputs in = make_inputs(c);
+    const ggml_weights_t g = ggml_weights_of(c, in, false);
+    const int active = static_cast<int>(c.M.size()) - 1;
+    const auto ggml = with_ggml(g);
+    reset_grp_matmul_caches();
+    const grouped_result r = run(c, in, {}, active, false, [&](call_args &a) {
+        ggml(a);
+        a.weight[active] = in.w13[active].data.data();
+        a.params[active].mem_format_b = 'r';
+        a.params[active].reorder_format.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+    });
+    ASSERT_EQ(r.status, status_t::success);
+    EXPECT_EQ(r.path, "ntile_flat_parallel");
+    EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+            static_cast<size_t>(active));
+    reset_grp_matmul_caches();
+}
+
+// A clear of the matmul weight caches frees the GGML unpacks, the library's,
+// and has the native weight cache forget the images recorded in them, so a
+// buffer allocated at one of their addresses later is never taken for one:
+// after the full and the native clears, which first make the records
+// tombstones, and after the AOCL clear, which leaves them live.
+TEST_F(NTileFlatParallelGrouped, ClearingGgmlUnpacksForgetsTheirImages) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    grouped_case c = ggml_case(kGgmlForms[1]);
+    c.src_groups = true;
+    grouped_inputs in = make_inputs(c);
+    round_scales_to_bf16(in);
+    enum class clear_t { full, native, aocl };
+    for (const clear_t how : {clear_t::full, clear_t::native, clear_t::aocl}) {
+        if (how == clear_t::aocl
+                && !moe_test_utils::k_grp_matmul_aocl_dlp_compiled)
+            continue;
+        SCOPED_TRACE(how == clear_t::full ? "clear_matmul_weight_caches"
+                        : how == clear_t::native
+                        ? "clear_matmul_native_weight_caches"
+                        : "clear_matmul_aocl_weight_caches");
+        reset_grp_matmul_caches();
+        const ggml_weights_t g = ggml_weights_of(c, in, false);
+        config_.set_weight_cache(2);
+        c.weight_cache = 2;
+        const grouped_result got = run(c, in, {}, -1, false, with_ggml(g));
+        config_.set_weight_cache(1);
+        c.weight_cache = 1;
+        ASSERT_EQ(got.status, status_t::success);
+        std::vector<const void *> unpacks;
+        for (size_t e = 0; e < g.w13.size(); ++e) {
+            mm::matmul_params p;
+            p.dtypes.wei = c.wei;
+            p.packing.pack_format_b = 1;
+            const void *buffer = g.w13[e].data();
+            ASSERT_EQ(mm::unpack_ggml_weights_and_cache(
+                              buffer, c.N, c.K, c.K, 't', p),
+                    status_t::success);
+            ASSERT_TRUE(mm::native::native_weight_packed_in_place(
+                    buffer, p.wei_buffer_capacity_bytes));
+            unpacks.push_back(buffer);
+        }
+        if (how == clear_t::aocl) {
+            mm::clear_matmul_aocl_weight_caches();
+        } else if (how == clear_t::native) {
+            mm::clear_matmul_native_weight_caches();
+        } else {
+            mm::clear_matmul_weight_caches();
+        }
+        for (const void *u : unpacks) {
+            EXPECT_EQ(mm::native::native_weight_layouts(u), 0u);
+            EXPECT_EQ(mm::native::native_weight_tombstones(u), 0u);
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// A call on the caller's native BRGEMM prepacks, which the native reorder
+// makes one expert at a time as for the matmul, writes what the call on the
+// raw weights writes: the packs are the same bytes, read in place.
+TEST_F(NTileFlatParallelGrouped, ReadsNativePrepacksInPlace) {
+    namespace reorder = zendnnl::lowoha::reorder;
+    AlgoEnvGuard pin(4);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        for (const act_t act : {act_t::none, act_t::silu_and_mul}) {
+            for (const bool trans : {false, true}) {
+                SCOPED_TRACE(std::string(t.name) + " " + activation_label(act)
+                        + (trans ? " trans" : ""));
+                grouped_case c = case_of(t);
+                c.act = act;
+                c.trans = trans;
+                c.N = 200;
+                const grouped_inputs in = make_inputs(c);
+                std::vector<std::vector<uint8_t>> packs(in.w13.size());
+                for (size_t e = 0; e < packs.size(); ++e) {
+                    reorder::reorder_params_t rp;
+                    rp.is_prepack = true;
+                    rp.prepack.format_tag.format
+                            = zendnnl::lowoha::packed_format::native_brgemm;
+                    rp.prepack.wei_dtype = c.wei;
+                    rp.prepack.src_dtype
+                            = quantized(c) ? data_type_t::s8 : c.wei;
+                    rp.prepack.K = c.K;
+                    rp.prepack.N = c.N;
+                    rp.prepack.ldb = trans ? c.K : c.N;
+                    rp.prepack.transposed = trans;
+                    packs[e].resize(reorder::weight_prepack_size(rp));
+                    ASSERT_EQ(reorder::reorder_direct(in.w13[e].data.data(),
+                                      packs[e].data(), rp),
+                            status_t::success);
+                }
+                reset_grp_matmul_caches();
+                const grouped_result raw = run(c, in);
+                ASSERT_EQ(raw.status, status_t::success);
+                EXPECT_EQ(raw.path, "ntile_flat_parallel");
+                reset_grp_matmul_caches();
+                const grouped_result packed
+                        = run(c, in, {}, -1, false, [&](call_args &a) {
+                    for (size_t i = 0; i < a.weight.size(); ++i) {
+                        a.weight[i] = packs[i].data();
+                        a.params[i].mem_format_b = 'r';
+                        a.params[i].reorder_format.format
+                                = zendnnl::lowoha::packed_format::native_brgemm;
+                    }
+                });
+                ASSERT_EQ(packed.status, status_t::success);
+                EXPECT_EQ(packed.path, "ntile_flat_parallel");
+                EXPECT_EQ(packed.values, raw.values);
+            }
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// A call packs as prepack extras only weights in its own layout: a call on
+// native prepacks its native-tagged extras and not raw ones, and a call on
+// raw weights its raw extras and not native prepacks.
+TEST_F(NTileFlatParallelGrouped, PacksOnlyTheExtrasOfItsLayout) {
+    namespace reorder = zendnnl::lowoha::reorder;
+    AlgoEnvGuard pin(4);
+    grouped_case c;
+    c.wei = data_type_t::s8;
+    c.M = {3, 2, 4, 1};
+    const grouped_inputs in = make_inputs(c);
+    std::vector<std::vector<uint8_t>> packs(in.w13.size());
+    for (size_t e = 0; e < packs.size(); ++e) {
+        reorder::reorder_params_t rp;
+        rp.is_prepack = true;
+        rp.prepack.format_tag.format
+                = zendnnl::lowoha::packed_format::native_brgemm;
+        rp.prepack.wei_dtype = c.wei;
+        rp.prepack.src_dtype = data_type_t::s8;
+        rp.prepack.K = c.K;
+        rp.prepack.N = c.N;
+        rp.prepack.ldb = c.N;
+        rp.prepack.transposed = false;
+        packs[e].resize(reorder::weight_prepack_size(rp));
+        ASSERT_EQ(reorder::reorder_direct(
+                          in.w13[e].data.data(), packs[e].data(), rp),
+                status_t::success);
+    }
+    // The last operation is the extra.
+    const int active = static_cast<int>(c.M.size()) - 1;
+    for (const bool call_native : {true, false}) {
+        for (const bool extra_native : {true, false}) {
+            SCOPED_TRACE(std::string(call_native ? "native" : "raw") + " call, "
+                    + (extra_native ? "native" : "raw") + " extra");
+            reset_grp_matmul_caches();
+            const grouped_result r
+                    = run(c, in, {}, active, false, [&](call_args &a) {
+                for (size_t i = 0; i < a.weight.size(); ++i) {
+                    const bool native = static_cast<int>(i) < active
+                            ? call_native
+                            : extra_native;
+                    if (!native) continue;
+                    a.weight[i] = packs[i].data();
+                    a.params[i].mem_format_b = 'r';
+                    a.params[i].reorder_format.format
+                            = zendnnl::lowoha::packed_format::native_brgemm;
+                }
+            });
+            ASSERT_EQ(r.status, status_t::success);
+            EXPECT_EQ(r.path, "ntile_flat_parallel");
+            EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+                    static_cast<size_t>(active)
+                            + (call_native == extra_native ? 1 : 0));
+        }
+    }
+
+    // A raw extra that comes without its params, as the compact extras
+    // contract allows: a call on raw weights packs it, and a call on native
+    // prepacks, which cannot know its layout, leaves it alone rather than
+    // read it as a native pack.
+    for (const bool call_native : {true, false}) {
+        SCOPED_TRACE(std::string(call_native ? "native" : "raw")
+                + " call, raw extra without params");
+        reset_grp_matmul_caches();
+        const grouped_result r
+                = run(c, in, {}, active, true, [&](call_args &a) {
+            for (int i = 0; call_native && i < active; ++i) {
+                a.weight[i] = packs[i].data();
+                a.params[i].mem_format_b = 'r';
+                a.params[i].reorder_format.format
+                        = zendnnl::lowoha::packed_format::native_brgemm;
+            }
+        });
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+                static_cast<size_t>(active) + (call_native ? 0 : 1));
+    }
+
+    // A native extra whose declared buffer is smaller than its layout is left
+    // alone: the entry checks only the operations with rows.
+    for (const bool fits : {true, false}) {
+        SCOPED_TRACE(fits ? "native extra within its buffer"
+                          : "native extra larger than its buffer");
+        reset_grp_matmul_caches();
+        const grouped_result r
+                = run(c, in, {}, active, false, [&](call_args &a) {
+            for (size_t i = 0; i < a.weight.size(); ++i) {
+                a.weight[i] = packs[i].data();
+                a.params[i].mem_format_b = 'r';
+                a.params[i].reorder_format.format
+                        = zendnnl::lowoha::packed_format::native_brgemm;
+                const bool short_buffer
+                        = !fits && static_cast<int>(i) >= active;
+                a.params[i].wei_buffer_capacity_bytes
+                        = packs[i].size() - (short_buffer ? 64 : 0);
+            }
+        });
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+                static_cast<size_t>(active) + (fits ? 1 : 0));
+    }
+
+    // Raw weights, then their native prepacks in the same buffers, without
+    // a flush: the second call warms its extra in the native layout too.
+    std::vector<std::vector<uint8_t>> bufs(packs.size());
+    for (size_t e = 0; e < bufs.size(); ++e) {
+        bufs[e].assign(std::max(packs[e].size(), in.w13[e].data.size()), 0);
+        std::copy(
+                in.w13[e].data.begin(), in.w13[e].data.end(), bufs[e].begin());
+    }
+    const auto in_bufs = [&](call_args &a, const bool native) {
+        for (size_t i = 0; i < a.weight.size(); ++i) {
+            a.weight[i] = bufs[i].data();
+            if (!native) continue;
+            a.params[i].mem_format_b = 'r';
+            a.params[i].reorder_format.format
+                    = zendnnl::lowoha::packed_format::native_brgemm;
+        }
+    };
+    reset_grp_matmul_caches();
+    ASSERT_EQ(run(c, in, {}, active, false,
+                      [&](call_args &a) {
+        in_bufs(a, false);
+    }).status,
+            status_t::success);
+    EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+            static_cast<size_t>(active) + 1);
+    for (size_t e = 0; e < bufs.size(); ++e)
+        std::copy(packs[e].begin(), packs[e].end(), bufs[e].begin());
+    ASSERT_EQ(run(c, in, {}, active, false,
+                      [&](call_args &a) {
+        in_bufs(a, true);
+    }).status,
+            status_t::success);
+    EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(),
+            2 * (static_cast<size_t>(active) + 1));
+    reset_grp_matmul_caches();
+}
+
+/// Expert weight `w` of `c`, `[K, N]` (`[N, K]` when `c.trans`), as the
+/// native reorder prepacks it.
+status_t native_prepack(const grouped_case &c, const weight_t &w, const int K,
+        const int N, std::vector<uint8_t> &out) {
+    namespace reorder = zendnnl::lowoha::reorder;
+    reorder::reorder_params_t rp;
+    rp.is_prepack = true;
+    rp.prepack.format_tag.format
+            = zendnnl::lowoha::packed_format::native_brgemm;
+    rp.prepack.wei_dtype = c.wei;
+    rp.prepack.src_dtype = quantized(c) ? data_type_t::s8 : c.wei;
+    rp.prepack.K = K;
+    rp.prepack.N = N;
+    rp.prepack.ldb = c.trans ? K : N;
+    rp.prepack.transposed = c.trans;
+    out.resize(reorder::weight_prepack_size(rp));
+    return reorder::reorder_direct(w.data.data(), out.data(), rp);
+}
+
+// A fused call's down weights have its gate/up weights' layout: on native
+// prepacks of both, N-tile flat parallel writes what it writes on the raw
+// weights, and AUTO what it writes on them within its tolerance.
+TEST_F(NTileFlatParallelGrouped, FusedCallsReadNativePrepacksOfBothWeights) {
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        for (const act_t act : {act_t::none, act_t::silu_and_mul}) {
+            for (const bool prompt : {false, true}) {
+                SCOPED_TRACE(std::string(t.name) + " " + activation_label(act)
+                        + (prompt ? " prompt" : " decode"));
+                grouped_case c = case_of(t);
+                c.act = act;
+                c.fused = true;
+                if (prompt) c.M = {40, 70, 0, 33};
+                const grouped_inputs in = make_inputs(c);
+                const int K2 = gated(act) ? c.N / 2 : c.N;
+                std::vector<std::vector<uint8_t>> p13(in.w13.size()),
+                        p2(in.w2.size());
+                for (size_t e = 0; e < in.w13.size(); ++e) {
+                    ASSERT_EQ(native_prepack(c, in.w13[e], c.K, c.N, p13[e]),
+                            status_t::success);
+                    ASSERT_EQ(native_prepack(c, in.w2[e], K2, c.N_down, p2[e]),
+                            status_t::success);
+                }
+                const auto packed = [&](call_args &a) {
+                    for (size_t i = 0; i < a.weight.size(); ++i) {
+                        a.weight[i] = p13[i].data();
+                        a.fused.down_weight[i] = p2[i].data();
+                        a.params[i].mem_format_b = 'r';
+                        a.params[i].reorder_format.format
+                                = zendnnl::lowoha::packed_format::native_brgemm;
+                    }
+                };
+                for (const int algo : {4, 0}) {
+                    SCOPED_TRACE(algo == 4 ? "ALGO 4" : "AUTO");
+                    AlgoEnvGuard pin(algo);
+                    reset_grp_matmul_caches();
+                    const grouped_result raw = run(c, in);
+                    ASSERT_EQ(raw.status, status_t::success);
+                    reset_grp_matmul_caches();
+                    const grouped_result got
+                            = run(c, in, {}, -1, false, packed);
+                    ASSERT_EQ(got.status, status_t::success);
+                    EXPECT_EQ(got.path == "ntile_flat_parallel", algo == 4);
+                    if (algo == 4) {
+                        EXPECT_EQ(got.values, raw.values);
+                    } else {
+                        expect_close(got, raw, 0.03);
+                    }
+                }
+            }
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// A fused call's native down weights must fit their buffer: with a declared
+// capacity smaller than their layout, the call fails before it runs, on N-tile
+// flat parallel and AUTO alike; with exactly their size, it runs.
+TEST_F(NTileFlatParallelGrouped, NativeDownWeightsMustFitTheirBuffer) {
+    grouped_case c;
+    c.wei = data_type_t::s8;
+    c.fused = true;
+    const grouped_inputs in = make_inputs(c);
+    const int K2 = c.N / 2;
+    std::vector<std::vector<uint8_t>> p13(in.w13.size()), p2(in.w2.size());
+    for (size_t e = 0; e < in.w13.size(); ++e) {
+        ASSERT_EQ(native_prepack(c, in.w13[e], c.K, c.N, p13[e]),
+                status_t::success);
+        ASSERT_EQ(native_prepack(c, in.w2[e], K2, c.N_down, p2[e]),
+                status_t::success);
+    }
+    for (const int algo : {4, 0}) {
+        for (const bool fits : {false, true}) {
+            SCOPED_TRACE(std::string(algo == 4 ? "ALGO 4" : "AUTO")
+                    + (fits ? ", exact capacity" : ", short capacity"));
+            AlgoEnvGuard pin(algo);
+            reset_grp_matmul_caches();
+            const grouped_result r
+                    = run(c, in, {}, -1, false, [&](call_args &a) {
+                for (size_t i = 0; i < a.weight.size(); ++i) {
+                    a.weight[i] = p13[i].data();
+                    a.fused.down_weight[i] = p2[i].data();
+                    a.params[i].mem_format_b = 'r';
+                    a.params[i].reorder_format.format
+                            = zendnnl::lowoha::packed_format::native_brgemm;
+                }
+                a.fused.down_wei_buffer_capacity_bytes
+                        = p2[0].size() - (fits ? 0 : 64);
+            });
+            EXPECT_EQ(r.status == status_t::success, fits);
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// A transient call whose operations share a weight packs it once and gives
+// each operation its own scales: it writes what the call writes at mode 1.
+TEST_F(NTileFlatParallelGrouped, TransientCallsShareARepeatedWeight) {
+    AlgoEnvGuard pin(4);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        SCOPED_TRACE(t.name);
+        grouped_case c = case_of(t);
+        grouped_inputs in = make_inputs(c);
+        // Operations 1 and 3 read operation 0's weight.
+        const auto share = [](call_args &a) {
+            a.weight[1] = a.weight[0];
+            a.weight[3] = a.weight[0];
+        };
+        reset_grp_matmul_caches();
+        const grouped_result kept = run(c, in, {}, -1, false, share);
+        ASSERT_EQ(kept.status, status_t::success);
+        grouped_case tc = c;
+        tc.weight_cache = 0;
+        reset_grp_matmul_caches();
+        const grouped_result r = run(tc, in, {}, -1, false, share);
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(r.values, kept.values);
+        EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(), 0u);
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 0, or on weights that may change between calls, a
+// call packs its operations' weights for itself: it writes what the call
+// writes at mode 1 and leaves no pack, call site or prepack extra behind, on
+// raw weights and on native prepacks, plain or fused.
+TEST_F(NTileFlatParallelGrouped, TransientCallsKeepNothing) {
+    AlgoEnvGuard pin(4);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        for (const char *form : {"plain", "fused", "native prepacks",
+                     "fused native prepacks"}) {
+            const std::string name = form;
+            grouped_case c = case_of(t);
+            c.fused = name.find("fused") != std::string::npos;
+            const bool prepacked = name.find("native") != std::string::npos;
+            const int K2 = gated(c.act) ? c.N / 2 : c.N;
+            grouped_inputs in = make_inputs(c);
+            const grouped_inputs other = make_inputs(c, 11);
+            std::vector<std::vector<uint8_t>> p13(in.w13.size()),
+                    p2(in.w2.size());
+            // The weights of `from`, raw or native-prepacked, in the buffers
+            // the calls read.
+            const auto load = [&](const grouped_inputs &from) {
+                for (size_t e = 0; e < in.w13.size(); ++e) {
+                    std::copy(from.w13[e].data.begin(), from.w13[e].data.end(),
+                            in.w13[e].data.begin());
+                    if (c.fused) {
+                        std::copy(from.w2[e].data.begin(),
+                                from.w2[e].data.end(), in.w2[e].data.begin());
+                    }
+                    if (!prepacked) continue;
+                    ASSERT_EQ(native_prepack(c, from.w13[e], c.K, c.N, p13[e]),
+                            status_t::success);
+                    if (!c.fused) continue;
+                    ASSERT_EQ(
+                            native_prepack(c, from.w2[e], K2, c.N_down, p2[e]),
+                            status_t::success);
+                }
+            };
+            const auto edit = [&](call_args &a, const bool constant) {
+                for (size_t i = 0; i < a.weight.size(); ++i) {
+                    if (!constant) a.wconst[i] = false;
+                    if (!prepacked) continue;
+                    a.weight[i] = p13[i].data();
+                    if (c.fused) a.fused.down_weight[i] = p2[i].data();
+                    a.params[i].mem_format_b = 'r';
+                    a.params[i].reorder_format.format
+                            = zendnnl::lowoha::packed_format::native_brgemm;
+                }
+            };
+            // The last operation is a prepack extra.
+            const int active = static_cast<int>(c.M.size()) - 1;
+            for (const bool constant : {true, false}) {
+                SCOPED_TRACE(name + " " + t.name
+                        + (constant ? ", weight cache mode 0"
+                                    : ", non-constant weights"));
+                // A call that keeps its packs, then other weights at the
+                // same addresses, without a flush.
+                ASSERT_NO_FATAL_FAILURE(load(in));
+                reset_grp_matmul_caches();
+                ASSERT_EQ(run(c, in, {}, active, false,
+                                  [&](call_args &a) {
+                    edit(a, true);
+                }).status,
+                        status_t::success);
+                const size_t packs = mm::test_api::ntile_flat_parallel_packs();
+                const size_t sites
+                        = mm::test_api::ntile_flat_parallel_call_sites();
+                const int live
+                        = mm::test_api::s_ntile_flat_parallel_live_packs.load();
+                ASSERT_GT(packs, 0u);
+                const grouped_inputs first = in;
+                ASSERT_NO_FATAL_FAILURE(load(other));
+                grouped_case tc = c;
+                if (constant) tc.weight_cache = 0;
+                const grouped_result r = run(tc, in, {}, active, false,
+                        [&](call_args &a) { edit(a, constant); });
+                ASSERT_EQ(r.status, status_t::success);
+                EXPECT_EQ(r.path, "ntile_flat_parallel");
+                EXPECT_EQ(mm::test_api::ntile_flat_parallel_packs(), packs);
+                EXPECT_EQ(
+                        mm::test_api::ntile_flat_parallel_call_sites(), sites);
+                EXPECT_EQ(mm::test_api::s_ntile_flat_parallel_live_packs.load(),
+                        live);
+                // A fresh call on the other weights.
+                reset_grp_matmul_caches();
+                const grouped_result want = run(c, in, {}, active, false,
+                        [&](call_args &a) { edit(a, true); });
+                ASSERT_EQ(want.status, status_t::success);
+                EXPECT_EQ(r.values, want.values);
+                ASSERT_NO_FATAL_FAILURE(load(first));
+            }
         }
     }
     reset_grp_matmul_caches();
@@ -1764,8 +3297,56 @@ TEST_F(NTileFlatParallelGrouped,
 }
 
 // At weight cache mode 2, while N-tile flat parallel is requested for a phase,
-// the calls it does not serve (one operation of an MoE layer, or the other
-// phase) leave the caller's weights raw, and its own calls are served.
+// the calls it does not serve (the other phase's, of one operation or more)
+// leave the caller's weights raw, and its own calls are served.
+// A plain call of one operation, with a gated activation or none, in the
+// phase N-tile flat parallel is not requested for, runs at weight cache mode
+// 2 and leaves its weights raw: N-tile flat parallel's call in its own phase
+// then writes, on what the call left, what it writes on untouched copies.
+TEST_F(NTileFlatParallelGrouped,
+        CallsOfOneOperationOfTheOtherPhaseLeaveTheWeightsRaw) {
+    config_.set_weight_cache(2);
+    AlgoEnvGuard global(0);
+    AutoDecodeAlgoOverride decode_phase(4);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        for (const act_t act : {act_t::none, act_t::silu_and_mul}) {
+            SCOPED_TRACE(std::string(t.name) + " " + activation_label(act));
+            grouped_case prompt = case_of(t);
+            prompt.act = act;
+            prompt.weight_cache = 2;
+            prompt.M = {300};
+            grouped_case decode = prompt;
+            decode.M = {5};
+            grouped_inputs in = make_inputs(prompt);
+            grouped_inputs din = make_inputs(decode);
+            const std::vector<weight_t> untouched = in.w13;
+            reset_grp_matmul_caches();
+            const grouped_result p = run(prompt, in);
+            ASSERT_EQ(p.status, status_t::success);
+            EXPECT_NE(p.path, "ntile_flat_parallel");
+            EXPECT_TRUE(in.w13[0].data == untouched[0].data)
+                    << "the call packed its weight in place";
+            din.w13 = in.w13;
+            const grouped_result got = run(decode, din);
+            ASSERT_EQ(got.status, status_t::success);
+            EXPECT_EQ(got.path, "ntile_flat_parallel");
+            reset_grp_matmul_caches();
+            din.w13 = untouched;
+            const grouped_result want = run(decode, din);
+            ASSERT_EQ(want.status, status_t::success);
+            EXPECT_EQ(got.values, want.values);
+        }
+    }
+    mm::clear_grp_matmul_weight_caches();
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel owns one phase, neither
+// its calls nor the other phase's write the weights in place; while it owns
+// both, under the process-wide blocked native BRGEMM, its calls write the
+// native images of the bf16 weights into their buffers, and under another
+// matmul algorithm, whose calls read weights raw, they do not.
 TEST_F(NTileFlatParallelGrouped, OtherCallsLeaveTheWeightsRawAtCacheMode2) {
     config_.set_weight_cache(2);
     struct setting {
@@ -1773,16 +3354,24 @@ TEST_F(NTileFlatParallelGrouped, OtherCallsLeaveTheWeightsRawAtCacheMode2) {
         int algo;
         int decode;
         bool prompt_served;
+        bool in_place;
+        bool blocked_native;
     };
     const setting settings[] = {
-            {"ALGO=4", 4, 7, true},
-            {"AUTO_DECODE_ALGO=4", 0, 4, false},
-            {"ALGO=3 and AUTO_DECODE_ALGO=4", 3, 4, false},
+            {"ALGO=4 under the blocked native BRGEMM", 4, 7, true, true, true},
+            {"ALGO=4", 4, 7, true, false, false},
+            {"AUTO_DECODE_ALGO=4", 0, 4, false, false, false},
+            {"ALGO=3 and AUTO_DECODE_ALGO=4", 3, 4, false, false, false},
     };
     for (const setting &st : settings) {
         SCOPED_TRACE(st.name);
         AlgoEnvGuard algo(st.algo);
         AutoDecodeAlgoOverride decode(st.decode);
+        // The blocked native BRGEMM, or another matmul algorithm whatever the
+        // environment sets.
+        const native_brgemm_test::algo_pin_t backend(st.blocked_native
+                        ? zendnnl::common::matmul_algo_t::native_brgemm_blocked
+                        : zendnnl::common::matmul_algo_t::aocl_dlp_blocked);
         grouped_case c;
         c.fused = true;
         c.weight_cache = 2;
@@ -1821,14 +3410,16 @@ TEST_F(NTileFlatParallelGrouped, OtherCallsLeaveTheWeightsRawAtCacheMode2) {
 
         grouped_result r = run(one, one_in);
         EXPECT_EQ(r.status, status_t::success);
-        EXPECT_NE(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
         r = run(one_prompt, one_prompt_in);
         EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path == "ntile_flat_parallel", st.prompt_served);
         r = run(one_reduce, one_reduce_in);
         EXPECT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
         r = run(c, in, {0, 1, 2, 3}, /*active=*/1);
         EXPECT_EQ(r.status, status_t::success);
-        EXPECT_NE(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
         r = run(prompt, prompt_in);
         EXPECT_EQ(r.status, status_t::success);
         EXPECT_EQ(r.path == "ntile_flat_parallel", st.prompt_served);
@@ -1836,11 +3427,11 @@ TEST_F(NTileFlatParallelGrouped, OtherCallsLeaveTheWeightsRawAtCacheMode2) {
         EXPECT_EQ(r.status, status_t::success);
         EXPECT_EQ(r.path, "ntile_flat_parallel");
 
-        EXPECT_TRUE(weights(in) == raw) << "a call packed the weights in place";
-        EXPECT_TRUE(weights(prompt_in) == prompt_raw);
-        EXPECT_TRUE(weights(one_in) == one_raw);
-        EXPECT_TRUE(weights(one_prompt_in) == one_prompt_raw);
-        EXPECT_TRUE(weights(one_reduce_in) == one_reduce_raw);
+        EXPECT_EQ(weights(in) == raw, !st.in_place);
+        EXPECT_EQ(weights(prompt_in) == prompt_raw, !st.in_place);
+        EXPECT_EQ(weights(one_in) == one_raw, !st.in_place);
+        EXPECT_EQ(weights(one_prompt_in) == one_prompt_raw, !st.in_place);
+        EXPECT_EQ(weights(one_reduce_in) == one_reduce_raw, !st.in_place);
         mm::clear_grp_matmul_weight_caches();
         reset_grp_matmul_caches();
     }
@@ -1887,16 +3478,35 @@ void rewrite_with_native(const grouped_case &c, std::vector<uint8_t> &w) {
     ASSERT_EQ(layout.data, static_cast<const void *>(w.data()));
 }
 
-// Weights another path rewrote into the caller's buffers no longer hold the
-// operation's weights: N-tile flat parallel refuses them rather than read them,
-// also after another backend's weight cache is cleared.
+/// Rewrites `w`, a bf16 weight of K x N, into the native image of the
+/// `[N, K]` weight of those bytes: a layout of other rows than a call of
+/// `[K, N]` weights reads.
+void rewrite_native_transposed(
+        std::vector<uint8_t> &w, const int K, const int N) {
+    namespace nv = mm::native;
+    nv::native_raw_weight_t r;
+    r.wei_dt = data_type_t::bf16;
+    r.weight = w.data();
+    r.K = K;
+    r.N = N;
+    r.ldb = K;
+    r.transB = true;
+    r.pack_nr = 32;
+    nv::native_layout_t layout;
+    ASSERT_EQ(nv::get_native_layout(r, 2, 0, 4, layout), status_t::success);
+    ASSERT_EQ(layout.data, static_cast<const void *>(w.data()));
+}
+
+// Weights another path rewrote into the caller's buffers in another layout no
+// longer hold the operation's weights: N-tile flat parallel refuses them
+// rather than read them, also after another backend's weight cache is
+// cleared.
 TEST_F(NTileFlatParallelGrouped, RefusesWeightsPackedInPlace) {
-    enum class rewriter { aocl, custom_kernel, onednn, native };
+    enum class rewriter { aocl, custom_kernel, onednn };
     const std::pair<const char *, rewriter> rewriters[] = {
             {"AOCL-DLP", rewriter::aocl},
             {"custom kernel", rewriter::custom_kernel},
             {"oneDNN", rewriter::onednn},
-            {"native BRGEMM", rewriter::native},
     };
     config_.set_weight_cache(2);
     for (const auto &[name, by] : rewriters) {
@@ -1912,8 +3522,6 @@ TEST_F(NTileFlatParallelGrouped, RefusesWeightsPackedInPlace) {
         reset_grp_matmul_caches();
         if (by == rewriter::onednn) {
             rewrite_with_onednn(c, in.w13[0].data);
-        } else if (by == rewriter::native) {
-            rewrite_with_native(c, in.w13[0].data);
         } else {
             AlgoEnvGuard algo(by == rewriter::aocl ? 1 : 3);
             hook_pin custom_kernel(
@@ -1931,6 +3539,365 @@ TEST_F(NTileFlatParallelGrouped, RefusesWeightsPackedInPlace) {
         mm::clear_grp_matmul_weight_caches();
         reset_grp_matmul_caches();
     }
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a call
+// that finds one buffer holding bytes another layout rewrote, the last
+// expert's W13 or, past every W13, its W2, is refused before it writes any
+// weight: every other buffer keeps its raw bytes.
+TEST_F(NTileFlatParallelGrouped, ARefusedCallWritesNoWeight) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    config_.set_weight_cache(2);
+    for (const bool down : {false, true}) {
+        SCOPED_TRACE(down ? "a W2 buffer" : "a W13 buffer");
+        reset_grp_matmul_caches();
+        grouped_case c;
+        c.fused = true;
+        c.weight_cache = 2;
+        c.M = {40, 70, 33, 50};
+        grouped_inputs in = make_inputs(c);
+        if (down) {
+            rewrite_native_transposed(in.w2.back().data, c.N / 2, c.N_down);
+        } else {
+            rewrite_native_transposed(in.w13.back().data, c.K, c.N);
+        }
+        const grouped_inputs before = in;
+        const grouped_result r = run(c, in);
+        EXPECT_EQ(r.status, status_t::unimplemented);
+        EXPECT_TRUE(unwritten(r));
+        for (size_t e = 0; e < in.w13.size(); ++e) {
+            EXPECT_EQ(in.w13[e].data, before.w13[e].data)
+                    << "the refused call wrote expert " << e << "'s W13";
+            EXPECT_EQ(in.w2[e].data, before.w2[e].data)
+                    << "the refused call wrote expert " << e << "'s W2";
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a call
+// writes none into the buffers of the prepack extras whose own params ask for
+// weight cache mode 1 (read-only weights, say), while it writes its
+// operations'; extras that come without params follow the call.  It writes
+// what a call at mode 1 writes.
+TEST_F(NTileFlatParallelGrouped, WritesNoImageForExtrasThatAskForMode1) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    config_.set_weight_cache(2);
+    for (const bool bare : {false, true}) {
+        SCOPED_TRACE(bare ? "bare extras" : "extras at mode 1");
+        reset_grp_matmul_caches();
+        grouped_case c;
+        c.fused = true;
+        c.weight_cache = 1;
+        c.M = {3, 2, 5, 1};
+        const grouped_inputs raw = make_inputs(c);
+        const grouped_result want = run(c, raw, {}, 2, bare);
+        ASSERT_EQ(want.status, status_t::success);
+        reset_grp_matmul_caches();
+        c.weight_cache = 2;
+        grouped_inputs in = make_inputs(c);
+        const grouped_result got = run(c, in, {}, 2, bare, [](call_args &a) {
+            for (size_t i = 2; i < a.params.size(); ++i)
+                a.params[i].weight_cache_type = 1;
+        });
+        ASSERT_EQ(got.status, status_t::success);
+        EXPECT_EQ(got.values, want.values);
+        for (size_t e = 0; e < in.w13.size(); ++e) {
+            SCOPED_TRACE("expert " + std::to_string(e));
+            const bool rewritten = e < 2 || bare;
+            EXPECT_EQ(in.w13[e].data != raw.w13[e].data, rewritten);
+            EXPECT_EQ(in.w2[e].data != raw.w2[e].data, rewritten);
+        }
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, two
+// first calls on the same weights at once both run and write the same
+// bytes: a call that finds a rewrite of a buffer under way waits for it and
+// reads the image.
+TEST_F(NTileFlatParallelGrouped, ConcurrentFirstCallsShareTheImages) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    config_.set_weight_cache(2);
+    grouped_case c;
+    c.fused = true;
+    c.weight_cache = 2;
+    c.M = {40, 70, 33, 50};
+    for (unsigned round = 0; round < 4; ++round) {
+        SCOPED_TRACE("round " + std::to_string(round));
+        reset_grp_matmul_caches();
+        grouped_inputs in = make_inputs(c, 31 + round);
+        grouped_result first, second;
+        std::thread other([&] { first = run(c, in); });
+        second = run(c, in);
+        other.join();
+        EXPECT_EQ(first.status, status_t::success);
+        EXPECT_EQ(second.status, status_t::success);
+        EXPECT_EQ(first.values, second.values);
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a call
+// whose weight buffers overlap (one view starting inside another's) writes
+// no image, as one would rewrite the other weight's bytes: it packs them out
+// of place and writes what a call at mode 1 writes.
+TEST_F(NTileFlatParallelGrouped, OverlappingWeightBuffersArePackedOutOfPlace) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    grouped_case c;
+    c.M = {3, 2};
+    c.K = 64;
+    c.N = 64;
+    const grouped_inputs in = make_inputs(c);
+    // Operation 1's weight starts halfway through operation 0's.
+    const size_t bytes = static_cast<size_t>(c.K) * c.N * 2;
+    std::vector<uint8_t> shared(in.w13[0].data);
+    shared.insert(shared.end(), in.w13[1].data.begin(),
+            in.w13[1].data.begin() + bytes / 2);
+    const auto on = [bytes](std::vector<uint8_t> &buffer) {
+        return [&buffer, bytes](call_args &a) {
+            a.weight[0] = buffer.data();
+            a.weight[1] = buffer.data() + bytes / 2;
+        };
+    };
+    reset_grp_matmul_caches();
+    c.weight_cache = 1;
+    std::vector<uint8_t> at_mode1 = shared;
+    const grouped_result want = run(c, in, {}, -1, false, on(at_mode1));
+    ASSERT_EQ(want.status, status_t::success);
+    reset_grp_matmul_caches();
+    config_.set_weight_cache(2);
+    c.weight_cache = 2;
+    std::vector<uint8_t> at_mode2 = shared;
+    const grouped_result got = run(c, in, {}, -1, false, on(at_mode2));
+    ASSERT_EQ(got.status, status_t::success);
+    EXPECT_EQ(got.values, want.values);
+    EXPECT_EQ(at_mode2, shared) << "a call wrote overlapping buffers";
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel may write images, a
+// fused call whose expert names one buffer as its W13 of K x N and its W2 of
+// another shape of the same bytes writes no image, as W13's would leave W2
+// unreadable: it packs both out of place, keeps the buffer's bytes and writes
+// what a call at mode 1 writes.
+TEST_F(NTileFlatParallelGrouped, OneBufferOfTwoLayoutsIsPackedOutOfPlace) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    grouped_case c;
+    c.fused = true;
+    c.act = act_t::none;
+    c.M = {3, 2};
+    c.K = 64;
+    c.N = 128;
+    c.N_down = 64;
+    const grouped_inputs in = make_inputs(c);
+    // Expert 0's W13 [64, 128] and W2 [128, 64]: 16 KiB each.
+    const std::vector<uint8_t> shared = in.w13[0].data;
+    const auto on = [](std::vector<uint8_t> &buffer) {
+        return [&buffer](call_args &a) {
+            a.weight[0] = buffer.data();
+            a.fused.down_weight[0] = buffer.data();
+        };
+    };
+    reset_grp_matmul_caches();
+    c.weight_cache = 1;
+    std::vector<uint8_t> at_mode1 = shared;
+    const grouped_result want = run(c, in, {}, -1, false, on(at_mode1));
+    ASSERT_EQ(want.status, status_t::success);
+    reset_grp_matmul_caches();
+    config_.set_weight_cache(2);
+    c.weight_cache = 2;
+    std::vector<uint8_t> at_mode2 = shared;
+    const grouped_result got = run(c, in, {}, -1, false, on(at_mode2));
+    ASSERT_EQ(got.status, status_t::success);
+    EXPECT_EQ(got.values, want.values);
+    EXPECT_EQ(at_mode2, shared) << "a call wrote the shared buffer";
+    reset_grp_matmul_caches();
+}
+
+// A call on raw weights that names a weight it does not pack, here a native
+// prepack among its extras at the address of one of its raw weights, writes
+// no image: the overlap check sees only the weights a call packs.
+TEST_F(NTileFlatParallelGrouped, ACallNamingAWeightItSkipsWritesNoImage) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    grouped_case c;
+    c.M = {3, 2, 4, 1};
+    const grouped_inputs in = make_inputs(c);
+    const int active = static_cast<int>(c.M.size()) - 1;
+    const std::vector<uint8_t> shared = in.w13[0].data;
+    const auto on = [active](std::vector<uint8_t> &buffer) {
+        return [&buffer, active](call_args &a) {
+            a.weight[0] = buffer.data();
+            a.weight[active] = buffer.data();
+            a.params[active].mem_format_b = 'r';
+            a.params[active].reorder_format.format
+                    = zendnnl::lowoha::packed_format::native_brgemm;
+        };
+    };
+    reset_grp_matmul_caches();
+    std::vector<uint8_t> at_mode1 = shared;
+    const grouped_result want = run(c, in, {}, active, false, on(at_mode1));
+    ASSERT_EQ(want.status, status_t::success);
+    reset_grp_matmul_caches();
+    config_.set_weight_cache(2);
+    c.weight_cache = 2;
+    std::vector<uint8_t> at_mode2 = shared;
+    const grouped_result got = run(c, in, {}, active, false, on(at_mode2));
+    config_.set_weight_cache(1);
+    ASSERT_EQ(got.status, status_t::success);
+    EXPECT_EQ(got.path, "ntile_flat_parallel");
+    EXPECT_EQ(got.values, want.values);
+    EXPECT_EQ(at_mode2, shared) << "a call wrote a buffer it does not pack";
+    reset_grp_matmul_caches();
+}
+
+// A prepack extra whose buffer holds bytes another layout rewrote leaves the
+// call served: the extras are packed for later calls, and the call writes
+// what it writes without that extra.
+TEST_F(NTileFlatParallelGrouped, AnExtraThatCannotBePackedLeavesTheCallServed) {
+    AlgoEnvGuard pin(4);
+    const native_brgemm_test::algo_pin_t blocked(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+    config_.set_weight_cache(2);
+    grouped_case c;
+    c.fused = true;
+    c.weight_cache = 2;
+    c.M = {3, 2, 5, 1};
+    reset_grp_matmul_caches();
+    const grouped_inputs raw = make_inputs(c);
+    const grouped_result want = run(c, raw, {}, 2);
+    ASSERT_EQ(want.status, status_t::success);
+    reset_grp_matmul_caches();
+    grouped_inputs in = make_inputs(c);
+    rewrite_native_transposed(in.w13.back().data, c.K, c.N);
+    const std::vector<uint8_t> foreign = in.w13.back().data;
+    const grouped_result got = run(c, in, {}, 2);
+    ASSERT_EQ(got.status, status_t::success);
+    EXPECT_EQ(got.values, want.values);
+    EXPECT_EQ(in.w13.back().data, foreign);
+    reset_grp_matmul_caches();
+}
+
+// A weight the native weight cache rewrote in place holds the native image of
+// its layout, the layout of N-tile flat parallel's packs: N-tile flat parallel
+// reads it there, at every weight cache mode, and writes what the call on the
+// raw weight writes.
+TEST_F(NTileFlatParallelGrouped, ReadsNativeImagesWrittenInPlace) {
+    grouped_case c;
+    c.fused = true;
+    c.M = {40, 70, 33, 50};
+    c.K = 256;
+    const grouped_inputs raw_in = make_inputs(c);
+    AlgoEnvGuard pin(4);
+    reset_grp_matmul_caches();
+    const grouped_result want = run(c, raw_in);
+    ASSERT_EQ(want.status, status_t::success);
+    for (const int mode : {0, 1, 2}) {
+        SCOPED_TRACE("weight cache mode " + std::to_string(mode));
+        // A clear of the native weight cache would leave the image a
+        // tombstone, which no call reads.
+        reset_grp_matmul_caches();
+        grouped_inputs in = make_inputs(c);
+        rewrite_with_native(c, in.w13[0].data);
+        ASSERT_NE(in.w13[0].data, raw_in.w13[0].data);
+        c.weight_cache = mode;
+        const grouped_result r = run(c, in);
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(r.values, want.values);
+        mm::clear_grp_matmul_weight_caches();
+    }
+    reset_grp_matmul_caches();
+}
+
+// At weight cache mode 2, while N-tile flat parallel owns both phases, under
+// the process-wide blocked native BRGEMM, a call writes the native image of
+// each bf16, f16 or s4 weight into its buffer, as the native weight cache
+// rewrites weights in place, and reads it there: the buffer holds the native
+// packer's image of the weight, the call writes what a call at mode 1
+// writes, and so does a call after N-tile flat parallel's flush.  The native
+// weight cache never rewrites a caller's s8 weight, which stays raw; and
+// under another matmul algorithm, whose calls read weights raw, no weight is
+// rewritten.
+TEST_F(NTileFlatParallelGrouped, WritesNativeImagesInPlaceAtCacheMode2) {
+    namespace nv = mm::native;
+    AlgoEnvGuard pin(4);
+    config_.set_weight_cache(2);
+    for (const type_case &t : kTypes) {
+        if (t.wei == data_type_t::f16 && !fp16_host()) continue;
+        SCOPED_TRACE(t.name);
+        grouped_case c = case_of(t);
+        c.fused = true;
+        c.M = {3, 2, 5, 1};
+        reset_grp_matmul_caches();
+        const grouped_inputs raw_in = make_inputs(c);
+        c.weight_cache = 1;
+        const grouped_result want = run(c, raw_in);
+        ASSERT_EQ(want.status, status_t::success);
+        reset_grp_matmul_caches();
+        c.weight_cache = 2;
+        {
+            // Under another matmul algorithm, whatever the environment sets.
+            const native_brgemm_test::algo_pin_t other(
+                    zendnnl::common::matmul_algo_t::aocl_dlp_blocked);
+            grouped_inputs unguarded = make_inputs(c);
+            const grouped_result u = run(c, unguarded);
+            ASSERT_EQ(u.status, status_t::success);
+            EXPECT_EQ(u.values, want.values);
+            for (size_t e = 0; e < unguarded.w13.size(); ++e) {
+                EXPECT_EQ(unguarded.w13[e].data, raw_in.w13[e].data);
+                EXPECT_EQ(unguarded.w2[e].data, raw_in.w2[e].data);
+            }
+            reset_grp_matmul_caches();
+        }
+        const native_brgemm_test::algo_pin_t blocked(
+                zendnnl::common::matmul_algo_t::native_brgemm_blocked);
+        grouped_inputs in = make_inputs(c);
+        grouped_result r = run(c, in);
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.path, "ntile_flat_parallel");
+        EXPECT_EQ(r.values, want.values);
+        const auto image_of
+                = [&](const std::vector<uint8_t> &w, const int K, const int N) {
+            std::vector<uint8_t> image(
+                    nv::native_packed_bytes(t.wei, K, N, 32));
+            EXPECT_EQ(nv::native_pack_weight(t.wei, w.data(), K, N, N, 32,
+                              false, image.data(), 1),
+                    status_t::success);
+            return image;
+        };
+        const bool rewritten = t.wei != data_type_t::s8;
+        for (size_t e = 0; e < in.w13.size(); ++e) {
+            SCOPED_TRACE("expert " + std::to_string(e));
+            EXPECT_EQ(in.w13[e].data,
+                    rewritten ? image_of(raw_in.w13[e].data, c.K, c.N)
+                              : raw_in.w13[e].data);
+            EXPECT_EQ(in.w2[e].data,
+                    rewritten ? image_of(raw_in.w2[e].data, c.N / 2, c.N_down)
+                              : raw_in.w2[e].data);
+        }
+        mm::clear_grp_matmul_weight_caches();
+        r = run(c, in);
+        ASSERT_EQ(r.status, status_t::success);
+        EXPECT_EQ(r.values, want.values);
+        // A clear of the native weight cache forgets the images: the calls
+        // on their buffers fail until they hold the raw weights again.
+        reset_grp_matmul_caches();
+        EXPECT_EQ(run(c, in).status == status_t::success, !rewritten);
+    }
+    reset_grp_matmul_caches();
 }
 
 // FP16 calls on a host without AVX512-FP16 fail before anything is packed.

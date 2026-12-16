@@ -23,7 +23,8 @@
  * reference for every weight type and epilogue, on shapes whose columns end
  * inside a block, whose up columns start inside a kernel vector, and whose K
  * ends inside a dot-product group, at every row count up to a few kernel
- * calls, with each bias type.
+ * calls, with each bias type, into the format's 16-bit outputs and into f32
+ * ones.
  */
 
 #include <gtest/gtest.h>
@@ -32,17 +33,22 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <immintrin.h>
 #include <limits>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common/float16.hpp"
+#include "common/zendnnl_compat.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/formats/formats.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/scales.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/native_layout_policy.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "nr32_test_rows.hpp"
 
@@ -66,6 +72,13 @@ float from_bf16(uint16_t h) {
     float f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+/// `f` rounded to f16 as the kernels' stores round it, subnormals included.
+ZENDNNL_TARGET("f16c")
+uint16_t to_f16(float f) {
+    return static_cast<uint16_t>(_mm_cvtsi128_si32(
+            _mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
 }
 
 const char *type_name(data_type_t dt) {
@@ -190,7 +203,13 @@ struct weight_set {
 // Pack
 // ---------------------------------------------------------------------------
 
+/// The native packer, which makes every pack, needs AVX-512.
+bool packs_here() {
+    return zendnnl::lowoha::matmul::native::native_base_isa();
+}
+
 TEST(Nr32Pack, RoundTripsEveryTypeLayoutAndPadding) {
+    if (!packs_here()) GTEST_SKIP() << "the native packer needs AVX-512";
     struct shape_t {
         int K, N, group;
     };
@@ -323,6 +342,73 @@ TEST(Nr32Pack, RoundTripsEveryTypeLayoutAndPadding) {
     }
 }
 
+// The packs are the native BRGEMM layout: each expert's blocks are the bytes
+// the native packer writes for its weight, for every type, layout and
+// padding; and a caller's native prepack is read in place, with the sums and
+// scales a pack of the raw weight has.
+TEST(Nr32Pack, PacksAreTheNativeLayout) {
+    if (!packs_here()) GTEST_SKIP() << "the native packer needs AVX-512";
+    namespace native = zendnnl::lowoha::matmul::native;
+    uint32_t seed = 0x6400u;
+    for (const data_type_t dt : {data_type_t::bf16, data_type_t::f16,
+                 data_type_t::s8, data_type_t::s4}) {
+        const bool s4 = dt == data_type_t::s4;
+        for (const auto &[K, N, group] : s4
+                        ? std::vector<std::tuple<int, int, int>> {{64, 32, 32},
+                                  {136, 70, 8}}
+                        : std::vector<std::tuple<int, int, int>> {{63, 40, 0},
+                                  {130, 70, 0},
+                                  {128, 96, dt == data_type_t::s8 ? 32 : 0}}) {
+            for (const auto &[trans, ld_pad] : {std::pair {true, 0},
+                         std::pair {true, 2}, std::pair {false, 3}}) {
+                SCOPED_TRACE(::testing::Message()
+                        << type_name(dt) << " K=" << K << " N=" << N
+                        << " group=" << group << " trans=" << trans
+                        << " ld_pad=" << ld_pad);
+                weight_set ws;
+                ws.build(dt, K, N, trans, ld_pad, group, 2, seed++);
+                nr32::packed_weights pw;
+                ASSERT_EQ(ws.pack(pw), status_t::success);
+                const size_t bytes
+                        = native::native_packed_bytes(dt, K, N, nr32::kNr);
+                ASSERT_EQ(bytes, pw.block_bytes * (pw.n_pad / nr32::kNr));
+                std::vector<std::vector<uint8_t>> prepacks(ws.E);
+                for (int e = 0; e < ws.E; ++e) {
+                    prepacks[e].assign(bytes, 0xA5);
+                    ASSERT_EQ(native::native_pack_weight(dt, ws.raw[e].data(),
+                                      K, N, ws.desc.ldb, nr32::kNr, trans,
+                                      prepacks[e].data(), 1),
+                            status_t::success);
+                    ASSERT_EQ(std::memcmp(
+                                      pw.blocks(e), prepacks[e].data(), bytes),
+                            0)
+                            << "expert " << e;
+                }
+                // The same weights given as native prepacks.
+                weight_set packed = ws;
+                packed.desc.prepacked = true;
+                for (int e = 0; e < ws.E; ++e)
+                    packed.raw[e] = prepacks[e];
+                nr32::packed_weights pp;
+                ASSERT_EQ(packed.pack(pp), status_t::success);
+                for (int e = 0; e < ws.E; ++e) {
+                    EXPECT_EQ(pp.blocks(e), packed.raw[e].data());
+                    if (pw.experts[e].comp != nullptr) {
+                        ASSERT_NE(pp.experts[e].comp, nullptr);
+                        EXPECT_EQ(*pp.experts[e].comp, *pw.experts[e].comp);
+                    }
+                    EXPECT_EQ(pp.experts[e].scale, pw.experts[e].scale);
+                }
+                // The packs hold no blocks of their own.
+                EXPECT_EQ(pp.bytes(),
+                        pw.bytes()
+                                - ws.E * pw.block_bytes
+                                        * (pw.n_pad / nr32::kNr));
+            }
+        }
+    }
+}
+
 // Per-column and grouped scales end in N; a transposed {N, G} tensor is
 // refused rather than read in the wrong order.
 TEST(Nr32Pack, ScaleTensorsEndInN) {
@@ -338,6 +424,7 @@ TEST(Nr32Pack, ScaleTensorsEndInN) {
 }
 
 TEST(Nr32Pack, RefusesWhatItCannotPack) {
+    if (!packs_here()) GTEST_SKIP() << "the native packer needs AVX-512";
     nr32::weight_desc d;
     d.fmt = nr32_test::row_of(data_type_t::s4);
     d.K = 60;
@@ -426,6 +513,7 @@ TEST(Nr32Pack, RefusesWhatItCannotPack) {
 // A quantized pack made without scales and given them later holds what a
 // pack made with them holds, on the first pack's blocks.
 TEST(Nr32Pack, ScalesJoinAPackMadeWithoutThem) {
+    if (!packs_here()) GTEST_SKIP() << "the native packer needs AVX-512";
     struct case_t {
         data_type_t wei, scale_dt;
         int K, N, group;
@@ -632,8 +720,30 @@ bias_t make_bias(nr32::bias_kind kind, int N, uint32_t seed) {
 }
 
 /// Runs plan columns [0, plan.cols) of expert `e` on the rows `src` in two
+/// tiles split at a step, into `M` rows of `ldc` outputs, each `poison`
+/// beforehand: of the format's 16-bit type, or f32 with `f32_out`.
+template <typename T>
+std::vector<T> run_split(const nr32::packed_weights &pw,
+        const nr32::tile_plan &plan, int e, int M, const nr32::tile_source &src,
+        const bias_t &b, int ldc, T poison, bool f32_out) {
+    std::vector<T> dst(static_cast<size_t>(M) * ldc, poison);
+    const int split = plan.cols / plan.step / 2 * plan.step;
+    const void *bias
+            = b.kind == nr32::bias_kind::none ? nullptr : b.bytes.data();
+    if (split > 0) {
+        nr32::run_tile(plan, pw, pw.experts[e], M, src, bias, b.kind,
+                dst.data(), ldc, 0, split, f32_out);
+    }
+    nr32::run_tile(plan, pw, pw.experts[e], M, src, bias, b.kind, dst.data(),
+            ldc, split, plan.cols - split, f32_out);
+    return dst;
+}
+
+/// Runs plan columns [0, plan.cols) of expert `e` on the rows `src` in two
 /// tiles split at a step, and checks every output against the reference of
-/// `r`'s values, and that no column past the output's end is written.
+/// `r`'s values, and that no column past the output's end is written; then
+/// the same into f32 outputs, which the 16-bit outputs must be the rounding
+/// of.
 void check_tile_on(const weight_set &ws, const nr32::packed_weights &pw,
         const nr32::tile_plan &plan, int e, const rows_t &r, const bias_t &b,
         const nr32::tile_source &src) {
@@ -649,16 +759,8 @@ void check_tile_on(const weight_set &ws, const nr32::packed_weights &pw,
     }
     const int ldc = out_cols + 5;
     const uint16_t poison = 0x7FC1;
-    std::vector<uint16_t> dst(static_cast<size_t>(M) * ldc, poison);
-    const int split = plan.cols / plan.step / 2 * plan.step;
-    const void *bias
-            = b.kind == nr32::bias_kind::none ? nullptr : b.bytes.data();
-    if (split > 0) {
-        nr32::run_tile(plan, pw, pw.experts[e], M, src, bias, b.kind,
-                dst.data(), ldc, 0, split);
-    }
-    nr32::run_tile(plan, pw, pw.experts[e], M, src, bias, b.kind, dst.data(),
-            ldc, split, plan.cols - split);
+    const std::vector<uint16_t> dst
+            = run_split<uint16_t>(pw, plan, e, M, src, b, ldc, poison, false);
 
     const auto biased = [&](int m, int n) {
         return static_cast<float>(dot_ref(ws, r, e, m, n))
@@ -702,6 +804,47 @@ void check_tile_on(const weight_set &ws, const nr32::packed_weights &pw,
                 ++bad;
             }
         }
+    }
+
+    // The f32 outputs are the same results unrounded, through each tile's
+    // last partial vector, and nothing past the output's end.
+    constexpr uint32_t kPoison32 = 0x7FC00001u;
+    float poison32;
+    std::memcpy(&poison32, &kPoison32, sizeof(poison32));
+    const std::vector<float> wide
+            = run_split<float>(pw, plan, e, M, src, b, ldc, poison32, true);
+    bad = 0;
+    int unrounded = 0;
+    for (int m = 0; m < M && bad < 5; ++m) {
+        for (int j = 0; j < ldc; ++j) {
+            const size_t at = static_cast<size_t>(m) * ldc + j;
+            uint32_t bits;
+            std::memcpy(&bits, &wide[at], sizeof(bits));
+            if (j >= out_cols) {
+                if (bits != kPoison32) {
+                    ADD_FAILURE() << "f32 row " << m << " column " << j
+                                  << " past the output was written";
+                    ++bad;
+                }
+                continue;
+            }
+            const uint16_t rounded = f16 ? to_f16(wide[at]) : to_bf16(wide[at]);
+            if (rounded != dst[at]) {
+                ADD_FAILURE() << "f32 row " << m << " column " << j << ": "
+                              << wide[at] << " does not round to the 16-bit "
+                              << "output " << dst[at];
+                ++bad;
+            }
+            const float held = f16 ? float16_t::f16_to_f32_val(dst[at])
+                                   : from_bf16(dst[at]);
+            if (held != wide[at]) ++unrounded;
+        }
+    }
+    // A plain FP16 tile without a bias may store its FP16 block sums widened
+    // to f32 (one block up to K = 512), which FP16 holds exactly.
+    if (!(f16 && plan.ep == nr32::epilogue::plain
+                && b.kind == nr32::bias_kind::none)) {
+        EXPECT_GT(unrounded, 0) << "every f32 output is a 16-bit value";
     }
 }
 
@@ -1052,6 +1195,52 @@ TEST(Nr32Tile, AZeroDotProductStaysZeroWhereTheScalesOverflow) {
                     nr32::bias_kind::none, dst.data(), ldc, 0, plan.cols);
             EXPECT_EQ(from_bf16(dst[static_cast<size_t>(M - 1) * ldc]), 0.f)
                     << "scales " << big;
+        }
+        ++served;
+    }
+    if (served == 0) GTEST_SKIP() << "no NR32 kernel runs on this CPU";
+}
+
+// On zero rows a plain tile's f32 outputs are its f32 bias exactly, values
+// between 16-bit values, at every column, row and split, for each type.
+TEST(Nr32Tile, F32OutputsAreNotRounded) {
+    int served = 0;
+    for (const data_type_t dt : {data_type_t::bf16, data_type_t::f16,
+                 data_type_t::s8, data_type_t::s4}) {
+        if (!nr32::isa_supported(*nr32_test::row_of(dt))) continue;
+        SCOPED_TRACE(type_name(dt));
+        constexpr int K = 64, N = 74;
+        weight_set ws;
+        ws.build(dt, K, N, true, 0, 32, 1, 0x6900u);
+        nr32::packed_weights pw;
+        ASSERT_EQ(ws.pack(pw), status_t::success);
+        nr32::tile_plan plan;
+        ASSERT_TRUE(nr32::make_plan(pw, nr32::epilogue::plain, false, plan));
+        // 1 + odd multiples of 2^-20: below both bf16's and f16's resolution.
+        bias_t b;
+        b.kind = nr32::bias_kind::f32;
+        b.bytes.resize(static_cast<size_t>(N) * 4);
+        for (int n = 0; n < N; ++n) {
+            const float v = 1.0f + static_cast<float>(2 * n + 1) * 0x1p-20f;
+            std::memcpy(b.bytes.data() + 4 * n, &v, 4);
+            b.value.push_back(v);
+        }
+        const int ldc = plan.out_cols + 3;
+        const float poison = std::numeric_limits<float>::quiet_NaN();
+        for (int M = 1; M <= std::max(plan.max_mr, plan.wide_max_mr) + 1; ++M) {
+            SCOPED_TRACE("M=" + std::to_string(M));
+            rows_t r = make_rows(ws, M, 0x6901u);
+            std::fill(r.bytes.begin(), r.bytes.end(), uint8_t {0});
+            const std::vector<float> out = run_split<float>(pw, plan, 0, M,
+                    {r.bytes.data(), r.lda,
+                            r.scale.empty() ? nullptr : r.scale.data()},
+                    b, ldc, poison, true);
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    ASSERT_EQ(out[static_cast<size_t>(m) * ldc + n], b.value[n])
+                            << "row " << m << " column " << n;
+                }
+            }
         }
         ++served;
     }

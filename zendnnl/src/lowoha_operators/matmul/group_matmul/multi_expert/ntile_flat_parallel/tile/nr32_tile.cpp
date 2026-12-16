@@ -105,7 +105,7 @@ bool make_plan(const pack_layout &layout, const epilogue ep, const bool src_u8,
 void run_tile(const tile_plan &plan, const pack_layout &layout,
         const packed_expert &px, const int M, const tile_source &src,
         const void *bias, const bias_kind bias_t, void *dst, const int ldc,
-        const int col, const int width) {
+        const int col, const int width, const bool f32_out) {
     const int lda = src.lda;
     const float *const src_scale = src.scales;
     const weight_desc &d = layout.desc;
@@ -120,7 +120,7 @@ void run_tile(const tile_plan &plan, const pack_layout &layout,
             : px.comp->data();
     const float *const scale = px.scale.empty() ? nullptr : px.scale.data();
     char *const out = static_cast<char *>(dst);
-    const size_t dst_es = static_cast<size_t>(f.dst_bytes());
+    const size_t dst_es = f32_out ? 4 : static_cast<size_t>(f.dst_bytes());
 
     // A split step's vectors are one 64-byte line of a block row each, 16
     // columns (32 for f16): half a block, or a block.  Its up vector starts
@@ -148,6 +148,7 @@ void run_tile(const tile_plan &plan, const pack_layout &layout,
     const size_t src_scales = static_cast<size_t>(plan.src_scales(layout));
     a.bias_t = bias == nullptr ? bias_kind::none : bias_t;
     a.ldc = ldc;
+    a.f32_out = f32_out;
     // Points `a` at the narrow kernels' step at plan column `v` for the rows
     // from `m_off`.
     const auto set_step = [&](const int v, const int m_off) {

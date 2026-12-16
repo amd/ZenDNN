@@ -124,10 +124,11 @@ struct ukernel_args {
     /// The first vector's bias, or null.
     const void *bias = nullptr;
     bias_kind bias_t = bias_kind::none;
-    /// Row 0's first output column, in the format's `dst` type; rows `ldc`
-    /// elements apart.
+    /// Row 0's first output column, in the format's `dst` type, or f32 with
+    /// `f32_out`; rows `ldc` elements apart.
     void *c = nullptr;
     int ldc = 0;
+    bool f32_out = false;
     /// Output columns to store: the step's full width, fewer at the end of
     /// a weight whose columns end inside a step.
     int cols = 0;

@@ -2505,10 +2505,15 @@ size_t native_raw_weight_bytes(
     const size_t cols = static_cast<size_t>(transB ? K : N);
     const size_t elements = (rows - 1) * static_cast<size_t>(ldb) + cols;
     // A format of sub-byte elements packs them in bytes, the first in the
-    // low bits of byte 0 (two s4 elements per byte).
+    // low bits of byte 0 (two s4 elements per byte), as do the u4 and
+    // f4_e2m1 weights no native format reads, whose buffers the checks for
+    // images bound by these bytes too.
     const native_format_desc_t *f = native_format_of(wei_dt);
-    if (f != nullptr && f->geometry.elem_bits < 8) {
-        const size_t per_byte = static_cast<size_t>(8 / f->geometry.elem_bits);
+    const int bits = f != nullptr ? f->geometry.elem_bits
+            : wei_dt == data_type_t::u4 || wei_dt == data_type_t::f4_e2m1 ? 4
+                                                                          : 8;
+    if (bits < 8) {
+        const size_t per_byte = static_cast<size_t>(8 / bits);
         return (elements + per_byte - 1) / per_byte;
     }
     return elements * zendnnl::common::size_of(wei_dt);
@@ -2798,6 +2803,59 @@ void clear_native_weight_caches() {
         kv.second.tomb = true;
     }
     publish_spans_locked();
+}
+
+void native_forget_library_buffers(
+        std::vector<std::pair<const void *, size_t>> buffers) {
+    if (buffers.empty()) return;
+    const std::less<const void *> before;
+    std::sort(buffers.begin(), buffers.end(),
+            [&before](const std::pair<const void *, size_t> &a,
+                    const std::pair<const void *, size_t> &b) {
+        return before(a.first, b.first);
+    });
+    // The library's buffers are distinct allocations: the one that holds p
+    // is the last that starts at or before it.
+    const auto in_buffers = [&](const void *p) {
+        auto it = std::upper_bound(buffers.begin(), buffers.end(), p,
+                [&before](const void *q,
+                        const std::pair<const void *, size_t> &b) {
+            return before(q, b.first);
+        });
+        if (it == buffers.begin()) return false;
+        --it;
+        return reinterpret_cast<std::uintptr_t>(p)
+                - reinterpret_cast<std::uintptr_t>(it->first)
+                < it->second;
+    };
+    native_cache_state_t &state = cache_state();
+    exclusive_lock_t lock(state.mutex);
+    bool forgot = false;
+    for (auto it = state.packs.begin(); it != state.packs.end();) {
+        if (in_buffers(it->first.weight)) {
+            it = state.packs.erase(it);
+            forgot = true;
+        } else {
+            ++it;
+        }
+    }
+    const auto retired = std::remove_if(state.retired.begin(),
+            state.retired.end(),
+            [&](const native_retired_t &r) { return in_buffers(r.weight); });
+    if (retired != state.retired.end()) {
+        state.retired.erase(retired, state.retired.end());
+        forgot = true;
+    }
+    for (const auto &b : buffers) {
+        if (b.first == nullptr || b.second == 0) continue;
+        const auto lo = reinterpret_cast<std::uintptr_t>(b.first);
+        for (auto it = state.images.lower_bound(lo);
+                it != state.images.end() && it->first - lo < b.second;) {
+            it = state.images.erase(it);
+            forgot = true;
+        }
+    }
+    if (forgot) publish_spans_locked();
 }
 
 size_t native_weight_layouts(const void *weight) {

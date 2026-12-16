@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/engine/source.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/pack/nr32_pack.hpp"
 
 namespace zendnnl {
@@ -87,7 +88,11 @@ struct scratch_t {
     /// by row of the call (gathered, quantized or copied), and W2's,
     /// quantized from Op1's.
     source_rows tok, src13, src2;
-    std::vector<uint16_t> inter, stage;
+    /// Op1's rows a call keeps (a routed call's, and a grouped call's that
+    /// writes no `dst`), a routed call's staging rows, and a row of zeros for
+    /// its slots whose expert is not resident: bytes of the call's output
+    /// type.
+    std::vector<uint8_t> inter, stage, zero_row;
     std::vector<unit_t> queue, planned;
     std::vector<std::atomic<int>> left, ready, gather_next, gather_done;
     std::vector<std::atomic<uint8_t>> claimed;
@@ -95,6 +100,14 @@ struct scratch_t {
     std::vector<unit_progress_t> progress;
     /// A grouped call's packs, by operation.
     std::vector<const nr32::packed_expert *> packs13, packs2;
+    /// Each projection's biases under its destination scale and zero point,
+    /// f32 rows (`affine_bias_row`): a grouped call's by operation, a routed
+    /// call's by expert with rows (`bias_experts`, each expert's index there
+    /// in `bias_row`), or one row for all of them without a bias.
+    std::vector<float> bias13, bias2;
+    std::vector<int> bias_experts, bias_row;
+    /// A grouped call's operations' destination scales and zero points.
+    std::vector<dst_affine> dst13;
 
     /// Bytes every vector above keeps.
     size_t bytes() const {
@@ -105,9 +118,11 @@ struct scratch_t {
         return kept(offset) + kept(fill) + kept(row_token) + kept(row_of)
                 + kept(blocks) + kept(groups) + kept(runs) + kept(row_ptrs)
                 + tok.bytes() + src13.bytes() + src2.bytes() + kept(inter)
-                + kept(stage) + kept(queue) + kept(planned) + kept(left)
-                + kept(ready) + kept(gather_next) + kept(gather_done)
-                + kept(claimed) + kept(progress) + kept(packs13) + kept(packs2);
+                + kept(stage) + kept(zero_row) + kept(queue) + kept(planned)
+                + kept(left) + kept(ready) + kept(gather_next)
+                + kept(gather_done) + kept(claimed) + kept(progress)
+                + kept(packs13) + kept(packs2) + kept(bias13) + kept(bias2)
+                + kept(bias_experts) + kept(bias_row) + kept(dst13);
     }
 };
 

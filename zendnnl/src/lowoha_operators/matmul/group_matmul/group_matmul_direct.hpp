@@ -144,6 +144,10 @@ status_t group_matmul_moe_postop_execute(
 void group_matmul_moe_postop_bf16_cols(
         const group_matmul_moe_postop_params *postop, int t, int d0, int n);
 
+/// `group_matmul_moe_postop_bf16_cols` for an F32 output and F32 rows.
+void group_matmul_moe_postop_f32_cols(
+        const group_matmul_moe_postop_params *postop, int t, int d0, int n);
+
 /// `group_matmul_moe_postop_bf16_cols` for an F16 output and F16 rows.
 void group_matmul_moe_postop_f16_cols(
         const group_matmul_moe_postop_params *postop, int t, int d0, int n);
@@ -423,7 +427,11 @@ struct grp_matmul_fused_moe_params {
     /// Per-expert down_proj weights — shape depends on activation
     /// (see the contract above): [N/2, N_down[i]] for gated acts,
     /// [N, N_down[i]] for act=none.
-    /// Must use same dtype as Op1 weights (params[i].dtypes.wei).
+    /// Must use same dtype as Op1 weights (params[i].dtypes.wei), and their
+    /// layout: native BRGEMM prepacks when Op1's are (params[i] with
+    /// mem_format_b 'r' and a native_brgemm tag, or `any` where that
+    /// resolves to native BRGEMM), GGML packs when Op1's are
+    /// (packing.pack_format_b 1), and raw weights otherwise.
     std::vector<const void *> down_weight;
     std::vector<int> N_down; ///< Per-expert output columns of down_proj.
     std::vector<int> ldb_down; ///< Leading dimension of down_weight per expert.

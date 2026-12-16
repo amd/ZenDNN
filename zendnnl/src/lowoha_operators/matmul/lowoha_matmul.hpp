@@ -284,9 +284,10 @@ status_t native_brgemm_refusal(const char layout, const bool transA,
  *       per-operation algorithm is likewise treated as unset.
  *
  * @return status_t::success if all operations succeed, status_t::failure if
- *         any operation fails. Under an N-tile flat parallel request, a call of
- *         two or more operations of the requested phase that N-tile flat
- *         parallel cannot serve returns status_t::unimplemented, with the
+ *         any operation fails. Under an N-tile flat parallel request, a
+ *         grouped call (any call but a sequential chain) of the requested
+ *         phase that N-tile flat parallel cannot serve returns
+ *         status_t::unimplemented, with the
  *         reason in the API log, before writing anything; and one for which an
  *         allocation fails returns status_t::memory_bad_size or
  *         status_t::memory_bad_storage, after which the next call packs again.

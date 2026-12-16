@@ -73,7 +73,9 @@
 /// pair and (H + 4) per token of the largest call over s8 rows the thread has
 /// run, and (4H + 2I + 16) per pair of the largest over 16-bit rows, plus
 /// about 100 bytes per unit of its largest queue (64 of them a shared
-/// queue's unit progress), kept
+/// queue's unit progress), and 4 bytes per column of a projection with a
+/// destination scale for each expert or operation with rows of its largest
+/// such call, kept
 /// until the thread exits or calls `reset_thread_local_scratch()`; a call that
 /// needs more than 1 GiB frees its scratch when it returns.
 ///
@@ -81,9 +83,9 @@
 /// requested for the call's phase
 /// (`resolve_grp_matmul_ntile_flat_parallel_request`): a decode call while no
 /// expert has more than `kDecodeMaxM` rows, else a prompt call.
-/// `group_matmul_direct` sends a call of two or more operations in such a phase
-/// to `execute_grouped`, which runs it on the same engine and packs with the
-/// operations as the experts.
+/// `group_matmul_direct` sends its grouped calls (one source per operation,
+/// or one operation) in such a phase to `execute_grouped`, which runs them on
+/// the same engine and packs with the operations as the experts.
 
 #ifndef ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_HPP
 #define ZENDNNL_GROUP_MATMUL_NTILE_FLAT_PARALLEL_HPP
@@ -116,6 +118,9 @@ struct projection {
     std::vector<const void *> weight;
     /// One per expert, with that expert's weight scales.
     std::vector<matmul_params> params;
+    /// Bytes of each expert's buffer, which a native image written in place
+    /// must fit; 0 for the raw weight's.
+    size_t expert_bytes = 0;
 };
 
 /// One projection's weights.
@@ -124,11 +129,17 @@ struct projection_key {
     int ldb = 0;
     size_t expert_stride = 0;
     bool trans_weight = true;
+    /// The weights are the caller's native BRGEMM prepacks, not raw.
+    bool prepacked = false;
+    /// The weights are GGML packs (`nr32::weight_desc::ggml`).
+    bool ggml = false;
+    bool ggml_superblock = false;
 
     bool operator==(const projection_key &o) const {
         return weight == o.weight && ldb == o.ldb
                 && expert_stride == o.expert_stride
-                && trans_weight == o.trans_weight;
+                && trans_weight == o.trans_weight && prepacked == o.prepacked
+                && ggml == o.ggml && ggml_superblock == o.ggml_superblock;
     }
 };
 
@@ -137,10 +148,14 @@ struct layer_key {
     projection_key w13;
     projection_key w2;
     int num_experts = 0;
-    /// Hidden size: W13's K and W2's N.
+    /// Hidden size: W13's K.
     int H = 0;
-    /// Intermediate size: W2's K; W13's N is `2 * I`.
+    /// Intermediate size: W13's activated output, which W2 reads; W13's N is
+    /// `2 * I` under a gated activation, else `I`.
     int I = 0;
+    /// W2's N, or 0 for a layer without W2, whose call rows are W13's
+    /// activated rows.
+    int N2 = 0;
     grp_matmul_gated_act_t act = grp_matmul_gated_act_t::none;
     /// The weights' format: a row of `nr32::kFormats` (routed_moe_dispatch
     /// resolves it from the projections' types and scales).
@@ -155,9 +170,9 @@ struct layer_key {
 
     bool operator==(const layer_key &o) const {
         return w13 == o.w13 && w2 == o.w2 && num_experts == o.num_experts
-                && H == o.H && I == o.I && act == o.act && fmt == o.fmt
-                && w13_bias == o.w13_bias && w2_bias == o.w2_bias
-                && w13_src_groups == o.w13_src_groups
+                && H == o.H && I == o.I && N2 == o.N2 && act == o.act
+                && fmt == o.fmt && w13_bias == o.w13_bias
+                && w2_bias == o.w2_bias && w13_src_groups == o.w13_src_groups
                 && w2_src_groups == o.w2_src_groups;
     }
 };
@@ -180,11 +195,27 @@ struct layer_scales {
     }
 };
 
+/// A projection's destination scale and zero point, which its outputs take
+/// as `v * scale + zp`, W13's (Op1's) before the activation and W2's before
+/// the reduce, as the matmul applies them to an INT8 call's outputs: none at
+/// 1 and 0.  The scale rides on the s8 rows' source scales, so a row's source
+/// scale times it must be a normal f32: past f32's range the outputs
+/// overflow, below it they lose precision.
+struct dst_affine {
+    float scale = 1.0f;
+    float zp = 0.0f;
+    bool on() const { return scale != 1.0f || zp != 0.0f; }
+};
+
 /// One call of a layer.
 struct moe_call {
-    /// Token rows, `src_ld` elements apart: FP16 for an FP16 layer, else BF16.
-    const uint16_t *src = nullptr;
+    /// Token rows, `src_ld` elements apart: FP16 for an FP16 layer, else BF16,
+    /// or F32 with `f32_src`.
+    const void *src = nullptr;
     int src_ld = 0;
+    /// The token rows are F32, which a layer over s8 rows (DA8W8, W4A8)
+    /// quantizes; a 16-bit layer's are its own type.
+    bool f32_src = false;
     int num_tokens = 0;
     int topk = 0;
     /// `[num_tokens * topk]`: the local expert of each (token, slot), below
@@ -195,13 +226,31 @@ struct moe_call {
     /// `[num_tokens * topk]` router weights; unread when `skip_weighted`.
     const float *topk_weights = nullptr;
     bool skip_weighted = false;
-    /// `[num_experts, 2 * I]` and `[num_experts, H]` biases in the layer
-    /// key's bias types; read on every call, so they stay the caller's.
+    /// `[num_experts, N]` biases of W13 and W2, N each one's columns, in the
+    /// layer key's bias types; read on every call, so they stay the caller's.
     const void *w13_bias = nullptr;
     const void *w2_bias = nullptr;
-    /// `[num_tokens, H]` output in the type of `src`, `dst_ld` elements apart.
+    /// Each projection's destination scale and zero point, of a layer over
+    /// s8 rows: W13's outputs take theirs before its activation, W2's before
+    /// the reduce.
+    dst_affine w13_dst, w2_dst;
+    /// The output, in the type of `src` or f32 with `f32_out`, `dst_ld`
+    /// elements apart: with `reduce_output`, `[num_tokens, D]`, each token's
+    /// slot rows weighted and summed; else `[num_tokens * topk, D]`, each
+    /// slot's row as it is.  D is W2's N with W2, else I; a slot whose
+    /// expert is not resident adds a row of zeros.
     void *dst = nullptr;
     int dst_ld = 0;
+    bool reduce_output = true;
+    /// The projections write f32 outputs, the reduce's too.
+    bool f32_out = false;
+    /// The call keeps no pack: its weights may change between calls, or its
+    /// weight cache mode is 0.  It packs its experts with rows for itself.
+    bool transient = false;
+    /// The call may write the native images of raw weights into their
+    /// buffers (weight cache mode 2 while N-tile flat parallel owns both
+    /// phases), where the native weight cache rewrites them in place.
+    bool in_place = false;
     /// The team size of the call's parallel region.
     int num_threads = 0;
 };
@@ -216,17 +265,18 @@ using describe_layer
 /// Runs `call` on the layer `key` names: routes its tokens to their experts'
 /// rows and runs them on the engine `execute_grouped` uses.  The layer's
 /// first call takes its experts' packs from the pack store, packing through
-/// `describe` the weights no call has packed.  Returns `unimplemented`,
-/// before writing anything, for a key without a format, a non-gated
-/// activation, an empty call, a slot whose expert is not resident or out of
-/// range, and a layer it cannot pack or has no kernels for on this CPU
-/// (a layer that fails to pack fails its calls until `flush()`); and
-/// `memory_bad_size` / `memory_bad_storage` when an allocation fails, after
-/// which the next call packs the layer again.
+/// `describe` the weights no call has packed.  A layer without W2 runs W13
+/// alone, and a slot whose expert is not resident (expert parallelism) adds
+/// zeros.  Returns `unimplemented`, before writing anything, for a key
+/// without a format, F32 token rows or a destination scale of a 16-bit layer,
+/// an empty call, a slot whose expert is out of range, and a layer it cannot
+/// pack or has no kernels for on this CPU (a layer that fails to pack fails
+/// its calls until `flush()`); and `memory_bad_size` / `memory_bad_storage`
+/// when an allocation fails, after which the next call packs the layer again.
 status_t execute(const layer_key &key, const layer_scales &scales,
         const describe_layer &describe, const moe_call &call);
 
-/// Runs a `group_matmul_direct` call of `num_ops` (two or more) operations,
+/// Runs a `group_matmul_direct` call of `num_ops` (one or more) operations,
 /// its arguments as that function takes them, `num_threads` resolved: every
 /// operation's rows against its expert's W13 weight with the gated
 /// activation `act` fused, then `fused`'s down projection and `reduce`'s
@@ -235,21 +285,33 @@ status_t execute(const layer_key &key, const layer_scales &scales,
 /// scale layouts.  Packs each expert weight the first time a call of either
 /// API reads it, and the prepack extras' (`matmul_params::total_matmul`) with
 /// it, keyed by the weight and its shape; the pack stands for the weight until
-/// `flush()`.  DA8W8 and W4A8 extras may come without `params` and down
-/// scales: their weights are packed alone, and their scales join the pack the
-/// first time a call gives them.  A later call that names the same weights,
+/// `flush()`.  DA8W8 and W4A8 extras may come without down scales, and raw
+/// ones without `params` too (a call on native prepacks or GGML packs leaves
+/// those alone): their weights are packed alone, and their scales join the
+/// pack the first time a call gives them.  An extra whose own `params` ask
+/// for weight cache mode 0 is not packed.  A later call that names the same weights,
 /// with the same activation and source scale form, finds their packs and its
 /// tile plans through its call site.  With a gated activation, Op1's output is
 /// the activation's `N / 2` columns of each row; the rest of a wider `dst`
 /// row is not written.  Scaled experts take weight scales per tensor, channel
 /// or group, and their s8 rows source scales per row or per (row, weight
-/// group): bf16 rows it quantizes so, or the caller's s8 rows (DA8W8) with such
-/// scales or one for all of them.  Returns `unimplemented`, with the reason
-/// logged and before writing anything, for a call it cannot serve: other than
-/// BF16, FP16, DA8W8 or W4A8 experts; other scale layouts; post-ops, zero
-/// points, transposed or scaled sources, non-constant or pre-packed weights;
-/// weight cache mode 0; and a weight it cannot pack or has no kernels for on
-/// this CPU.  A malformed `reduce` returns its validation status.  `since` is
+/// group): bf16 or f32 rows it quantizes so, or the caller's s8 rows (DA8W8)
+/// with such scales or one for all of them.  An operation of DA8W8 or W4A8
+/// experts may carry one destination scale with one s32 zero point or none,
+/// which its Op1 outputs take as `v * scale + zp` before the activation (Op2
+/// takes none).  Weights are raw, the caller's native BRGEMM prepacks (read
+/// in place) or GGML Q8_0 / Q4_0 packs (read through their unpack); at weight
+/// cache mode 0, or with weights that may change between calls, the call
+/// packs them for itself and keeps nothing.  Returns `unimplemented`, with
+/// the reason logged and before writing anything, for a call it cannot
+/// serve: other than BF16, FP16, DA8W8 or W4A8 experts; other scale layouts;
+/// post-ops; other zero points or destination scales (a 16-bit expert's,
+/// one of more than one value, a zero point without its scale); f32 rows of
+/// 16-bit experts; transposed or reordered sources; other libraries' packs,
+/// GGML Q4_K packs
+/// and calls mixing weight layouts; and a weight it cannot pack or has no
+/// kernels for on this CPU.  A malformed `reduce` returns its validation
+/// status.  `since` is
 /// the flush count (`flush_count()`) as the call read it on entering the API:
 /// after a flush that ran since, the call runs on packs of its own and
 /// publishes nothing.

@@ -88,14 +88,11 @@
 /// Env vars (all read by the library, not parsed by this driver):
 ///   ZENDNNL_GRP_MATMUL_ALGO=0|1|2|3|4|5|6 - select whole-call mode
 ///     0=auto, 1=sequential, 2=flat_ccd_m_tile, 3=flat_ccd_n_tile,
-///     4=ntile_flat_parallel (calls of two or more operations), 5=per_expert,
-///     6=multilevel
+///     4=ntile_flat_parallel, 5=per_expert, 6=multilevel
 ///   ZENDNNL_GRP_MATMUL_AUTO_DECODE_ALGO=0..6 - decode setting
-///     (default 3); outranks the global; 4 runs decode calls of two or
-///     more operations on ALGO 4
+///     (default 3); outranks the global; 4 runs decode calls on ALGO 4
 ///   ZENDNNL_GRP_MATMUL_AUTO_PROMPT_ALGO=0..6 - prompt setting
-///     (default 2); outranks the global; 4 runs prompt calls of two or
-///     more operations on ALGO 4
+///     (default 2); outranks the global; 4 runs prompt calls on ALGO 4
 ///   An explicit phase 4 outranks a global generic ALGO {1,2,3,5,6}.
 ///   An explicit non-4 phase knob suppresses a global 4 for that phase.
 ///   ZENDNNL_GRP_MATMUL_PREPACK=0|1      - master switch for ahead-of-time weight prepack (default 1)

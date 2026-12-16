@@ -51,6 +51,12 @@ namespace detail {
 /// address.
 inline constexpr char kOutOfMemory[] = "out_of_memory";
 
+/// Why a call fails when a buffer it would read holds bytes another layout
+/// rewrote, and when a GGML pack's unpack fails: states a later call may
+/// find gone, compared by address as `kOutOfMemory` is.
+inline constexpr char kPackedInPlace[] = "weights_packed_in_place";
+inline constexpr char kGgmlUnpackFailed[] = "ggml_unpack_failed";
+
 /// One expert weight: its bytes, format and shape.
 struct weight_key {
     const void *weight = nullptr;
@@ -61,11 +67,17 @@ struct weight_key {
     int ldb = 0;
     int group_size = 0;
     bool trans = false;
+    /// The bytes are the caller's native BRGEMM pack.
+    bool prepacked = false;
+    /// The bytes are the caller's GGML pack (`nr32::weight_desc::ggml`).
+    bool ggml = false;
+    bool ggml_superblock = false;
 
     bool operator==(const weight_key &o) const {
         return weight == o.weight && format == o.format && K == o.K && N == o.N
                 && ldb == o.ldb && group_size == o.group_size
-                && trans == o.trans;
+                && trans == o.trans && prepacked == o.prepacked
+                && ggml == o.ggml && ggml_superblock == o.ggml_superblock;
     }
 };
 
@@ -73,7 +85,9 @@ struct weight_key_hash_t {
     size_t operator()(const weight_key &k) const noexcept {
         size_t h = std::hash<const void *> {}(k.weight);
         for (const int v : {k.format, k.K, k.N, k.ldb, k.group_size,
-                     static_cast<int>(k.trans)}) {
+                     static_cast<int>(k.trans), static_cast<int>(k.prepacked),
+                     static_cast<int>(k.ggml),
+                     static_cast<int>(k.ggml_superblock)}) {
             h = (h ^ static_cast<size_t>(v)) * 0x9E3779B97F4A7C15ULL;
         }
         return h;
@@ -139,6 +153,9 @@ inline weight_key key_of(const nr32::weight_desc &desc, const void *weight) {
     k.ldb = desc.ldb;
     k.group_size = desc.group_size;
     k.trans = desc.trans;
+    k.prepacked = desc.prepacked;
+    k.ggml = desc.ggml;
+    k.ggml_superblock = desc.ggml_superblock;
     return k;
 }
 
@@ -152,6 +169,52 @@ inline scale_id scale_id_of(const void *scale, const scale_form_t &form) {
     return id;
 }
 
+/// Whether a call may write the native images of its raw weights into their
+/// buffers: at weight cache mode 2 while N-tile flat parallel owns both
+/// phases, under the process-wide blocked native BRGEMM, so that every other
+/// reader of the weights checks them for an image first.  `capacity[e]` is
+/// the bytes of expert e's buffer (0, or past the end: its raw weight's),
+/// which the image must fit; `permitted[e]` is false for an expert whose own
+/// weight cache mode is below 2 (empty, or past the end: true).
+struct in_place_t {
+    bool allowed = false;
+    std::vector<size_t> capacity;
+    std::vector<bool> permitted;
+};
+
+/// A caller's buffer a call may write an image into: from its first byte to
+/// past its last, and the layout of the weight it holds (the store's key of
+/// its shape and format, with no weight).
+struct buffer_span_t {
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    weight_key layout;
+};
+
+/// Appends the buffers of `weights` (of `desc`, with `in_place`'s buffer
+/// bytes) that a call may write images into: none for native prepacks, and
+/// none for GGML packs, whose unpacks are the library's.
+void add_buffer_spans(const nr32::weight_desc &desc,
+        const std::vector<const void *> &weights, const in_place_t &in_place,
+        std::vector<buffer_span_t> &spans);
+
+/// Whether two of `spans` overlap, but for the same buffer named twice with
+/// one layout: a call whose buffers overlap writes no image, as one image
+/// would rewrite the bytes of another weight.
+bool spans_overlap(std::vector<buffer_span_t> spans);
+
+/// Null when no buffer of `weights` (of `desc`) that `in_place` lets a call
+/// pack holds bytes another path rewrote; else why not.  A call that may
+/// write images asks, for every weight it names in both projections, before
+/// it packs any, so that a call refused for a buffer writes no weight.  The
+/// buffers are not reserved: another thread that rewrites one of them as the
+/// weight of another layout after the check (one buffer serving two weights)
+/// gets the call refused once it may have written other images, each of
+/// which the native weight cache records and its readers read as such.
+/// Weights the store holds are skipped: they are not packed again.
+const char *check_buffers(const nr32::weight_desc &desc,
+        const std::vector<const void *> &weights, const in_place_t &in_place);
+
 /// The packs of a projection's experts, for a call that began at flush count
 /// `since`: of `weights[e]` with, for a scaled format, the weight scales
 /// `scales[e]` of form `form`; null where `weights[e]` is, and where a scaled
@@ -159,11 +222,26 @@ inline scale_id scale_id_of(const void *scale, const scale_form_t &form) {
 /// give its scales.  From the store, or packed now on `num_threads` threads,
 /// outside the store's lock: of two calls that pack a weight at once, the
 /// first to finish publishes its pack.  After a flush that ran since `since`,
-/// packed for the call alone.  Null on success, else why not.
+/// or with `transient` (weight cache mode 0, or weights that may change
+/// between calls), packed for the call alone.  A raw weight whose buffer
+/// holds the native image of its layout, written in place at weight cache
+/// mode 2 by the native weight cache, is read there; with `in_place`
+/// allowing it, the native weight cache writes the image of a weight it
+/// rewrites in place (bf16, f16 or s4 whose image fits its buffer) before it
+/// is read so, after every buffer is classified and every weight that stays
+/// raw is packed, so that only running out of memory then refuses the call,
+/// or a buffer rewritten since as another layout's weight (check_buffers).
+/// A call a flush overtook packs for itself and writes no image.  A GGML
+/// weight (`desc.ggml`) is read as its unpack holds it:
+/// the raw weight in the unpack's buffer, which the native weight cache
+/// rewrites in place whatever its format (the library's, sized for the
+/// image), and the unpack's scales, which `scales[e]`, the GGML weight
+/// itself, only names.  Null on success, else why not.
 const char *find_packs(const nr32::weight_desc &desc, const scale_form_t &form,
         const std::vector<const void *> &weights,
         const std::vector<const void *> &scales, const uint64_t since,
-        const int num_threads, std::vector<expert_pack> &out);
+        const int num_threads, std::vector<expert_pack> &out,
+        bool transient = false, const in_place_t &in_place = in_place_t {});
 
 /// What the store holds for each of `weights`, weights of `desc`: empty
 /// where it holds nothing.

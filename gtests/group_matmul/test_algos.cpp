@@ -65,6 +65,7 @@
 // runtime `prepare_for_call` would refuse CK independently).
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/dispatch.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/cost_model.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 
 // `custom_kernel::avx512f16_available()` — the FP16 weight-cache tests
 // skip on hosts/toolchains without native AVX-512-FP16, where
@@ -3278,9 +3279,9 @@ TEST(TestGroupMatmulAutoSelectAlgo_DynamicQuant, AcceptsAlgo3ViaHoist) {
 // Set the env to `0` for the legacy 3-rule cascade.  Tests here
 // pin both branches: explicit env=0 reproduces the legacy cascade,
 // env={1,2,3,5,6} is honoured for the matching generic phase, and value 4
-// requests N-tile flat parallel for the matching phase while the calls that
-// reach the selector (grouped calls of one operation) map it to the inherited
-// default policy. Coverage also includes
+// requests N-tile flat parallel for the matching phase while a call that
+// reaches the selector maps it to the inherited default policy. Coverage
+// also includes
 // the safety clamps (ALGO 3 on !n_tile_safe) and the legacy cascade's R0
 // capacity gate.
 //
@@ -5968,6 +5969,170 @@ TEST(TestGroupMatmulWeightCacheDowngrade, AutoCkInPlaceSequentialChain) {
 
     Bf16Layer chain(4, 256, 256);
     EXPECT_EQ(chain.run_chain(8, dst), status_t::success);
+}
+
+// N-tile flat parallel, owning both phases at weight cache mode 2 under the
+// process-wide blocked native BRGEMM, writes the native images of the
+// weights into their buffers.  A sequential chain, which runs on AOCL, fails
+// on such a weight instead of reading the image as a raw weight.
+TEST(TestGroupMatmulWeightCacheDowngrade,
+        NTileFlatParallelInPlaceSequentialChain) {
+    using namespace zendnnl::lowoha::matmul;
+    using namespace moe_test_utils;
+    if (!zendnnl::common::zendnnl_platform_info().get_avx512_bf16_status()) {
+        GTEST_SKIP() << "N-tile flat parallel's BF16 kernels need AVX-512 BF16";
+    }
+    AlgoEnvGuard pin(4);
+    AutoDecodeAlgoOverride decode(7);
+    AutoPromptAlgoOverride prompt(7);
+    auto &config = zendnnl::common::matmul_config_t::instance();
+    const int32_t process_algo = config.get_algo();
+    config.set_algo(static_cast<int32_t>(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked));
+    struct restore_t {
+        zendnnl::common::matmul_config_t &config;
+        int32_t algo;
+        ~restore_t() { config.set_algo(algo); }
+    } restore {config, process_algo};
+    reset_grp_matmul_caches();
+    WeightCacheGuard wc(2);
+    std::vector<std::vector<bfloat16_t>> dst;
+    Bf16Layer packed(4, 256, 256);
+    ASSERT_EQ(packed.run({8, 8, 8, 8}, dst), status_t::success);
+    ASSERT_TRUE(packed.mutated(0));
+    EXPECT_EQ(packed.run_chain(8, dst), status_t::failure);
+
+    Bf16Layer chain(4, 256, 256);
+    EXPECT_EQ(chain.run_chain(8, dst), status_t::success);
+    reset_grp_matmul_caches();
+}
+
+// A sequential chain checks a column-major weight over the bytes it reads,
+// those of the row-major weight of the other transB: a [64, 128] BF16 weight
+// with ldb 64 spans 16 KiB, not the 8,320 bytes of a row-major reading.  The
+// chain fails on an image the native weight cache wrote into its last bytes,
+// before any operation runs (AOCL-DLP reorders no column-major weight).
+TEST(TestGroupMatmulWeightCacheDowngrade,
+        SequentialChainChecksAColumnMajorWeightWhole) {
+    using namespace zendnnl::lowoha::matmul;
+    using namespace moe_test_utils;
+    SKIP_GRP_MATMUL_TESTS_WITHOUT_AOCL_DLP();
+    if (!zendnnl::common::zendnnl_platform_info().get_avx512_bf16_status()) {
+        GTEST_SKIP() << "the native BF16 BRGEMM needs AVX-512 BF16";
+    }
+    auto &config = zendnnl::common::matmul_config_t::instance();
+    const int32_t process_algo = config.get_algo();
+    config.set_algo(static_cast<int32_t>(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked));
+    struct restore_t {
+        zendnnl::common::matmul_config_t &config;
+        int32_t algo;
+        ~restore_t() { config.set_algo(algo); }
+    } restore {config, process_algo};
+    reset_grp_matmul_caches();
+    WeightCacheGuard wc(2);
+    constexpr int M = 8, K = 64, N = 128, T = 32;
+    const auto fill = [](std::vector<bfloat16_t> &v, const int seed) {
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = bfloat16_t(0.01f * (float)((int)((i + seed) % 7) - 3));
+    };
+    std::vector<bfloat16_t> src(M * K), w1(K * N), w2(N * K), d1(M * N),
+            d2(M * K);
+    fill(src, 1);
+    fill(w1, 2);
+    fill(w2, 3);
+    // [M, K] x [K, N], then [M, N] x [N, K], every matrix column-major.
+    const auto chain = [&]() {
+        const std::vector<char> layout(2, 'c');
+        const std::vector<bool> transA(2, false), transB(2, false),
+                is_const(2, true);
+        const std::vector<int> Ms {M, M}, Ns {N, K}, Ks {K, N}, lda {M, M},
+                ldb {K, N}, ldc {M, M};
+        const std::vector<float> alpha(2, 1.0f), beta(2, 0.0f);
+        const std::vector<const void *> srcs {src.data()},
+                weis {w1.data(), w2.data()}, bias(2, nullptr);
+        const std::vector<void *> dsts {d1.data(), d2.data()};
+        auto params = make_uniform_params(2, data_type_t::bf16);
+        return group_matmul_direct(layout, transA, transB, Ms, Ns, Ks, alpha,
+                srcs, lda, weis, ldb, bias, beta, dsts, ldc, is_const, params,
+                /*weighted_reduce=*/nullptr, /*gated_act=*/nullptr);
+    };
+    // A [T, T] weight at byte 12,288 of w1, which a native matmul at weight
+    // cache mode 2 rewrites in place.
+    const void *tail = reinterpret_cast<const uint8_t *>(w1.data()) + 12288;
+    std::vector<bfloat16_t> s(M * T), d(M * T);
+    fill(s, 4);
+    matmul_batch_params_t bp;
+    bp.Batch_A = 1;
+    bp.Batch_B = 1;
+    ASSERT_EQ(matmul_direct('r', false, false, M, T, T, 1.0f, s.data(), T, tail,
+                      T, nullptr, 0.0f, d.data(), T, true, bp,
+                      make_uniform_params(1, data_type_t::bf16)[0]),
+            status_t::success);
+    ASSERT_TRUE(native::native_weight_packed_in_place(
+            tail, static_cast<size_t>(T) * T * sizeof(bfloat16_t)))
+            << "the native matmul wrote no image into w1's last bytes";
+    EXPECT_EQ(chain(), status_t::failure);
+    reset_grp_matmul_caches();
+}
+
+// The native weight cache forgets what it keeps of buffers the library
+// frees: a layout it packed out of place at weight cache mode 1 and an image
+// it wrote in place at mode 2, so that a buffer allocated there later is
+// served neither.
+TEST(TestGroupMatmulWeightCacheDowngrade,
+        NativeCacheForgetsFreedLibraryBuffers) {
+    using namespace zendnnl::lowoha::matmul;
+    using namespace moe_test_utils;
+    if (!zendnnl::common::zendnnl_platform_info().get_avx512_bf16_status()) {
+        GTEST_SKIP() << "the native BF16 BRGEMM needs AVX-512 BF16";
+    }
+    auto &config = zendnnl::common::matmul_config_t::instance();
+    const int32_t process_algo = config.get_algo();
+    config.set_algo(static_cast<int32_t>(
+            zendnnl::common::matmul_algo_t::native_brgemm_blocked));
+    struct restore_t {
+        zendnnl::common::matmul_config_t &config;
+        int32_t algo;
+        ~restore_t() { config.set_algo(algo); }
+    } restore {config, process_algo};
+    reset_grp_matmul_caches();
+    constexpr int M = 8, K = 64, N = 64;
+    constexpr size_t bytes = static_cast<size_t>(K) * N * sizeof(bfloat16_t);
+    std::vector<bfloat16_t> src(M * K), dst(M * N), packed(K * N),
+            rewritten(K * N);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = bfloat16_t(0.02f * (float)((int)(i % 5) - 2));
+    for (size_t i = 0; i < packed.size(); ++i) {
+        packed[i] = bfloat16_t(0.01f * (float)((int)(i % 7) - 3));
+        rewritten[i] = packed[i];
+    }
+    matmul_batch_params_t bp;
+    bp.Batch_A = 1;
+    bp.Batch_B = 1;
+    const auto call = [&](const std::vector<bfloat16_t> &w) {
+        return matmul_direct('r', false, false, M, N, K, 1.0f, src.data(), K,
+                w.data(), N, nullptr, 0.0f, dst.data(), N, true, bp,
+                make_uniform_params(1, data_type_t::bf16)[0]);
+    };
+    {
+        WeightCacheGuard wc(1);
+        ASSERT_EQ(call(packed), status_t::success);
+    }
+    {
+        WeightCacheGuard wc(2);
+        ASSERT_EQ(call(rewritten), status_t::success);
+    }
+    ASSERT_GE(native::native_weight_layouts(packed.data()), 1u);
+    ASSERT_TRUE(native::native_weight_packed_in_place(rewritten.data(), bytes));
+    native::native_forget_library_buffers(
+            {{packed.data(), bytes}, {rewritten.data(), bytes}});
+    EXPECT_EQ(native::native_weight_layouts(packed.data()), 0u);
+    EXPECT_EQ(native::native_weight_layouts(rewritten.data()), 0u);
+    EXPECT_EQ(native::native_weight_tombstones(rewritten.data()), 0u);
+    EXPECT_FALSE(
+            native::native_weight_packed_in_place(rewritten.data(), bytes));
+    reset_grp_matmul_caches();
 }
 
 // A weight the custom kernel does not pack keeps its raw bytes: AOCL DLP

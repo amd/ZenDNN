@@ -144,9 +144,8 @@ ZENDNNL_ALWAYS_INLINE static inline __m512
     }
 }
 
-/// How an output element of type `Dst` (`format_desc::dst`) is held: 16
-/// bits for bf16 and f16.  An FP32 output would be held as `float` here,
-/// with its stores in `store_out` (the README lists what else it needs).
+/// How an output element of type `Dst` is held: 16 bits for bf16 and f16
+/// (a format's `dst`), a float for f32 (`ukernel_args::f32_out`).
 template <data_type_t Dst>
 struct out_elem;
 template <>
@@ -157,19 +156,28 @@ template <>
 struct out_elem<data_type_t::f16> {
     using type = uint16_t;
 };
+template <>
+struct out_elem<data_type_t::f32> {
+    using type = float;
+};
 template <data_type_t Dst>
 using out_elem_t = typename out_elem<Dst>::type;
 
-/// Stores the first `lanes` of `v` as output type `Dst`
-/// (`format_desc::dst`).
+/// Stores the first `lanes` of `v` as output type `Dst`.
 template <data_type_t Dst>
 ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,fma")
 ZENDNNL_ALWAYS_INLINE static inline void store_out(
         out_elem_t<Dst> *dst, __m512 v, int lanes) {
-    if constexpr (Dst == data_type_t::f16) {
+    if constexpr (Dst == data_type_t::f32) {
+        if (lanes >= 16) {
+            _mm512_storeu_ps(dst, v);
+        } else if (lanes > 0) {
+            _mm512_mask_storeu_ps(dst, mask16(lanes), v);
+        }
+    } else if constexpr (Dst == data_type_t::f16) {
         store_f16(dst, v, lanes);
     } else {
-        static_assert(Dst == data_type_t::bf16, "a 16-bit output type");
+        static_assert(Dst == data_type_t::bf16, "a bf16, f16 or f32 output");
         store_bf16(dst, v, lanes);
     }
 }
@@ -199,6 +207,36 @@ ZENDNNL_ALWAYS_INLINE static inline void store_wide_step(out_elem_t<Dst> *dst,
     static_assert(split(Ep), "wide steps serve split epilogues");
     store_out<Dst>(dst, gated_out<Ep>(gate0, up0, mode), cols);
     store_out<Dst>(dst + 16, gated_out<Ep>(gate1, up1, mode), cols - 16);
+}
+
+/// `store_step` into a kernel call's output `p.c`, `at` elements in: of the
+/// format's output type `Dst`, or f32 with `p.f32_out`.
+template <epilogue Ep, data_type_t Dst>
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
+ZENDNNL_ALWAYS_INLINE static inline void store_row(const ukernel_args &p,
+        size_t at, __m512 lo, __m512 hi, int cols, act_mode_t mode) {
+    if (p.f32_out) {
+        store_step<Ep, data_type_t::f32>(
+                static_cast<float *>(p.c) + at, lo, hi, cols, mode);
+    } else {
+        store_step<Ep, Dst>(
+                static_cast<out_elem_t<Dst> *>(p.c) + at, lo, hi, cols, mode);
+    }
+}
+
+/// `store_wide_step` into `p.c`, `at` elements in, as `store_row` stores.
+template <epilogue Ep, data_type_t Dst>
+ZENDNNL_TARGET("avx512f,avx512bw,avx512vl,avx512dq,fma")
+ZENDNNL_ALWAYS_INLINE static inline void store_wide_row(const ukernel_args &p,
+        size_t at, __m512 gate0, __m512 gate1, __m512 up0, __m512 up1, int cols,
+        act_mode_t mode) {
+    if (p.f32_out) {
+        store_wide_step<Ep, data_type_t::f32>(static_cast<float *>(p.c) + at,
+                gate0, gate1, up0, up1, cols, mode);
+    } else {
+        store_wide_step<Ep, Dst>(static_cast<out_elem_t<Dst> *>(p.c) + at,
+                gate0, gate1, up0, up1, cols, mode);
+    }
 }
 
 /// The 32-bit lane indices that shift a vector pair down by `shift` lanes.

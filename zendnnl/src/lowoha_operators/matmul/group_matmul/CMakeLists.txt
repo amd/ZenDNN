@@ -69,13 +69,9 @@ set(lowoha_group_matmul_sources
   group_matmul/multi_expert/ntile_flat_parallel/tile/nr32_tile.cpp
   group_matmul/multi_expert/ntile_flat_parallel/kernel/nr32_ukernel.cpp
   group_matmul/multi_expert/ntile_flat_parallel/formats/bf16/bf16_kernels.cpp
-  group_matmul/multi_expert/ntile_flat_parallel/formats/bf16/bf16_pack.cpp
   group_matmul/multi_expert/ntile_flat_parallel/formats/f16/f16_kernels.cpp
-  group_matmul/multi_expert/ntile_flat_parallel/formats/f16/f16_pack.cpp
   group_matmul/multi_expert/ntile_flat_parallel/formats/s4/s4_kernels.cpp
-  group_matmul/multi_expert/ntile_flat_parallel/formats/s4/s4_pack.cpp
   group_matmul/multi_expert/ntile_flat_parallel/formats/s8/s8_kernels.cpp
-  group_matmul/multi_expert/ntile_flat_parallel/formats/s8/s8_pack.cpp
   group_matmul/executors/n_tile/prompt_tile/prompt_tile_topology.cpp
   group_matmul/executors/n_tile/prompt_tile/prompt_tile_tunables.cpp
   group_matmul/executors/n_tile/prompt_tile/prompt_tile_executor.cpp)

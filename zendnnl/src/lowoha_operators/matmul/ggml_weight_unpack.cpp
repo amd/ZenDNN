@@ -27,6 +27,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <utility>
+#include <vector>
 
 #include "ggml_weight_unpack.hpp"
 #include "lowoha_matmul_utils.hpp"
@@ -197,6 +200,14 @@ std::mutex &get_ggml_reordered_weight_cache_mutex() {
     return *mutex;
 }
 
+/// The cached unpacks' buffers and their weight bytes, under the cache's
+/// mutex: a clear has the native weight cache forget what it keeps of them
+/// before it frees them.  Same exit-hook lifetime as the cache.
+static std::vector<std::pair<const void *, size_t>> &cached_unpack_buffers() {
+    static auto *buffers = new std::vector<std::pair<const void *, size_t>>;
+    return *buffers;
+}
+
 struct uncached_unpack_slot_t {
     void *buf = nullptr;
     ~uncached_unpack_slot_t() { zendnnl_aligned_free(buf); }
@@ -345,6 +356,18 @@ static size_t ggml_layout_hash(int ggml_type, bool is_superblock) {
             | (is_superblock ? size_t {1} : size_t {0});
 }
 
+// Zeroes the bytes of a fresh unpack buffer between its raw weight and its
+// scales.  A recycled allocation may still hold there an image the native
+// weight cache recorded before a clear, whose record would take the buffer
+// for that image.
+static void clear_recycled_tail(
+        void *buffer, const size_t raw_bytes, const size_t capacity) {
+    if (capacity > raw_bytes) {
+        std::memset(static_cast<uint8_t *>(buffer) + raw_bytes, 0,
+                capacity - raw_bytes);
+    }
+}
+
 static status_t ggml_unpack_to_s8_buffer(const void *weight, int64_t N,
         int64_t K, int ggml_type, bool is_superblock, void **owned_buffer,
         int8_t **out_s8, void **out_scales, size_t *out_weight_capacity) {
@@ -386,6 +409,7 @@ static status_t ggml_unpack_to_s8_buffer(const void *weight, int64_t N,
         if (weight_capacity != weight_bytes) {
             std::memmove(static_cast<uint8_t *>(canon) + weight_capacity,
                     static_cast<uint8_t *>(canon) + weight_bytes, meta_bytes);
+            clear_recycled_tail(canon, weight_bytes, weight_capacity);
         }
         *out_s8 = static_cast<int8_t *>(canon);
         *out_scales = static_cast<uint8_t *>(canon) + weight_capacity;
@@ -417,6 +441,7 @@ static status_t ggml_unpack_to_s8_buffer(const void *weight, int64_t N,
     if (weight_capacity != packed_bytes) {
         std::memmove(static_cast<uint8_t *>(canon) + weight_capacity,
                 static_cast<uint8_t *>(canon) + packed_bytes, meta_bytes);
+        clear_recycled_tail(canon, packed_bytes, weight_capacity);
     }
 
     apilog_info(q4k ? "GGML Q4_K unpack: kept packed s4 N="
@@ -924,7 +949,6 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
         }
         (void)unpacked_weights;
         (void)unpacked_scales;
-        (void)owned_capacity;
         if (!is_weights_const) {
             cached_buffer = adopt_uncached_unpack(owned);
         } else {
@@ -932,6 +956,15 @@ static status_t unpack_ggml_raw_s8_and_cache(const void *&weight, int N, int K,
             if (weight_cache.try_get(cache_key, cached_buffer)) {
                 zendnnl_aligned_free(owned); // another thread filled it first
             } else {
+                try {
+                    cached_unpack_buffers().emplace_back(owned, owned_capacity);
+                } catch (const std::bad_alloc &) {
+                    zendnnl_aligned_free(owned);
+                    log_error(
+                            "GGML unpack failed: no memory to track the "
+                            "unpacked buffer");
+                    return status_t::failure;
+                }
                 weight_cache.add(cache_key, owned);
                 cached_buffer = owned;
             }
@@ -1067,6 +1100,11 @@ status_t unpack_ggml_weights_and_cache(const void *&weight, int N, int K,
 
 void clear_ggml_weight_unpack_cache() {
     std::lock_guard<std::mutex> lock(get_ggml_reordered_weight_cache_mutex());
+    // The library frees these buffers, which a buffer allocated at their
+    // addresses later must not be taken for.
+    auto &buffers = cached_unpack_buffers();
+    native::native_forget_library_buffers(std::move(buffers));
+    buffers.clear();
     get_ggml_reordered_weight_cache().clear();
 }
 

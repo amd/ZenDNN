@@ -62,8 +62,8 @@ namespace {
 // INT8 (s8) saturated-team decode and declining it (→ decode default) otherwise;
 // with no pin set the invariant is exact.
 // value 4 requests N-tile flat parallel, which runs routed MoE calls and the
-// grouped calls of two or more operations that `group_matmul_direct` sends it
-// before this selector; it is deliberately NOT a generic pin, so a call that
+// grouped calls that `group_matmul_direct` sends it before this selector; it
+// is deliberately NOT a generic pin, so a call that
 // reaches this selector under it runs the inherited phase-default policy here.
 //
 // Decision precedence (tightest first):

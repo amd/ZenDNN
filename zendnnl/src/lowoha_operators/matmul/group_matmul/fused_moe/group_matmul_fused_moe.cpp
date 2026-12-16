@@ -1183,9 +1183,17 @@ inline status_t prepare_op2_dispatch(FusedMoEDispatchScratch &scratch,
         // no-op once the unpack has cleared the flag and for every non-GGML
         // call.
         p.packing.ggml_type = params[i].packing.ggml_type;
+        // Every branch takes Op1's tag: the thread's earlier call may have
+        // left another one, which would resolve this call's down weight.
+        p.reorder_format = params[i].reorder_format;
         if (params[i].packing.pack_format_b == 1) {
             p.mem_format_b = params[i].mem_format_b; // 'r' (reordered)
             p.packing.pack_format_b = params[i].packing.pack_format_b;
+        } else if (is_native_prepacked_weight(params[i])) {
+            // The down weights have the gate/up weights' layout: the caller's
+            // native BRGEMM prepacks.
+            p.mem_format_b = 'r';
+            p.packing.pack_format_b = 0;
         } else {
             // Plain (non-GGML) down weight: reset the reorder/pack flags
             // EXPLICITLY.  `scratch.params_down` is a persistent thread-local

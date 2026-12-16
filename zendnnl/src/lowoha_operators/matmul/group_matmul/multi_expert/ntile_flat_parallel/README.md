@@ -40,14 +40,33 @@ output columns (`nr32::kNr`), which the `nr32` names refer to.
   what each projection's kernels read (`source_spec`), holds the rows a call
   makes for them (`source_rows`) and makes, copies and views those rows; the
   fronts and the engine handle source rows only through it.
-- `pack/` holds the packs. `nr32_pack` builds one weight's packs through its
-  format's packer and reads them back, and refuses a weight whose integer
+- `pack/` holds the packs. Their blocks are the native BRGEMM layout of the
+  matmul: `nr32_pack` writes them for a raw weight with the native packer
+  (`matmul_native/common/native_pack.hpp`), or takes the caller's native
+  prepacks in place (`weight_desc::prepacked`), keeps the weight sums and f32
+  scales a scaled format's kernels read beside them, reads them back, and
+  refuses a weight whose integer
   sums could wrap: its K, or its scale group's size where the kernels restart
   their sums at each group (`format_desc::max_exact_k`: 131071 for s8, 2097151
   for s4).
   `store` keeps one pack per expert weight until a flush, and attaches a
   weight's scales again (keeping its bare pack) when its scale pointer
-  changes, where the fast executor keeps the first scales. `scales` reads
+  changes, where the fast executor keeps the first scales. At weight cache
+  mode 2, while N-tile flat parallel is requested for both phases under the
+  process-wide blocked native BRGEMM (`native_images_guarded`), it has the
+  native weight cache write a BF16, FP16 or S4 weight's image into the
+  weight's buffer (`get_native_layout` at mode 2) and takes the image in
+  place as a prepack; S8 weights, which that cache never rewrites, the
+  weights whose image does not fit and extras whose own mode is below 2 are
+  packed out of place. A call checks every buffer of both projections it
+  would write first (`check_buffers`), packs the weights that stay raw (each
+  under its own hold, one per thread) before it writes an image, and writes
+  no image from a call a flush overtook.  A GGML pack
+  (`weight_desc::ggml`, Q8_0 or Q4_0) is keyed by the caller's pointer and
+  packed from its unpack (`unpack_ggml_weights_and_cache`): the raw weight
+  in the library's buffer, which mode 2 rewrites in place whatever its type,
+  and the bf16 scales, one per 32 along K, which the GGML pointer names.  A
+  call whose packs the store or a call site holds reads neither. `scales` reads
   the weight scale forms (a per-column or grouped tensor ends in N), and
   `call_sites` keeps the grouped call sites. The store's and the call sites'
   state is private to their files, which export operations on it.
@@ -56,9 +75,9 @@ output columns (`nr32::kNr`), which the `nr32` names refer to.
 - `kernel/nr32_ukernel` is a kernel call (`ukernel_args`) and its selection
   through the format rows. `kernel/nr32_epilogue.hpp` is the epilogue every
   format's kernels share: bias loads, the gated activations and the step
-  stores, typed by the output element of the row's `dst` (`out_elem`).
-- `formats/` holds one directory per weight format: `<format>.hpp` its row,
-  `<format>_pack.cpp` its packer and `<format>_kernels.cpp` its kernels.
+  stores, of the row's `dst` or of F32 (`store_row`, `out_elem`).
+- `formats/` holds one directory per weight format: `<format>.hpp` its row
+  and `<format>_kernels.cpp` its kernels, which read the native layout.
   `format.hpp` says what a row holds, and `formats.hpp` lists the rows, finds
   a call's row and checks each row at compile time.
 
@@ -85,8 +104,8 @@ A row says, as `format.hpp` groups its fields:
   may give s8 rows (`s8_rows`);
 - its kernels' shape: the instructions they need (`isa`, a set), their row
   limits, and whether they take u8 sources;
-- its functions: `pack`, which writes into a `pack_out`, `narrow`, `wide`
-  and `built`.
+- its functions: `narrow`, `wide` and `built` (its packs are the native
+  BRGEMM layout's, which the native packer writes).
 
 `format_holds` checks that a row holds together, and `formats_hold` that the
 rows' keys and names differ. Both run at compile time.
@@ -208,15 +227,15 @@ its row. Comments elsewhere name today's formats only as examples.
 
 ## Adding a weight format
 
-1. `formats/<format>/<format>.hpp`: in `nr32::<format>`, declare `pack`,
+1. The native BRGEMM layout of its weight type (`matmul_native/formats/`,
+   `native_pack.hpp`): the packs are the native layout's blocks, which
+   `prepack` in `pack/nr32_pack` writes with the native packer (or takes as
+   the caller's prepacks); a format with `sums` has `add_sums` there read
+   each column's sums per scale group from the blocks.
+2. `formats/<format>/<format>.hpp`: in `nr32::<format>`, declare
    `narrow`, `wide` (only with wide kernels) and `built` (only when a build
-   may lack its kernels), and define the row `kFormat`; `format.hpp`
-   documents every field.
-2. `formats/<format>/<format>_pack.cpp`: `pack` writes one expert's blocks
-   into `pack_out::blocks` in the row's words and, for a format with `sums`,
-   adds each column's sums to `pack_out::sums`. The driver, `prepack` in
-   `pack/nr32_pack`, allocates them, fills the packs' f32 weight scales and
-   handles failures.
+   may lack its kernels), and define the row `kFormat`, whose words are the
+   native layout's; `format.hpp` documents every field.
 3. `formats/<format>/<format>_kernels.cpp`: the kernels for every epilogue
    and 1 to `max_mr` rows (1 to `max_mr_wide` for the wide split kernels),
    storing through `store_step` and `store_wide_step` in the row's output
@@ -224,13 +243,13 @@ its row. Comments elsewhere name today's formats only as examples.
 4. `formats/formats.hpp`: include the header and add `<format>::kFormat` to
    `kFormats`. The build fails until the row holds together and its key and
    name are its own.
-5. `zendnnl/src/lowoha_operators/matmul/group_matmul/CMakeLists.txt`: the
-   two sources, in `lowoha_group_matmul_sources`.
+5. `zendnnl/src/lowoha_operators/matmul/group_matmul/CMakeLists.txt`: its
+   kernels' source, in `lowoha_group_matmul_sources`.
 6. The APIs' admission, when the format's calls take another form: the
    routed gate (`ntile_flat_parallel_projection_refusal` in
    `routed_moe/routed_moe_dispatch.cpp`) takes a scaled format's sources as
-   bf16 rows it quantizes, so a scaled format over 16-bit sources (W4A16)
-   adds its case there. The grouped checks (`check_grouped` in
+   bf16 or f32 rows it quantizes, so a scaled format over 16-bit sources
+   (W4A16) adds its case there. The grouped checks (`check_grouped` in
    `api/grouped.cpp`) admit a call by its row's source type.
 7. Tests, in `gtests/group_matmul/multi_expert/ntile_flat_parallel/`:
    `test_format.cpp` runs its tests on every row. `test_nr32.cpp` checks
@@ -252,8 +271,8 @@ Each of these is only for a format that needs it.
   `pack/nr32_pack.cpp` take f32 and bf16 scales; and the routed gate's
   `ntile_flat_parallel_weight_groups` checks the form. The packs keep f32
   scales today. A format that keeps its own (e8m0 bytes, a per-tensor scale,
-  or Q4_K's scales and minimums inside the weight) adds them to `pack_out`
-  and `packed_expert`, which its packer writes and its kernels read.
+  or Q4_K's scales and minimums inside the weight) adds them to
+  `packed_expert`, which `prepack` fills and its kernels read.
 - **A word encoding**, such as e2m1 nibbles: an `encode` value, its words
   rule in `format_holds`, and `unpack` in `pack/nr32_pack.cpp`, which the
   round-trip tests read packs back through.
@@ -267,10 +286,27 @@ Each of these is only for a format that needs it.
   `run_tile` and `ukernel_args`; the fronts' scratch sizing (`run_call` in
   `api/routed.cpp`, `run_grouped` in `api/grouped.cpp`); and the admission
   above.
-- **Another output**, such as FP32: `runs_output` in `formats.hpp`;
-  `out_elem` and `store_out` in `kernel/nr32_epilogue.hpp`; Op1's rows in
-  the scratch (`inter` and `stage`, 16-bit, in `engine/scratch.hpp`); the
-  reduce (`reduce_f16` in `engine/engine.hpp`, bf16 or f16); W2's requantize
-  of Op1's rows, which reads bf16; and the routed `moe_call`'s 16-bit `src`
-  and `dst`.
+- **Another output**: F32 is every format's second output, which a call
+  asks for with `ukernel_args::f32_out` (the engine's `out_f32`); the
+  kernels store through `store_row` and `store_wide_row`
+  (`kernel/nr32_epilogue.hpp`), Op1's and the staging rows are bytes of the
+  output type (`engine/scratch.hpp`), W2 reads Op1's F32 rows requantized
+  (`quantize_row`) or converted to its type (`source_spec::convert`), and
+  the reduce has its F32 columns. Another output type takes its
+  `out_elem` and `store_out`, and these paths.
+- **F32 sources**: a scaled format's calls take the caller's F32 rows as
+  well as bf16 ones, which `quantize_row` quantizes alike (the grouped
+  front's `source_row`, and the routed front's `quantize_token` by
+  `moe_call::f32_src`). A 16-bit format's F32 rows would be converted to its
+  type (`convert_row`) where the fronts read rows as they are (`w13` in
+  `api/grouped.cpp`, `before_w13` in `api/routed.cpp`), and admitted by the
+  gates above.
+- **Destination scales**: calls over s8 rows take a projection's
+  destination scale and zero point (`dst_affine`) without kernels of their
+  own: the scale rides on the rows' source scales (`scale_row`, the engine's
+  `src2_scale` for W2), and the bias and zero point on f32 biases the call
+  writes (`affine_bias_row`, in the scratch's `bias13` and `bias2`, a row
+  per operation or per expert with rows). Both gates admit them by the
+  format's source type; a format over 16-bit rows, which have no scales,
+  would scale in its epilogue and widen those gates.
 - **A new data type**: `common/data_types.hpp`.

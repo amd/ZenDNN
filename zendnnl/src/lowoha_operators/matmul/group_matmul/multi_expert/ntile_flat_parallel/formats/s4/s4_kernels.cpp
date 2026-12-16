@@ -46,7 +46,8 @@ namespace {
 
 using namespace kernel;
 
-/// What the kernels store: their row's output type.
+/// Their row's output type, which the kernels store unless `f32_out` asks
+/// for f32.
 constexpr data_type_t kDst = s4::kFormat.dst;
 
 /// Bytes from one block row (a K octet) to the next.
@@ -132,17 +133,19 @@ static void s4_kernel(const ukernel_args &p) {
             for (int v = 0; v < NV; ++v) {
                 __m512i pv;
                 if (v == 0) {
-                    pv = _mm512_load_si512(
+                    pv = _mm512_loadu_si512(
                             reinterpret_cast<const __m512i *>(bp));
                 } else if constexpr (kUnaligned) {
                     pv = _mm512_permutex2var_epi32(
-                            _mm512_load_si512(reinterpret_cast<const __m512i *>(
-                                    bp + next)),
+                            _mm512_loadu_si512(
+                                    reinterpret_cast<const __m512i *>(
+                                            bp + next)),
                             shift_idx,
-                            _mm512_load_si512(reinterpret_cast<const __m512i *>(
-                                    B_hi + static_cast<size_t>(ko) * kRow)));
+                            _mm512_loadu_si512(
+                                    reinterpret_cast<const __m512i *>(B_hi
+                                            + static_cast<size_t>(ko) * kRow)));
                 } else {
-                    pv = _mm512_load_si512(
+                    pv = _mm512_loadu_si512(
                             reinterpret_cast<const __m512i *>(bp + next));
                 }
                 // No byte-wise shift: the 16-bit shift's borrow across the
@@ -218,7 +221,6 @@ static void s4_kernel(const ukernel_args &p) {
                     has_bias ? load_bias16(p.bias, p.bias_t, p.col_next,
                                        lanes16<Ep>(cols, 1))
                              : _mm512_setzero_ps()};
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     [[maybe_unused]] const act_mode_t mode
             = gated(Ep) ? act_mode() : act_mode_t {};
 #pragma GCC unroll 8
@@ -234,8 +236,8 @@ static void s4_kernel(const ukernel_args &p) {
             if (has_bias) f = _mm512_add_ps(f, bias_v[v]);
             out[v] = f;
         }
-        store_step<Ep, kDst>(
-                C + static_cast<size_t>(m) * p.ldc, out[0], out[1], cols, mode);
+        store_row<Ep, kDst>(
+                p, static_cast<size_t>(m) * p.ldc, out[0], out[1], cols, mode);
     }
 }
 // Wide split: the gate block's two vectors at `b`, the up block's at
@@ -285,7 +287,7 @@ static void s4_wide_kernel(const ukernel_args &p) {
             const size_t k_base = static_cast<size_t>(ko) * 8;
 #pragma GCC unroll 4
             for (int v = 0; v < NV; ++v) {
-                const __m512i pv = _mm512_load_si512(
+                const __m512i pv = _mm512_loadu_si512(
                         reinterpret_cast<const __m512i *>(bp + v_off[v]));
                 const __m512i blo = _mm512_sub_epi8(
                         _mm512_and_si512(pv, mask_0f), bias_8);
@@ -359,7 +361,6 @@ static void s4_wide_kernel(const ukernel_args &p) {
                 ? load_bias16(p.bias, p.bias_t, col_of[v], lanes_of[v])
                 : _mm512_setzero_ps();
     }
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     const act_mode_t mode = act_mode();
 #pragma GCC unroll 3
     for (int m = 0; m < MR; ++m) {
@@ -374,7 +375,7 @@ static void s4_wide_kernel(const ukernel_args &p) {
             if (has_bias) f = _mm512_add_ps(f, bias_v[v]);
             out[v] = f;
         }
-        store_wide_step<Ep, kDst>(C + static_cast<size_t>(m) * p.ldc, out[0],
+        store_wide_row<Ep, kDst>(p, static_cast<size_t>(m) * p.ldc, out[0],
                 out[1], out[2], out[3], cols, mode);
     }
 }

@@ -20,11 +20,14 @@
 #include "lowoha_operators/matmul/group_matmul/common/grp_matmul_constants.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/ck_enable.hpp"
 #include "lowoha_operators/matmul/group_matmul/custom_kernel/pack.hpp"
+#include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/api/api_common.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/formats/formats.hpp"
 #include "lowoha_operators/matmul/group_matmul/multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "lowoha_operators/matmul/group_matmul/selection/algo_select.hpp"
 #include "lowoha_operators/matmul/lowoha_common.hpp"
 #include "lowoha_operators/matmul/lowoha_matmul_utils.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/routed_moe/routed_moe_internal.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder.hpp"
 #include "lowoha_operators/reorder/lowoha_reorder_utils.hpp"
@@ -281,18 +284,38 @@ status_t validate_projection(const group_matmul_projection_params &p) {
     if (p.bias != nullptr && size_of(p.params.dtypes.bias) == 0) {
         return status_t::memory_bad_quant;
     }
-    if (p.beta != 0.0f || p.params.mem_format_b == 'r') {
+    // Of the preordered weights, the API slices only native BRGEMM prepacks:
+    // one per expert, `wei_buffer_capacity_bytes` or the native layout's size
+    // apart (expert_weight_offset).
+    if (p.beta != 0.0f) { return status_t::unimplemented; }
+    // A GGML pack is no reordered weight: a descriptor of both would slice
+    // the experts by one layout and read them by the other.
+    if (p.params.mem_format_b == 'r' && p.params.packing.pack_format_b != 0) {
+        error_handling::apilog_error(
+                "[ROUTED_MOE] a projection cannot combine mem_format_b='r' "
+                "with a GGML pack_format_b descriptor");
+        return status_t::failure;
+    }
+    if (p.params.mem_format_b == 'r' && !is_native_prepacked_weight(p.params)) {
+        bool prepacked = false;
+        const char *why = ntile_flat_parallel::detail::weight_layout(
+                p.params, prepacked);
+        error_handling::apilog_error(
+                "[ROUTED_MOE] the MoE API cannot serve the call: reason=",
+                why != nullptr ? why : "prepacked_weights");
         return status_t::unimplemented;
     }
     // Each expert copies the projection's quant params and only the fields
     // sliced per expert are its own, so an unread one must not get through.
     if (!mx_types_in_role(p.params)) { return status_t::memory_bad_quant; }
+    // A GGML pack carries its scales in its blocks.
     if ((p.params.dtypes.compute == data_type_t::s8
                 || p.params.dtypes.compute == data_type_t::u8)
             && (p.params.dtypes.wei == data_type_t::s8
                     || p.params.dtypes.wei == data_type_t::s4
                     || p.params.dtypes.wei == data_type_t::u4)
-            && p.params.quant_params.wei_scale.buff == nullptr) {
+            && p.params.quant_params.wei_scale.buff == nullptr
+            && p.params.packing.pack_format_b != 1) {
         return status_t::memory_bad_quant;
     }
     return status_t::success;
@@ -636,7 +659,19 @@ status_t expert_weight_offset(const group_matmul_projection_params &projection,
                     ? projection.output_size
                     : projection.input_size);
     size_t expert_bytes = 0;
-    if (projection.params.packing.pack_format_b == 1) {
+    if (is_native_prepacked_weight(projection.params)) {
+        // One native BRGEMM pack per expert, as the native reorder writes it
+        // in the layout of the weight type's storage (u4 in s4's).
+        const data_type_t storage_dt = native::native_storage_weight_dtype(
+                projection.params.dtypes.wei);
+        if (!native::native_layout_fits(storage_dt, projection.input_size,
+                    projection.output_size, native::kNativeLayoutPackNr)) {
+            return status_t::unimplemented;
+        }
+        expert_bytes
+                = native::native_packed_bytes(storage_dt, projection.input_size,
+                        projection.output_size, native::kNativeLayoutPackNr);
+    } else if (projection.params.packing.pack_format_b == 1) {
         constexpr size_t ggml_group_size = 32;
         if (projection.ldb % static_cast<int>(ggml_group_size) != 0) {
             return status_t::memory_bad_size;
@@ -1082,8 +1117,17 @@ bool can_use_fused_grouped(const group_matmul_projection_params &primary,
         const group_matmul_routing_params &routing) {
     const auto &p1 = primary.params;
     const auto &p2 = secondary.params;
+    // The fused call quantizes the down projection's source per (token,
+    // group) or per token as the gate/up projection's source scales are.
+    const auto per_group_source = [](const matmul_params &p) {
+        const auto &dims = p.quant_params.src_scale.dims;
+        return dims.size() == 2 && dims[1] > 1;
+    };
     return routing.reduce_output
             && primary.trans_weight == secondary.trans_weight
+            // The fused call takes the gate/up weights' constness for both.
+            && primary.weight_is_const == secondary.weight_is_const
+            && per_group_source(p1) == per_group_source(p2)
             && secondary.alpha == 1.0f && secondary.beta == 0.0f
             && primary.input_size >= secondary.output_size
             && p1.dtypes.dst == p2.dtypes.src && p2.dtypes.dst == p1.dtypes.dst
@@ -1092,9 +1136,15 @@ bool can_use_fused_grouped(const group_matmul_projection_params &primary,
                             && p1.dtypes.dst == data_type_t::bf16))
             && p1.dtypes.wei == p2.dtypes.wei
             && p1.dtypes.compute == p2.dtypes.compute
-            && p1.mem_format_b == p2.mem_format_b
+            // Raw weights only: a layer of native prepacks runs one projection
+            // at a time, each on its own quantization and cache settings.
+            && p1.mem_format_b == 'n'
+            && p2.mem_format_b == 'n'
+            // The fused call reads the down weights by the gate/up weights'
+            // GGML block format.
             && p1.packing.pack_format_b == p2.packing.pack_format_b
             && p1.packing.ggml_type == p2.packing.ggml_type
+            && p1.packing.is_superblock == p2.packing.is_superblock
             && p1.lowoha_algo == p2.lowoha_algo
             && routed_moe::effective_num_threads(p1.num_threads)
             == routed_moe::effective_num_threads(p2.num_threads)
@@ -1741,25 +1791,39 @@ status_t run_generic(const char layout_src, const bool trans_src,
 
 /// The N-tile flat parallel format of a routed projection: of its weight type,
 /// whose kernels read the rows its source quantizes to (DA8W8, W4A8) or its
-/// source rows as they are (BF16, FP16), with its weight scales' encoding.
-/// Null when there is none.
+/// source rows as they are (BF16, FP16), with its weight scales' encoding
+/// (real for GGML packs, whose unpack holds them).  Null when there is none.
 const ntile_flat_parallel::nr32::format_desc *ntile_flat_parallel_format(
         const group_matmul_projection_params &p) {
     const auto &d = p.params.dtypes;
     const auto &ws = p.params.quant_params.wei_scale;
-    return ntile_flat_parallel::nr32::format_for(d.wei,
-            p.params.dynamic_quant ? d.compute : d.src,
-            ntile_flat_parallel::nr32::scale_enc_of(ws.buff, ws.dt));
+    // A 16-bit W2 under an f32 output reads W13's f32 rows converted to its
+    // own type.
+    const data_type_t src = p.params.dynamic_quant ? d.compute
+            : d.src == data_type_t::f32            ? d.wei
+                                                   : d.src;
+    return ntile_flat_parallel::nr32::format_for(d.wei, src,
+            ntile_flat_parallel::detail::ggml_packs(p.params)
+                    ? ntile_flat_parallel::nr32::scale_enc::real
+                    : ntile_flat_parallel::nr32::scale_enc_of(ws.buff, ws.dt));
 }
 
 /// N-tile flat parallel's weight scale groups along K of a projection of a
 /// scaled format `f`: 1 for `{E, N}` or `{E, 1, N}` scales of a format that
 /// need not group them (s8), G for `{E, G, N}` scales of groups of whole
-/// words (s8 quads, s4 octets); 0 for scales it cannot take.
+/// words (s8 quads, s4 octets), and K / 32 for GGML packs; 0 for scales it
+/// cannot take.
 int64_t ntile_flat_parallel_weight_groups(
-        const matmul_quantization_params_t::matmul_quant_t &q,
-        const ntile_flat_parallel::nr32::format_desc &f, const int num_experts,
-        const int input_size, const int output_size) {
+        const group_matmul_projection_params &p,
+        const ntile_flat_parallel::nr32::format_desc &f,
+        const int num_experts) {
+    namespace npd = ntile_flat_parallel::detail;
+    const int input_size = p.input_size, output_size = p.output_size;
+    if (npd::ggml_packs(p.params)) {
+        return input_size % npd::kGgmlGroup == 0 ? input_size / npd::kGgmlGroup
+                                                 : 0;
+    }
+    const auto &q = p.params.quant_params.wei_scale;
     if (!f.always_grouped && tight_expert_scale(q, num_experts, output_size))
         return 1;
     if (q.buff == nullptr
@@ -1780,8 +1844,7 @@ bool ntile_flat_parallel_source_groups(const group_matmul_projection_params &p,
             = ntile_flat_parallel_format(p);
     if (f == nullptr || f->src != data_type_t::s8) return false;
     const int64_t groups
-            = ntile_flat_parallel_weight_groups(p.params.quant_params.wei_scale,
-                    *f, num_experts, p.input_size, p.output_size);
+            = ntile_flat_parallel_weight_groups(p, *f, num_experts);
     const auto &dims = p.params.quant_params.src_scale.dims;
     return groups > 1 && dims.size() == 2 && dims[0] == num_tokens
             && dims[1] == groups;
@@ -1802,54 +1865,74 @@ const char *ntile_flat_parallel_no_format(
 
 /// Why N-tile flat parallel cannot serve a routed projection, or null when it
 /// serves it: constant BF16 or FP16 weights with no scales, or symmetric DA8W8
-/// or W4A8 with per-channel (s8) or per-group weight scales, with source scales
-/// per token or per (token, weight scale group); a BF16, F32 or F16 bias or
-/// none; no destination scale, zero point or post-op; and a weight cache
-/// mode that lets the layer's packs outlive the call.  The entry has already
+/// or W4A8 with per-channel (s8) or per-group weight scales over BF16 or F32
+/// token rows, with source scales per token or per (token, weight scale
+/// group), and one destination scale or none, with one s32 zero point or
+/// none, which its outputs take before its activation; a BF16, F32 or F16
+/// bias or none; outputs of the format's type or f32, which W2 (`w2`) then
+/// reads; and no other zero point and no post-op.  The entry has already
 /// rejected a null weight and a non-zero beta.
 const char *ntile_flat_parallel_projection_refusal(
         const group_matmul_projection_params &p, const int num_tokens,
-        const int num_experts) {
+        const int num_experts, const bool w2) {
     const auto &q = p.params.quant_params;
     const auto &d = p.params.dtypes;
     if (p.bias != nullptr && d.bias != data_type_t::bf16
             && d.bias != data_type_t::f32 && d.bias != data_type_t::f16) {
         return "unsupported_bias";
     }
-    if (effective_weight_cache_type(p.params.weight_cache_type) < 1)
-        return "weight_cache_disabled";
-    if (!p.weight_is_const) return "non_constant_weights";
-    if (p.params.packing.pack_format_b != 0 || p.params.mem_format_b != 'n')
-        return "prepacked_weights";
-    if (p.alpha != 1.0f) return "alpha";
-    if (q.wei_zp.buff != nullptr || q.src_zp.buff != nullptr
-            || q.dst_zp.buff != nullptr) {
-        return "zero_points";
+    // Raw weights, the caller's native BRGEMM packs, read in place, or GGML
+    // packs, read as their unpack holds them.
+    namespace npd = ntile_flat_parallel::detail;
+    if (npd::ggml_packs(p.params)) {
+        if (const char *why = npd::ggml_layout(p.params, p.input_size,
+                    p.output_size, p.trans_weight, p.ldb)) {
+            return why;
+        }
+        // The unpack keeps a pack it reads once.
+        if (!p.weight_is_const) return "ggml_weights_not_const";
+    } else {
+        bool prepacked = false;
+        if (const char *why = npd::weight_layout(p.params, prepacked))
+            return why;
     }
-    if (q.dst_scale.buff != nullptr) return "destination_scale";
+    if (p.alpha != 1.0f) return "alpha";
+    if (q.wei_zp.buff != nullptr || q.src_zp.buff != nullptr)
+        return "zero_points";
+    ntile_flat_parallel::dst_affine dst;
+    if (!npd::dst_affine_of(q.dst_scale, q.dst_zp, dst)) {
+        // The zero point's fault unless the scale's.
+        const bool scale_ok = q.dst_scale.buff != nullptr
+                && npd::dst_affine_of(q.dst_scale, {}, dst);
+        return scale_ok || q.dst_scale.buff == nullptr ? "zero_points"
+                                                       : "destination_scale";
+    }
     if (!p.params.postop_.empty()) return "post_ops";
     // A 16-bit format's sources and outputs are its own type; a scaled
-    // one's sources bf16 rows the call quantizes to its kernels' s8.
+    // one's sources bf16 or f32 rows the call quantizes to its kernels' s8.
+    // Either may write f32 outputs, which W2's source then is.
     const ntile_flat_parallel::nr32::format_desc *f
             = ntile_flat_parallel_format(p);
     if (f == nullptr) return ntile_flat_parallel_no_format(p);
+    if (dst.on() && f->src != data_type_t::s8) return "destination_scale";
+    const bool f32_out = d.dst == data_type_t::f32;
+    const bool f32_src
+            = d.src == data_type_t::f32 && (w2 ? f32_out : f->scaled());
+    if (d.dst != f->dst && !f32_out) return "unsupported_types";
     if (!f->scaled()) {
-        if (d.src != f->src || d.dst != f->dst) return "unsupported_types";
+        if (d.src != f->src && !f32_src) return "unsupported_types";
         if (p.params.dynamic_quant || q.wei_scale.buff != nullptr
                 || q.src_scale.buff != nullptr) {
             return "scales_on_16bit_weights";
         }
         return nullptr;
     }
-    if (d.src != data_type_t::bf16 || d.dst != f->dst || d.compute != f->src
+    if ((d.src != data_type_t::bf16 && !f32_src) || d.compute != f->src
             || !p.params.dynamic_quant) {
         return "unsupported_types";
     }
-    if (ntile_flat_parallel_weight_groups(
-                q.wei_scale, *f, num_experts, p.input_size, p.output_size)
-            <= 0) {
+    if (ntile_flat_parallel_weight_groups(p, *f, num_experts) <= 0)
         return "unsupported_weight_scale";
-    }
     const bool per_token = q.src_scale.dims.size() == 2
             && q.src_scale.dims[0] == num_tokens && q.src_scale.dims[1] == 1;
     if (!per_token
@@ -1870,10 +1953,15 @@ bool ntile_flat_parallel_projection(
     out.trans_weight = projection.trans_weight;
     out.weight.resize(static_cast<size_t>(E));
     out.params.assign(static_cast<size_t>(E), projection.params);
+    out.expert_bytes = projection.wei_buffer_capacity_bytes;
+    // A GGML expert's scales are in its blocks.
+    const bool ggml
+            = ntile_flat_parallel::detail::ggml_packs(projection.params);
     for (int e = 0; e < E; ++e) {
-        if (slice_expert_quant(out.params[e].quant_params.wei_scale, e, E,
-                    projection.output_size)
-                != status_t::success) {
+        if (!ggml
+                && slice_expert_quant(out.params[e].quant_params.wei_scale, e,
+                           E, projection.output_size)
+                        != status_t::success) {
             return false;
         }
         size_t offset = 0;
@@ -1900,7 +1988,7 @@ status_t run_ntile_flat_parallel(const char layout_src, const bool trans_src,
         const int num_experts, const int topk, void *moe_output,
         const int moe_output_ld, const group_matmul_projection_params &primary,
         const group_matmul_routing_params &routing,
-        const group_matmul_projection_params &secondary,
+        const group_matmul_projection_params *secondary,
         const grp_matmul_gated_act_t act, const std::vector<int> &local_experts,
         const std::vector<int> &counts) {
     // The entry has already checked the source stride and, for a gated
@@ -1909,25 +1997,42 @@ status_t run_ntile_flat_parallel(const char layout_src, const bool trans_src,
     // until its last store.
     std::shared_lock<std::shared_mutex> lifecycle_lock(
             routed_moe::execution_lifecycle_mutex());
-    const int H = primary.input_size, I = secondary.input_size;
+    // W13's activated width, which W2 (when the layer has one) reads.
+    const int H = primary.input_size;
+    const int I = act != grp_matmul_gated_act_t::none ? primary.output_size / 2
+                                                      : primary.output_size;
     if (layout_src != 'r' && layout_src != 'R')
         return ntile_flat_parallel_declined("column_major_source");
     if (trans_src) return ntile_flat_parallel_declined("transposed_source");
-    if (!routing.reduce_output)
-        return ntile_flat_parallel_declined("unreduced_output");
-    if (secondary.output_size != H)
-        return ntile_flat_parallel_declined("shape");
-    if (secondary.params.dtypes.wei != primary.params.dtypes.wei)
+    if (primary.params.mem_format_a != 'n')
+        return ntile_flat_parallel_declined("reordered_source");
+    if (secondary != nullptr
+            && secondary->params.dtypes.wei != primary.params.dtypes.wei)
         return ntile_flat_parallel_declined("mixed_weight_types");
-    for (const auto *p : {&primary, &secondary}) {
-        const char *refusal = ntile_flat_parallel_projection_refusal(
-                *p, num_tokens, num_experts);
-        if (refusal != nullptr) return ntile_flat_parallel_declined(refusal);
+    // W13 reads the caller's token rows and W2 Op1's, each by its own rules,
+    // even where one descriptor serves both.
+    const char *refusal = ntile_flat_parallel_projection_refusal(
+            primary, num_tokens, num_experts, false);
+    if (refusal == nullptr && secondary != nullptr) {
+        refusal = ntile_flat_parallel_projection_refusal(
+                *secondary, num_tokens, num_experts, true);
     }
+    if (refusal != nullptr) return ntile_flat_parallel_declined(refusal);
+    // The call's output type, W13's and W2's alike.
+    const bool f32_out = primary.params.dtypes.dst == data_type_t::f32;
+    if (secondary != nullptr
+            && (secondary->params.dtypes.dst == data_type_t::f32) != f32_out)
+        return ntile_flat_parallel_declined("unsupported_types");
     const ntile_flat_parallel::nr32::format_desc *const format
             = ntile_flat_parallel_format(primary);
-    if (ntile_flat_parallel_format(secondary) != format)
+    if (secondary != nullptr
+            && ntile_flat_parallel_format(*secondary) != format)
         return ntile_flat_parallel_declined("mixed_weight_types");
+    namespace npd = ntile_flat_parallel::detail;
+    if (secondary != nullptr
+            && npd::ggml_packs(secondary->params)
+                    != npd::ggml_packs(primary.params))
+        return ntile_flat_parallel_declined("mixed_weight_layouts");
 
     const auto key_of = [](const group_matmul_projection_params &p) {
         ntile_flat_parallel::projection_key k;
@@ -1935,42 +2040,67 @@ status_t run_ntile_flat_parallel(const char layout_src, const bool trans_src,
         k.ldb = p.ldb;
         k.expert_stride = p.wei_buffer_capacity_bytes;
         k.trans_weight = p.trans_weight;
+        k.ggml = npd::ggml_packs(p.params);
+        k.ggml_superblock = k.ggml && p.params.packing.is_superblock;
+        if (!k.ggml) npd::weight_layout(p.params, k.prepacked);
         return k;
     };
     ntile_flat_parallel::layer_key key;
     key.w13 = key_of(primary);
-    key.w2 = key_of(secondary);
     key.num_experts = num_experts;
     key.H = H;
     key.I = I;
+    key.N2 = secondary != nullptr ? secondary->output_size : 0;
     key.act = act;
     key.fmt = format;
     const auto bias_type = [](const group_matmul_projection_params &p) {
         return p.bias != nullptr ? p.params.dtypes.bias : data_type_t::none;
     };
     key.w13_bias = bias_type(primary);
-    key.w2_bias = bias_type(secondary);
     key.w13_src_groups = ntile_flat_parallel_source_groups(
             primary, num_tokens, num_experts);
-    key.w2_src_groups = ntile_flat_parallel_source_groups(
-            secondary, num_tokens, num_experts);
-    ntile_flat_parallel::layer_scales scales;
-    scales.w13 = primary.params.quant_params.wei_scale.buff;
-    scales.w13_dt = primary.params.quant_params.wei_scale.dt;
-    scales.w2 = secondary.params.quant_params.wei_scale.buff;
-    scales.w2_dt = secondary.params.quant_params.wei_scale.dt;
+    // A GGML projection's scales are its unpack's, which its weights name.
+    const auto scale_buff = [](const group_matmul_projection_params &p) {
+        return npd::ggml_packs(p.params) ? p.weight
+                                         : p.params.quant_params.wei_scale.buff;
+    };
+    const auto scale_type = [](const group_matmul_projection_params &p) {
+        return npd::ggml_packs(p.params) ? npd::kGgmlScaleType
+                                         : p.params.quant_params.wei_scale.dt;
+    };
     const auto scale_groups = [](const group_matmul_projection_params &p) {
+        if (npd::ggml_packs(p.params))
+            return static_cast<int64_t>(p.input_size / npd::kGgmlGroup);
         const auto &dims = p.params.quant_params.wei_scale.dims;
         return dims.size() == 3 ? dims[1] : int64_t {1};
     };
+    ntile_flat_parallel::layer_scales scales;
+    scales.w13 = scale_buff(primary);
+    scales.w13_dt = scale_type(primary);
     scales.w13_groups = scale_groups(primary);
-    scales.w2_groups = scale_groups(secondary);
+    if (secondary != nullptr) {
+        key.w2 = key_of(*secondary);
+        key.w2_bias = bias_type(*secondary);
+        key.w2_src_groups = ntile_flat_parallel_source_groups(
+                *secondary, num_tokens, num_experts);
+        scales.w2 = scale_buff(*secondary);
+        scales.w2_dt = scale_type(*secondary);
+        scales.w2_groups = scale_groups(*secondary);
+    }
 
     std::vector<float> &dense_weights
             = generic_scratch().descriptors.dense_weights;
     ntile_flat_parallel::moe_call call;
-    call.src = static_cast<const uint16_t *>(token_src);
+    call.src = token_src;
     call.src_ld = token_src_ld;
+    call.f32_src = primary.params.dtypes.src == data_type_t::f32;
+    const auto dst_of = [](const group_matmul_projection_params &p,
+                                ntile_flat_parallel::dst_affine &out) {
+        const auto &q = p.params.quant_params;
+        npd::dst_affine_of(q.dst_scale, q.dst_zp, out);
+    };
+    dst_of(primary, call.w13_dst);
+    if (secondary != nullptr) dst_of(*secondary, call.w2_dst);
     call.num_tokens = num_tokens;
     call.topk = topk;
     call.local_experts = local_experts.data();
@@ -1979,30 +2109,63 @@ status_t run_ntile_flat_parallel(const char layout_src, const bool trans_src,
             = dense_topk_weights(routing, num_tokens, topk, dense_weights);
     call.skip_weighted = routing.skip_weighted;
     call.w13_bias = primary.bias;
-    call.w2_bias = secondary.bias;
+    call.w2_bias = secondary != nullptr ? secondary->bias : nullptr;
     call.dst = moe_output;
     call.dst_ld = moe_output_ld;
+    call.reduce_output = routing.reduce_output;
+    call.f32_out = f32_out;
+    const auto cache_mode = [](const group_matmul_projection_params &p) {
+        return effective_weight_cache_type(p.params.weight_cache_type);
+    };
+    const auto keeps_nothing = [&](const group_matmul_projection_params &p) {
+        return !p.weight_is_const || cache_mode(p) < 1;
+    };
+    call.transient = keeps_nothing(primary)
+            || (secondary != nullptr && keeps_nothing(*secondary));
+    const auto rewrites = [&](const group_matmul_projection_params &p) {
+        return cache_mode(p) == 2;
+    };
+    // Only while N-tile flat parallel owns both phases does no other grouped
+    // path read the weights, and only under the process-wide blocked native
+    // BRGEMM does every matmul check them for an image.
+    call.in_place = !call.transient && rewrites(primary)
+            && (secondary == nullptr || rewrites(*secondary))
+            && ntile_flat_parallel_enabled(grp_matmul_phase::decode)
+            && ntile_flat_parallel_enabled(grp_matmul_phase::prompt)
+            && npd::native_images_guarded();
     call.num_threads
             = routed_moe::effective_num_threads(primary.params.num_threads);
-    // Only a layer's first call, which packs it, reads the caller's weights.
-    // It holds the exclusive side until the call returns, so no routed call
+    // Only a call that packs reads the caller's weights.  A layer's first
+    // call holds the exclusive side until it returns, so no routed call
     // rewrites them meanwhile: a generic call holds the shared side through
     // its grouped packs, which may land in place at weight cache mode 2, and
-    // the fast executor takes the exclusive side to pack in place.
+    // the fast executor takes the exclusive side to pack in place.  A
+    // transient call, which packs every time, holds the shared side: the fast
+    // executor still waits for it, and the generic route packs out of place
+    // while N-tile flat parallel is requested.
     std::unique_lock<std::shared_mutex> pack_lock;
+    std::shared_lock<std::shared_mutex> read_lock;
     return ntile_flat_parallel::execute(key, scales,
             [&](ntile_flat_parallel::projection &w13,
                     ntile_flat_parallel::projection &w2) -> const char * {
-        pack_lock = std::unique_lock<std::shared_mutex>(
-                routed_moe::inplace_storage_lifecycle_mutex());
+        if (call.transient) {
+            read_lock = std::shared_lock<std::shared_mutex>(
+                    routed_moe::inplace_storage_lifecycle_mutex());
+        } else {
+            pack_lock = std::unique_lock<std::shared_mutex>(
+                    routed_moe::inplace_storage_lifecycle_mutex());
+        }
         // A routed in-place pack replaced the caller's row-major bytes.
         if (routed_moe::is_inplace_packed_storage(primary.weight)
-                || routed_moe::is_inplace_packed_storage(secondary.weight)) {
+                || (secondary != nullptr
+                        && routed_moe::is_inplace_packed_storage(
+                                secondary->weight))) {
             return "inplace_storage";
         }
         if (!ntile_flat_parallel_projection(primary, num_experts, w13)
-                || !ntile_flat_parallel_projection(
-                        secondary, num_experts, w2)) {
+                || (secondary != nullptr
+                        && !ntile_flat_parallel_projection(
+                                *secondary, num_experts, w2))) {
             return "weights_unavailable";
         }
         // The prepack reads row-major weights, which an AOCL-DLP or oneDNN
@@ -2029,6 +2192,11 @@ status_t routed_fused_moe_direct(const char layout_src, const bool trans_src,
         const group_matmul_routing_params &routing,
         const group_matmul_projection_params *secondary,
         const grp_matmul_gated_act_params *gated_act) {
+    // Packed-format resolution reads the process MatMul policy. Force the
+    // global configuration to consume ZENDNNL_MATMUL_ALGO before resolving an
+    // `any` tag, as group_matmul_direct does; otherwise a cold first call can
+    // resolve it under the zero-initialized policy.
+    (void)zendnnl::common::zendnnl_platform_info();
     int final_width = 0;
     status_t status = validate_common(layout_src, trans_src, token_src,
             token_src_ld, num_tokens, num_experts, topk, moe_output,
@@ -2071,14 +2239,11 @@ status_t routed_fused_moe_direct(const char layout_src, const bool trans_src,
                             ? grp_matmul_phase::prompt
                             : grp_matmul_phase::decode);
     if (ntile_flat_parallel_call) {
-        if (secondary == nullptr) {
-            return ntile_flat_parallel_declined("no_down_projection");
-        }
-        if (gated_act == nullptr)
-            return ntile_flat_parallel_declined("not_gated");
         status = run_ntile_flat_parallel(layout_src, trans_src, token_src,
                 token_src_ld, num_tokens, num_experts, topk, moe_output,
-                moe_output_ld, primary, routing, *secondary, gated_act->act,
+                moe_output_ld, primary, routing, secondary,
+                gated_act != nullptr ? gated_act->act
+                                     : grp_matmul_gated_act_t::none,
                 local_experts, counts);
         if (status == status_t::success) {
             if (s_route_log) {
@@ -2090,7 +2255,9 @@ status_t routed_fused_moe_direct(const char layout_src, const bool trans_src,
                         " act=", act_name(), " tokens=", num_tokens,
                         " experts=", num_experts, " topk=", topk,
                         " hidden=", primary.input_size,
-                        " intermediate=", secondary->input_size);
+                        " gate_up=", primary.output_size,
+                        " down=", secondary != nullptr ? 1 : 0,
+                        " reduced=", routing.reduce_output ? 1 : 0);
             }
         }
         return status;

@@ -53,7 +53,8 @@ namespace {
 
 using namespace kernel;
 
-/// What the kernels store: their row's output type.
+/// Their row's output type, which the kernels store unless `f32_out` asks
+/// for f32.
 constexpr data_type_t kDst = f16::kFormat.dst;
 
 /// f16 elements from one block row to the next.
@@ -166,18 +167,17 @@ static void f16_kernel(const ukernel_args &p) {
             }
     }
 
-    auto *C = static_cast<out_elem_t<kDst> *>(p.c);
     [[maybe_unused]] const act_mode_t mode
             = gated(Ep) ? act_mode() : act_mode_t {};
 #pragma GCC unroll 12
     for (int m = 0; m < MR; ++m) {
-        auto *const dst = C + static_cast<size_t>(m) * p.ldc;
+        const size_t at = static_cast<size_t>(m) * p.ldc;
         if constexpr (split(Ep)) {
-            store_wide_step<Ep, kDst>(dst, _mm512_load_ps(&sum[m][0]),
+            store_wide_row<Ep, kDst>(p, at, _mm512_load_ps(&sum[m][0]),
                     _mm512_load_ps(&sum[m][16]), _mm512_load_ps(&sum[m][32]),
                     _mm512_load_ps(&sum[m][48]), cols, mode);
         } else {
-            store_step<Ep, kDst>(dst, _mm512_load_ps(&sum[m][0]),
+            store_row<Ep, kDst>(p, at, _mm512_load_ps(&sum[m][0]),
                     _mm512_load_ps(&sum[m][16]), cols, mode);
         }
     }

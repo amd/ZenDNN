@@ -84,6 +84,8 @@ struct engine_t {
     int K2 = 0;
     /// What each projection's kernels read.
     source_spec src13, src2;
+    /// W2's destination scale, which its s8 rows' scales carry.
+    float src2_scale = 1.0f;
     const nr32::pack_layout *l13 = nullptr;
     const nr32::pack_layout *l2 = nullptr;
     const nr32::tile_plan *p13 = nullptr;
@@ -93,18 +95,22 @@ struct engine_t {
     const group_matmul_moe_postop_params *reduce = nullptr;
     int reduce_cols = 0;
     bool reduce_f16 = false;
+    /// Both projections' outputs, and the reduce's, are f32 rather than the
+    /// format's output type.
+    bool out_f32 = false;
     int num_threads = 0;
 };
 
 /// Runs `E` on the calling thread's scratch, whose `offset` the caller has
 /// set.  The front end gives the rows, on every thread of the region:
-/// `prologue()`, which may run a worksharing loop, before any unit;
+/// `prologue()`, which may run worksharing loops, before any unit;
 /// `before_w13(run)` before a W13 unit reads row run `run`, which in a shared
 /// queue runs on every thread that takes the unit's chunks, at once and more
 /// than once for a run; `w13(block)` and
 /// `w2(block)`, a block's tile operands; and `op1_row(e, row)`, Op1's output
-/// row, which a fused call whose W2 reads s8 rows quantizes into the
-/// scratch's once its run's W13 units are done.
+/// row (f32 with `out_f32`, else the format's output type), which a fused
+/// call whose W2 reads rows the call makes (`source_spec::made`) quantizes
+/// or converts into the scratch's once its run's W13 units are done.
 template <typename Front>
 status_t run_engine(const engine_t &E, const Front &front) {
     const bool prof_on = prof::on();
@@ -193,7 +199,7 @@ status_t run_engine(const engine_t &E, const Front &front) {
                     const tile_io io = front.w13(b);
                     nr32::run_tile(*E.p13, *E.l13, *E.packs13[b.e], b.rows,
                             io.src, io.bias, io.bias_t, io.dst, io.ldc, col,
-                            width);
+                            width, E.out_f32);
                 }
             }
         };
@@ -207,7 +213,8 @@ status_t run_engine(const engine_t &E, const Front &front) {
                     const row_block_t b = blocks[i];
                     const tile_io io = front.w2(b);
                     nr32::run_tile(*E.p2, *E.l2, *E.packs2[b.e], b.rows, io.src,
-                            io.bias, io.bias_t, io.dst, io.ldc, col, width);
+                            io.bias, io.bias_t, io.dst, io.ldc, col, width,
+                            E.out_f32);
                 }
             }
         };
@@ -276,9 +283,11 @@ status_t run_engine(const engine_t &E, const Front &front) {
                     const row_block_t &tail
                             = blocks[run.block + run.blocks - 1];
                     for (int r = head.row;
-                            E.src2.s8 && r < tail.row + tail.rows; ++r) {
-                        quantize_row(E.src2, front.op1_row(head.e, r), E.K2,
-                                src2, r);
+                            E.src2.made() && r < tail.row + tail.rows; ++r) {
+                        make_row(E.src2, front.op1_row(head.e, r), E.out_f32,
+                                E.K2, src2, r);
+                        if (E.src2.s8 && E.src2_scale != 1.0f)
+                            scale_row(E.src2, src2, r, E.src2_scale);
                     }
                     S.ready[c.run].store(1, std::memory_order_release);
                 }
@@ -323,7 +332,9 @@ status_t run_engine(const engine_t &E, const Front &front) {
                 const int d0 = (it % cuts) * span;
                 if (d0 < D) {
                     const int len = std::min(D, d0 + span) - d0;
-                    if (E.reduce_f16) {
+                    if (E.out_f32) {
+                        group_matmul_moe_postop_f32_cols(E.reduce, t, d0, len);
+                    } else if (E.reduce_f16) {
                         group_matmul_moe_postop_f16_cols(E.reduce, t, d0, len);
                     } else {
                         group_matmul_moe_postop_bf16_cols(E.reduce, t, d0, len);

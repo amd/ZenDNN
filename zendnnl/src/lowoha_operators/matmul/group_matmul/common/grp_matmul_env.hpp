@@ -351,6 +351,12 @@ ZENDNNL_INLINE_DATA std::atomic<bool> s_capture_kblock ZENDNNL_INLINE_INIT(
 ZENDNNL_INLINE_DATA std::atomic<bool> s_last_kblock_used ZENDNNL_INLINE_INIT(
         {false});
 
+// Called, when a test sets it, as a call matmul_direct forwards to
+// group_matmul_direct begins its run, the forwarded weight held: a test
+// pauses the call there.  Null outside tests: one relaxed load per call.
+ZENDNNL_INLINE_DATA std::atomic<void (*)()>
+        s_from_matmul_run_hook ZENDNNL_INLINE_INIT({nullptr});
+
 // NOTE: The M-tile (ALGO 2) branch-tag capture hook —
 // `s_capture_m_tile_path`, `s_last_m_tile_path`, and the
 // `m_tile_path_tag::*` named constants — moved out to

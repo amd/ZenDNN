@@ -30,6 +30,7 @@
 #include "common/bfloat16.hpp"
 #include "common/float16.hpp"
 #include "common/zendnnl_compat.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -65,27 +66,64 @@ void fill_scales(const pack_layout &layout, const void *scales,
     out.max_scale = nan ? std::numeric_limits<float>::quiet_NaN() : max_scale;
 }
 
+/// Adds each column's weight sums per scale group, read from the blocks of
+/// its pack of `layout`, to `comp` (`[groups][n_pad]`, zeroed): for s8 the
+/// sum of the group's weights, for s4 -128 times it, which the kernels
+/// subtract when they recenter s8 sources.  K's padding holds zero weights.
+void add_sums(const pack_layout &layout, const uint8_t *blocks, int32_t *comp) {
+    const weight_desc &d = layout.desc;
+    const format_desc &f = layout.format();
+    const int words = (d.K + f.k_per_word - 1) / f.k_per_word;
+    const int group_words
+            = d.group_size > 0 ? d.group_size / f.k_per_word : words;
+    const bool nibbles = f.enc != encode::copy;
+    for (int b = 0; b < layout.n_pad / kNr; ++b) {
+        const uint8_t *blk = blocks + b * layout.block_bytes;
+        for (int w = 0; w < words; ++w) {
+            const uint8_t *row
+                    = blk + static_cast<size_t>(w) * kNr * f.word_bytes;
+            int32_t *c = comp
+                    + static_cast<size_t>(w / group_words) * layout.n_pad
+                    + b * kNr;
+            for (int n = 0; n < kNr; ++n) {
+                const uint8_t *word = row + n * f.word_bytes;
+                int32_t sum = 0;
+                for (int q = 0; q < f.word_bytes; ++q) {
+                    // An s4 byte holds two weights, each plus 8.
+                    sum += nibbles ? (word[q] & 0x0F) + (word[q] >> 4) - 16
+                                   : static_cast<int8_t>(word[q]);
+                }
+                c[n] += nibbles ? -128 * sum : sum;
+            }
+        }
+    }
+}
+
 } // namespace
 
 int padded_cols(const int N) {
     return (N + kNr - 1) / kNr * kNr;
 }
 
+static_assert(kNr == native::kNativeLayoutPackNr,
+        "the packs are the native BRGEMM layout's blocks");
+
 size_t block_bytes(const weight_desc &d) {
     const format_desc *f = d.fmt;
     if (f == nullptr) return 0;
-    const size_t rows
-            = static_cast<size_t>((d.K + f->k_per_word - 1) / f->k_per_word);
-    return rows * kNr * f->word_bytes;
+    return native::native_block_bytes(f->wei, d.K, kNr);
 }
 
 bool packable(const weight_desc &d) {
     const format_desc *f = d.fmt;
-    if (f == nullptr || d.K <= 0 || d.N <= 0) return false;
+    if (f == nullptr || d.K <= 0 || d.N <= 0
+            || !native::native_layout_fits(f->wei, d.K, d.N, kNr)) {
+        return false;
+    }
     // The kernels' 32-bit sums restart at each scale group.
     if ((d.group_size > 0 ? d.group_size : d.K) > f->max_exact_k())
         return false;
-    if (d.ldb < (d.trans ? d.K : d.N)) return false;
+    if (!d.prepacked && d.ldb < (d.trans ? d.K : d.N)) return false;
     if (f->always_grouped || (f->scaled() && d.group_size != 0)) {
         return d.group_size > 0 && d.group_size % f->k_per_word == 0
                 && d.K % d.group_size == 0;
@@ -105,7 +143,9 @@ pack_layout layout_of(const weight_desc &desc) {
 size_t packed_weights::bytes() const {
     size_t total = 0;
     for (const packed_expert &e : experts) {
-        if (e.blocks != nullptr) total += block_bytes * (n_pad / kNr);
+        // A caller's prepacked blocks are not the packs' own.
+        if (e.blocks != nullptr && !desc.prepacked)
+            total += block_bytes * (n_pad / kNr);
         total += (e.comp != nullptr ? e.comp->size() * sizeof(int32_t) : 0)
                 + e.scale.size() * sizeof(float);
     }
@@ -138,41 +178,56 @@ status_t prepack(const weight_desc &desc,
     const size_t expert_bytes = pw.block_bytes * (pw.n_pad / kNr);
     const size_t cols = static_cast<size_t>(pw.groups) * pw.n_pad;
 
-    const pack_fn pack = f->pack;
     std::atomic<bool> failed {false};
+    std::atomic<bool> refused {false};
     // No exception may leave the region: an allocation that fails fails the
     // pack.
 #pragma omp parallel for schedule(dynamic) num_threads(std::max(num_threads, 1))
     for (int e = 0; e < E; ++e) {
-        if (failed.load(std::memory_order_relaxed)) continue;
+        if (failed.load(std::memory_order_relaxed)
+                || refused.load(std::memory_order_relaxed)) {
+            continue;
+        }
         try {
             if (test_api::s_pack_allocation_fails.load(
                         std::memory_order_relaxed)) {
                 throw std::bad_alloc();
             }
             packed_expert &px = pw.experts[e];
-            void *raw = zendnnl_aligned_alloc(64, expert_bytes);
-            if (raw == nullptr) {
-                failed.store(true, std::memory_order_relaxed);
-                continue;
+            if (desc.prepacked) {
+                // The caller's own native pack, read in place.
+                px.blocks = std::shared_ptr<uint8_t>(
+                        static_cast<uint8_t *>(const_cast<void *>(weights[e])),
+                        [](uint8_t *) {});
+            } else {
+                void *raw = zendnnl_aligned_alloc(64, expert_bytes);
+                if (raw == nullptr) {
+                    failed.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+                px.blocks
+                        = std::shared_ptr<uint8_t>(static_cast<uint8_t *>(raw),
+                                [](uint8_t *p) { zendnnl_aligned_free(p); });
+                if (native::native_pack_weight(f->wei, weights[e], desc.K,
+                            desc.N, desc.ldb, kNr, desc.trans, raw, 1)
+                        != status_t::success) {
+                    refused.store(true, std::memory_order_relaxed);
+                    continue;
+                }
             }
-            px.blocks = std::shared_ptr<uint8_t>(static_cast<uint8_t *>(raw),
-                    [](uint8_t *p) { zendnnl_aligned_free(p); });
             std::shared_ptr<std::vector<int32_t>> comp;
-            if (f->sums) comp = std::make_shared<std::vector<int32_t>>(cols, 0);
+            if (f->sums) {
+                comp = std::make_shared<std::vector<int32_t>>(cols, 0);
+                add_sums(pw, px.blocks.get(), comp->data());
+            }
             if (scaled) fill_scales(pw, scales[e], scale_dt, px);
-            pack_out to;
-            to.blocks = px.blocks.get();
-            to.block_bytes = pw.block_bytes;
-            to.n_pad = pw.n_pad;
-            to.sums = comp != nullptr ? comp->data() : nullptr;
-            pack(weights[e], desc, to);
             px.comp = std::move(comp);
         } catch (const std::bad_alloc &) {
             failed.store(true, std::memory_order_relaxed);
         }
     }
     if (failed.load()) return status_t::memory_bad_size;
+    if (refused.load()) return status_t::unimplemented;
     out = std::move(pw);
     return status_t::success;
 }

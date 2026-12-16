@@ -36,12 +36,14 @@
 #include "lowoha_operators/matmul/auto_tuner/auto_tuner.hpp"
 #include "lowoha_operators/matmul/ggml_weight_unpack.hpp"
 #include "lowoha_operators/matmul/matmul_native/common/native_pack.hpp"
+#include "lowoha_operators/matmul/matmul_native/common/native_weight_cache.hpp"
 #include "lowoha_operators/matmul/matmul_native/formats/native_weight_routes.hpp"
 #include "lowoha_operators/matmul/quantization/reorder_quantization.hpp"
 #include "lowoha_operators/matmul/unreorder_cache.hpp"
 #include "multi_expert/ntile_flat_parallel/ntile_flat_parallel.hpp"
 #include "selection/algo_select.hpp"
 #include "selection/mxfp4_route.hpp"
+#include "single_expert/single_expert_route.hpp"
 
 namespace zendnnl {
 namespace lowoha {
@@ -925,9 +927,18 @@ inline const char *uniformity_marker(const std::vector<T> &v) {
     return "";
 }
 
-} // namespace
+/// The bytes an operation of `layout` reads from its raw weight: a
+/// column-major weight spans as the row-major one of the other transB.
+inline size_t raw_weight_bytes(const char layout, const matmul_params &p,
+        const int K, const int N, const int ldb, const bool transB) {
+    const bool row_trans = transB != (layout != 'r' && layout != 'R');
+    return native::native_raw_weight_bytes(p.dtypes.wei, K, N, ldb, row_trans);
+}
 
-status_t group_matmul_direct(const std::vector<char> &layout,
+/// group_matmul_direct; with `from_matmul`, the one-operation group
+/// matmul_direct forwards here, a dense matmul that keeps the grouped
+/// dispatch below whatever N-tile flat parallel's request.
+status_t run_group_matmul_direct(const std::vector<char> &layout,
         const std::vector<bool> &transA, const std::vector<bool> &transB,
         const std::vector<int> &M, const std::vector<int> &N,
         const std::vector<int> &K, const std::vector<float> &alpha,
@@ -939,7 +950,7 @@ status_t group_matmul_direct(const std::vector<char> &layout,
         const std::vector<matmul_params> &params,
         const group_matmul_moe_postop_params *weighted_reduce,
         const grp_matmul_gated_act_params *gated_act,
-        const grp_matmul_fused_moe_params *fused_moe) {
+        const grp_matmul_fused_moe_params *fused_moe, const bool from_matmul) {
     // First: N-tile flat parallel publishes no pack for a call that a flush
     // overlaps from here on.
     const uint64_t ntile_flat_parallel_since
@@ -1280,6 +1291,29 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                     return status_t::failure;
                 }
             }
+            // A fused call's down weights have this layout too.
+            if (format == packed_format::native_brgemm
+                    && fused_moe != nullptr) {
+                const int K_down = op2_k_for_act(N[e],
+                        gated_act != nullptr ? gated_act->act
+                                             : grp_matmul_gated_act_t::none);
+                const bool described = e < fused_moe->N_down.size()
+                        && e < fused_moe->ldb_down.size();
+                const size_t required = described
+                        ? prepacked_weight_required_bytes(params[e], K_down,
+                                  fused_moe->N_down[e], fused_moe->ldb_down[e],
+                                  transB[e])
+                        : 0;
+                if (required == 0
+                        || (fused_moe->down_wei_buffer_capacity_bytes != 0
+                                && fused_moe->down_wei_buffer_capacity_bytes
+                                        < required)) {
+                    log_error("group_matmul_direct: operation ", e,
+                            " has native down weights of an unrepresentable "
+                            "layout or a buffer smaller than it");
+                    return status_t::failure;
+                }
+            }
         }
         // An operation on AOCL-DLP takes only post-ops its chain applies
         // (aocl_dlp_maps_post_op).
@@ -1500,25 +1534,20 @@ status_t group_matmul_direct(const std::vector<char> &layout,
         return status_t::success;
     };
 
-    // N-tile flat parallel runs the calls of two or more operations of the
-    // phases it is requested for, or fails them.  It reads the caller's
-    // `params` as they are, before the per-call copies below.
+    // N-tile flat parallel runs the grouped calls of the phases it is
+    // requested for, of one operation or more, or fails them; a sequential
+    // chain's operations, and the call matmul_direct forwards, are dense
+    // matmuls, which keep their dispatch.  It reads the caller's `params` as
+    // they are, before the per-call copies below.
     const auto ntile_flat_parallel_requested = [](const grp_matmul_phase p) {
         return resolve_grp_matmul_ntile_flat_parallel_request(p)
                 != grp_matmul_ntile_flat_parallel_request_source::none;
     };
     const bool run_gated_act = (gated_act != nullptr
             && gated_act->act != grp_matmul_gated_act_t::none);
-    bool has_format_directed_prepack = false;
-    for (size_t i = 0; i < num_ops && i < params.size(); ++i) {
-        if (M[i] > 0
-                && (is_native_prepacked_weight(params[i])
-                        || is_custom_kernel_prepacked_weight(params[i]))) {
-            has_format_directed_prepack = true;
-            break;
-        }
-    }
-    if (src.size() != 1 && num_ops >= 2 && !has_format_directed_prepack
+    // N-tile flat parallel reads native BRGEMM prepacks in place and refuses
+    // other libraries' packs: a requested call runs on it or fails.
+    if (!from_matmul && (src.size() != 1 || single_expert_parallel)
             && ntile_flat_parallel_requested(
                     classify_grp_matmul_phase(M, num_ops))) {
         const status_t st = ntile_flat_parallel::execute_grouped(num_ops,
@@ -1530,6 +1559,29 @@ status_t group_matmul_direct(const std::vector<char> &layout,
         if (st != status_t::success) { return st; }
         execution_path = "ntile_flat_parallel";
         return finish_success();
+    }
+    // The call matmul_direct forwards runs here whatever N-tile flat parallel
+    // owns, and reads a raw weight as it is: not a buffer that holds a native
+    // image.
+    if (from_matmul && M[0] > 0 && native::native_any_weight_packed_in_place()
+            && params[0].packing.pack_format_b == 0
+            && params[0].mem_format_b == 'n') {
+        const size_t raw_bytes = raw_weight_bytes(
+                layout[0], params[0], K[0], N[0], ldb[0], transB[0]);
+        if (native::native_weight_packed_in_place(weight[0],
+                    std::max(raw_bytes, params[0].wei_buffer_capacity_bytes),
+                    raw_bytes)) {
+            log_error(
+                    "group_matmul_direct: the call cannot read its raw "
+                    "weight: the native weight cache rewrote its buffer in "
+                    "place");
+            return status_t::failure;
+        }
+    }
+    if (from_matmul) {
+        if (void (*hook)() = test_api::s_from_matmul_run_hook.load(
+                    std::memory_order_relaxed))
+            hook();
     }
 
     // ── Active-set + prepack accounting ───────────────────────────────
@@ -1610,6 +1662,27 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                 return status_t::failure;
             }
         }
+        // Nor can it read a raw weight whose buffer holds a native image (N-tile
+        // flat parallel and the matmul API write them at weight cache mode 2).
+        const bool native_images = native::native_any_weight_packed_in_place();
+        for (size_t i = 0; native_images && i < num_ops; ++i) {
+            if (M[i] <= 0 || is_native_prepacked_weight(exec_params[i]))
+                continue;
+            const size_t raw_bytes = raw_weight_bytes(
+                    layout[i], exec_params[i], K[i], N[i], ldb[i], transB[i]);
+            if (native::native_weight_packed_in_place(weight[i],
+                        std::max(raw_bytes,
+                                exec_params[i].wei_buffer_capacity_bytes),
+                        raw_bytes)) {
+                log_error(
+                        "group_matmul_direct: a sequential chain cannot "
+                        "read op ",
+                        i,
+                        "'s raw weight: the native weight cache rewrote its "
+                        "buffer in place");
+                return status_t::failure;
+            }
+        }
         std::vector<const void *> chain_weight = weight;
         std::vector<std::shared_ptr<void>> native_aocl_leases(num_ops);
         for (size_t i = 0; i < num_ops; ++i) {
@@ -1635,6 +1708,12 @@ status_t group_matmul_direct(const std::vector<char> &layout,
             apilog_verbose("[GRP_MATMUL.CHAIN NATIVE->AOCL] op=", i,
                     " cache=", (cache_hit ? "hit" : "miss"));
         }
+        // Under the process-wide blocked native BRGEMM another call may
+        // rewrite a raw weight in place while the chain runs, its ops on AOCL
+        // (grp_matmul_lowoha_algo): each op reads its raw weight under a
+        // native raw hold of its own, dropped before the next op's.
+        const bool hold_raw = matmul_config_t::get_native_brgemm_algo()
+                == matmul_algo_t::native_brgemm_blocked;
         static unsigned int auto_version = get_auto_tuner_ver();
         for (size_t i = 0; i < num_ops; ++i) {
             matmul_batch_params_t bp;
@@ -1649,6 +1728,28 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                     bp.Batch_B, 1, M[i], N[i], K[i], num_threads, bias[i],
                     is_weights_const[i]);
 
+            native::native_weight_raw_hold_t raw_hold;
+            if (hold_raw && M[i] > 0 && chain_weight[i] == weight[i]
+                    && exec_params[i].mem_format_b == 'n'
+                    && exec_params[i].packing.pack_format_b == 0) {
+                const size_t raw_bytes = raw_weight_bytes(layout[i],
+                        exec_params[i], K[i], N[i], ldb[i], transB[i]);
+                const native::native_raw_read_t held = raw_hold.hold(weight[i],
+                        raw_bytes,
+                        std::max(raw_bytes,
+                                exec_params[i].wei_buffer_capacity_bytes));
+                if (held != native::native_raw_read_t::done) {
+                    log_error(
+                            "group_matmul_direct: a sequential chain cannot "
+                            "read op ",
+                            i, "'s raw weight: ",
+                            held == native::native_raw_read_t::image
+                                    ? "the native weight cache rewrote its "
+                                      "buffer in place"
+                                    : "no memory to hold it");
+                    return status_t::failure;
+                }
+            }
             matmul_execute(layout[i], transA[i], transB[i], M[i], N[i], K[i],
                     alpha[i], cur_src, cur_lda, chain_weight[i], ldb[i],
                     bias[i], beta[i], dst[i], ldc[i], is_weights_const[i],
@@ -1663,34 +1764,34 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                 = run_gated_act ? params[0].dtypes.dst : data_type_t::none;
 
         // N-tile flat parallel packs its calls' expert weights from the
-        // caller's buffers, so the other phase's calls, and the calls of one
-        // operation of an MoE layer (a fused down projection, a weighted reduce
-        // or prepack extras: not a dense projection's gated activation), must
-        // leave those as they are.
-        if (num_ops < 2
+        // caller's buffers, and a GGML pack's from its unpack's, so while it
+        // is requested for either phase, the grouped calls it leaves to the
+        // other ALGOs (the other phase's) must leave those as they are.
+        const bool ntile_flat_parallel_reads_weights = !from_matmul
                 && (ntile_flat_parallel_requested(grp_matmul_phase::decode)
                         || ntile_flat_parallel_requested(
-                                grp_matmul_phase::prompt))
-                && (fused_moe != nullptr || weighted_reduce != nullptr
-                        || (params[0].active_matmul > 0
-                                && params[0].total_matmul
-                                        > params[0].active_matmul))) {
-            for (matmul_params &p : exec_params) {
+                                grp_matmul_phase::prompt));
+        const auto leave_weights = [&](matmul_params &p) {
+            if (ntile_flat_parallel_reads_weights)
                 p.weight_cache_type = std::min<int32_t>(p.weight_cache_type, 1);
+        };
+        // Whether a GGML pack's unpack `w`, normalized into `p`, holds the
+        // native image N-tile flat parallel or the native BRGEMM wrote into
+        // it, which the routes below would read as the raw weight.
+        const auto unpack_holds_image
+                = [](const void *w, const matmul_params &p) {
+            if (!native::native_any_weight_packed_in_place()) return false;
+            if (native::native_weight_packed_in_place(
+                        w, p.wei_buffer_capacity_bytes)) {
+                log_error(
+                        "group_matmul_direct: a GGML pack's unpack holds a "
+                        "native image this route cannot read");
+                return true;
             }
-        }
-        if (num_ops >= 2) {
-            const grp_matmul_phase phase
-                    = classify_grp_matmul_phase(M, num_ops);
-            if (ntile_flat_parallel_requested(phase == grp_matmul_phase::decode
-                                ? grp_matmul_phase::prompt
-                                : grp_matmul_phase::decode)) {
-                for (matmul_params &p : exec_params) {
-                    p.weight_cache_type
-                            = std::min<int32_t>(p.weight_cache_type, 1);
-                }
-            }
-        }
+            return false;
+        };
+        for (matmul_params &p : exec_params)
+            leave_weights(p);
 
         // ── Ahead-of-time weight pre-pack ─────────────────────────────────
         // Moved out of this dispatcher entirely: each scheduling ALGO's
@@ -1859,6 +1960,12 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                         if (active) return un1;
                         continue; // warming failure on a cold expert: leave it packed
                     }
+                    // The unpack hands its buffer over at weight cache mode
+                    // 2; Op2 takes Op1's mode.
+                    leave_weights(fused_params_unpacked[i]);
+                    if (active
+                            && unpack_holds_image(w1, fused_params_unpacked[i]))
+                        return status_t::failure;
                     fused_weight_unpacked[i] = w1;
 
                     // Op2 weight (down): [K_down → N_down], K_down follows the act.
@@ -1879,6 +1986,8 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                         down_capacity_uniform = false;
                         continue;
                     }
+                    if (active && unpack_holds_image(w2, w2_params))
+                        return status_t::failure;
                     if (unpacked_down_capacity == 0) {
                         unpacked_down_capacity
                                 = w2_params.wei_buffer_capacity_bytes;
@@ -2024,6 +2133,10 @@ status_t group_matmul_direct(const std::vector<char> &layout,
                         if (active) return un;
                         continue; // cold-expert warming failure: leave it packed
                     }
+                    // The unpack hands its buffer over at weight cache mode 2.
+                    leave_weights(exec_params[i]);
+                    if (active && unpack_holds_image(w, exec_params[i]))
+                        return status_t::failure;
                     weight_unpacked[i] = w;
                 }
                 weight_eff = &weight_unpacked;
@@ -2096,6 +2209,42 @@ status_t group_matmul_direct(const std::vector<char> &layout,
     }
 
     return finish_success();
+}
+
+} // namespace
+
+status_t group_matmul_direct(const std::vector<char> &layout,
+        const std::vector<bool> &transA, const std::vector<bool> &transB,
+        const std::vector<int> &M, const std::vector<int> &N,
+        const std::vector<int> &K, const std::vector<float> &alpha,
+        const std::vector<const void *> &src, const std::vector<int> &lda,
+        const std::vector<const void *> &weight, const std::vector<int> &ldb,
+        const std::vector<const void *> &bias, const std::vector<float> &beta,
+        const std::vector<void *> &dst, const std::vector<int> &ldc,
+        const std::vector<bool> &is_weights_const,
+        const std::vector<matmul_params> &params,
+        const group_matmul_moe_postop_params *weighted_reduce,
+        const grp_matmul_gated_act_params *gated_act,
+        const grp_matmul_fused_moe_params *fused_moe) {
+    return run_group_matmul_direct(layout, transA, transB, M, N, K, alpha, src,
+            lda, weight, ldb, bias, beta, dst, ldc, is_weights_const, params,
+            weighted_reduce, gated_act, fused_moe, false);
+}
+
+status_t group_matmul_direct_from_matmul(const std::vector<char> &layout,
+        const std::vector<bool> &transA, const std::vector<bool> &transB,
+        const std::vector<int> &M, const std::vector<int> &N,
+        const std::vector<int> &K, const std::vector<float> &alpha,
+        const std::vector<const void *> &src, const std::vector<int> &lda,
+        const std::vector<const void *> &weight, const std::vector<int> &ldb,
+        const std::vector<const void *> &bias, const std::vector<float> &beta,
+        const std::vector<void *> &dst, const std::vector<int> &ldc,
+        const std::vector<bool> &is_weights_const,
+        const std::vector<matmul_params> &params,
+        const grp_matmul_gated_act_params *gated_act) {
+    return run_group_matmul_direct(layout, transA, transB, M, N, K, alpha, src,
+            lda, weight, ldb, bias, beta, dst, ldc, is_weights_const, params,
+            nullptr, gated_act, nullptr, true);
 }
 
 } // namespace matmul

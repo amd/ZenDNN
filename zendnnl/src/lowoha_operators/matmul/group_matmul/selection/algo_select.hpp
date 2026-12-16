@@ -55,12 +55,11 @@ namespace matmul {
 //   * 0 restores the legacy 3-rule cascade.
 //   * {1,2,3,5,6} pin that generic scheduler for the matching phase.
 //   * 4 requests the N-tile flat-parallel MoE executor for that
-//     phase's `routed_fused_moe_direct` calls and its `group_matmul_direct`
-//     calls of two or more operations, which `group_matmul_direct` sends to
-//     it before this selector. A call that reaches this selector under it (a
-//     grouped call of one operation) inherits the phase's normal default
-//     policy (including refinements and safety clamps); numeric 4 is never
-//     dispatched as a generic scheduler.
+//     phase's `routed_fused_moe_direct` calls and its grouped
+//     `group_matmul_direct` calls, which `group_matmul_direct` sends to it
+//     before this selector. A call that reaches this selector under it
+//     inherits the phase's normal default policy (including refinements and
+//     safety clamps); numeric 4 is never dispatched as a generic scheduler.
 //
 // PRECEDENCE: an explicitly-set phase knob for the ACTIVE phase outranks the
 // global `ZENDNNL_GRP_MATMUL_ALGO`, whatever the global is set to.  A phase
@@ -238,10 +237,8 @@ inline bool grp_matmul_wc2_global_phase_split_unsupported_for_call(
         return false;
     }
     // While N-tile flat parallel is requested, `group_matmul_direct` caps the
-    // MoE layer calls it does not run (the other phase's, and calls of one
-    // operation with a fused down projection, a weighted reduce or prepack
-    // extras) at out of place, so they reach this check with no weight to
-    // rewrite.
+    // grouped calls it does not run (the other phase's) at out of place, so
+    // they reach this check with no weight to rewrite.
     const int algo3_layer_prompt
             = grp_matmul_static_algo_for_phase(grp_matmul_phase::prompt);
     const int algo3_layer_decode
