@@ -48,7 +48,7 @@ function(deps_flag_header_file inc_file flag value)
   file(APPEND ${inc_file} ${deps_flag_str})
 endfunction()
 
-function(create_version_header_file inc_file vmajor vminor vpatch)
+function(create_version_header_file inc_file vmajor vminor vpatch vstring)
   set(prolog_banner
 "/**************************************************************************
 * Copyright (c) 2025-2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -58,7 +58,9 @@ function(create_version_header_file inc_file vmajor vminor vpatch)
 #define _ZENDNNL_VERSION_HPP_\n\n")
   file(APPEND ${inc_file} ${prolog_banner})
 
-  set(version_str "#define ZENDNNL_VERSION  ${vmajor}.${vminor}.${vpatch}\n")
+  # Unquoted, so that #-stringizing the macro gives the full version
+  # (e.g. 6.2.0-dev); the suffix must not contain spaces or quotes.
+  set(version_str "#define ZENDNNL_VERSION  ${vstring}\n")
   file(APPEND ${inc_file} ${version_str})
 
   set(version_major_str "#define ZENDNNL_VERSION_MAJOR  ${vmajor}\n")

@@ -17,9 +17,13 @@
 cmake_minimum_required(VERSION 3.26)
 
 # project information
-project(ZENDNNL VERSION 6.1.5
+project(ZENDNNL VERSION 6.2.0
   DESCRIPTION "Accelerated Deep Learning Inference on AMD Zen Architecture"
   LANGUAGES C CXX)
+
+# pre-release suffix appended to the numeric project version; project() only
+# accepts numeric MAJOR.MINOR.PATCH components, so it is added after project()
+set(ZENDNNL_VERSION_SUFFIX "-dev")
 
 # specify c++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -53,7 +57,7 @@ if(MSVC AND MSVC_VERSION LESS 1943)
 endif()
 
 # project version
-set(ZENDNNL_PROJECT_VERSION ${PROJECT_VERSION})
+set(ZENDNNL_PROJECT_VERSION ${PROJECT_VERSION}${ZENDNNL_VERSION_SUFFIX})
 
 # zendnnl module path
 set(ZENDNNL_MODULE_PATH "${ZENDNNL_SOURCE_DIR}/cmake"
